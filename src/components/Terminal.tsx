@@ -10,7 +10,8 @@ export function Terminal({ cwd, command }: { cwd?: string; command?: string }) {
   const host = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const id = crypto.randomUUID();
+    // A new id per shell: Enter after the shell ends starts a fresh one in the same terminal.
+    let id = "";
     // The vermilion block cursor is the same seal as in the Pado mark.
     const term = new XTerm({
       fontFamily: "'JetBrains Mono Variable', 'D2Coding', Consolas, monospace",
@@ -34,14 +35,33 @@ export function Terminal({ cwd, command }: { cwd?: string; command?: string }) {
     term.open(host.current!);
     fit.fit();
 
-    const unlisten = [
-      pty.onData(id, (d) => term.write(d)),
-      pty.onExit(id, () => term.write("\r\n\x1b[90m[세션이 종료되었습니다]\x1b[0m\r\n")),
-    ];
-    pty.spawn(id, { cwd, command, cols: term.cols, rows: term.rows }).catch((e) =>
-      term.write(`\x1b[31m터미널 시작 실패: ${e}\x1b[0m\r\n`),
-    );
-    const input = term.onData((d) => pty.write(id, d).catch(() => {}));
+    let alive = false;
+    let unlisten: Promise<() => void>[] = [];
+    const start = (run?: string) => {
+      unlisten.forEach((p) => p.then((f) => f()));
+      id = crypto.randomUUID();
+      alive = true;
+      unlisten = [
+        pty.onData(id, (d) => term.write(d)),
+        pty.onExit(id, () => {
+          alive = false;
+          term.write("\r\n\x1b[90m[세션이 종료되었습니다. Enter를 누르면 새로 시작해요]\x1b[0m\r\n");
+        }),
+      ];
+      pty.spawn(id, { cwd, command: run, cols: term.cols, rows: term.rows }).catch((e) => {
+        alive = false;
+        term.write(`\x1b[31m터미널 시작 실패: ${e}\x1b[0m\r\n`);
+      });
+    };
+    start(command);
+    const input = term.onData((d) => {
+      if (alive) pty.write(id, d).catch(() => {});
+      else if (d.includes("\r")) {
+        // The restarted shell runs a plain prompt, not the one-off command (a login, say).
+        term.reset();
+        start();
+      }
+    });
 
     const ro = new ResizeObserver(() => {
       if (!host.current?.offsetParent) return;

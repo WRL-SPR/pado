@@ -589,10 +589,11 @@ export default function App() {
             </div>
           </section>
 
-          {panels.bottom && root && (
+          {/* Hidden rather than removed, so the terminal's shell (a dev server, say) keeps running. */}
+          {root && (
             <>
-              <Splitter axis="y" value={bottomHeight} onChange={setBottomHeight} direction={-1} />
-              <section className="panel bottom-panel" style={{ height: bottomHeight }} aria-label="하단 패널">
+              {panels.bottom && <Splitter axis="y" value={bottomHeight} onChange={setBottomHeight} direction={-1} />}
+              <section className="panel bottom-panel" style={{ height: bottomHeight }} hidden={!panels.bottom} aria-label="하단 패널">
                 <div className="panel-header">
                   <div role="tablist" className="panel-tabs">
                     <button type="button" role="tab" aria-selected={bottomTab === "terminal"} className={"panel-tab" + (bottomTab === "terminal" ? " active" : "")} onClick={() => setBottomTab("terminal")}>터미널</button>

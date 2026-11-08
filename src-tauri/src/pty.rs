@@ -98,6 +98,25 @@ pub fn pty_spawn(
         .unwrap()
         .insert(id.clone(), Session { master: pair.master, writer, child, generation });
 
+    // On Windows the pseudo console outlives the shell, so the reader below never sees the end
+    // when the shell exits (`exit`, a crash). Watch the shell itself and close the console then;
+    // that ends the reader, which reports the exit.
+    let (wapp, wid) = (app.clone(), id.clone());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let state = wapp.state::<PtyState>();
+        let mut sessions = state.sessions.lock().unwrap();
+        match sessions.get_mut(&wid) {
+            Some(s) if s.generation == generation => {
+                if !matches!(s.child.try_wait(), Ok(None)) {
+                    sessions.remove(&wid);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    });
+
     let rid = id.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];

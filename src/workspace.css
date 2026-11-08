@@ -7,7 +7,7 @@
 .attention-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--seal); flex-shrink: 0; }
 .tabs-new { align-self: center; margin-left: 4px; }
 .file-tab-body, .agent-tab-body, .bottom-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.file-tab-body[hidden], .agent-tab-body[hidden], .bottom-body[hidden] { display: none; }
+.file-tab-body[hidden], .agent-tab-body[hidden], .bottom-body[hidden], .bottom-panel[hidden] { display: none; }
 .agent-log {
   flex: 1;
   min-height: 0;
