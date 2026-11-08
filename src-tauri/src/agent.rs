@@ -260,6 +260,8 @@ fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::
         args,
         enabled: true,
         given: vec![("PADO_GATE_PORT".into(), port.to_string()), ("PADO_GATE_TOKEN".into(), token)],
+        // With memory on, the relay tells the agent when a site it opens has notes.
+        env: if o.memory { [("PADO_MEMORY_DIR".to_string(), crate::memory::dir(app)?.to_string_lossy().into_owned())].into() } else { Default::default() },
         ..Default::default()
     })
 }

@@ -874,14 +874,31 @@ pub fn relay_main() -> i32 {
     let to_agent = Arc::new(Mutex::new(std::io::stdout()));
     let page = Arc::new(Mutex::new(Page::default()));
 
+    // Navigations in flight, by request id: their replies say whether Pado's memory has notes on the site.
+    let navigating: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let memory = std::env::var("PADO_MEMORY_DIR").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+
     // Server → agent, noting the page as it goes by.
-    let (out, pg) = (to_agent.clone(), page.clone());
+    let (out, pg, nav) = (to_agent.clone(), page.clone(), navigating.clone());
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(from_server).lines().map_while(Result::ok) {
-            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
+            let mut line = line;
+            if let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(&line) {
                 for c in msg["result"]["content"].as_array().into_iter().flatten() {
                     if let Some(t) = c["text"].as_str() {
                         pg.lock().unwrap().update(t);
+                    }
+                }
+                let arrived = nav.lock().unwrap().remove(&msg["id"].to_string());
+                if let (true, Some(dir)) = (arrived, &memory) {
+                    let host = host_of(&pg.lock().unwrap().url);
+                    let titles = crate::memory::site_titles(dir, &host);
+                    if let (false, Some(content)) = (titles.is_empty(), msg["result"]["content"].as_array_mut()) {
+                        content.push(serde_json::json!({ "type": "text", "text": format!(
+                            "[Pado 기억] 이 사이트({host})에 대한 메모가 {}개 있어요: {}. 필요하면 memory_search(kind=\"site\")로 읽어 보세요.",
+                            titles.len(), titles.join(", ")
+                        ) }));
+                        line = msg.to_string();
                     }
                 }
             }
@@ -905,6 +922,9 @@ pub fn relay_main() -> i32 {
             continue;
         };
         let tool = call["params"]["name"].as_str().unwrap_or("").to_string();
+        if tool == "browser_navigate" {
+            navigating.lock().unwrap().insert(call["id"].to_string());
+        }
         let (subject, host, mut findings) = classify(&tool, &call["params"]["arguments"], &page.lock().unwrap());
         // Looking changes nothing and passes. Anything else goes to Pado, whose policy may ask
         // about every action; with nothing found it answers at once.

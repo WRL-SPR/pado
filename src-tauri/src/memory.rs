@@ -157,6 +157,34 @@ pub fn search(notes: &[Note], query: &str) -> Vec<(Note, usize)> {
     hits
 }
 
+/// What in `text` looks like a credential (the same kinds the code check looks for); None if nothing.
+fn secret_in(text: &str) -> Option<&'static str> {
+    let token = |rest: &str, min: usize| rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count() >= min;
+    let prefixed: [(&str, usize, &'static str); 7] = [
+        ("AKIA", 16, "AWS 액세스 키"),
+        ("ghp_", 36, "GitHub 토큰"),
+        ("gho_", 36, "GitHub 토큰"),
+        ("github_pat_", 40, "GitHub 토큰"),
+        ("sk-", 24, "API 키"),
+        ("xoxb-", 10, "Slack 토큰"),
+        ("AIza", 35, "Google API 키"),
+    ];
+    for (prefix, min, what) in prefixed {
+        if text.match_indices(prefix).any(|(i, _)| {
+            let before = text[..i].chars().next_back();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric()) && token(&text[i + prefix.len()..], min)
+        }) {
+            return Some(what);
+        }
+    }
+    text.contains("PRIVATE KEY-----").then_some("개인 키")
+}
+
+/// Titles of the notes kept about a site (by host), for telling an agent they exist.
+pub fn site_titles(dir: &Path, host: &str) -> Vec<String> {
+    list(dir).into_iter().filter(|n| n.kind == "site" && n.key == host).map(|n| n.title).collect()
+}
+
 pub fn dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("memory"))
 }
@@ -258,6 +286,9 @@ impl Context {
                 if kind == "site" && key.is_empty() {
                     return Err("kind=site에는 site(호스트)가 필요해요".into());
                 }
+                if let Some(what) = secret_in(&format!("{} {}", s("title"), s("text"))) {
+                    return Err(format!("메모에 비밀값처럼 보이는 것({what})이 있어 저장하지 않았어요. 비밀값은 기억에 두지 마세요."));
+                }
                 let id = s("id");
                 // Updating: only a note this agent can see.
                 if !id.is_empty() && !self.visible().iter().any(|n| n.id == id) {
@@ -353,6 +384,26 @@ mod tests {
         // An agent can't update a note outside what it sees.
         let other = list(&c.dir).into_iter().find(|n| n.key == "c:/other/.git").unwrap();
         assert!(c.call("memory_save", &json!({ "id": other.id, "kind": "note", "title": "x", "text": "y" })).is_err());
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+
+    #[test]
+    fn agents_cannot_save_secrets() {
+        let c = ctx("secret");
+        let key = format!("ghp_{}", "a".repeat(36));
+        assert!(c.call("memory_save", &json!({ "kind": "note", "title": "토큰", "text": format!("token: {key}") })).unwrap_err().contains("GitHub 토큰"));
+        assert!(c.call("memory_save", &json!({ "kind": "note", "title": "k", "text": "-----BEGIN RSA PRIVATE KEY-----" })).is_err());
+        // Words that merely contain a prefix are fine.
+        assert!(c.call("memory_save", &json!({ "kind": "note", "title": "task-list", "text": "risk-based ask-first flow" })).is_ok());
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+
+    #[test]
+    fn site_notes_by_host() {
+        let c = ctx("sites");
+        c.call("memory_save", &json!({ "kind": "site", "site": "shop.example.com", "title": "장바구니", "text": "x" })).unwrap();
+        assert_eq!(site_titles(&c.dir, "shop.example.com"), ["장바구니"]);
+        assert!(site_titles(&c.dir, "example.com").is_empty());
         let _ = std::fs::remove_dir_all(&c.dir);
     }
 
