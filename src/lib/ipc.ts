@@ -79,6 +79,8 @@ type Output = { success: boolean; output: string };
  * There is no way to run an arbitrary program from the page.
  */
 export const tools = {
+  /** Opens an https page in the user's own browser. */
+  openLink: (url: string) => invoke<void>("open_link", { url }),
   envDirs: () => invoke<{ home: string; app_data: string; local_app_data: string; program_files: string }>("env_dirs"),
   exists: (name: string) => invoke<boolean>("tool_exists", { name }),
   opencodeAuthList: (installed: boolean) => invoke<Output>("opencode_auth_list", { installed }),

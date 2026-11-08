@@ -50,6 +50,18 @@ pub fn env_dirs() -> Dirs {
     }
 }
 
+/// Opens a web page in the user's own browser (a repository from the marketplace, say). https
+/// only: nothing local, no other scheme that could start a program.
+#[tauri::command]
+pub fn open_link(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let parsed: tauri::Url = url.parse().map_err(|_| "주소가 올바르지 않아요".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none_or(|h| h.ends_with(".localhost") || h == "localhost") {
+        return Err("https 웹 주소만 열 수 있어요".into());
+    }
+    app.opener().open_url(parsed.as_str(), None::<&str>).map_err(|e| e.to_string())
+}
+
 /// Whether a program is on PATH (the PATH Windows has now, so a fresh install counts).
 #[tauri::command]
 pub async fn tool_exists(name: String) -> Result<bool, String> {

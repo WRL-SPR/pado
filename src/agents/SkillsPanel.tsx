@@ -17,16 +17,25 @@ type Stage =
 const ICON = { ok: CheckCircle2, info: Info, warn: AlertTriangle, danger: OctagonAlert };
 
 /** Skills every agent loads when a task needs them: what is installed, Pado's picks, and adding from GitHub. */
-export function SkillsPanel({ root }: { root: string | null }) {
+export function SkillsPanel({ root, initialAddress }: { root: string | null; initialAddress?: string }) {
   const [installed, setInstalled] = useState<InstalledSkill[] | null>(null);
   const [stage, setStage] = useState<Stage>({ kind: "idle" });
-  const [address, setAddress] = useState("");
+  const [address, setAddress] = useState(initialAddress ?? "");
   const [done, setDone] = useState("");
 
   const refresh = useCallback(async () => setInstalled(await listSkills()), []);
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  // Opened from the marketplace with a repository: fetch and check it right away.
+  useEffect(() => {
+    if (initialAddress) {
+      setAddress(initialAddress);
+      void loadAddress(initialAddress);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialAddress]);
 
   const fail = (e: unknown) => setStage({ kind: "error", text: e instanceof Error ? e.message : String(e) });
 
@@ -39,11 +48,11 @@ export function SkillsPanel({ root }: { root: string | null }) {
     setStage({ kind: "review", items, pack });
   };
 
-  const loadAddress = async () => {
+  const loadAddress = async (from = address) => {
     setDone("");
     try {
       setStage({ kind: "loading", text: "저장소에서 스킬을 찾는 중…" });
-      const found = await findSkills(address);
+      const found = await findSkills(from);
       if (!found.length) return setStage({ kind: "error", text: "이 주소에서 SKILL.md가 있는 폴더를 찾지 못했어요." });
       if (found.length === 1) return await reviewAll(found, false);
       setStage({ kind: "choose", found, picked: new Set() });
@@ -121,7 +130,7 @@ export function SkillsPanel({ root }: { root: string | null }) {
         className="skills-add"
         onSubmit={(e) => {
           e.preventDefault();
-          if (address.trim()) loadAddress();
+          if (address.trim()) void loadAddress();
         }}
       >
         <label className="field">

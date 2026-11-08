@@ -503,3 +503,25 @@
 .browser-note { margin: 6px 10px 0; display: flex; align-items: center; gap: 6px; }
 .browser-note .icon-button { margin-left: auto; }
 .browser-host { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; background: var(--window); }
+
+.market-panel { max-width: 760px; }
+.market-search { display: flex; gap: 8px; align-items: center; }
+.market-input { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--window); color: var(--fg-3); }
+.market-input:focus-within { border-color: var(--line-focus); }
+.market-input input { flex: 1; min-width: 0; border: 0; background: none; color: var(--fg); font: inherit; outline: none; }
+.market-hints { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.market-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.market-card { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--sunken); }
+.market-icon { flex-shrink: 0; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 7px; background: var(--raised); color: var(--fg-2); }
+.market-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.market-text > b { overflow-wrap: anywhere; }
+.market-desc { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.market-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.market-badge { padding: 1px 7px; border-radius: 99px; background: var(--raised); color: var(--fg-2); }
+.market-badge.registry { color: var(--accent); }
+.market-unsupported { color: var(--warn); }
+.market-actions { flex-shrink: 0; display: flex; align-items: center; gap: 4px; }
+.market-install { display: flex; flex-direction: column; gap: 12px; }
+.market-install h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.market-required { color: var(--warn); font-weight: 600; font-size: 11px; }
+.market-command { display: block; padding: 8px 10px; border-radius: 8px; background: var(--sunken); border: 1px solid var(--line); overflow-wrap: anywhere; white-space: pre-wrap; }

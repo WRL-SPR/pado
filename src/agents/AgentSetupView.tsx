@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
+import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-react";
 import { SkillsPanel } from "./SkillsPanel";
+import { MarketPanel } from "./MarketPanel";
 import { Terminal } from "../components/Terminal";
 import { registry } from "../lib/ipc";
 import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agents";
@@ -17,7 +18,9 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
   const [selected, setSelected] = useState<string>("claude");
   const [login, setLogin] = useState<{ id: string; command: string; key: number } | null>(null);
   const [adding, setAdding] = useState(false);
-  const [common, setCommon] = useState<"mcp" | "skills" | null>(null);
+  const [common, setCommon] = useState<"market" | "mcp" | "skills" | null>(null);
+  // A skill picked in 찾아보기, which the skills panel then fetches and checks.
+  const [skillAddress, setSkillAddress] = useState<string | undefined>();
   const mcpCount = useSyncExternalStore(onMcpChange, () => listMcp().filter((m) => m.enabled).length);
   const [checking, setChecking] = useState(false);
 
@@ -94,6 +97,13 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
             );
           })}
         <div className="task-group-label">모든 에이전트 공통</div>
+        <button type="button" className={"agent-setup-row add" + (common === "market" ? " active" : "")} onClick={() => {
+          setCommon("market");
+          setAdding(false);
+        }}>
+          <span className="agent-setup-add-icon"><Search size={14} /></span>
+          <span className="agent-option-text"><span>찾아보기</span><span className="muted">스킬과 MCP를 여러 곳에서 찾아 설치해요</span></span>
+        </button>
         <button type="button" className={"agent-setup-row add" + (common === "mcp" ? " active" : "")} onClick={() => {
           setCommon("mcp");
           setAdding(false);
@@ -103,6 +113,7 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
           <span className="agent-option-status">{mcpCount ? `${mcpCount}개 사용` : ""}</span>
         </button>
         <button type="button" className={"agent-setup-row add" + (common === "skills" ? " active" : "")} onClick={() => {
+          setSkillAddress(undefined);
           setCommon("skills");
           setAdding(false);
         }}>
@@ -112,10 +123,15 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
       </aside>
 
       <section className="agent-setup-detail" aria-label="에이전트 정보">
-        {common === "mcp" ? (
+        {common === "market" ? (
+          <MarketPanel onOpenSkill={(address) => {
+            setSkillAddress(address);
+            setCommon("skills");
+          }} />
+        ) : common === "mcp" ? (
           <McpPanel root={root} />
         ) : common === "skills" ? (
-          <SkillsPanel root={root} />
+          <SkillsPanel key={skillAddress ?? ""} root={root} initialAddress={skillAddress} />
         ) : adding ? (
           <AddCustom
             onAdded={(id) => {

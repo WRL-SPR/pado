@@ -87,6 +87,7 @@ pub fn run() {
             taskstore::tasks_save,
             taskstore::tasks_delete,
             tools::env_dirs,
+            tools::open_link,
             tools::tool_exists,
             tools::opencode_auth_list,
             tools::git_clone,
