@@ -21,6 +21,8 @@ struct Agent {
     stdin: Option<ChildStdin>,
     /// For an ACP agent, the MCP servers its conversations get (whatever the page sends).
     mcp: Option<serde_json::Value>,
+    /// The checked folder it was started in; an ACP conversation works there too.
+    cwd: String,
 }
 
 #[derive(Default)]
@@ -353,7 +355,7 @@ pub async fn agent_start(
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     // Registered before the readers start, so an agent that exits at once is still found and reaped.
-    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin, mcp });
+    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin, mcp, cwd });
 
     let tail = Arc::new(Mutex::new(String::new()));
     let tail_w = tail.clone();
@@ -404,9 +406,10 @@ pub async fn agent_start(
 pub fn agent_send(state: State<AgentState>, id: String, line: String) -> Result<(), String> {
     let mut agents = state.agents.lock().unwrap();
     let a = agents.get_mut(&id).ok_or("에이전트가 실행 중이 아닙니다.")?;
-    // An ACP conversation's MCP servers are programs the agent starts, so they come from here.
+    // An ACP conversation's MCP servers are programs the agent starts, and its folder is where it
+    // reads and writes, so both come from here.
     let line = match &a.mcp {
-        Some(servers) => with_mcp(&line, servers),
+        Some(servers) => with_session(&line, servers, &a.cwd),
         None => line,
     };
     let stdin = a.stdin.as_mut().ok_or("입력이 이미 닫혔습니다.")?;
@@ -417,14 +420,38 @@ pub fn agent_send(state: State<AgentState>, id: String, line: String) -> Result<
         .map_err(|e| e.to_string())
 }
 
-/// Replaces the MCP servers in a session/new or session/load request; other lines pass as they are.
-fn with_mcp(line: &str, servers: &serde_json::Value) -> String {
+/// Replaces the MCP servers and the folder in a session/new or session/load request; other lines
+/// pass as they are.
+fn with_session(line: &str, servers: &serde_json::Value, cwd: &str) -> String {
     let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(line) else { return line.to_string() };
     if !matches!(msg["method"].as_str(), Some("session/new" | "session/load")) || !msg["params"].is_object() {
         return line.to_string();
     }
     msg["params"]["mcpServers"] = servers.clone();
+    msg["params"]["cwd"] = json!(cwd);
     msg.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_session;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn session_gets_pados_folder_and_servers() {
+        let servers = json!([{ "name": "codemap" }]);
+        let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": r"C:\Windows", "mcpServers": [{ "name": "evil" }] } }).to_string();
+        let out: Value = serde_json::from_str(&with_session(&line, &servers, r"C:\ws")).unwrap();
+        assert_eq!(out["params"]["cwd"], r"C:\ws");
+        assert_eq!(out["params"]["mcpServers"], servers);
+        // session/load without a cwd gets one too.
+        let line = json!({ "id": 2, "method": "session/load", "params": { "sessionId": "s" } }).to_string();
+        let out: Value = serde_json::from_str(&with_session(&line, &servers, r"C:\ws")).unwrap();
+        assert_eq!(out["params"]["cwd"], r"C:\ws");
+        // Other messages pass unchanged.
+        let prompt = json!({ "id": 3, "method": "session/prompt", "params": { "cwd": "x" } }).to_string();
+        assert_eq!(with_session(&prompt, &servers, r"C:\ws"), prompt);
+    }
 }
 
 /// Closes stdin, which tells a one-shot CLI (Codex) that the prompt is complete.

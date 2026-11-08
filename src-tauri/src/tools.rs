@@ -72,6 +72,15 @@ pub async fn opencode_auth_list(installed: bool) -> Result<Output, String> {
     .await
 }
 
+/// The folder a clone of `url` goes in: its last part, as one plain folder name. Anything else
+/// (a `\` in the URL, which Windows reads as a separator, `..`) is refused, so the clone can't land
+/// outside the picked folder, which would then be trusted.
+fn repo_name(url: &str) -> Option<String> {
+    let name = url.trim_end_matches('/').trim_end_matches(".git").rsplit(['/', ':']).next()?;
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    (plain && !name.trim_matches('.').is_empty()).then(|| name.to_string())
+}
+
 /// Clones a repository into `parent` (a folder picked in the folder dialog); returns the new
 /// folder, which may then be opened.
 #[tauri::command]
@@ -84,10 +93,7 @@ pub async fn git_clone(app: AppHandle, url: String, parent: String) -> Result<St
     if !ok_url {
         return Err("https:// 또는 git@ 주소만 받을 수 있어요".into());
     }
-    let name = url.trim_end_matches('/').trim_end_matches(".git").rsplit(['/', ':']).next().unwrap_or("").to_string();
-    if name.is_empty() || name == "." || name == ".." {
-        return Err("저장소 이름을 알 수 없어요".into());
-    }
+    let name = repo_name(&url).ok_or("저장소 이름을 알 수 없어요")?;
     let parent = PathBuf::from(parent);
     if !parent.is_dir() {
         return Err("받을 위치가 폴더가 아니에요".into());
@@ -185,4 +191,20 @@ pub async fn codemap_index(app: AppHandle, root: String) -> Result<Output, Strin
     }
     let arg = serde_json::json!({ "repo_path": root }).to_string();
     blocking(move || run(hidden_command(&exe.to_string_lossy()).current_dir(&root).env("CBM_CACHE_DIR", &cache).args(["cli", "--quiet", "index_repository", &arg]))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_name;
+
+    #[test]
+    fn repo_names() {
+        assert_eq!(repo_name("https://github.com/a/pado.git").as_deref(), Some("pado"));
+        assert_eq!(repo_name("https://github.com/a/my-repo_1.js/").as_deref(), Some("my-repo_1.js"));
+        assert_eq!(repo_name("git@github.com:a/pado.git").as_deref(), Some("pado"));
+        assert_eq!(repo_name(r"https://evil.example/x\..\..\target"), None);
+        assert_eq!(repo_name("https://evil.example/.."), None);
+        assert_eq!(repo_name("https://evil.example/..."), None);
+        assert_eq!(repo_name("https://evil.example/a%5C..%5Cb"), None);
+    }
 }
