@@ -27,6 +27,15 @@ if (import.meta.env.DEV && "__TAURI_INTERNALS__" in window) {
   }
 }
 
+// What the content security policy blocks (it only applies to built apps, not `tauri dev`), so
+// tauri.conf.json's policy can be tuned. dev_log prints only in debug builds.
+if ("__TAURI_INTERNALS__" in window) {
+  document.addEventListener("securitypolicyviolation", (e) => {
+    const message = `[csp] ${e.effectiveDirective} blocked ${e.blockedURI || "(inline)"} in ${e.sourceFile || "?"}:${e.lineNumber}`;
+    invoke("dev_log", { level: "warn", message }).catch(() => {});
+  });
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <App />
