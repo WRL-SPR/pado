@@ -1,5 +1,5 @@
 // The verification gate's report on an agent's turn, under the turn in the conversation.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, CircleCheck, OctagonAlert, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { AgentSession, Item } from "./session";
 
@@ -8,7 +8,12 @@ const ORDER = { danger: 0, warn: 1, info: 2, ok: 3 } as const;
 
 export function CheckCard({ item, session }: { item: Check; session: AgentSession }) {
   const [open, setOpen] = useState(false);
-  const [command, setCommand] = useState(item.test?.state === "ask" ? item.test.suggestion ?? "" : "");
+  const [command, setCommand] = useState("");
+  // The suggestion arrives after the card is first drawn (the check is still running then).
+  const suggestion = item.test?.state === "ask" ? item.test.suggestion : null;
+  useEffect(() => {
+    if (suggestion) setCommand((c) => c || suggestion);
+  }, [suggestion]);
   const [showOutput, setShowOutput] = useState(false);
   const findings = [...item.findings].sort((a, b) => ORDER[a.level] - ORDER[b.level]);
   const danger = findings.filter((f) => f.level === "danger").length;
