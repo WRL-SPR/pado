@@ -279,6 +279,15 @@ export const gate = {
   testInfo: (cwd: string) => invoke<{ command: string | null; off: boolean; suggestion: string | null }>("gate_test_info", { cwd }),
   /** A command shows a native confirmation first (false when declined); null turns tests off. */
   setTest: (cwd: string, command: string | null) => invoke<boolean>("gate_test_set", { cwd, command }),
+  /** When the gate asks: "info" every browser action, "warn" warnings and up (default), "danger" danger only. */
+  policy: () => invoke<{ ask_at: GateFinding["level"]; block_at: GateFinding["level"] | null }>("gate_policy_get"),
+  /** Asking less shows a native confirmation first; false when declined. */
+  setPolicy: (askAt: GateFinding["level"], blockDanger: boolean) => invoke<boolean>("gate_policy_set", { askAt, blockDanger }),
+  /** Another vendor's agent reviews a diff read-only in the task folder; its answer as text. */
+  crossReview: (cwd: string, reviewer: "claude" | "codex", diff: string) => invoke<string>("gate_cross_review", { cwd, reviewer, diff }),
+  /** Starts a registered MCP server once in an empty folder and lists its tools. */
+  mcpProbe: (id: string) =>
+    invoke<{ server: string; version: string; seconds: number; tools: { name: string; description: string }[] }>("gate_mcp_probe", { id }),
   runTests: (cwd: string) =>
     invoke<{ command: string; success: boolean; code: number | null; seconds: number; output: string; timed_out: boolean }>("gate_test_run", { cwd }),
 };

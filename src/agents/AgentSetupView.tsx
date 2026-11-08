@@ -280,6 +280,86 @@ function AddCustom({ onAdded, onCancel }: { onAdded: (id: string) => void; onCan
 }
 
 /** MCP servers Pado hands to every agent it starts (ACP, Claude Code, Codex). */
+/** Tool names that suggest changing or running things, worth a look before an agent gets them. */
+const ACTING_TOOL = /(write|delete|remove|exec|run|shell|command|send|post|create|update|push|merge|deploy|kill|drop)/i;
+
+/**
+ * The gate's trial run of a registered server: started once in an empty folder, asked for its
+ * tools, stopped. Shows what an agent would be handed.
+ */
+function ProbeRow({ id, name }: { id: string; name: string }) {
+  const [state, setState] = useState<{ busy: boolean; findings?: GateFinding[]; tools?: string[]; error?: string }>({ busy: false });
+  const run = async () => {
+    setState({ busy: true });
+    try {
+      const p = await gate.mcpProbe(id);
+      const tools = p.tools.map((t) => t.name);
+      const acting = tools.filter((t) => ACTING_TOOL.test(t));
+      const findings: GateFinding[] = [
+        { level: "info", rule: "probe", text: `${p.server || name} ${p.version} · 도구 ${tools.length}개 · ${p.seconds}초 만에 응답` },
+        ...(acting.length ? [{ level: "warn" as const, rule: "acting-tools", text: `바꾸거나 실행하는 것처럼 보이는 도구: ${acting.join(", ")}` }] : []),
+      ];
+      setState({ busy: false, findings, tools });
+      void gate.report("mcp", `${name} 시험 실행`, id, null, findings).catch(() => {});
+    } catch (e) {
+      setState({ busy: false, error: String(e) });
+    }
+  };
+  return (
+    <span className="probe-row">
+      <button type="button" className="link-button small" disabled={state.busy} onClick={() => void run()}>
+        {state.busy ? "빈 폴더에서 띄워 보는 중…" : "도구 보기 (시험 실행)"}
+      </button>
+      {state.findings && <Findings findings={state.findings} openQuiet />}
+      {state.tools && state.tools.length > 0 && <code className="probe-tools">{state.tools.join(", ")}</code>}
+      {state.error && <span className="small mcp-state error">{state.error}</span>}
+    </span>
+  );
+}
+
+/**
+ * When the verification gate stops the agent's browser actions to ask. Kept by Pado's process;
+ * asking less (or no longer blocking danger) is confirmed in a native dialog there.
+ */
+function GatePolicy() {
+  const [policy, setPolicyState] = useState<{ ask_at: GateFinding["level"]; block_at: GateFinding["level"] | null } | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const load = () => gate.policy().then(setPolicyState, (e) => setNote(String(e)));
+  useEffect(() => void load(), []);
+  const change = async (askAt: GateFinding["level"], blockDanger: boolean) => {
+    setNote(null);
+    try {
+      const ok = await gate.setPolicy(askAt, blockDanger);
+      if (!ok) setNote("바꾸지 않았어요.");
+    } catch (e) {
+      setNote(String(e));
+    }
+    await load();
+  };
+  if (!policy) return null;
+  const block = policy.block_at === "danger";
+  return (
+    <div className="mcp-row builtin gate-policy">
+      <div className="mcp-text">
+        <b>검증 관문 <span className="muted">· 브라우저 동작 확인</span></b>
+        <span className="muted small">에이전트가 Pado 브라우저에서 결제·삭제·비밀번호 입력 같은 동작을 하기 전에 멈추고 물어요. 결정은 기록에 남아요.</span>
+        <label className="small mcp-option">
+          묻는 때
+          <select value={policy.ask_at} onChange={(e) => void change(e.target.value as GateFinding["level"], block)}>
+            <option value="info">모든 동작 (보기만 하는 것 빼고)</option>
+            <option value="warn">주의할 동작부터 (기본)</option>
+            <option value="danger">위험한 동작만</option>
+          </select>
+        </label>
+        <label className="small mcp-option">
+          <input type="checkbox" checked={block} onChange={(e) => void change(policy.ask_at, e.target.checked)} /> 위험한 동작은 묻지 않고 막기
+        </label>
+        {note && <span className="small mcp-state error">{note}</span>}
+      </div>
+    </div>
+  );
+}
+
 /** Agent CLIs published on npm: their package, and the update the user runs in the terminal. */
 const CLI: Record<string, { pkg: string; update: (version: string) => string }> = {
   claude: { pkg: "@anthropic-ai/claude-code", update: () => "claude update" },
@@ -528,6 +608,8 @@ function McpPanel({ root }: { root: string | null }) {
         </div>
       </div>
 
+      <GatePolicy />
+
       <GithubRow />
 
       <div className="mcp-row builtin">
@@ -570,6 +652,7 @@ function McpPanel({ root }: { root: string | null }) {
                   <span className="muted small">{s.url ? "헤더" : "환경 변수"} {Object.keys(s.url ? (s.headers ?? {}) : s.env).join(", ")}</span>
                 )}
                 {!!s.secrets?.length && <span className="muted small">비밀값 {s.secrets.join(", ")} · 자격 증명 관리자에 저장됨</span>}
+                {!s.url && <ProbeRow id={s.id} name={s.name} />}
                 {updates.found.filter((u) => u.server.id === s.id).map((u) => (
                   <span key={u.to} className="small mcp-update">
                     새 버전 {u.pkg} {u.from} → {u.to}

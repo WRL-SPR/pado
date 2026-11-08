@@ -319,6 +319,9 @@
 .ext-note { margin: 0 4px 4px; }
 .ext-update { display: inline-flex; align-items: center; gap: 6px; color: var(--warn); }
 .ext-review { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; font-size: 12px; }
+.probe-row { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.probe-tools { white-space: normal !important; overflow-wrap: anywhere; }
+.gate-policy select { margin-left: 6px; font: inherit; }
 .cli-version { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; margin-top: 10px; font-size: 12.5px; }
 .findings { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
 .ext-loading, .ext-empty { display: flex; align-items: center; gap: 6px; padding: 6px 4px; font-size: 12px; color: var(--fg-3); margin: 0; }

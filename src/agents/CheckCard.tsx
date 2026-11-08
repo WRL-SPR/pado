@@ -81,6 +81,20 @@ export function CheckCard({ item, session }: { item: Check; session: AgentSessio
       {t?.state === "done" && (
         <button type="button" className="link-button small" onClick={() => void session.runCheckTests(item.id)}>테스트 다시 돌리기</button>
       )}
+      {item.status === "done" && item.review?.state !== "running" && session.reviewers(item.id).length > 0 && (
+        <div className="check-review">
+          {session.reviewers(item.id).map((r) => (
+            <button key={r} type="button" className="link-button small" onClick={() => void session.crossReview(item.id, r)}>
+              {r === "codex" ? "Codex" : "Claude Code"}에게 검토 받기{item.review?.reviewer === r && item.review.state === "done" ? " (다시)" : ""}
+            </button>
+          ))}
+          <span className="muted small">다른 회사 에이전트가 이 변경을 읽기만 하고 의견을 줘요. 토큰을 써요.</span>
+        </div>
+      )}
+      {item.review?.state === "running" && (
+        <span className="muted small"><RefreshCw size={12} className="spin" aria-hidden="true" /> {item.review.reviewer === "codex" ? "Codex" : "Claude Code"}가 검토하는 중…</span>
+      )}
+      {item.review?.state === "error" && <span className="small check-error">검토하지 못했어요: {item.review.message}</span>}
     </div>
   );
 }

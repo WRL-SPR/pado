@@ -3,6 +3,7 @@
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
 import { agentProc, baseName, checkpoint, fs, gate, space as taskSpace, type GateFinding, type StartOptions } from "../lib/ipc";
 import { riskSignals, type ChangedFile } from "./codecheck";
+import { lineDiff } from "./updates";
 import { codemapEnabled } from "./codemap";
 import { setting } from "../editor/settings";
 import { optionPrefs, rememberOption } from "./prefs";
@@ -35,7 +36,10 @@ export type Item =
   | { kind: "notice"; id: string; text: string; tone: "info" | "error"; undo?: string }
   | { kind: "turn"; id: string; files: string[]; seconds?: number }
   /** The verification gate's look at what the turn changed (codecheck.ts): signals, blast radius, tests. */
-  | { kind: "check"; id: string; status: "checking" | "done"; files: number; findings: GateFinding[]; test?: TestState };
+  | { kind: "check"; id: string; status: "checking" | "done"; files: number; findings: GateFinding[]; test?: TestState; review?: ReviewState };
+
+/** Another vendor's agent reading the turn's diff (the gate's cross review). */
+export type ReviewState = { state: "running" | "done" | "error"; reviewer: "claude" | "codex"; message?: string };
 
 export type TestState =
   | { state: "ask"; suggestion: string | null }
@@ -618,6 +622,10 @@ export class AgentSession {
     );
     this.turnBefore.clear();
     const id = this.nextId("c");
+    this.checkDiffs.set(
+      id,
+      files.map((f) => `--- ${f.before === null ? "/dev/null" : f.path}\n+++ ${f.after === null ? "/dev/null" : f.path}\n${lineDiff(f.before ?? "", f.after ?? "")}`).join("\n"),
+    );
     this.push({ kind: "check", id, status: "checking", files: files.length, findings: riskSignals(files) });
     const impact = await this.impactFinding(files);
     if (impact) this.patchCheck(id, (c) => ({ findings: [...c.findings, impact] }));
@@ -683,6 +691,37 @@ export class AgentSession {
     else {
       await this.runCheckTests(id);
       this.reportCheck(id);
+    }
+  }
+
+  /** Each check's diff, kept for a cross review while the app runs (not saved with the task). */
+  private checkDiffs = new Map<string, string>();
+
+  /** Whether a check can still be reviewed (its diff is in memory) and by whom: another vendor than this agent. */
+  reviewers(id: string): ("claude" | "codex")[] {
+    if (!this.checkDiffs.has(id)) return [];
+    return this.kind === "claude" ? ["codex"] : this.kind === "codex" ? ["claude"] : ["claude", "codex"];
+  }
+
+  /** Has another vendor's agent read the turn's diff (read-only) and adds what it found to the check. */
+  async crossReview(id: string, reviewer: "claude" | "codex") {
+    const diff = this.checkDiffs.get(id);
+    if (!diff) return;
+    this.patchCheck(id, () => ({ review: { state: "running", reviewer } }));
+    try {
+      const answer = await gate.crossReview(this.cwd, reviewer, diff);
+      const who = reviewer === "codex" ? "Codex" : "Claude Code";
+      const LEVEL = { 필수: "danger", 권장: "warn", 참고: "info" } as const;
+      const found: GateFinding[] = answer
+        .split(/\r?\n/)
+        .map((l) => /^\s*[-*]?\s*\[(필수|권장|참고)\]\s*(.+)$/.exec(l))
+        .filter((m): m is RegExpExecArray => !!m)
+        .map((m) => ({ level: LEVEL[m[1] as keyof typeof LEVEL], rule: `review-${reviewer}`, text: `${who}: ${m[2].trim()}` }));
+      const findings = found.length ? found : [{ level: "ok" as const, rule: `review-${reviewer}`, text: `${who} 검토: 문제를 찾지 못했어요` }];
+      this.patchCheck(id, (c) => ({ findings: [...c.findings.filter((f) => f.rule !== `review-${reviewer}`), ...findings], review: { state: "done", reviewer } }));
+      this.reportCheck(id);
+    } catch (e) {
+      this.patchCheck(id, () => ({ review: { state: "error", reviewer, message: String(e) } }));
     }
   }
 
