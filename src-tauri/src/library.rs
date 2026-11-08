@@ -323,9 +323,99 @@ pub fn library_delete(app: AppHandle, name: String) -> Result<(), String> {
     std::fs::remove_dir_all(d).map_err(|e| e.to_string())
 }
 
+/// Writes chosen procedures as a Claude Code plugin marketplace (the format of WRL-SPR/pado-skills):
+/// `.claude-plugin/marketplace.json`, `plugins/<pack>/skills/<name>/…`, and a README. Only the
+/// current version of each goes in; history and Pado's markers stay behind.
+fn pack_into(root: &Path, names: &[String], pack: &str, description: &str, dest: &Path) -> Result<(), String> {
+    if !valid_name(pack) {
+        return Err("팩 이름은 영문, 숫자, -, _만 쓸 수 있어요".into());
+    }
+    if names.is_empty() {
+        return Err("내보낼 절차를 골라 주세요".into());
+    }
+    if dest.exists() {
+        return Err(format!("{}이(가) 이미 있어요. 다른 팩 이름을 써 주세요.", dest.display()));
+    }
+    let mut rows = Vec::new();
+    for name in names {
+        let src = proc_dir(root, name)?;
+        let md = std::fs::read_to_string(src.join("SKILL.md")).map_err(|_| format!("{name}: SKILL.md가 없어요"))?;
+        copy_files(&src, &dest.join("plugins").join(pack).join("skills").join(name))?;
+        let fm = front(&md);
+        rows.push((name.clone(), fm.get("pado-kind").cloned().unwrap_or_else(|| "skill".into()), fm.get("description").cloned().unwrap_or_default()));
+    }
+    let manifest = serde_json::json!({
+        "name": pack,
+        "owner": { "name": "" },
+        "metadata": { "description": description, "version": "0.1.0" },
+        "plugins": [{
+            "name": pack,
+            "description": description,
+            "source": format!("./plugins/{pack}"),
+            "skills": names.iter().map(|n| format!("./skills/{n}")).collect::<Vec<_>>(),
+        }],
+    });
+    std::fs::create_dir_all(dest.join(".claude-plugin")).map_err(|e| e.to_string())?;
+    std::fs::write(dest.join(".claude-plugin").join("marketplace.json"), serde_json::to_string_pretty(&manifest).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let kind = |k: &str| match k {
+        "role" => "역할",
+        "flow" => "흐름",
+        _ => "스킬",
+    };
+    let table: Vec<String> = rows.iter().map(|(n, k, d)| format!("| {n} | {} | {} |", kind(k), d.replace('|', "/"))).collect();
+    let readme = format!(
+        "# {pack}\n\n{description}\n\nPado 절차 라이브러리에서 내보낸 팩이에요. Claude Code 플러그인 마켓플레이스 형식이라 Pado와 Claude Code에서 함께 쓸 수 있어요.\n\n| 이름 | 종류 | 설명 |\n|---|---|---|\n{}\n\n## 쓰는 법\n\n이 폴더를 GitHub 저장소로 올린 뒤:\n\n- **Pado:** 에이전트 연결 → 찾아보기 → 출처에 `owner/저장소`를 더해요.\n- **Claude Code:** `/plugin marketplace add owner/저장소` 다음 `/plugin install {pack}@{pack}`\n\n공개하기 전에 라이선스 파일(LICENSE)을 넣고, `.claude-plugin/marketplace.json`의 owner를 채워 주세요.\n",
+        table.join("\n")
+    );
+    std::fs::write(dest.join("README.md"), readme).map_err(|e| e.to_string())
+}
+
+/// Where packs go: Documents\Pado\packs\<pack> (or the home folder's, elsewhere).
+fn packs_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).ok_or("홈 폴더를 찾지 못했어요")?;
+    Ok(home.join("Documents").join("Pado").join("packs"))
+}
+
+/// Exports chosen procedures as a marketplace pack folder; returns where it is.
+#[tauri::command]
+pub fn library_pack(app: AppHandle, names: Vec<String>, pack: String, description: String) -> Result<String, String> {
+    let dest = packs_dir()?.join(&pack);
+    pack_into(&dir(&app)?, &names, &pack, description.trim(), &dest)?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Shows an exported pack in Explorer (packs only).
+#[tauri::command]
+pub fn library_reveal_pack(app: AppHandle, pack: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !valid_name(&pack) {
+        return Err("잘못된 팩 이름이에요".into());
+    }
+    let dest = packs_dir()?.join(&pack).join("README.md");
+    app.opener().reveal_item_in_dir(dest).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_in_the_marketplace_layout() {
+        let (root, out) = (temp("p"), temp("p-out"));
+        save_in(&root, "rev", MD, None).unwrap();
+        save_in(&root, "rev", &MD.replace("본문 1", "본문 2"), None).unwrap();
+        save_in(&root, "flow-a", "---\nname: flow-a\ndescription: 흐름\npado-kind: flow\n---\nx", Some("export default async () => {}")).unwrap();
+        pack_into(&root, &["rev".into(), "flow-a".into()], "team", "팀 절차", &out).unwrap();
+        let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join(".claude-plugin/marketplace.json")).unwrap()).unwrap();
+        assert_eq!(m["plugins"][0]["skills"], serde_json::json!(["./skills/rev", "./skills/flow-a"]));
+        let skills = out.join("plugins/team/skills");
+        assert!(std::fs::read_to_string(skills.join("rev/SKILL.md")).unwrap().contains("본문 2"));
+        assert!(skills.join("flow-a/flow.js").is_file() && !skills.join("rev").join(VERSIONS).exists());
+        assert!(std::fs::read_to_string(out.join("README.md")).unwrap().contains("| flow-a | 흐름 | 흐름 |"));
+        assert!(pack_into(&root, &["rev".into()], "team", "", &out).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&out);
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pado-library-{name}-{}", std::process::id()));

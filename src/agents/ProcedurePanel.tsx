@@ -2,7 +2,7 @@
 // SKILL.md format, written and changed here, checked on every save, with every earlier version kept
 // to compare and bring back, and exported into the agents' skill folders when switched on.
 import { useEffect, useMemo, useState } from "react";
-import { History, Plus, Trash2 } from "lucide-react";
+import { History, Package, Plus, Trash2 } from "lucide-react";
 import { gate, library, type GateFinding, type Procedure } from "../lib/ipc";
 import { checkProcedure } from "./skills";
 import { lineDiff } from "./updates";
@@ -33,6 +33,22 @@ export function ProcedurePanel() {
   }, []);
   const shown = (list ?? []).filter((p) => tab === "all" || p.kind === tab);
 
+  // Exporting a pack: which procedures, under what name.
+  const [packing, setPacking] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [packName, setPackName] = useState("");
+  const [packDesc, setPackDesc] = useState("");
+  const [packed, setPacked] = useState<{ pack: string; path: string } | null>(null);
+  const exportPack = async () => {
+    setError(null);
+    try {
+      const path = await library.pack([...picked], packName, packDesc.trim() || `${packName} 절차 모음`);
+      setPacked({ pack: packName, path });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   return (
     <div className="agent-add procedure-panel">
       <h2>절차</h2>
@@ -47,6 +63,11 @@ export function ProcedurePanel() {
           </button>
         ))}
         <span className="spacer" />
+        {!packing && (
+          <button type="button" className="link-button small" onClick={() => { setPacking(true); setPacked(null); }}>
+            <Package size={12} aria-hidden="true" /> 팩으로 내보내기
+          </button>
+        )}
         <NewButton onCreate={(name, kind) => setOpen({ name, isNew: true, kind })} taken={(n) => (list ?? []).some((p) => p.name === n)} />
       </div>
       {error && <p className="skills-error" role="alert">{error}</p>}
@@ -61,6 +82,23 @@ export function ProcedurePanel() {
           onChanged={load}
         />
       )}
+      {packing && (
+        <form className="procedure-pack" onSubmit={(e) => { e.preventDefault(); void exportPack(); }}>
+          <b className="small">팩으로 내보내기 · {picked.size}개 고름</b>
+          <span className="muted small">아래 목록에서 고른 절차를 마켓플레이스 형식 폴더(문서\Pado\packs)로 내보내요. GitHub에 올리면 Pado의 찾아보기와 Claude Code에서 쓸 수 있어요.</span>
+          <div className="procedure-new">
+            <input value={packName} onChange={(e) => setPackName(e.target.value)} placeholder="팩 이름 (영문, 예: team-skills)" aria-label="팩 이름" spellCheck={false} />
+            <input value={packDesc} onChange={(e) => setPackDesc(e.target.value)} placeholder="팩 설명" aria-label="팩 설명" />
+            <button type="submit" className="secondary" disabled={!picked.size || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(packName)}>내보내기</button>
+            <button type="button" className="link-button small" onClick={() => { setPacking(false); setPicked(new Set()); }}>닫기</button>
+          </div>
+          {packed && (
+            <span className="small" role="status">
+              {packed.path}에 내보냈어요. <button type="button" className="link-button small" onClick={() => void library.revealPack(packed.pack)}>폴더에서 보기</button>
+            </span>
+          )}
+        </form>
+      )}
       {list === null ? (
         <p className="muted small">불러오는 중…</p>
       ) : shown.length === 0 ? (
@@ -68,7 +106,15 @@ export function ProcedurePanel() {
       ) : (
         <ul className="procedure-list">
           {shown.map((p) => (
-            <li key={p.name}>
+            <li key={p.name} className={packing ? "picking" : ""}>
+              {packing && (
+                <input
+                  type="checkbox"
+                  aria-label={`${p.name} 팩에 넣기`}
+                  checked={picked.has(p.name)}
+                  onChange={(e) => setPicked((s) => { const n = new Set(s); if (e.target.checked) n.add(p.name); else n.delete(p.name); return n; })}
+                />
+              )}
               <button type="button" className={"procedure-row" + (open?.name === p.name ? " active" : "")} onClick={() => setOpen({ name: p.name, isNew: false, kind: p.kind })}>
                 <span className="memory-kind">{KIND[p.kind]}</span>
                 <b>{p.name}</b>

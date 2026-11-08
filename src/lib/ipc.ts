@@ -271,6 +271,9 @@ export const library = {
   /** Rejects with "changed" when a copy was edited in an agent's folder; force overwrites it. */
   exportTo: (name: string, on: boolean, force = false) => invoke<void>("library_export", { name, on, force }),
   remove: (name: string) => invoke<void>("library_delete", { name }),
+  /** Writes the chosen procedures as a marketplace pack in Documents\Pado\packs\<pack>; returns the folder. */
+  pack: (names: string[], pack: string, description: string) => invoke<string>("library_pack", { names, pack, description }),
+  revealPack: (pack: string) => invoke<void>("library_reveal_pack", { pack }),
 };
 
 /** A note in Pado's memory store (engine 3, src-tauri/src/memory.rs). */

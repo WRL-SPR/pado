@@ -63,6 +63,8 @@ pub fn run() {
             library::library_rollback,
             library::library_export,
             library::library_delete,
+            library::library_pack,
+            library::library_reveal_pack,
             agent::agent_start,
             agent::agent_send,
             agent::agent_close_input,
