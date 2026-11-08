@@ -30,9 +30,17 @@ export interface ServerDef {
 const exists = (p: string) => fs.stat(p).then(() => true, () => false);
 const join = (...parts: string[]) => parts.join("\\");
 
-async function npmInstall(dir: string, packages: string[]) {
-  const r = await tools.npmInstallServers(dir, packages);
-  if (!r.success) throw new Error(r.output);
+/** One npm install at a time: servers share one folder (and its package.json), and opening a
+ *  TypeScript file starts the TypeScript and ESLint servers together. */
+let npmQueue: Promise<unknown> = Promise.resolve();
+
+function npmInstall(dir: string, packages: string[]) {
+  const run = npmQueue.then(async () => {
+    const r = await tools.npmInstallServers(dir, packages);
+    if (!r.success) throw new Error(r.output);
+  });
+  npmQueue = run.catch(() => {});
+  return run;
 }
 
 /** Whether package.json lists `name` in any of its dependency groups. */

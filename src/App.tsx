@@ -156,6 +156,12 @@ export default function App() {
       return existing;
     }
     const mtime = (await fs.stat(path).catch(() => null))?.mtime ?? 0;
+    // Another open of the same file may have finished while this one waited.
+    const raced = tabsRef.current.find((t) => samePath(t.path, path));
+    if (raced) {
+      ref.dispose();
+      return raced;
+    }
     const tab: FileTab = { path, ref, dirty: !!ref.object.isDirty?.(), mtime };
     ref.object.onDidChangeDirty?.(() => {
       const dirty = !!ref.object.isDirty?.();

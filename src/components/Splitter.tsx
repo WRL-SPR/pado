@@ -46,13 +46,16 @@ export function Splitter({ axis, value, onChange, direction = 1 }: {
       const cur = axis === "x" ? ev.clientX : ev.clientY;
       onChange(startValue + direction * (cur - start));
     };
+    // Also when the pointer is lost mid-drag (Alt+Tab, a dialog), or the page stays in resize mode.
     const up = () => {
       el.removeEventListener("pointermove", move);
       el.removeEventListener("pointerup", up);
+      el.removeEventListener("lostpointercapture", up);
       document.body.classList.remove("resizing-x", "resizing-y");
     };
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", up);
+    el.addEventListener("lostpointercapture", up);
   };
 
   return (

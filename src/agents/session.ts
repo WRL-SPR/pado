@@ -211,6 +211,8 @@ export class AgentSession {
   protected stopping = false;
   /** Snapshot of the folder from the start of the running turn. */
   private snapshot: string | null = null;
+  /** Codex numbers its items from item_0 in every run (one run per turn); this keeps turns apart. */
+  private codexRun = "";
 
   constructor(readonly kind: AgentKind, readonly cwd: string, mode?: string) {
     this.state = {
@@ -391,6 +393,7 @@ export class AgentSession {
       ...codexMcpArgs(), "-",
     ];
     const args = this.state.sessionId ? ["exec", "resume", this.state.sessionId, ...common] : ["exec", ...common];
+    this.codexRun = Date.now().toString(36);
     const id = await this.spawn(args);
     this.set({ status: "running" });
     await agentProc.send(id, text);
@@ -717,7 +720,7 @@ export class AgentSession {
   }
 
   private onCodex(ev: any) {
-    const item = ev.item;
+    const item = ev.item && { ...ev.item, id: `x${this.codexRun}-${ev.item.id}` };
     switch (ev.type) {
       case "thread.started":
         this.set({ sessionId: ev.thread_id });

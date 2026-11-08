@@ -163,8 +163,6 @@ function ChangesCard({ changes, selected, onSelect, onAcceptAll, onRevertAll }: 
 let diffSeq = 0;
 const decoder = new TextDecoder();
 
-
-/** Right side of a task: the selected file before and after the agent, with accept and revert. */
 /** Blast radius: the changed functions in this file and who calls them, from the language server. */
 function ImpactBar({ path, before, after, onOpenFile }: {
   path: string;
@@ -228,6 +226,7 @@ function ImpactBar({ path, before, after, onOpenFile }: {
   );
 }
 
+/** Right side of a task: the selected file before and after the agent, with accept and revert. */
 function DiffPane({ session, change, onOpenFile }: { session: AgentSession; change: Change; onOpenFile: (p: string) => void }) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);

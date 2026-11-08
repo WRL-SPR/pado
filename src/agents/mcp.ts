@@ -69,10 +69,21 @@ const active = (): McpServer[] => {
 /** A name every agent accepts as a key: letters, digits, - and _. */
 const keyOf = (s: McpServer) => s.name.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || s.id;
 
+/** The active servers with keys made unique ("my server" and "my_server" would collide and one replace the other). */
+function keyed() {
+  const used = new Set<string>();
+  return active().map((s) => {
+    let key = keyOf(s);
+    for (let n = 2; used.has(key); n++) key = `${keyOf(s)}_${n}`;
+    used.add(key);
+    return { s, key };
+  });
+}
+
 /** For ACP session/new and session/load. */
 export function acpMcpServers() {
-  return active().map((s) => ({
-    name: keyOf(s),
+  return keyed().map(({ s, key }) => ({
+    name: key,
     command: s.command,
     args: s.args,
     env: Object.entries(s.env).map(([name, value]) => ({ name, value })),
@@ -84,11 +95,11 @@ export function acpMcpServers() {
  * because on Windows the CLI is a .cmd shim and JSON on its command line does not survive cmd.exe.
  */
 export async function claudeMcpArgs(): Promise<string[]> {
-  const servers = active();
+  const servers = keyed();
   if (!servers.length) return [];
   const dir = (await system.serversDir()).replace(/\\servers$/, "\\mcp");
   const path = `${dir}\\claude-mcp.json`;
-  const config = { mcpServers: Object.fromEntries(servers.map((s) => [keyOf(s), { command: s.command, args: s.args, env: s.env }])) };
+  const config = { mcpServers: Object.fromEntries(servers.map(({ s, key }) => [key, { command: s.command, args: s.args, env: s.env }])) };
   await fs.writeFile(path, new TextEncoder().encode(JSON.stringify(config, null, 2)));
   return ["--mcp-config", path];
 }
@@ -101,8 +112,7 @@ const toml = (v: string) => (/['\r\n]/.test(v) ? JSON.stringify(v) : `'${v}'`);
 
 /** Codex takes config overrides as TOML values. */
 export function codexMcpArgs(): string[] {
-  return active().flatMap((s) => {
-    const key = keyOf(s);
+  return keyed().flatMap(({ s, key }) => {
     return [
       "-c", `mcp_servers.${key}.command=${toml(s.command)}`,
       "-c", `mcp_servers.${key}.args=[${s.args.map(toml).join(",")}]`,

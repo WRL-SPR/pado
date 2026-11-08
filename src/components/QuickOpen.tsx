@@ -8,8 +8,8 @@ const MAX_FILES = 20000;
 const cache = new Map<string, Promise<string[]>>();
 
 /** Every file under root (minus build and dependency folders), walked one level at a time. */
-function collectFiles(root: string): Promise<string[]> {
-  if (!cache.has(root)) {
+function collectFiles(root: string, fresh = false): Promise<string[]> {
+  if (fresh || !cache.has(root)) {
     cache.set(
       root,
       (async () => {
@@ -60,7 +60,9 @@ export function QuickOpen({ root, onOpen, onClose }: {
 
   useEffect(() => {
     let alive = true;
+    // The last list shows at once; a fresh walk follows, since agents and the user add files.
     collectFiles(root).then((f) => alive && setFiles(f));
+    collectFiles(root, true).then((f) => alive && setFiles(f));
     input.current?.focus();
     return () => {
       alive = false;
@@ -89,7 +91,7 @@ export function QuickOpen({ root, onOpen, onClose }: {
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setSelected((s) => Math.max(s - 1, 0));
-    } else if (e.key === "Enter") choose(results[selected]);
+    } else if (e.key === "Enter" && !e.nativeEvent.isComposing) choose(results[selected]);
   };
 
   return (

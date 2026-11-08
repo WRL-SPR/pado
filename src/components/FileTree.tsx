@@ -22,7 +22,8 @@ function Node({ entry, depth, onOpen, activePath, refreshKey }: {
 
   const toggle = async () => {
     if (!entry.is_dir) return onOpen(entry.path);
-    if (!children) setChildren(await fs.readDir(entry.path).catch(() => []));
+    // Read again on every open: refreshes only reach folders that are open, and files appear meanwhile.
+    if (!open) setChildren(await fs.readDir(entry.path).catch(() => []));
     setOpen(!open);
   };
 

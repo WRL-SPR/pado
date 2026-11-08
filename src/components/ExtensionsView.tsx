@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Blocks, Download, LoaderCircle, Palette, Search, Trash2 } from "lucide-react";
 import {
-  DEFAULT_THEME, install, listInstalled, savedTheme, search, setTheme, uninstall, type Installed, type Listing,
+  DEFAULT_THEME, install, listInstalled, search, setTheme, uninstall, type Installed, type Listing,
 } from "../editor/extensions";
+import { useSetting } from "../editor/useSetting";
 
 function count(n: number) {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}K` : String(n);
@@ -24,7 +25,8 @@ export function ExtensionsView() {
   const [installed, setInstalled] = useState<Installed[]>([]);
   const [working, setWorking] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
-  const [theme, setThemeState] = useState(savedTheme() ?? DEFAULT_THEME);
+  // Follows the setting, so a theme picked in Settings or the setup screens shows here too.
+  const theme = useSetting("workbench.colorTheme", DEFAULT_THEME);
 
   const refresh = () => listInstalled().then(setInstalled);
   useEffect(() => void refresh(), []);
@@ -58,10 +60,7 @@ export function ExtensionsView() {
     }
   };
 
-  const applyTheme = async (t: string) => {
-    setThemeState(t);
-    await setTheme(t);
-  };
+  const applyTheme = (t: string) => setTheme(t);
 
   const isInstalled = (id: string) => installed.some((e) => e.id.toLowerCase() === id.toLowerCase());
 
@@ -102,7 +101,11 @@ export function ExtensionsView() {
                 title="제거"
                 aria-label={`${e.displayName} 제거`}
                 disabled={!!working[e.id]}
-                onClick={() => run(e.id, () => uninstall(e.id))}
+                onClick={() => run(e.id, async () => {
+                  // A theme that goes away with its extension would leave the setting pointing at nothing.
+                  if (e.themes.some((t) => t.id === theme || t.label === theme)) await applyTheme(DEFAULT_THEME);
+                  await uninstall(e.id);
+                })}
               >
                 {working[e.id] ? <LoaderCircle size={13} className="spin" /> : <Trash2 size={13} />}
               </button>

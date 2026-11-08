@@ -176,6 +176,10 @@ export async function review(found: FoundSkill): Promise<Candidate> {
   const prefix = found.dir ? `${found.dir}/` : "";
   const blobs = items.filter((i) => i.type === "blob" && i.path.startsWith(prefix));
   if (blobs.length > MAX_FILES) throw new Error(`파일이 너무 많아요 (${blobs.length}개). 스킬 폴더 주소를 정확히 넣어 주세요.`);
+  // Git allows `\` and `:` in file names; on Windows they would turn a name like `..\..\x` into a
+  // path out of the skill folder. Such a skill is refused rather than written.
+  const unsafe = blobs.map((b) => b.path.slice(prefix.length)).filter((p) => /[\\:]/.test(p) || p.split("/").some((part) => part === ".." || part === "." || !part));
+  if (unsafe.length) throw new Error(`설치할 수 없는 파일 이름이 있어요: ${unsafe.slice(0, 3).join(", ")}`);
   const total = blobs.reduce((n, b) => n + (b.size ?? 0), 0);
   if (total > MAX_BYTES) throw new Error(`스킬이 너무 커요 (${(total / 1e6).toFixed(1)}MB).`);
 

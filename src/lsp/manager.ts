@@ -53,6 +53,8 @@ async function start(def: ServerDef, workspace: string) {
     return setStatus(def.id, { state: "missing", hint: def.manualInstall ?? "설치되어 있지 않습니다." });
   }
 
+  // The folder may change while a server installs or starts; a server for the old one is dropped.
+  if (root !== workspace) return;
   setStatus(def.id, { state: "starting" });
   const id = `${def.id}:${workspace}`;
   const transports = createTransports(id);
@@ -93,6 +95,13 @@ async function start(def: ServerDef, workspace: string) {
   for (const [method, answer] of Object.entries(def.requests ?? {})) client.onRequest(method, answer);
   try {
     await client.start();
+    if (root !== workspace) {
+      if (clients.get(def.id) === client) clients.delete(def.id);
+      await client.dispose().catch(() => {});
+      await lsp.stop(id).catch(() => {});
+      releaseTransports(id);
+      return;
+    }
     setStatus(def.id, { state: "ready" });
   } catch (e) {
     clients.delete(def.id);
@@ -103,14 +112,16 @@ async function start(def: ServerDef, workspace: string) {
 /** Makes sure the servers for this language are running for the current workspace. */
 export function ensureLanguage(languageId: string) {
   for (const def of serversForLanguage(languageId)) {
-    if (!root || clients.has(def.id) || pending.has(def.id) || checked.has(def.id)) continue;
+    // Pending starts are per folder, so one still running for the previous folder doesn't block this one.
+    const key = `${def.id}:${root}`;
+    if (!root || clients.has(def.id) || pending.has(key) || checked.has(def.id)) continue;
     const workspace = root;
     const p = start(def, workspace).finally(() => {
-      pending.delete(def.id);
+      pending.delete(key);
       // A tool the project doesn't use is not looked for again in this folder.
-      if (!clients.has(def.id) && !statuses[def.id]) checked.add(def.id);
+      if (root === workspace && !clients.has(def.id) && !statuses[def.id]) checked.add(def.id);
     });
-    pending.set(def.id, p);
+    pending.set(key, p);
   }
 }
 
