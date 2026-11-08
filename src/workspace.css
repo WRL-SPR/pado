@@ -475,3 +475,4 @@
 .brand-logo svg { display: block; }
 .mp-row { padding-left: 8px; }
 .mp-maker { width: 16px; display: inline-flex; justify-content: center; flex-shrink: 0; color: var(--fg-2); }
+.mcp-sub { display: flex; align-items: center; gap: 6px; color: var(--fg-2); margin-top: 2px; }

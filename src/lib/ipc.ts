@@ -104,6 +104,9 @@ export interface StartOptions {
   effort?: string;
   /** Hand the agent the code map's MCP server. */
   codemap?: boolean;
+  /** Hand the agent a browser of its own task's (Playwright MCP); `headless` keeps it unseen. */
+  browser?: boolean;
+  headless?: boolean;
 }
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */

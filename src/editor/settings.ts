@@ -52,6 +52,18 @@ configurationRegistry.registerConfiguration({
       description: "처음 실행 설정을 마쳤는지. 끄면 다음에 켤 때 처음 설정 화면이 다시 나와요",
       scope: ConfigurationScope.APPLICATION,
     },
+    "pado.browser.enabled": {
+      type: "boolean",
+      default: false,
+      description: "에이전트에게 작업마다 따로 쓰는 브라우저(Edge, Playwright MCP)를 주기. 내 브라우저와 프로필이 분리되고, 작업을 지우면 기록도 지워져요",
+      scope: ConfigurationScope.APPLICATION,
+    },
+    "pado.browser.headless": {
+      type: "boolean",
+      default: false,
+      description: "에이전트의 브라우저를 화면에 띄우지 않고 돌리기",
+      scope: ConfigurationScope.APPLICATION,
+    },
     "pado.codemap.enabled": {
       type: "boolean",
       default: false,

@@ -3,6 +3,7 @@
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
 import { agentProc, baseName, checkpoint, fs, space as taskSpace, type StartOptions } from "../lib/ipc";
 import { codemapEnabled } from "./codemap";
+import { setting } from "../editor/settings";
 import { optionPrefs, rememberOption } from "./prefs";
 
 export type AgentKind = "claude" | "codex" | "acp";
@@ -368,7 +369,8 @@ export class AgentSession {
     this.proc = id;
     this.set({ status: "starting" });
     await this.openSpace();
-    await agentProc.start(id, this.agentId, this.cwd, { ...options, codemap: codemapEnabled() }, this.space?.id);
+    const extras = { codemap: codemapEnabled(), browser: setting("pado.browser.enabled", false), headless: setting("pado.browser.headless", false) };
+    await agentProc.start(id, this.agentId, this.cwd, { ...options, ...extras }, this.space?.id);
     return id;
   }
 

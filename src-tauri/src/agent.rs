@@ -77,6 +77,14 @@ pub struct StartOptions {
     /// Whether to hand the agent the code map's MCP server.
     #[serde(default)]
     codemap: bool,
+    /// Whether to hand the agent a browser of its own (Playwright MCP), and whether to keep it unseen.
+    #[serde(default)]
+    browser: bool,
+    #[serde(default)]
+    headless: bool,
+    /// The task space the run belongs to; set here, never by the page.
+    #[serde(skip)]
+    space: Option<String>,
 }
 
 struct Launch {
@@ -154,7 +162,7 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
                 args.extend(["--model".into(), m]);
             }
             // MCP servers registered in Pado come on top of the user's own Claude Code settings.
-            args.extend(claude_mcp_args(app, o.codemap)?);
+            args.extend(claude_mcp_args(app, o)?);
             // npm installs these as .cmd shims on Windows; Rust runs .cmd files through cmd.exe safely.
             Launch { program: if cfg!(windows) { "claude.cmd".into() } else { "claude".into() }, args, env: vec![], acp: false }
         }
@@ -172,7 +180,7 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
             if let Some(e) = one_of(&o.effort, &["low", "medium", "high"], "생각 깊이")? {
                 args.extend(["-c".into(), format!("model_reasoning_effort='{e}'")]);
             }
-            args.extend(codex_mcp_args(app, o.codemap));
+            args.extend(codex_mcp_args(app, o));
             args.push("-".into());
             Launch { program: if cfg!(windows) { "codex.cmd".into() } else { "codex".into() }, args, env: vec![], acp: false }
         }
@@ -194,13 +202,44 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
     })
 }
 
-/// The registered servers that are on, plus the code map's while it is on and installed, each
-/// under a key every agent accepts (letters, digits, - and _), made unique.
-fn mcp_servers(app: &AppHandle, codemap: bool) -> Vec<(String, crate::registry::McpServer)> {
+/// The pinned Playwright MCP release (Apache-2.0) that drives the agents' browser.
+const PLAYWRIGHT_MCP: &str = "@playwright/mcp@0.0.83";
+
+/// Where a task space keeps its browser: a profile of its own, never the user's, deleted with the
+/// space (see space.rs).
+pub fn browser_dir(app: &AppHandle, space: Option<&str>) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("browser").join(space.unwrap_or("shared")))
+}
+
+/// The task's browser as an MCP server: Edge (always on Windows, nothing to download) with the
+/// space's own profile. Tools a page registers for agents (WebMCP) are off, so a page can't hand
+/// the agent instructions dressed as tools.
+fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::McpServer, String> {
+    let dir = browser_dir(app, o.space.as_deref())?;
+    let mut args: Vec<String> = vec!["-y".into(), PLAYWRIGHT_MCP.into(), "--browser".into(), "msedge".into(), "--no-webmcp".into()];
+    args.extend(["--user-data-dir".into(), dir.join("profile").to_string_lossy().into_owned()]);
+    args.extend(["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]);
+    if o.headless {
+        args.push("--headless".into());
+    }
+    // Agents start MCP servers without a shell, and npx is a .cmd file on Windows.
+    let (command, args) = if cfg!(windows) { ("cmd".to_string(), ["/c".to_string(), "npx".to_string()].into_iter().chain(args).collect()) } else { ("npx".to_string(), args) };
+    Ok(crate::registry::McpServer { id: "pado-browser".into(), name: "browser".into(), command, args, env: Default::default(), enabled: true })
+}
+
+/// The registered servers that are on, plus Pado's own (the code map while it is on and
+/// installed, the task's browser while it is on), each under a key every agent accepts
+/// (letters, digits, - and _), made unique.
+fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registry::McpServer)> {
     let mut list = Vec::new();
-    if codemap {
+    if o.codemap {
         if let Ok(c) = crate::tools::codemap_server(app) {
             list.push(c);
+        }
+    }
+    if o.browser {
+        if let Ok(b) = browser_server(app, o) {
+            list.push(b);
         }
     }
     list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !m.command.is_empty()));
@@ -225,8 +264,8 @@ fn mcp_servers(app: &AppHandle, codemap: bool) -> Vec<(String, crate::registry::
 
 /// Claude Code reads extra servers from a file given to --mcp-config. A file rather than inline JSON,
 /// because on Windows the CLI is a .cmd shim and JSON on its command line does not survive cmd.exe.
-fn claude_mcp_args(app: &AppHandle, codemap: bool) -> Result<Vec<String>, String> {
-    let servers = mcp_servers(app, codemap);
+fn claude_mcp_args(app: &AppHandle, o: &StartOptions) -> Result<Vec<String>, String> {
+    let servers = mcp_servers(app, o);
     if servers.is_empty() {
         return Ok(vec![]);
     }
@@ -234,7 +273,8 @@ fn claude_mcp_args(app: &AppHandle, codemap: bool) -> Result<Vec<String>, String
         servers.into_iter().map(|(k, s)| (k, json!({ "command": s.command, "args": s.args, "env": s.env }))).collect();
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("mcp");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("claude-mcp.json");
+    // One file per task: each task's browser has its own profile.
+    let path = dir.join(format!("claude-mcp-{}.json", o.space.as_deref().unwrap_or("shared")));
     std::fs::write(&path, serde_json::to_string_pretty(&json!({ "mcpServers": config })).unwrap_or_default()).map_err(|e| e.to_string())?;
     Ok(vec!["--mcp-config".into(), path.to_string_lossy().into_owned()])
 }
@@ -250,9 +290,9 @@ fn toml(v: &str) -> String {
 }
 
 /// Codex takes config overrides as TOML values.
-fn codex_mcp_args(app: &AppHandle, codemap: bool) -> Vec<String> {
+fn codex_mcp_args(app: &AppHandle, o: &StartOptions) -> Vec<String> {
     let mut out = Vec::new();
-    for (key, s) in mcp_servers(app, codemap) {
+    for (key, s) in mcp_servers(app, o) {
         out.extend(["-c".into(), format!("mcp_servers.{key}.command={}", toml(&s.command))]);
         out.extend(["-c".into(), format!("mcp_servers.{key}.args=[{}]", s.args.iter().map(|a| toml(a)).collect::<Vec<_>>().join(","))]);
         for (k, v) in &s.env {
@@ -263,8 +303,8 @@ fn codex_mcp_args(app: &AppHandle, codemap: bool) -> Vec<String> {
 }
 
 /// For ACP session/new and session/load.
-fn acp_mcp_servers(app: &AppHandle, codemap: bool) -> serde_json::Value {
-    mcp_servers(app, codemap)
+fn acp_mcp_servers(app: &AppHandle, o: &StartOptions) -> serde_json::Value {
+    mcp_servers(app, o)
         .into_iter()
         .map(|(key, s)| {
             let env: Vec<_> = s.env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
@@ -294,10 +334,11 @@ pub fn agent_start(
     if crate::fs::check_place(&app, &workspaces, &cwd).is_err() {
         return Err("열린 폴더에서만 에이전트를 시작할 수 있어요.".into());
     }
-    let options = options.unwrap_or_default();
+    let mut options = options.unwrap_or_default();
+    options.space = space.clone();
     let l = launch(&app, &agent, &options)?;
     let exe = l.program;
-    let mcp = l.acp.then(|| acp_mcp_servers(&app, options.codemap));
+    let mcp = l.acp.then(|| acp_mcp_servers(&app, &options));
     let mut cmd = hidden_command(&exe);
     cmd.envs(l.env)
         .args(&l.args)

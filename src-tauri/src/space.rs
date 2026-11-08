@@ -65,10 +65,12 @@ pub fn join(app: &AppHandle, id: &str, process: &str, terminal: bool) -> Result<
     Ok(s.cwd.clone())
 }
 
-/// Closes a task's space: stops its agents and terminals (whole process trees), and with
-/// `remove_copy` deletes its copy too. `root` is the open folder the copy was made from.
+/// Closes a task's space: stops its agents and terminals (whole process trees, so the agents'
+/// browsers too), and with `remove` deletes what the space keeps on disk: its copy and its browser
+/// profile. `root` is the open folder the copy was made from.
 #[tauri::command]
 pub async fn space_close(app: AppHandle, workspaces: State<'_, Workspaces>, id: String, root: String, remove_copy: bool) -> Result<(), String> {
+    check_id(&id)?;
     check_place(&app, &workspaces, &root)?;
     let space = app.state::<Spaces>().spaces.lock().unwrap().remove(&id);
     let Some(space) = space else { return Ok(()) };
@@ -78,14 +80,29 @@ pub async fn space_close(app: AppHandle, workspaces: State<'_, Workspaces>, id: 
     for t in &space.terminals {
         crate::pty::kill(&app.state::<crate::pty::PtyState>(), t);
     }
-    let Some(copy) = space.copy.filter(|_| remove_copy) else { return Ok(()) };
-    let cwd = space.cwd;
+    if !remove_copy {
+        return Ok(());
+    }
+    let browser = crate::agent::browser_dir(&app, Some(&id))?;
+    let mcp_file = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("mcp").join(format!("claude-mcp-{id}.json"));
+    let (copy, cwd) = (space.copy, space.cwd);
     tauri::async_runtime::spawn_blocking(move || {
         // Windows keeps a folder in use for a moment after its processes end.
-        crate::worktree::remove_copy(&app, &root, &copy, Some(&cwd)).or_else(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            crate::worktree::remove_copy(&app, &root, &copy, Some(&cwd))
-        })
+        let retry = |f: &dyn Fn() -> Result<(), String>| {
+            f().or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                f()
+            })
+        };
+        let _ = std::fs::remove_file(&mcp_file);
+        let gone = retry(&|| match browser.exists() {
+            true => std::fs::remove_dir_all(&browser).map_err(|e| e.to_string()),
+            false => Ok(()),
+        });
+        if let Some(copy) = &copy {
+            retry(&|| crate::worktree::remove_copy(&app, &root, copy, Some(&cwd)))?;
+        }
+        gone.map_err(|e| format!("브라우저 기록을 지우지 못했어요: {e}"))
     })
     .await
     .map_err(|e| e.to_string())?
