@@ -21,6 +21,8 @@ struct Agent {
     stdin: Option<ChildStdin>,
     /// For an ACP agent, the MCP servers its conversations get (whatever the page sends).
     mcp: Option<serde_json::Value>,
+    /// Whether the ACP agent said (in its initialize reply) that it can use remote MCP servers.
+    http_mcp: bool,
     /// The checked folder it was started in; an ACP conversation works there too.
     cwd: String,
 }
@@ -162,9 +164,10 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
                 args.extend(["--model".into(), m]);
             }
             // MCP servers registered in Pado come on top of the user's own Claude Code settings.
-            args.extend(claude_mcp_args(app, o)?);
+            let (mcp, env) = claude_mcp_args(app, o)?;
+            args.extend(mcp);
             // npm installs these as .cmd shims on Windows; Rust runs .cmd files through cmd.exe safely.
-            Launch { program: if cfg!(windows) { "claude.cmd".into() } else { "claude".into() }, args, env: vec![], acp: false }
+            Launch { program: if cfg!(windows) { "claude.cmd".into() } else { "claude".into() }, args, env, acp: false }
         }
         "codex" => {
             let mode = one_of(&o.mode, &["workspace-write", "read-only"], "방식")?.unwrap_or("workspace-write".into());
@@ -180,9 +183,10 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
             if let Some(e) = one_of(&o.effort, &["low", "medium", "high"], "생각 깊이")? {
                 args.extend(["-c".into(), format!("model_reasoning_effort='{e}'")]);
             }
-            args.extend(codex_mcp_args(app, o));
+            let (mcp, env) = codex_mcp_args(app, o);
+            args.extend(mcp);
             args.push("-".into());
-            Launch { program: if cfg!(windows) { "codex.cmd".into() } else { "codex".into() }, args, env: vec![], acp: false }
+            Launch { program: if cfg!(windows) { "codex.cmd".into() } else { "codex".into() }, args, env, acp: false }
         }
         // Google's subscription agent (Gemini CLI's successor).
         "antigravity" => acp((resolve("agy"), vec!["acp".into()]), vec![]),
@@ -223,7 +227,7 @@ fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::
     args.extend(["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]);
     // Agents start MCP servers without a shell, and npx is a .cmd file on Windows.
     let (command, args) = if cfg!(windows) { ("cmd".to_string(), ["/c".to_string(), "npx".to_string()].into_iter().chain(args).collect()) } else { ("npx".to_string(), args) };
-    Ok(crate::registry::McpServer { id: "pado-browser".into(), name: "browser".into(), command, args, env: Default::default(), enabled: true })
+    Ok(crate::registry::McpServer { id: "pado-browser".into(), name: "browser".into(), command, args, enabled: true, ..Default::default() })
 }
 
 /// The registered servers that are on, plus Pado's own (the code map while it is on and
@@ -241,7 +245,7 @@ fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registr
             list.push(b);
         }
     }
-    list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !m.command.is_empty()));
+    list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !(m.command.is_empty() && m.url.is_empty())));
     let mut used = std::collections::HashSet::new();
     list.into_iter()
         .map(|s| {
@@ -261,21 +265,43 @@ fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registr
         .collect()
 }
 
+/// The agent process's variable that carries one secret, unique per server.
+fn secret_var(key: &str, name: &str) -> String {
+    let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect::<String>();
+    format!("PADO_MCP_{}__{}", clean(key), clean(name))
+}
+
 /// Claude Code reads extra servers from a file given to --mcp-config. A file rather than inline JSON,
 /// because on Windows the CLI is a .cmd shim and JSON on its command line does not survive cmd.exe.
-fn claude_mcp_args(app: &AppHandle, o: &StartOptions) -> Result<Vec<String>, String> {
+/// Secrets stay out of the file: it names `${PADO_MCP_…}`, which Claude Code fills from its own
+/// environment, set here.
+fn claude_mcp_args(app: &AppHandle, o: &StartOptions) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let servers = mcp_servers(app, o);
     if servers.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], vec![]));
     }
-    let config: serde_json::Map<String, serde_json::Value> =
-        servers.into_iter().map(|(k, s)| (k, json!({ "command": s.command, "args": s.args, "env": s.env }))).collect();
+    let mut env = Vec::new();
+    let mut config = serde_json::Map::new();
+    for (k, s) in servers {
+        let mut values = if s.url.is_empty() { s.env.clone() } else { s.headers.clone() };
+        for (name, value) in s.secret_values() {
+            let var = secret_var(&k, &name);
+            values.insert(name, format!("${{{var}}}"));
+            env.push((var, value));
+        }
+        let entry = if s.url.is_empty() {
+            json!({ "command": s.command, "args": s.args, "env": values })
+        } else {
+            json!({ "type": "http", "url": s.url, "headers": values })
+        };
+        config.insert(k, entry);
+    }
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("mcp");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // One file per task: each task's browser has its own profile.
     let path = dir.join(format!("claude-mcp-{}.json", o.space.as_deref().unwrap_or("shared")));
     std::fs::write(&path, serde_json::to_string_pretty(&json!({ "mcpServers": config })).unwrap_or_default()).map_err(|e| e.to_string())?;
-    Ok(vec!["--mcp-config".into(), path.to_string_lossy().into_owned()])
+    Ok((vec!["--mcp-config".into(), path.to_string_lossy().into_owned()], env))
 }
 
 /// A TOML string for a Codex -c override. Codex runs through a .cmd shim on Windows, where cmd.exe
@@ -288,30 +314,57 @@ fn toml(v: &str) -> String {
     }
 }
 
-/// Codex takes config overrides as TOML values.
-fn codex_mcp_args(app: &AppHandle, o: &StartOptions) -> Vec<String> {
+/// Codex takes config overrides as TOML values. Secrets are not put on its command line (anyone on
+/// the computer can read that): Codex is told which of its own environment variables to pass on.
+fn codex_mcp_args(app: &AppHandle, o: &StartOptions) -> (Vec<String>, Vec<(String, String)>) {
     let mut out = Vec::new();
+    let mut env = Vec::new();
     for (key, s) in mcp_servers(app, o) {
-        out.extend(["-c".into(), format!("mcp_servers.{key}.command={}", toml(&s.command))]);
-        out.extend(["-c".into(), format!("mcp_servers.{key}.args=[{}]", s.args.iter().map(|a| toml(a)).collect::<Vec<_>>().join(","))]);
-        for (k, v) in &s.env {
-            out.extend(["-c".into(), format!("mcp_servers.{key}.env.{k}={}", toml(v))]);
+        let secrets = s.secret_values();
+        if s.url.is_empty() {
+            out.extend(["-c".into(), format!("mcp_servers.{key}.command={}", toml(&s.command))]);
+            out.extend(["-c".into(), format!("mcp_servers.{key}.args=[{}]", s.args.iter().map(|a| toml(a)).collect::<Vec<_>>().join(","))]);
+            for (k, v) in &s.env {
+                out.extend(["-c".into(), format!("mcp_servers.{key}.env.{k}={}", toml(v))]);
+            }
+            // Passed on under their own names, which is how Codex forwards them.
+            if !secrets.is_empty() {
+                out.extend(["-c".into(), format!("mcp_servers.{key}.env_vars=[{}]", secrets.iter().map(|(k, _)| toml(k)).collect::<Vec<_>>().join(","))]);
+                env.extend(secrets);
+            }
+        } else {
+            out.extend(["-c".into(), format!("mcp_servers.{key}.url={}", toml(&s.url))]);
+            for (h, v) in &s.headers {
+                out.extend(["-c".into(), format!("mcp_servers.{key}.http_headers.{h}={}", toml(v))]);
+            }
+            for (h, v) in secrets {
+                let var = secret_var(&key, &h);
+                out.extend(["-c".into(), format!("mcp_servers.{key}.env_http_headers.{h}={}", toml(&var))]);
+                env.push((var, v));
+            }
         }
         // Pado runs Codex with approval "never" (it can't be asked mid-run), which otherwise
         // refuses every MCP tool call. These servers are Pado's own or ones the user confirmed
         // when registering them, so their tools may run.
         out.extend(["-c".into(), format!("mcp_servers.{key}.default_tools_approval_mode='approve'")]);
     }
-    out
+    (out, env)
 }
 
-/// For ACP session/new and session/load.
+/// For ACP session/new and session/load, which go over the agent's stdin, so secret values are put
+/// in as they are. Remote servers are marked so they can be left out for an agent that can't use them.
 fn acp_mcp_servers(app: &AppHandle, o: &StartOptions) -> serde_json::Value {
     mcp_servers(app, o)
         .into_iter()
         .map(|(key, s)| {
-            let env: Vec<_> = s.env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
-            json!({ "name": key, "command": s.command, "args": s.args, "env": env })
+            let mut values = if s.url.is_empty() { s.env.clone() } else { s.headers.clone() };
+            values.extend(s.secret_values());
+            let pairs: Vec<_> = values.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+            if s.url.is_empty() {
+                json!({ "name": key, "command": s.command, "args": s.args, "env": pairs })
+            } else {
+                json!({ "type": "http", "name": key, "url": s.url, "headers": pairs })
+            }
         })
         .collect()
 }
@@ -355,7 +408,8 @@ pub async fn agent_start(
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     // Registered before the readers start, so an agent that exits at once is still found and reaped.
-    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin, mcp, cwd });
+    let acp = mcp.is_some();
+    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin, mcp, http_mcp: false, cwd });
 
     let tail = Arc::new(Mutex::new(String::new()));
     let tail_w = tail.clone();
@@ -385,6 +439,12 @@ pub async fn agent_start(
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&raw).trim().to_string();
+                    if acp && line.contains("\"agentCapabilities\"") {
+                        let http = serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| v["result"]["agentCapabilities"]["mcpCapabilities"]["http"] == true);
+                        if let Some(a) = app.state::<AgentState>().agents.lock().unwrap().get_mut(&rid) {
+                            a.http_mcp = http;
+                        }
+                    }
                     if !line.is_empty() {
                         let _ = app.emit("agent-line", AgentLine { id: rid.clone(), line });
                     }
@@ -409,7 +469,7 @@ pub fn agent_send(state: State<AgentState>, id: String, line: String) -> Result<
     // An ACP conversation's MCP servers are programs the agent starts, and its folder is where it
     // reads and writes, so both come from here.
     let line = match &a.mcp {
-        Some(servers) => with_session(&line, servers, &a.cwd),
+        Some(servers) => with_session(&line, &usable(servers, a.http_mcp), &a.cwd),
         None => line,
     };
     let stdin = a.stdin.as_mut().ok_or("입력이 이미 닫혔습니다.")?;
@@ -418,6 +478,15 @@ pub fn agent_send(state: State<AgentState>, id: String, line: String) -> Result<
         .and_then(|_| stdin.write_all(b"\n"))
         .and_then(|_| stdin.flush())
         .map_err(|e| e.to_string())
+}
+
+/// The servers an ACP agent can take: remote ones only when it said it supports them (others
+/// would refuse the whole session).
+fn usable(servers: &serde_json::Value, http: bool) -> serde_json::Value {
+    match servers.as_array() {
+        Some(list) if !http => list.iter().filter(|s| s["type"] != "http").cloned().collect(),
+        _ => servers.clone(),
+    }
 }
 
 /// Replaces the MCP servers and the folder in a session/new or session/load request; other lines
@@ -434,8 +503,16 @@ fn with_session(line: &str, servers: &serde_json::Value, cwd: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::with_session;
+    use super::{secret_var, usable, with_session};
     use serde_json::{json, Value};
+
+    #[test]
+    fn remote_servers_only_for_agents_that_take_them() {
+        let servers = json!([{ "name": "a", "command": "x" }, { "type": "http", "name": "b", "url": "https://x" }]);
+        assert_eq!(usable(&servers, true), servers);
+        assert_eq!(usable(&servers, false), json!([{ "name": "a", "command": "x" }]));
+        assert_eq!(secret_var("my-server", "X-Api-Key"), "PADO_MCP_MY_SERVER__X_API_KEY");
+    }
 
     #[test]
     fn session_gets_pados_folder_and_servers() {

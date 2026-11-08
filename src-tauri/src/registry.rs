@@ -14,15 +14,59 @@ pub struct CustomAgent {
     pub command: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct McpServer {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// A remote server (streamable HTTP) instead of a program; then `headers` instead of `env`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// The env variables (headers, for a remote server) whose values are kept in Windows Credential
+    /// Manager rather than here. Read only when an agent starts; never sent to the page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     pub enabled: bool,
+}
+
+impl McpServer {
+    /// The secret values, read from Credential Manager. A missing one is left out (the server then
+    /// starts without it and says so itself).
+    pub fn secret_values(&self) -> Vec<(String, String)> {
+        self.secrets.iter().filter_map(|k| secret::get(&self.id, k).map(|v| (k.clone(), v))).collect()
+    }
+}
+
+/// Windows Credential Manager (keychain or secret service elsewhere), one entry per value:
+/// "Pado" / "mcp/<server id>/<name>".
+mod secret {
+    fn entry(id: &str, key: &str) -> Option<keyring::Entry> {
+        keyring::Entry::new("Pado", &format!("mcp/{id}/{key}")).ok()
+    }
+    pub fn set(id: &str, key: &str, value: &str) -> Result<(), String> {
+        entry(id, key).ok_or("자격 증명 관리자를 열지 못했어요")?.set_password(value).map_err(|e| format!("비밀값을 저장하지 못했어요: {e}"))
+    }
+    pub fn get(id: &str, key: &str) -> Option<String> {
+        entry(id, key)?.get_password().ok()
+    }
+    pub fn delete(id: &str, key: &str) {
+        if let Some(e) = entry(id, key) {
+            let _ = e.delete_credential();
+        }
+    }
+}
+
+/// Env names that usually hold a credential; used to move values older versions kept in plain text.
+fn looks_secret(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PAT", "AUTH", "CREDENTIAL"].iter().any(|w| n.split('_').any(|part| part == *w) || n.ends_with(w))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -112,9 +156,27 @@ async fn confirm(app: &AppHandle, items: Vec<String>) -> Result<bool, String> {
     .map_err(|e| e.to_string())
 }
 
+/// The page's view of the list. Credential-looking env values kept in plain text by older versions
+/// are moved to Credential Manager on the way.
 #[tauri::command]
 pub fn registry_get(app: AppHandle) -> Registry {
-    load(&app)
+    let r = load(&app);
+    let plain = |m: &McpServer| m.env.iter().any(|(k, v)| looks_secret(k) && !v.is_empty());
+    if !r.mcp.iter().any(plain) {
+        return r;
+    }
+    update(&app, |r| {
+        for m in &mut r.mcp {
+            let moved: Vec<String> = m.env.iter().filter(|(k, v)| looks_secret(k) && !v.is_empty()).map(|(k, _)| k.clone()).collect();
+            for k in moved {
+                if secret::set(&m.id, &k, &m.env[&k]).is_ok() {
+                    m.env.remove(&k);
+                    m.secrets.push(k);
+                }
+            }
+        }
+    })
+    .unwrap_or(r)
 }
 
 #[derive(Deserialize)]
@@ -126,10 +188,33 @@ pub struct NewAgent {
 #[derive(Deserialize)]
 pub struct NewMcp {
     name: String,
-    /// The whole command line ("node server.js --stdio").
+    /// The whole command line ("node server.js --stdio"); empty for a remote server.
+    #[serde(default)]
     command: String,
+    /// A remote (streamable HTTP) server's address.
+    #[serde(default)]
+    url: String,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    /// Which of `env` (or `headers`) go to Credential Manager instead of the list.
+    #[serde(default)]
+    secrets: Vec<String>,
+    /// A registered server whose stored secrets carry over (updating it to a newer version): a
+    /// secret named here without a value takes that server's.
+    #[serde(default)]
+    secrets_from: Option<String>,
+}
+
+/// https anywhere, http only to this computer.
+fn valid_url(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://").filter(|r| ["localhost", "127.0.0.1", "[::1]"].iter().any(|h| r.starts_with(h) && matches!(r[h.len()..].chars().next(), None | Some(':' | '/')))));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !url.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+fn valid_header(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
 }
 
 /// Registers agents and MCP servers together, after one confirmation; also how commands kept by
@@ -137,34 +222,95 @@ pub struct NewMcp {
 #[tauri::command]
 pub async fn registry_add(app: AppHandle, agents: Vec<NewAgent>, mcp: Vec<NewMcp>) -> Result<Option<Registry>, String> {
     let agents: Vec<_> = agents.into_iter().filter(|a| !a.label.trim().is_empty() && !split_command(&a.command).is_empty()).collect();
-    let mcp: Vec<_> = mcp.into_iter().filter(|m| !m.name.trim().is_empty() && !split_command(&m.command).is_empty()).collect();
+    let mcp: Vec<_> = mcp
+        .into_iter()
+        .filter(|m| !m.name.trim().is_empty() && (!split_command(&m.command).is_empty() || !m.url.trim().is_empty()))
+        .collect();
     if agents.is_empty() && mcp.is_empty() {
         return Err("등록할 명령이 없어요".into());
     }
-    if mcp.iter().any(|m| m.env.keys().any(|k| k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))) {
-        return Err("환경 변수 이름은 영문, 숫자, _만 쓸 수 있어요".into());
+    for m in &mcp {
+        if m.env.keys().any(|k| k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            return Err("환경 변수 이름은 영문, 숫자, _만 쓸 수 있어요".into());
+        }
+        if !m.url.trim().is_empty() && !valid_url(m.url.trim()) {
+            return Err("원격 MCP 주소는 https://로 시작해야 해요 (http는 이 컴퓨터만)".into());
+        }
+        if m.headers.keys().any(|k| !valid_header(k)) || m.headers.values().any(|v| v.contains(['\r', '\n'])) {
+            return Err("헤더 이름은 영문, 숫자, -, _만 쓸 수 있어요".into());
+        }
+        let named = if m.url.trim().is_empty() { &m.env } else { &m.headers };
+        if m.secrets.iter().any(|k| !named.contains_key(k)) {
+            return Err("비밀값으로 고른 이름이 목록에 없어요".into());
+        }
+        if m.secrets.iter().any(|k| named[k].len() > 1200) {
+            return Err("비밀값이 너무 길어요 (1200자까지)".into());
+        }
     }
     let lines = agents
         .iter()
         .map(|a| format!("에이전트 {}: {}", a.label.trim(), a.command.trim()))
         .chain(mcp.iter().map(|m| {
-            let env = m.env.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
-            let env = if env.is_empty() { String::new() } else { format!(" (환경 변수 {env})") };
-            format!("MCP {}: {}{env}", m.name.trim(), m.command.trim())
+            let remote = !m.url.trim().is_empty();
+            let names = if remote { &m.headers } else { &m.env };
+            let mut notes = Vec::new();
+            let plain: Vec<_> = names.keys().filter(|k| !m.secrets.contains(k)).map(String::as_str).collect();
+            if !plain.is_empty() {
+                notes.push(format!("{} {}", if remote { "헤더" } else { "환경 변수" }, plain.join(", ")));
+            }
+            if !m.secrets.is_empty() {
+                notes.push(format!("비밀값 {} → 자격 증명 관리자", m.secrets.join(", ")));
+            }
+            let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(" · ")) };
+            if remote {
+                format!("원격 MCP {}: {}{notes}", m.name.trim(), m.url.trim())
+            } else {
+                format!("MCP {}: {}{notes}", m.name.trim(), m.command.trim())
+            }
         }))
         .collect();
     if !confirm(&app, lines).await? {
         return Ok(None);
     }
+    let mut servers = Vec::new();
+    for mut m in mcp {
+        let id = new_id("mcp");
+        let remote = !m.url.trim().is_empty();
+        let from = m.secrets_from.take();
+        let named = if remote { &mut m.headers } else { &mut m.env };
+        for k in &m.secrets {
+            let value = named.remove(k).unwrap_or_default();
+            let value = match (&from, value.is_empty()) {
+                (Some(old), true) => secret::get(old, k).unwrap_or_default(),
+                _ => value,
+            };
+            if !value.is_empty() {
+                secret::set(&id, k, &value)?;
+            }
+        }
+        let (command, args) = if remote {
+            (String::new(), vec![])
+        } else {
+            let mut parts = split_command(&m.command).into_iter();
+            (parts.next().unwrap_or_default(), parts.collect())
+        };
+        servers.push(McpServer {
+            id,
+            name: m.name.trim().into(),
+            command,
+            args,
+            env: m.env,
+            url: m.url.trim().into(),
+            headers: m.headers,
+            secrets: m.secrets,
+            enabled: true,
+        });
+    }
     update(&app, |r| {
         for a in agents {
             r.custom.push(CustomAgent { id: new_id("custom"), label: a.label.trim().into(), command: a.command.trim().into() });
         }
-        for m in mcp {
-            let mut parts = split_command(&m.command).into_iter();
-            let command = parts.next().unwrap_or_default();
-            r.mcp.push(McpServer { id: new_id("mcp"), name: m.name.trim().into(), command, args: parts.collect(), env: m.env, enabled: true });
-        }
+        r.mcp.extend(servers);
     })
     .map(Some)
 }
@@ -179,13 +325,48 @@ pub fn mcp_set_enabled(app: AppHandle, id: String, enabled: bool) -> Result<Regi
 pub fn registry_remove(app: AppHandle, id: String) -> Result<Registry, String> {
     update(&app, |r| {
         r.custom.retain(|a| a.id != id);
+        for m in r.mcp.iter().filter(|m| m.id == id) {
+            m.secrets.iter().for_each(|k| secret::delete(&m.id, k));
+        }
         r.mcp.retain(|m| m.id != id);
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_command;
+    use super::{looks_secret, secret, split_command, valid_url};
+
+    #[test]
+    fn checks_remote_addresses() {
+        assert!(valid_url("https://mcp.example.com/mcp"));
+        assert!(valid_url("http://localhost:3000/mcp"));
+        assert!(valid_url("http://127.0.0.1"));
+        assert!(!valid_url("http://example.com/mcp"));
+        assert!(!valid_url("http://localhost.evil.com/mcp"));
+        assert!(!valid_url("https://"));
+        assert!(!valid_url("https:///x"));
+        assert!(!valid_url("https://a.com/x y"));
+        assert!(!valid_url("file:///C:/x"));
+    }
+
+    #[test]
+    fn spots_credential_names() {
+        for n in ["GITHUB_TOKEN", "OPENAI_API_KEY", "DB_PASSWORD", "api_auth","GITHUB_PERSONAL_ACCESS_TOKEN", "APIKEY"] {
+            assert!(looks_secret(n), "{n}");
+        }
+        for n in ["PATH", "DB_PATH", "LOG_LEVEL", "REGION", "MONKEY_MODE"] {
+            assert!(!looks_secret(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn keeps_secrets_in_credential_manager() {
+        let id = format!("test-{}", std::process::id());
+        secret::set(&id, "TOKEN", "abc").unwrap();
+        assert_eq!(secret::get(&id, "TOKEN").as_deref(), Some("abc"));
+        secret::delete(&id, "TOKEN");
+        assert_eq!(secret::get(&id, "TOKEN"), None);
+    }
 
     #[test]
     fn splits_command_lines() {

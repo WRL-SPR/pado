@@ -6,7 +6,7 @@ import { Terminal } from "../components/Terminal";
 import { registry } from "../lib/ipc";
 import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agents";
 import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
-import { addMcp, listMcp, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
+import { addMcp, addRemoteMcp, listMcp, looksSecret, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
 import { applyMcpUpdate, checkMcpUpdates, type McpUpdate } from "./updates";
 import { CODEMAP_INFO, codemapEnabled, codemapState, onCodemapChange, setCodemapEnabled } from "./codemap";
 import { AgentAvatar } from "./TaskView";
@@ -282,8 +282,10 @@ function McpPanel({ root }: { root: string | null }) {
   const [name, setName] = useState("");
   const [command, setCommand] = useState("");
   const [env, setEnv] = useState("");
+  const [secretText, setSecretText] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const valid = name.trim() && hasProgram(command);
+  const remote = /^https?:\/\//i.test(command.trim());
+  const valid = name.trim() && (remote || hasProgram(command));
   const [updates, setUpdates] = useState<{ checking: boolean; found: McpUpdate[]; note?: string }>({ checking: false, found: [] });
 
   const checkUpdates = async () => {
@@ -304,14 +306,19 @@ function McpPanel({ root }: { root: string | null }) {
   const add = async () => {
     if (!valid) return;
     setError(null);
-    const vars = Object.fromEntries(
-      env.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
-    );
+    const pairs = (text: string) =>
+      Object.fromEntries(
+        text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
+      );
+    const values = { ...pairs(env), ...pairs(secretText) };
+    const secrets = Object.keys(values).filter((k) => values[k] && (k in pairs(secretText) || looksSecret(k)));
     try {
-      if (!(await addMcp(name, command, vars))) return;
+      const added = remote ? await addRemoteMcp(name, command.trim(), values, { secrets }) : await addMcp(name, command, values, { secrets });
+      if (!added) return;
       setName("");
       setCommand("");
       setEnv("");
+      setSecretText("");
     } catch (e) {
       setError(String(e));
     }
@@ -391,8 +398,11 @@ function McpPanel({ root }: { root: string | null }) {
               </label>
               <div className="mcp-text">
                 <b>{s.name}</b>
-                <code>{[s.command, ...s.args].join(" ")}</code>
-                {Object.keys(s.env).length > 0 && <span className="muted small">환경 변수 {Object.keys(s.env).join(", ")}</span>}
+                <code>{s.url ? `원격 ${s.url}` : [s.command, ...s.args].join(" ")}</code>
+                {Object.keys(s.url ? (s.headers ?? {}) : s.env).length > 0 && (
+                  <span className="muted small">{s.url ? "헤더" : "환경 변수"} {Object.keys(s.url ? (s.headers ?? {}) : s.env).join(", ")}</span>
+                )}
+                {!!s.secrets?.length && <span className="muted small">비밀값 {s.secrets.join(", ")} · 자격 증명 관리자에 저장됨</span>}
                 {updates.found.filter((u) => u.server.id === s.id).map((u) => (
                   <span key={u.to} className="small mcp-update">
                     새 버전 {u.pkg} {u.from} → {u.to}
@@ -420,14 +430,22 @@ function McpPanel({ root }: { root: string | null }) {
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: codebase-memory" />
         </label>
         <label className="field">
-          <span>실행 명령 (stdio)</span>
-          <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="예: node C:\tools\server\index.js" spellCheck={false} />
+          <span>실행 명령 (stdio) 또는 원격 주소 (https://…)</span>
+          <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="예: node C:\tools\server\index.js 또는 https://mcp.example.com/mcp" spellCheck={false} />
         </label>
         <label className="field">
-          <span>환경 변수 (선택, 한 줄에 하나씩 KEY=값)</span>
+          <span>{remote ? "헤더" : "환경 변수"} (선택, 한 줄에 하나씩 {remote ? "이름=값" : "KEY=값"})</span>
           <textarea value={env} onChange={(e) => setEnv(e.target.value)} rows={2} spellCheck={false} />
         </label>
-        <p className="muted small">npx로 실행하는 서버는 Windows에서 <code>cmd /c npx -y 패키지</code>처럼 적어 주세요. 환경 변수 값은 이 컴퓨터에만 저장되지만 암호화되지는 않아요. 추가를 누르면 Pado가 명령을 한 번 더 보여 주고 확인을 받아요.</p>
+        <label className="field">
+          <span>비밀값 (선택, 한 줄에 하나씩 {remote ? "이름=값, 예: Authorization=Bearer …" : "KEY=값, 예: GITHUB_TOKEN=…"})</span>
+          <textarea className="mcp-secret" value={secretText} onChange={(e) => setSecretText(e.target.value)} rows={2} spellCheck={false} autoComplete="off" />
+        </label>
+        <p className="muted small">
+          npx로 실행하는 서버는 Windows에서 <code>cmd /c npx -y 패키지</code>처럼 적어 주세요. 원격 주소는 streamable HTTP 서버만 돼요(http는 이 컴퓨터만).
+          비밀값은 Windows 자격 증명 관리자에 저장하고, 에이전트를 시작할 때만 넘겨요. 위 칸에 넣은 값 중 키·토큰처럼 보이는 것도 비밀값으로 옮겨요.
+          추가를 누르면 Pado가 명령을 한 번 더 보여 주고 확인을 받아요.
+        </p>
         {error && <p className="small mcp-state error">{error}</p>}
         <div className="agent-setup-actions">
           <button type="submit" className="primary" disabled={!valid}>추가</button>

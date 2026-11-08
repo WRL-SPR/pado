@@ -154,6 +154,7 @@ pub fn codemap_server(app: &AppHandle) -> Result<crate::registry::McpServer, Str
         args: vec![],
         env: [("CBM_CACHE_DIR".to_string(), cache.to_string_lossy().into_owned())].into(),
         enabled: true,
+        ..Default::default()
     })
 }
 

@@ -138,7 +138,24 @@ export interface McpServer {
   command: string;
   args: string[];
   env: Record<string, string>;
+  /** A remote (streamable HTTP) server's address; command and args are then empty. */
+  url?: string;
+  headers?: Record<string, string>;
+  /** Names of env variables (headers, if remote) whose values are in Windows Credential Manager; the values never come here. */
+  secrets?: string[];
   enabled: boolean;
+}
+
+export interface NewMcp {
+  name: string;
+  command?: string;
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  /** Which of env (or headers) to keep in Credential Manager. */
+  secrets?: string[];
+  /** A registered server whose stored secrets carry over for secrets given without a value. */
+  secrets_from?: string;
 }
 
 export interface Registered {
@@ -152,7 +169,7 @@ export interface Registered {
  */
 export const registry = {
   get: () => invoke<Registered>("registry_get"),
-  add: (agents: { label: string; command: string }[], mcp: { name: string; command: string; env?: Record<string, string> }[]) =>
+  add: (agents: { label: string; command: string }[], mcp: NewMcp[]) =>
     invoke<Registered | null>("registry_add", { agents, mcp }),
   remove: (id: string) => invoke<Registered>("registry_remove", { id }),
   setMcpEnabled: (id: string, enabled: boolean) => invoke<Registered>("mcp_set_enabled", { id, enabled }),

@@ -80,7 +80,16 @@ export interface RegistryServer {
   repository?: { url?: string };
   websiteUrl?: string;
   packages?: Package[];
-  remotes?: { type: string; url: string }[];
+  remotes?: Remote[];
+}
+
+interface Remote {
+  type: string;
+  /** May hold `{name}` placeholders, described in `variables`. */
+  url: string;
+  variables?: Record<string, { description?: string; isRequired?: boolean; isSecret?: boolean; default?: string }>;
+  /** `value` may hold `{name}` placeholders ("Bearer {api_key}"). */
+  headers?: (EnvVar & { value?: string })[];
 }
 
 /** A package Pado can start on Windows: npm through npx, PyPI through uvx, over stdio. */
@@ -88,13 +97,16 @@ function runnable(s: RegistryServer) {
   return s.packages?.find((p) => (p.transport?.type ?? "stdio") === "stdio" && (p.registryType === "npm" || p.registryType === "pypi"));
 }
 
+/** A remote server every agent can reach: streamable HTTP (not the older SSE). */
+const remoteOf = (s: RegistryServer) => s.remotes?.find((r) => r.type === "streamable-http" && /^https:\/\//.test(r.url));
+
 async function searchRegistry(query: string): Promise<MarketItem[]> {
   const url = `${REGISTRY}?search=${encodeURIComponent(query)}&version=latest&limit=40`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`MCP 레지스트리 응답 오류 (${res.status})`);
   const data = await res.json();
   return (data.servers ?? []).map(({ server: s }: { server: RegistryServer }): MarketItem => {
-    const pkg = runnable(s);
+    const pkg = runnable(s) ?? remoteOf(s);
     const remoteOnly = !s.packages?.length && s.remotes?.length;
     return {
       kind: "mcp",
@@ -109,7 +121,7 @@ async function searchRegistry(query: string): Promise<MarketItem[]> {
       unsupported: pkg
         ? undefined
         : remoteOnly
-          ? "원격(HTTP) 서버예요. 원격 MCP는 다음 단계에서 지원해요."
+          ? "SSE 방식 원격 서버예요. 원격 서버는 streamable HTTP만 지원해요."
           : `Pado가 아직 실행할 수 없는 패키지예요 (${s.packages?.map((p) => p.registryType).join(", ") || "패키지 없음"}).`,
     };
   });
@@ -356,10 +368,11 @@ const VERSION = /^\d+(\.\d+)*([-+][\w.-]+)?$/;
 /** Builds a pinned install plan from a registry entry or a marketplace plugin's server; throws
  *  when it can't be installed safely. A marketplace server without a version is pinned to the
  *  package's current release. */
-export async function planFor(item: MarketItem): Promise<InstallPlan> {
+export async function planFor(item: MarketItem): Promise<InstallPlan | RemotePlan> {
   if (item.mcpConfig) return planFromConfig(item.title, item.mcpConfig);
   const s = item.server!;
   const pkg = runnable(s);
+  if (!pkg && remoteOf(s)) return remotePlan(item.title, remoteOf(s)!);
   if (!pkg) throw new Error(item.unsupported ?? "설치할 수 있는 패키지가 없어요.");
   const version = pkg.version ?? s.version;
   if (!IDENT.test(pkg.identifier)) throw new Error(`패키지 이름이 이상해요: ${pkg.identifier}`);
@@ -402,6 +415,65 @@ async function planFromConfig(name: string, cfg: McpConfig): Promise<InstallPlan
     value: /\$\{[^}]*\}/.test(String(v)) ? "" : String(v),
   }));
   return { name, runtime: pkg.runtime, package: pkg.name, version, args: pkg.rest.map((fixed) => ({ fixed })), inputs: [], env };
+}
+
+/** A remote (streamable HTTP) server: its address and headers, with the values the user fills in. */
+export interface RemotePlan {
+  name: string;
+  url: string;
+  /** For `{name}` placeholders in the address (key `url:name`) and in headers (key `h:Header:name`, or `h:Header` for the whole value). */
+  inputs: PlanInput[];
+  headers: { name: string; template: string; secret: boolean }[];
+}
+
+const PLACEHOLDER = /\{([\w.-]+)\}/g;
+const placeholders = (s: string) => [...s.matchAll(PLACEHOLDER)].map((m) => m[1]);
+const looksSecret = (name: string) => /key|token|secret|password|auth/i.test(name);
+
+function remotePlan(name: string, r: Remote): RemotePlan {
+  const inputs: PlanInput[] = [];
+  for (const v of new Set(placeholders(r.url))) {
+    const d = r.variables?.[v];
+    inputs.push({ key: `url:${v}`, label: v, description: d?.description, required: d?.isRequired ?? true, secret: !!d?.isSecret, value: d?.default ?? "" });
+  }
+  const headers = (r.headers ?? []).map((h) => {
+    const secret = !!h.isSecret || looksSecret(h.name);
+    const template = h.value ?? `{}`;
+    const names = h.value ? placeholders(h.value) : [""];
+    for (const v of new Set(names)) {
+      inputs.push({
+        key: v ? `h:${h.name}:${v}` : `h:${h.name}`,
+        label: v ? `${h.name} · ${v}` : h.name,
+        description: h.description,
+        required: !!h.isRequired,
+        secret,
+        value: v ? "" : (h.default ?? ""),
+      });
+    }
+    return { name: h.name, template, secret };
+  });
+  return { name, url: r.url, inputs, headers };
+}
+
+/** The address and headers with the user's values put in; throws when a required one is empty. */
+export function remoteValues(plan: RemotePlan, values: Record<string, string>) {
+  const get = (i: PlanInput) => (values[i.key] ?? i.value).trim();
+  for (const i of plan.inputs) if (i.required && !get(i)) throw new Error(`${i.label} 값을 넣어 주세요.`);
+  const byKey = new Map(plan.inputs.map((i) => [i.key, get(i)]));
+  const url = plan.url.replace(PLACEHOLDER, (_, v) => encodeURIComponent(byKey.get(`url:${v}`) ?? ""));
+  const headers: Record<string, string> = {};
+  const secrets: string[] = [];
+  for (const h of plan.headers) {
+    const whole = byKey.get(`h:${h.name}`);
+    const filled = h.template === "{}" ? (whole ?? "") : h.template.replace(PLACEHOLDER, (_, v) => byKey.get(`h:${h.name}:${v}`) ?? "");
+    // An optional header left empty ("Bearer " with no token) is left out.
+    const vars = h.template === "{}" ? [whole] : placeholders(h.template).map((v) => byKey.get(`h:${h.name}:${v}`));
+    if (vars.length && vars.every((v) => !v)) continue;
+    if (/[\r\n]/.test(filled)) throw new Error(`${h.name} 값에 줄바꿈은 쓸 수 없어요.`);
+    headers[h.name] = filled;
+    if (h.secret) secrets.push(h.name);
+  }
+  return { url, headers, secrets };
 }
 
 const quote = (v: string) => (/\s/.test(v) ? `"${v}"` : v);

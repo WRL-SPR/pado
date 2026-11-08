@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { BookOpen, ChevronDown, ChevronRight, ExternalLink, Plug2, RefreshCw, Search, ShieldCheck, Star, X } from "lucide-react";
 import { tools } from "../lib/ipc";
-import { addMcp, listMcp } from "./mcp";
+import { addMcp, addRemoteMcp, listMcp } from "./mcp";
 import {
-  addMarketSource, commandLine, envValues, marketSources, planFor, removeMarketSource, searchMarket,
-  type InstallPlan, type MarketItem, type SearchResult,
+  addMarketSource, commandLine, envValues, marketSources, planFor, remoteValues, removeMarketSource, searchMarket,
+  type InstallPlan, type MarketItem, type PlanInput, type RemotePlan, type SearchResult,
 } from "./market";
 
 const SOURCE: Record<MarketItem["source"], string> = { registry: "공식 MCP 레지스트리", github: "GitHub", pado: "Pado 추천", market: "마켓플레이스" };
@@ -191,9 +191,81 @@ export function MarketPanel({ onOpenSkill }: { onOpenSkill: (address: string) =>
   );
 }
 
+/** A text or password field for one plan input. */
+function PlanField({ i, value, onChange }: { i: PlanInput; value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="field">
+      <span>
+        {i.label} {i.required ? <b className="market-required">필수</b> : <span className="muted">선택</span>}
+        {i.secret && <span className="muted"> · 비밀값</span>}
+      </span>
+      <input type={i.secret ? "password" : "text"} value={value} onChange={(e) => onChange(e.target.value)} spellCheck={false} autoComplete="off" />
+      {i.description && <span className="muted small">{i.description}</span>}
+    </label>
+  );
+}
+
+/** A remote (streamable HTTP) server: nothing runs on this computer; the address and headers it needs. */
+function RemoteInstall({ item, plan, onClose }: { item: MarketItem; plan: RemotePlan; onClose: () => void }) {
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [name, setName] = useState(item.title);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  const already = listMcp().some((s) => s.name === name.trim());
+  let address = plan.url;
+  try {
+    address = remoteValues(plan, values).url;
+  } catch {
+    // Not filled in yet; show the template.
+  }
+
+  const install = async () => {
+    setError(null);
+    try {
+      const r = remoteValues(plan, values);
+      if (await addRemoteMcp(name.trim() || item.title, r.url, r.headers, { secrets: r.secrets })) setDone(true);
+    } catch (e) {
+      setError(String((e as Error)?.message ?? e));
+    }
+  };
+
+  return (
+    <div className="market-install">
+      <h3>{item.title} <span className="muted">· 원격 서버{item.version ? ` v${item.version}` : ""}</span></h3>
+      {item.description && <p className="muted">{item.description}</p>}
+      <ul className="skills-checks">
+        <li className="info"><span>이 컴퓨터에서 아무것도 실행하지 않고, 에이전트가 아래 주소의 서버에 연결해요. 서버 쪽 버전은 제공자가 바꿀 수 있어요.</span></li>
+        <li className="warn"><span>에이전트가 이 서버에 보내는 내용(코드 조각, 질문)은 그 회사로 가요. 믿을 수 있는 제공자인지 확인해 주세요.</span></li>
+        {plan.headers.some((h) => h.secret) && (
+          <li className="ok"><ShieldCheck size={13} aria-hidden="true" /> <span>비밀값(토큰·키)은 Windows 자격 증명 관리자에 저장하고, 에이전트를 시작할 때만 넘겨요.</span></li>
+        )}
+      </ul>
+      <label className="field">
+        <span>이름</span>
+        <input value={name} onChange={(e) => setName(e.target.value)} spellCheck={false} />
+        {already && <span className="small market-unsupported">같은 이름의 서버가 이미 있어요. 다른 이름이면 함께 쓸 수 있어요.</span>}
+      </label>
+      {plan.inputs.map((i) => (
+        <PlanField key={i.key} i={i} value={values[i.key] ?? i.value} onChange={(v) => setValues({ ...values, [i.key]: v })} />
+      ))}
+      <label className="field">
+        <span>연결할 주소</span>
+        <code className="market-command">{address}</code>
+      </label>
+      {error && <p className="skills-error" role="alert">{error}</p>}
+      {done && <p className="skills-done" role="status">등록했어요. 새로 시작하는 대화부터 모든 에이전트에 연결돼요.</p>}
+      <div className="agent-setup-actions">
+        {!done && <button type="button" className="primary" onClick={() => void install()}>등록</button>}
+        <button type="button" className="secondary" onClick={onClose}>{done ? "목록으로" : "취소"}</button>
+      </div>
+      <p className="muted small">등록을 누르면 Pado가 주소를 한 번 더 보여 주고 확인을 받아요.</p>
+    </div>
+  );
+}
+
 /** An MCP server's install form, filled from the registry: pinned version, the inputs it needs. */
 function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }) {
-  const [plan, setPlan] = useState<InstallPlan | Error | null>(null);
+  const [plan, setPlan] = useState<InstallPlan | RemotePlan | Error | null>(null);
   useEffect(() => {
     let alive = true;
     planFor(item).then((p) => alive && setPlan(p), (e) => alive && setPlan(e instanceof Error ? e : new Error(String(e))));
@@ -208,7 +280,7 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
   const [runtimeMissing, setRuntimeMissing] = useState(false);
 
   useEffect(() => {
-    if (!plan || plan instanceof Error) return;
+    if (!plan || plan instanceof Error || "url" in plan) return;
     tools.exists(plan.runtime).then((ok) => setRuntimeMissing(!ok), () => {});
   }, [plan]);
 
@@ -220,6 +292,7 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
         <button type="button" className="secondary" onClick={onClose}>목록으로</button>
       </div>
     );
+  if ("url" in plan) return <RemoteInstall item={item} plan={plan} onClose={onClose} />;
 
   let preview = "";
   try {
@@ -234,7 +307,8 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
     try {
       const line = commandLine(plan, values);
       const env = envValues(plan, values);
-      if (await addMcp(name.trim() || item.title, line, env)) setDone(true);
+      const secrets = plan.env.filter((e) => e.secret && env[e.key]).map((e) => e.key);
+      if (await addMcp(name.trim() || item.title, line, env, { secrets })) setDone(true);
     } catch (e) {
       setError(String((e as Error)?.message ?? e));
     }
@@ -270,7 +344,7 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
           </li>
         )}
         {plan.env.some((e) => e.secret) && (
-          <li className="warn"><span>비밀값은 지금은 이 컴퓨터에 암호화 없이 저장돼요. 안전한 저장소로 옮기는 작업이 다음 단계에 있어요.</span></li>
+          <li className="ok"><ShieldCheck size={13} aria-hidden="true" /> <span>비밀값은 Windows 자격 증명 관리자에 저장하고, 에이전트를 시작할 때만 넘겨요. Pado 화면으로는 다시 오지 않아요.</span></li>
         )}
       </ul>
       <label className="field">

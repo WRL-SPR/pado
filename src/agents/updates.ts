@@ -118,7 +118,9 @@ export async function applyMcpUpdate(u: McpUpdate): Promise<boolean> {
   const sep = u.runtime === "npx" ? "@" : "==";
   const args = u.server.args.map((a) => (a === `${u.pkg}${sep}${u.from}` ? `${u.pkg}${sep}${u.to}` : a));
   const line = [u.server.command, ...args].map(quote).join(" ");
-  if (!(await addMcp(u.server.name, line, u.server.env))) return false;
+  // Secrets stay in Credential Manager; the new entry takes copies of the old one's.
+  const secrets = u.server.secrets ?? [];
+  if (!(await addMcp(u.server.name, line, { ...u.server.env, ...Object.fromEntries(secrets.map((k) => [k, ""])) }, { secrets, secrets_from: u.server.id }))) return false;
   await removeMcp(u.server.id);
   return true;
 }
