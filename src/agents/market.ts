@@ -169,9 +169,19 @@ function padoPicks(query: string): MarketItem[] {
 // ---------------------------------------------------------------------------- Marketplaces
 
 /** Marketplaces: GitHub repositories with a `.claude-plugin/marketplace.json` (the Claude Code
- *  plugin format). The user's list, kept between runs; Anthropic's skills repository to start. */
+ *  plugin format). The user's list, kept between runs; Anthropic's skills and Pado's own pack
+ *  (skill-packs/pado-skills, published as WRL-SPR/pado-skills) to start. */
 const SOURCES_KEY = "pado.marketSources";
-export const marketSources = () => getState<string[]>(SOURCES_KEY, ["anthropics/skills"]);
+const PADO_PACK = "WRL-SPR/pado-skills";
+export const marketSources = () => {
+  // A list saved before Pado's pack existed gets it once; removing it afterwards sticks.
+  if (!getState<boolean>("pado.marketSources.padoPack", false)) {
+    const saved = getState<string[] | null>(SOURCES_KEY, null);
+    if (saved && !saved.includes(PADO_PACK)) setState(SOURCES_KEY, [...saved, PADO_PACK]);
+    setState("pado.marketSources.padoPack", true);
+  }
+  return getState<string[]>(SOURCES_KEY, ["anthropics/skills", PADO_PACK]);
+};
 
 /** Adds a marketplace by its GitHub address; checks that it has a marketplace.json first. */
 export async function addMarketSource(address: string) {

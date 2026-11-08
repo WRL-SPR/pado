@@ -24,6 +24,10 @@
 /plugin install korean@pado-skills
 ```
 
+## 라이선스
+
+korean 플러그인의 스킬은 [MIT](LICENSE)예요. ponytail과 security-audit는 각 저장소의 라이선스를 따라요.
+
 ## 스킬 더하기
 
 `plugins/<플러그인>/skills/<스킬 이름>/SKILL.md`를 만들고 `.claude-plugin/marketplace.json`의 `skills` 목록에 경로를 더해요. SKILL.md 맨 위에는 `name`과 `description`이 있어야 해요. 실행 파일이나 내려받는 명령은 넣지 않아요.
