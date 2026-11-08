@@ -1,10 +1,71 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, ExternalLink, Plug2, RefreshCw, Search, ShieldCheck, Star } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight, ExternalLink, Plug2, RefreshCw, Search, ShieldCheck, Star, X } from "lucide-react";
 import { tools } from "../lib/ipc";
 import { addMcp, listMcp } from "./mcp";
-import { commandLine, envValues, planFor, searchMarket, type InstallPlan, type MarketItem, type SearchResult } from "./market";
+import {
+  addMarketSource, commandLine, envValues, marketSources, planFor, removeMarketSource, searchMarket,
+  type InstallPlan, type MarketItem, type SearchResult,
+} from "./market";
 
-const SOURCE: Record<MarketItem["source"], string> = { registry: "공식 MCP 레지스트리", github: "GitHub", pado: "Pado 추천" };
+const SOURCE: Record<MarketItem["source"], string> = { registry: "공식 MCP 레지스트리", github: "GitHub", pado: "Pado 추천", market: "마켓플레이스" };
+
+/** The marketplaces searched along with the other sources: listed, added by address, removed. */
+function Sources({ onChange }: { onChange: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState(marketSources);
+  const [address, setAddress] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const add = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await addMarketSource(address);
+      setList(marketSources());
+      setAddress("");
+      onChange();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="market-sources">
+      <button type="button" className="link-button small" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 마켓플레이스 출처 {list.length}곳
+      </button>
+      {open && (
+        <>
+          <p className="muted small">
+            Claude Code 플러그인 형식(<code>.claude-plugin/marketplace.json</code>)의 GitHub 저장소예요. 여기 스킬과 MCP도 함께 찾아요.
+          </p>
+          <ul className="market-source-list">
+            {list.map((r) => (
+              <li key={r}>
+                <code>{r}</code>
+                <button type="button" className="icon-button" aria-label={`${r} 출처 빼기`} title="출처에서 빼기" onClick={() => {
+                  removeMarketSource(r);
+                  setList(marketSources());
+                  onChange();
+                }}>
+                  <X size={12} />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <form className="market-search" onSubmit={(e) => { e.preventDefault(); if (address.trim()) void add(); }}>
+            <label className="market-input">
+              <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="예: github.com/owner/marketplace-repo" spellCheck={false} aria-label="추가할 마켓플레이스 주소" />
+            </label>
+            <button type="submit" className="secondary" disabled={busy || !address.trim()}>{busy ? <RefreshCw size={13} className="spin" /> : "추가"}</button>
+          </form>
+          {error && <p className="skills-error small" role="alert">{error}</p>}
+        </>
+      )}
+    </section>
+  );
+}
 const SUGGESTED = ["github", "database", "docs", "test", "design", "security"];
 
 /**
@@ -78,6 +139,8 @@ export function MarketPanel({ onOpenSkill }: { onOpenSkill: (address: string) =>
         </label>
       </div>
 
+      <Sources onChange={() => void run()} />
+
       {result?.errors.map((e) => (
         <p key={e.source} className="skills-error small" role="alert">{SOURCE[e.source]}: {e.message}</p>
       ))}
@@ -93,7 +156,7 @@ export function MarketPanel({ onOpenSkill }: { onOpenSkill: (address: string) =>
                 <b>{i.title}</b>
                 {i.description && <span className="muted small market-desc">{i.description}</span>}
                 <span className="market-meta small muted">
-                  <span className={`market-badge ${i.source}`}>{SOURCE[i.source]}</span>
+                  <span className={`market-badge ${i.source}`}>{i.market ? `${SOURCE[i.source]} · ${i.market}` : SOURCE[i.source]}</span>
                   <span>{i.kind === "mcp" ? "MCP" : "스킬"}</span>
                   {i.version && <span>v{i.version}</span>}
                   {i.stars !== undefined && <span><Star size={10} aria-hidden="true" /> {i.stars.toLocaleString()}</span>}
@@ -130,12 +193,13 @@ export function MarketPanel({ onOpenSkill }: { onOpenSkill: (address: string) =>
 
 /** An MCP server's install form, filled from the registry: pinned version, the inputs it needs. */
 function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }) {
-  const plan = useMemo<InstallPlan | Error>(() => {
-    try {
-      return planFor(item);
-    } catch (e) {
-      return e as Error;
-    }
+  const [plan, setPlan] = useState<InstallPlan | Error | null>(null);
+  useEffect(() => {
+    let alive = true;
+    planFor(item).then((p) => alive && setPlan(p), (e) => alive && setPlan(e instanceof Error ? e : new Error(String(e))));
+    return () => {
+      alive = false;
+    };
   }, [item]);
   const [values, setValues] = useState<Record<string, string>>({});
   const [name, setName] = useState(item.title);
@@ -144,10 +208,11 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
   const [runtimeMissing, setRuntimeMissing] = useState(false);
 
   useEffect(() => {
-    if (plan instanceof Error) return;
+    if (!plan || plan instanceof Error) return;
     tools.exists(plan.runtime).then((ok) => setRuntimeMissing(!ok), () => {});
   }, [plan]);
 
+  if (!plan) return <p className="muted small"><RefreshCw size={12} className="spin" aria-hidden="true" /> 설치 정보를 확인하는 중…</p>;
   if (plan instanceof Error)
     return (
       <div className="market-install">

@@ -35,7 +35,7 @@ export interface InstalledSkill {
   agents: string[];
   folders: string[];
   /** Installed by Pado (so Pado may remove it), with where it came from. */
-  pado?: { source: string; installedAt: number };
+  pado?: { source: string; installedAt: number; commit?: string };
 }
 
 export interface FoundSkill {
@@ -87,7 +87,7 @@ export async function listSkills(): Promise<InstalledSkill[]> {
       const s = byName.get(e.name) ?? { name: e.name, description: fm.description ?? "", agents: [], folders: [] };
       for (const a of ROOT_AGENTS[i] ?? []) if (!s.agents.includes(a)) s.agents.push(a);
       s.folders.push(root);
-      if (marker) s.pado = { source: marker.source, installedAt: marker.installedAt };
+      if (marker) s.pado = { source: marker.source, installedAt: marker.installedAt, commit: marker.commit };
       byName.set(e.name, s);
     }
   }
@@ -123,7 +123,7 @@ export async function installSkill(c: Candidate): Promise<string[]> {
 
 const API = "https://api.github.com";
 
-async function getJson(url: string) {
+export async function getJson(url: string) {
   const res = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
   if (res.status === 403 || res.status === 429) throw new Error("GitHub 요청 한도에 걸렸어요. 잠시 뒤 다시 해 주세요.");
   if (res.status === 404) throw new Error("저장소나 경로를 찾지 못했어요. 공개 저장소인지 확인해 주세요.");
@@ -132,17 +132,17 @@ async function getJson(url: string) {
 }
 
 /** github.com/owner/repo[/tree/ref/path], or owner/repo. */
-function parseGithub(input: string) {
+export function parseGithub(input: string) {
   const s = input.trim().replace(/^https?:\/\//, "").replace(/^github\.com\//, "").replace(/\.git$/, "").replace(/\/+$/, "");
   const m = /^([\w.-]+)\/([\w.-]+)(?:\/(?:tree|blob)\/([^/]+)(?:\/(.*))?)?$/.exec(s);
   if (!m) throw new Error("GitHub 주소 모양이 아니에요. 예: github.com/owner/repo");
   return { repo: `${m[1]}/${m[2]}`, ref: m[3], path: (m[4] ?? "").replace(/\/SKILL\.md$/i, "") };
 }
 
-type TreeItem = { path: string; type: string; size?: number };
+type TreeItem = { path: string; type: string; sha: string; size?: number };
 const trees = new Map<string, { commit: string; items: TreeItem[] }>();
 
-async function tree(repo: string, ref?: string) {
+export async function tree(repo: string, ref?: string) {
   const key = `${repo}@${ref ?? ""}`;
   const hit = trees.get(key);
   if (hit) return hit;

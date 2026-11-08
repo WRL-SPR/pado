@@ -7,6 +7,7 @@ import { registry } from "../lib/ipc";
 import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agents";
 import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
 import { addMcp, listMcp, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
+import { applyMcpUpdate, checkMcpUpdates, type McpUpdate } from "./updates";
 import { CODEMAP_INFO, codemapEnabled, codemapState, onCodemapChange, setCodemapEnabled } from "./codemap";
 import { AgentAvatar } from "./TaskView";
 import { setSetting } from "../editor/settings";
@@ -283,6 +284,22 @@ function McpPanel({ root }: { root: string | null }) {
   const [env, setEnv] = useState("");
   const [error, setError] = useState<string | null>(null);
   const valid = name.trim() && hasProgram(command);
+  const [updates, setUpdates] = useState<{ checking: boolean; found: McpUpdate[]; note?: string }>({ checking: false, found: [] });
+
+  const checkUpdates = async () => {
+    setUpdates({ checking: true, found: [] });
+    const found = await checkMcpUpdates(listMcp());
+    setUpdates({ checking: false, found, note: found.length ? `새 버전이 있는 서버 ${found.length}개` : "버전이 고정된 서버는 모두 최신이에요." });
+  };
+
+  const updateOne = async (u: McpUpdate) => {
+    setError(null);
+    try {
+      if (await applyMcpUpdate(u)) setUpdates((p) => ({ ...p, found: p.found.filter((x) => x !== u) }));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const add = async () => {
     if (!valid) return;
@@ -355,6 +372,16 @@ function McpPanel({ root }: { root: string | null }) {
       </div>
 
       {servers.length > 0 && (
+        <div className="skills-installed-head">
+          <b>등록한 서버</b>
+          <span className="spacer" />
+          <button type="button" className="link-button small" disabled={updates.checking} onClick={() => void checkUpdates()}>
+            {updates.checking ? "확인하는 중…" : "업데이트 확인"}
+          </button>
+        </div>
+      )}
+      {updates.note && <p className="muted small" role="status">{updates.note}</p>}
+      {servers.length > 0 && (
         <ul className="mcp-list">
           {servers.map((s) => (
             <li key={s.id} className={"mcp-row" + (s.enabled ? "" : " off")}>
@@ -366,6 +393,12 @@ function McpPanel({ root }: { root: string | null }) {
                 <b>{s.name}</b>
                 <code>{[s.command, ...s.args].join(" ")}</code>
                 {Object.keys(s.env).length > 0 && <span className="muted small">환경 변수 {Object.keys(s.env).join(", ")}</span>}
+                {updates.found.filter((u) => u.server.id === s.id).map((u) => (
+                  <span key={u.to} className="small mcp-update">
+                    새 버전 {u.pkg} {u.from} → {u.to}
+                    <button type="button" className="secondary" onClick={() => void updateOne(u)}>업데이트</button>
+                  </span>
+                ))}
               </div>
               <button type="button" className="icon-button" aria-label={`${s.name} 지우기`} title="지우기" onClick={() => void removeMcp(s.id)}>
                 <Trash2 size={13} />

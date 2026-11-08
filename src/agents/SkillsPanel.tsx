@@ -5,6 +5,7 @@ import {
   type Candidate, type Check, type FoundSkill, type InstalledSkill,
 } from "./skills";
 import { setCodemapEnabled } from "./codemap";
+import { checkSkillUpdate, type SkillUpdate } from "./updates";
 import { setSetting } from "../editor/settings";
 
 type Stage =
@@ -94,6 +95,29 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
     } catch (e) {
       fail(e);
     }
+  };
+
+  const [updates, setUpdates] = useState<{ checking: boolean; found: Record<string, SkillUpdate>; note?: string }>({ checking: false, found: {} });
+
+  /** Compares each Pado-installed skill with its repository's current commit. */
+  const checkUpdates = async () => {
+    setUpdates({ checking: true, found: {} });
+    const found: Record<string, SkillUpdate> = {};
+    const failed: string[] = [];
+    for (const s of (installed ?? []).filter((x) => x.pado)) {
+      try {
+        const u = await checkSkillUpdate(s);
+        if (u) found[s.name] = u;
+      } catch (e) {
+        failed.push(`${s.name} (${e instanceof Error ? e.message : e})`);
+      }
+    }
+    const n = Object.keys(found).length;
+    setUpdates({
+      checking: false,
+      found,
+      note: (n ? `업데이트가 있는 스킬 ${n}개` : "모두 최신이에요.") + (failed.length ? ` 확인하지 못한 것: ${failed.join(", ")}` : ""),
+    });
   };
 
   const busy = stage.kind === "loading";
@@ -200,10 +224,18 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
       <div className="skills-installed-head">
         <b>설치된 스킬</b>
         <span className="spacer" />
+        {updates.checking ? (
+          <span className="muted small"><RefreshCw size={12} className="spin" aria-hidden="true" /> 업데이트 확인 중…</span>
+        ) : (
+          <button type="button" className="link-button small" disabled={busy || !installed?.some((s) => s.pado)} onClick={() => void checkUpdates()}>
+            업데이트 확인
+          </button>
+        )}
         <button type="button" className="icon-button" aria-label="다시 읽기" title="다시 읽기" onClick={refresh}>
           <RefreshCw size={13} />
         </button>
       </div>
+      {updates.note && <p className="muted small" role="status">{updates.note}</p>}
       {!installed && <p className="muted small">읽는 중…</p>}
       {installed && !installed.length && <p className="muted small">아직 설치된 스킬이 없어요.</p>}
       {installed && installed.length > 0 && (
@@ -219,6 +251,13 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
                   {s.agents.map((a) => <span key={a} className="skills-tag">{a}</span>)}
                 </span>
                 {s.pado && <span className="muted small">출처 {s.pado.source}</span>}
+                {updates.found[s.name] && (
+                  <UpdateNote
+                    update={updates.found[s.name]}
+                    busy={busy}
+                    onUpdate={() => reviewAll([updates.found[s.name].found], false).catch(fail)}
+                  />
+                )}
               </div>
               {s.pado && (
                 <button
@@ -237,6 +276,43 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
             </li>
           ))}
         </ul>
+      )}
+    </div>
+  );
+}
+
+/** A newer version of an installed skill: what changed in its folder, and updating through the check. */
+function UpdateNote({ update, busy, onUpdate }: { update: SkillUpdate; busy: boolean; onUpdate: () => void }) {
+  const [open, setOpen] = useState(false);
+  const kind: Record<string, string> = { added: "추가", removed: "삭제", modified: "수정", renamed: "이름 바뀜" };
+  return (
+    <div className="skills-update">
+      <span className="small">
+        업데이트 있음 · {update.from.slice(0, 7)} → {update.to.slice(0, 7)} · 파일 {update.files.length}개 바뀜
+      </span>
+      <span className="skills-update-actions">
+        <button type="button" className="link-button small" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 차이 보기
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={onUpdate}>검사하고 업데이트</button>
+      </span>
+      {open && (
+        <div className="skills-diff">
+          {update.files.map((f) => (
+            <details key={f.path} open={update.files.length <= 3}>
+              <summary><code>{f.path}</code> <span className="muted small">{kind[f.status] ?? f.status}</span></summary>
+              {f.patch ? (
+                <pre className="skills-patch">
+                  {f.patch.split("\n").map((line, i) => (
+                    <span key={i} className={line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : line.startsWith("@@") ? "hunk" : ""}>{line + "\n"}</span>
+                  ))}
+                </pre>
+              ) : (
+                <p className="muted small">차이를 보여 줄 수 없는 파일이에요 (크거나 바이너리).</p>
+              )}
+            </details>
+          ))}
+        </div>
       )}
     </div>
   );

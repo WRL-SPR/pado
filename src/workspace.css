@@ -351,7 +351,17 @@
 .skills-checks .danger { color: var(--err); font-weight: 600; }
 .skills-files { margin: 0; padding-left: 16px; max-height: 120px; overflow: auto; }
 .skills-md { margin: 0; max-height: 280px; overflow: auto; padding: 8px 10px; border-radius: 8px; background: var(--bg); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.skills-installed-head { display: flex; align-items: center; margin-top: 16px; }
+.skills-installed-head { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.skills-installed-head .muted { display: inline-flex; align-items: center; gap: 4px; }
+.skills-update { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 4px; color: var(--warn); }
+.skills-update-actions { display: inline-flex; align-items: center; gap: 8px; }
+.skills-diff { flex-basis: 100%; display: flex; flex-direction: column; gap: 6px; color: var(--fg); }
+.skills-diff summary { cursor: pointer; font-size: 12px; }
+.skills-patch { margin: 4px 0 0; max-height: 260px; overflow: auto; padding: 6px 8px; border-radius: 8px; background: var(--bg); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.skills-patch .add { color: var(--ok); }
+.skills-patch .del { color: var(--err); }
+.skills-patch .hunk { color: var(--fg-3); }
+.mcp-update { display: inline-flex; align-items: center; gap: 8px; color: var(--warn); }
 .skills-desc { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .mcp-add { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
 .mcp-add textarea { width: 100%; resize: vertical; font: inherit; font-family: "JetBrains Mono Variable", monospace; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--window); color: var(--fg); }

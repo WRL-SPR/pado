@@ -2,9 +2,17 @@
 // Registry, GitHub repositories tagged as agent skills, and Pado's own picks. Skills then go
 // through the skills panel's download-and-check flow; MCP servers get an install plan built from
 // the registry's data, pinned to an exact version, which the user confirms in Pado's own dialog.
-import { RECOMMENDED } from "./skills";
+import { getState, setState } from "../lib/state";
+import { RECOMMENDED, parseGithub, tree } from "./skills";
 
-export type MarketSource = "registry" | "github" | "pado";
+export type MarketSource = "registry" | "github" | "pado" | "market";
+
+/** An MCP server as a plugin's `.mcp.json` (or marketplace entry) describes it. */
+export interface McpConfig {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
 
 export interface MarketItem {
   kind: "skill" | "mcp";
@@ -23,6 +31,10 @@ export interface MarketItem {
   address?: string;
   /** For an MCP server from the registry. */
   server?: RegistryServer;
+  /** For an MCP server from a marketplace plugin. */
+  mcpConfig?: McpConfig;
+  /** The marketplace (`owner/repo`) it is listed in. */
+  market?: string;
   /** Why it can't be installed here yet (a remote-only server, a package Pado can't run). */
   unsupported?: string;
 }
@@ -142,6 +154,145 @@ function padoPicks(query: string): MarketItem[] {
   }));
 }
 
+// ---------------------------------------------------------------------------- Marketplaces
+
+/** Marketplaces: GitHub repositories with a `.claude-plugin/marketplace.json` (the Claude Code
+ *  plugin format). The user's list, kept between runs; Anthropic's skills repository to start. */
+const SOURCES_KEY = "pado.marketSources";
+export const marketSources = () => getState<string[]>(SOURCES_KEY, ["anthropics/skills"]);
+
+/** Adds a marketplace by its GitHub address; checks that it has a marketplace.json first. */
+export async function addMarketSource(address: string) {
+  const { repo } = parseGithub(address);
+  if (marketSources().some((r) => r.toLowerCase() === repo.toLowerCase())) return repo;
+  const items = await loadMarketplace(repo);
+  if (!items.length) throw new Error("이 저장소의 marketplace.json에서 스킬이나 MCP를 찾지 못했어요.");
+  setState(SOURCES_KEY, [...marketSources(), repo]);
+  cache.clear();
+  return repo;
+}
+
+export function removeMarketSource(repo: string) {
+  setState(SOURCES_KEY, marketSources().filter((r) => r !== repo));
+  cache.clear();
+}
+
+const join = (...parts: string[]) => parts.map((p) => p.replace(/^\.\/?/, "").replace(/\/+$/, "")).filter(Boolean).join("/");
+const loaded = new Map<string, Promise<MarketItem[]>>();
+
+/** Everything one marketplace lists, pinned to its current commit. */
+export function loadMarketplace(repo: string): Promise<MarketItem[]> {
+  let p = loaded.get(repo);
+  if (!p) {
+    p = readMarketplace(repo);
+    p.catch(() => loaded.delete(repo));
+    loaded.set(repo, p);
+  }
+  return p;
+}
+
+async function readMarketplace(repo: string): Promise<MarketItem[]> {
+  const { commit, items: files } = await tree(repo);
+  const raw = (path: string) =>
+    fetch(`https://raw.githubusercontent.com/${repo}/${commit}/${path.split("/").map(encodeURIComponent).join("/")}`).then((r) => {
+      if (!r.ok) throw new Error(`${path}을 읽지 못했어요 (${r.status})`);
+      return r.json();
+    });
+  const has = (path: string) => files.some((f) => f.path === path && f.type === "blob");
+  if (!has(".claude-plugin/marketplace.json")) throw new Error(`${repo}에 .claude-plugin/marketplace.json이 없어요.`);
+  const manifest = await raw(".claude-plugin/marketplace.json");
+  const out: MarketItem[] = [];
+  for (const plugin of Array.isArray(manifest.plugins) ? manifest.plugins : []) {
+    const name = String(plugin.name ?? "");
+    const description = typeof plugin.description === "string" ? plugin.description : undefined;
+    // A plugin kept in another repository: its skills are found when it is opened.
+    if (plugin.source && typeof plugin.source === "object") {
+      const other = plugin.source.source === "github" ? String(plugin.source.repo ?? "") : "";
+      if (/^[\w.-]+\/[\w.-]+$/.test(other))
+        out.push({ kind: "skill", source: "market", market: repo, id: `${repo}:${name}`, title: name, description, url: `https://github.com/${other}`, address: `github.com/${other}` });
+      continue;
+    }
+    const base = join(typeof plugin.source === "string" ? plugin.source : "");
+    const dirs: string[] = Array.isArray(plugin.skills)
+      ? plugin.skills.map((s: unknown) => join(base, String(s)))
+      : files.filter((f) => f.type === "blob" && new RegExp(`^${base ? `${base}/` : ""}skills/[^/]+/SKILL\\.md$`).test(f.path)).map((f) => f.path.replace(/\/SKILL\.md$/, ""));
+    for (const dir of dirs.filter((d) => has(`${d}/SKILL.md`))) {
+      out.push({
+        kind: "skill",
+        source: "market",
+        market: repo,
+        id: `${repo}:${dir}`,
+        title: dir.split("/").pop()!,
+        description: description && `${name} · ${description}`,
+        url: `https://github.com/${repo}/tree/${commit}/${dir}`,
+        address: `github.com/${repo}/tree/${commit}/${dir}`,
+      });
+    }
+    // MCP servers: inline in the entry, or in the plugin's .mcp.json.
+    let servers = plugin.mcpServers && typeof plugin.mcpServers === "object" ? plugin.mcpServers : null;
+    if (!servers && has(join(base, ".mcp.json"))) servers = (await raw(join(base, ".mcp.json")).catch(() => ({}))).mcpServers ?? null;
+    for (const [key, cfg] of Object.entries((servers ?? {}) as Record<string, McpConfig>)) {
+      if (!cfg || typeof cfg.command !== "string") continue;
+      const config = { command: cfg.command, args: (cfg.args ?? []).map(String), env: cfg.env ?? {} };
+      out.push({
+        kind: "mcp",
+        source: "market",
+        market: repo,
+        id: `${repo}:${name}:${key}`,
+        title: key,
+        description: description && `${name} · ${description}`,
+        url: `https://github.com/${repo}`,
+        mcpConfig: config,
+        unsupported: packageOf(config) ? undefined : "플러그인 폴더의 파일을 실행하는 서버라 지금은 설치할 수 없어요 (npx·uvx 패키지만 돼요).",
+      });
+    }
+  }
+  return out;
+}
+
+async function searchMarketplaces(query: string, kind: "all" | "skill" | "mcp"): Promise<MarketItem[]> {
+  const q = query.trim().toLowerCase();
+  const all = (await Promise.all(marketSources().map((r) => loadMarketplace(r)))).flat();
+  return all.filter((i) => (kind === "all" || i.kind === kind) && (!q || `${i.title} ${i.description ?? ""}`.toLowerCase().includes(q)));
+}
+
+// ---------------------------------------------------------------------------- Package versions
+
+/** The npm or PyPI package an MCP command line runs, and its pinned version if any. */
+export function packageOf(cfg: McpConfig): { runtime: "npx" | "uvx"; name: string; version?: string; rest: string[] } | null {
+  let args = [...(cfg.args ?? [])];
+  let cmd = cfg.command.toLowerCase().replace(/\.(cmd|exe)$/, "");
+  if (cmd === "cmd" && args[0]?.toLowerCase() === "/c") {
+    cmd = (args[1] ?? "").toLowerCase().replace(/\.(cmd|exe)$/, "");
+    args = args.slice(2);
+  }
+  if (cmd === "npx") {
+    const i = args.findIndex((a) => !a.startsWith("-"));
+    if (i < 0) return null;
+    const m = /^(@?[^@\s]+)(?:@(.+))?$/.exec(args[i]);
+    return m ? { runtime: "npx", name: m[1], version: m[2], rest: args.slice(i + 1) } : null;
+  }
+  if (cmd === "uvx") {
+    const i = args.findIndex((a) => !a.startsWith("-"));
+    if (i < 0) return null;
+    const m = /^([\w.-]+)(?:==(.+))?$/.exec(args[i]);
+    return m ? { runtime: "uvx", name: m[1], version: m[2], rest: args.slice(i + 1) } : null;
+  }
+  return null;
+}
+
+/** The newest released version of an npm or PyPI package. */
+export async function latestVersion(runtime: "npx" | "uvx", name: string): Promise<string> {
+  if (runtime === "npx") {
+    const res = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2F")}/latest`);
+    if (!res.ok) throw new Error(`npm에서 ${name}을 찾지 못했어요 (${res.status})`);
+    return String((await res.json()).version);
+  }
+  const res = await fetch(`https://pypi.org/pypi/${encodeURIComponent(name)}/json`);
+  if (!res.ok) throw new Error(`PyPI에서 ${name}을 찾지 못했어요 (${res.status})`);
+  return String((await res.json()).info.version);
+}
+
 // ---------------------------------------------------------------------------- Search
 
 export interface SearchResult {
@@ -160,6 +311,7 @@ export async function searchMarket(query: string, kind: "all" | "skill" | "mcp")
   if (hit && Date.now() - hit.at < 5 * 60_000) return hit.result;
   const jobs: [MarketSource, Promise<MarketItem[]>][] = [];
   if (kind !== "mcp") jobs.push(["pado", Promise.resolve(padoPicks(query))]);
+  jobs.push(["market", searchMarketplaces(query, kind)]);
   if (kind !== "skill" && query.trim()) jobs.push(["registry", searchRegistry(query.trim())]);
   if (kind !== "mcp" && query.trim()) jobs.push(["github", searchGithubSkills(query.trim())]);
   const settled = await Promise.allSettled(jobs.map(([, p]) => p));
@@ -201,8 +353,11 @@ const SAFE = /^[^&|<>^%"\r\n]*$/;
 const IDENT = /^@?[\w.-]+(\/[\w.-]+)?$/;
 const VERSION = /^\d+(\.\d+)*([-+][\w.-]+)?$/;
 
-/** Builds a pinned install plan from a registry entry; throws when it can't be installed safely. */
-export function planFor(item: MarketItem): InstallPlan {
+/** Builds a pinned install plan from a registry entry or a marketplace plugin's server; throws
+ *  when it can't be installed safely. A marketplace server without a version is pinned to the
+ *  package's current release. */
+export async function planFor(item: MarketItem): Promise<InstallPlan> {
+  if (item.mcpConfig) return planFromConfig(item.title, item.mcpConfig);
   const s = item.server!;
   const pkg = runnable(s);
   if (!pkg) throw new Error(item.unsupported ?? "설치할 수 있는 패키지가 없어요.");
@@ -230,6 +385,23 @@ export function planFor(item: MarketItem): InstallPlan {
     value: e.default ?? "",
   }));
   return { name: item.title, runtime: pkg.registryType === "npm" ? "npx" : "uvx", package: pkg.identifier, version, args, inputs, env };
+}
+
+async function planFromConfig(name: string, cfg: McpConfig): Promise<InstallPlan> {
+  const pkg = packageOf(cfg);
+  if (!pkg) throw new Error("플러그인 폴더의 파일을 실행하는 서버라 지금은 설치할 수 없어요 (npx·uvx 패키지만 돼요).");
+  if (!IDENT.test(pkg.name)) throw new Error(`패키지 이름이 이상해요: ${pkg.name}`);
+  const version = pkg.version && VERSION.test(pkg.version) ? pkg.version : await latestVersion(pkg.runtime, pkg.name);
+  if (!VERSION.test(version)) throw new Error(`정확한 버전을 알 수 없어요 (${version}).`);
+  // `${VAR}` placeholders mean "the user's value goes here".
+  const env = Object.entries(cfg.env ?? {}).map(([key, v]) => ({
+    key,
+    label: key,
+    required: true,
+    secret: /key|token|secret|password/i.test(key),
+    value: /\$\{[^}]*\}/.test(String(v)) ? "" : String(v),
+  }));
+  return { name, runtime: pkg.runtime, package: pkg.name, version, args: pkg.rest.map((fixed) => ({ fixed })), inputs: [], env };
 }
 
 const quote = (v: string) => (/\s/.test(v) ? `"${v}"` : v);
