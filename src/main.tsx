@@ -1,0 +1,34 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
+import "@fontsource-variable/jetbrains-mono";
+import "@fontsource/plus-jakarta-sans/700.css";
+import App from "./App";
+import { invoke } from "@tauri-apps/api/core";
+
+// In development the webview console is out of reach of the terminal; copy warnings and errors there.
+if (import.meta.env.DEV && "__TAURI_INTERNALS__" in window) {
+  for (const level of ["warn", "error"] as const) {
+    const original = console[level].bind(console);
+    console[level] = (...args: unknown[]) => {
+      original(...args);
+      const show = (a: unknown) => {
+        if (a instanceof Error) return `${a.message}\n${a.stack}`;
+        if (typeof a === "string") return a;
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      };
+      const text = args.map(show).join(" ");
+      invoke("dev_log", { level, message: text.slice(0, 4000) }).catch(() => {});
+    };
+  }
+}
+
+ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);

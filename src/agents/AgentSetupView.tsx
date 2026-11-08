@@ -1,0 +1,355 @@
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
+import { SkillsPanel } from "./SkillsPanel";
+import { Terminal } from "../components/Terminal";
+import { detectAgents, loadSettings, saveSettings, splitCommand, type AgentInfo } from "./agents";
+import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
+import { addMcp, listMcp, onMcpChange, removeMcp, updateMcp } from "./mcp";
+import { CODEMAP_INFO, codemapEnabled, codemapState, onCodemapChange, setCodemapEnabled } from "./codemap";
+import { AgentAvatar } from "./TaskView";
+
+/** Which agents Pado can use, how each one runs, and where to sign in or add your own. */
+export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: string | null; onStartTask: (agentId: string) => void }) {
+  const [agents, setAgents] = useState<AgentInfo[] | null>(null);
+  const [selected, setSelected] = useState<string>("claude");
+  const [login, setLogin] = useState<{ id: string; command: string; key: number } | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [common, setCommon] = useState<"mcp" | "skills" | null>(null);
+  const mcpCount = useSyncExternalStore(onMcpChange, () => listMcp().filter((m) => m.enabled).length);
+  const [checking, setChecking] = useState(false);
+
+  const refresh = useCallback(async () => {
+    setChecking(true);
+    setAgents(await detectAgents());
+    setChecking(false);
+  }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const agent = agents?.find((a) => a.id === selected) ?? agents?.[0];
+
+  const setModel = (id: string, model: string) => {
+    const s = loadSettings();
+    saveSettings({ ...s, models: { ...s.models, [id]: model } });
+    refresh();
+  };
+
+  const removeCustom = (id: string) => {
+    const s = loadSettings();
+    saveSettings({ ...s, custom: s.custom.filter((c) => c.id !== id) });
+    setSelected("claude");
+    refresh();
+  };
+
+  return (
+    <div className="agent-setup">
+      <aside className="agent-setup-list" aria-label="에이전트 목록">
+        <div className="agent-setup-list-head">
+          <b>에이전트 연결</b>
+          <span className="spacer" />
+          <button type="button" className="icon-button" aria-label="다시 확인" title="다시 확인" onClick={refresh} disabled={checking}>
+            <RefreshCw size={13} className={checking ? "spin" : ""} />
+          </button>
+        </div>
+        {!agents && <p className="muted agent-setup-empty">확인하는 중…</p>}
+        {agents &&
+          (["cloud", "local", "custom"] as const).map((group) => {
+            const items = agents.filter((a) => a.group === group);
+            if (!items.length && group !== "custom") return null;
+            return (
+              <div key={group}>
+                <div className="task-group-label">{GROUP_LABEL[group]}</div>
+                {items.map((a) => (
+                  <button
+                    type="button"
+                    key={a.id}
+                    className={"agent-setup-row" + (a.id === agent?.id && !adding && !common ? " active" : "")}
+                    onClick={() => {
+                      setSelected(a.id);
+                      setAdding(false);
+                      setCommon(null);
+                    }}
+                  >
+                    <AgentAvatar id={a.id} size={24} />
+                    <span className="agent-option-text">
+                      <span>{a.label}</span>
+                      <span className="muted">{a.note ?? a.via}</span>
+                    </span>
+                    <span className={`agent-option-status ${a.status}`}>{STATUS_TEXT[a.status]}</span>
+                  </button>
+                ))}
+                {group === "custom" && (
+                  <button type="button" className={"agent-setup-row add" + (adding ? " active" : "")} onClick={() => {
+                    setAdding(true);
+                    setCommon(null);
+                  }}>
+                    <span className="agent-setup-add-icon"><Plus size={14} /></span>
+                    <span className="agent-option-text"><span>ACP 에이전트 추가</span><span className="muted">명령 한 줄로 연결해요</span></span>
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        <div className="task-group-label">모든 에이전트 공통</div>
+        <button type="button" className={"agent-setup-row add" + (common === "mcp" ? " active" : "")} onClick={() => {
+          setCommon("mcp");
+          setAdding(false);
+        }}>
+          <span className="agent-setup-add-icon"><Plug2 size={14} /></span>
+          <span className="agent-option-text"><span>MCP 서버</span><span className="muted">한 번 등록하면 모든 에이전트에 연결돼요</span></span>
+          <span className="agent-option-status">{mcpCount ? `${mcpCount}개 사용` : ""}</span>
+        </button>
+        <button type="button" className={"agent-setup-row add" + (common === "skills" ? " active" : "")} onClick={() => {
+          setCommon("skills");
+          setAdding(false);
+        }}>
+          <span className="agent-setup-add-icon"><BookOpen size={14} /></span>
+          <span className="agent-option-text"><span>스킬</span><span className="muted">에이전트가 꺼내 쓰는 작업 설명서</span></span>
+        </button>
+      </aside>
+
+      <section className="agent-setup-detail" aria-label="에이전트 정보">
+        {common === "mcp" ? (
+          <McpPanel root={root} />
+        ) : common === "skills" ? (
+          <SkillsPanel root={root} />
+        ) : adding ? (
+          <AddCustom
+            onAdded={(id) => {
+              setAdding(false);
+              setSelected(id);
+              refresh();
+            }}
+            onCancel={() => setAdding(false)}
+          />
+        ) : agent ? (
+          <>
+            <div className="agent-setup-title">
+              <AgentAvatar id={agent.id} size={40} />
+              <div>
+                <h2>{agent.label}</h2>
+                <p className="muted">{agent.via}</p>
+              </div>
+              <span className="spacer" />
+              <span className={`agent-chip ${agent.status}`}>{STATUS_TEXT[agent.status]}</span>
+            </div>
+
+            {agent.note && <p className="agent-setup-note">{agent.note}</p>}
+
+            <dl className="agent-setup-facts">
+              <dt>실행 방식</dt>
+              <dd>{agent.kind === "acp" ? "ACP (Agent Client Protocol)" : agent.kind === "claude" ? "Claude Code CLI (stream-json)" : "Codex CLI (exec --json)"}</dd>
+              <dt>실행 명령</dt>
+              <dd><code>{agent.command}</code></dd>
+              {agent.models && agent.models.length > 0 && (
+                <>
+                  <dt>모델</dt>
+                  <dd>
+                    <label className="mode-select">
+                      <span className="sr-only">{agent.label} 모델</span>
+                      <select value={agent.model} onChange={(e) => setModel(agent.id, e.target.value)}>
+                        {agent.models.map((m) => <option key={m} value={m}>{m}</option>)}
+                      </select>
+                    </label>
+                  </dd>
+                </>
+              )}
+            </dl>
+
+            {agent.group === "local" && agent.status === "off" && (
+              <p className="muted agent-setup-help">
+                {agent.id === "ollama"
+                  ? "Ollama를 설치하고 실행한 뒤 모델을 하나 받아 두세요 (예: ollama pull qwen3). 그다음 다시 확인을 누르면 OpenCode가 그 모델로 작업해요."
+                  : "LM Studio에서 모델을 불러오고 Developer 탭의 로컬 서버를 켜 주세요. 그다음 다시 확인을 누르세요."}
+              </p>
+            )}
+
+            <div className="agent-setup-actions">
+              <button type="button" className="primary" disabled={agent.status !== "ready"} onClick={() => onStartTask(agent.id)}>
+                <Sparkles size={14} aria-hidden="true" /> 이 에이전트로 새 작업
+              </button>
+              {agent.status === "missing" && agent.install ? (
+                <button type="button" className="secondary" onClick={() => setLogin({ id: agent.id, command: agent.install!, key: Date.now() })}>
+                  <Download size={13} aria-hidden="true" /> 터미널에서 설치
+                </button>
+              ) : agent.login && (
+                <button type="button" className="secondary" onClick={() => setLogin({ id: agent.id, command: agent.login!, key: Date.now() })}>
+                  <LogIn size={13} aria-hidden="true" /> 터미널에서 로그인
+                </button>
+              )}
+              {agent.group === "custom" && (
+                <button type="button" className="secondary" onClick={() => removeCustom(agent.id)}>
+                  <Trash2 size={13} aria-hidden="true" /> 지우기
+                </button>
+              )}
+            </div>
+
+            {login && login.id === agent.id && (
+              <div className="agent-login">
+                <div className="agent-login-head">
+                  <span className="muted">설치나 로그인을 마치면 이 창을 닫고 다시 확인을 누르세요.</span>
+                  <span className="spacer" />
+                  <button type="button" className="icon-button" aria-label="로그인 터미널 닫기" onClick={() => setLogin(null)}>
+                    <X size={14} />
+                  </button>
+                </div>
+                <div className="agent-login-term">
+                  <Terminal key={login.key} cwd={cwd} command={login.command} />
+                </div>
+              </div>
+            )}
+          </>
+        ) : null}
+      </section>
+    </div>
+  );
+}
+
+function AddCustom({ onAdded, onCancel }: { onAdded: (id: string) => void; onCancel: () => void }) {
+  const [label, setLabel] = useState("");
+  const [command, setCommand] = useState("");
+  const valid = label.trim() && splitCommand(command).length > 0;
+  const save = () => {
+    if (!valid) return;
+    const s = loadSettings();
+    const id = `custom-${Date.now().toString(36)}`;
+    saveSettings({ ...s, custom: [...s.custom, { id, label: label.trim(), command: command.trim() }] });
+    onAdded(id);
+  };
+  return (
+    <form
+      className="agent-add"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save();
+      }}
+    >
+      <h2>ACP 에이전트 추가</h2>
+      <p className="muted">Agent Client Protocol을 지원하는 에이전트라면 무엇이든 연결할 수 있어요. 열린 폴더에서 이 명령을 실행해 표준 입출력으로 대화해요.</p>
+      <label className="field">
+        <span>이름</span>
+        <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="예: Qwen Code" autoFocus />
+      </label>
+      <label className="field">
+        <span>실행 명령</span>
+        <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="예: npx -y @qwen-code/qwen-code --acp" spellCheck={false} />
+      </label>
+      <p className="muted small">예시: <code>npx -y @agentclientprotocol/claude-agent-acp</code>, <code>npx -y @zed-industries/codex-acp</code></p>
+      <div className="agent-setup-actions">
+        <button type="submit" className="primary" disabled={!valid}>추가</button>
+        <button type="button" className="secondary" onClick={onCancel}>취소</button>
+      </div>
+    </form>
+  );
+}
+
+/** MCP servers Pado hands to every agent it starts (ACP, Claude Code, Codex). */
+function McpPanel({ root }: { root: string | null }) {
+  const servers = useSyncExternalStore(onMcpChange, listMcp);
+  const codemap = useSyncExternalStore(onCodemapChange, codemapState);
+  const [codemapOn, setCodemapOn] = useState(codemapEnabled);
+  const busy = codemap.state === "installing" || codemap.state === "indexing";
+  const [name, setName] = useState("");
+  const [command, setCommand] = useState("");
+  const [env, setEnv] = useState("");
+  const valid = name.trim() && splitCommand(command).length > 0;
+
+  const add = () => {
+    if (!valid) return;
+    const vars = Object.fromEntries(
+      env.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
+    );
+    addMcp(name, command, vars);
+    setName("");
+    setCommand("");
+    setEnv("");
+  };
+
+  return (
+    <div className="agent-add mcp-panel">
+      <h2>MCP 서버</h2>
+      <p className="muted">
+        여기 등록한 MCP 서버는 Pado가 시작하는 모든 에이전트(Claude Code, Codex, ACP 에이전트)에 함께 연결돼요.
+        에이전트 자체 설정에 있던 MCP 서버도 그대로 쓰여요. 새로 시작하는 대화부터 적용돼요.
+      </p>
+
+      <div className="mcp-row builtin">
+        <label className="mcp-toggle" title={codemapOn ? "끄기" : "켜기"}>
+          <input
+            type="checkbox"
+            checked={codemapOn}
+            disabled={busy}
+            onChange={(e) => {
+              setCodemapOn(e.target.checked);
+              void setCodemapEnabled(e.target.checked, root);
+            }}
+          />
+          <span className="sr-only">코드 지도 사용</span>
+        </label>
+        <div className="mcp-text">
+          <b>코드 지도 <span className="muted">· Pado 기본 제공</span></b>
+          <span className="muted small">
+            폴더를 함수 호출 그래프로 색인해서, 에이전트가 grep 대신 "이 함수를 부르는 곳", "이 변경이 닿는 곳"을 바로 찾게 해요.
+            색인은 이 컴퓨터에만 저장되고 밖으로 보내지 않아요.
+          </span>
+          <span className="muted small">
+            {CODEMAP_INFO.name} {CODEMAP_INFO.version} ({CODEMAP_INFO.license}) · 처음 켤 때 약 49MB를 내려받고 체크섬을 확인해요.
+          </span>
+          {codemap.state !== "off" && (
+            <span className={"small mcp-state " + codemap.state}>
+              {codemap.state === "installing" ? "설치하는 중…" : codemap.state === "indexing" ? "색인하는 중…" : codemap.state === "error" ? `오류: ${codemap.message}` : `준비됨 · 노드 ${codemap.nodes.toLocaleString()}개, 연결 ${codemap.edges.toLocaleString()}개`}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {servers.length > 0 && (
+        <ul className="mcp-list">
+          {servers.map((s) => (
+            <li key={s.id} className={"mcp-row" + (s.enabled ? "" : " off")}>
+              <label className="mcp-toggle" title={s.enabled ? "끄기" : "켜기"}>
+                <input type="checkbox" checked={s.enabled} onChange={(e) => updateMcp(s.id, { enabled: e.target.checked })} />
+                <span className="sr-only">{s.name} 사용</span>
+              </label>
+              <div className="mcp-text">
+                <b>{s.name}</b>
+                <code>{[s.command, ...s.args].join(" ")}</code>
+                {Object.keys(s.env).length > 0 && <span className="muted small">환경 변수 {Object.keys(s.env).join(", ")}</span>}
+              </div>
+              <button type="button" className="icon-button" aria-label={`${s.name} 지우기`} title="지우기" onClick={() => removeMcp(s.id)}>
+                <Trash2 size={13} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <form
+        className="mcp-add"
+        onSubmit={(e) => {
+          e.preventDefault();
+          add();
+        }}
+      >
+        <label className="field">
+          <span>이름</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: codebase-memory" />
+        </label>
+        <label className="field">
+          <span>실행 명령 (stdio)</span>
+          <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="예: node C:\tools\server\index.js" spellCheck={false} />
+        </label>
+        <label className="field">
+          <span>환경 변수 (선택, 한 줄에 하나씩 KEY=값)</span>
+          <textarea value={env} onChange={(e) => setEnv(e.target.value)} rows={2} spellCheck={false} />
+        </label>
+        <p className="muted small">npx로 실행하는 서버는 Windows에서 <code>cmd /c npx -y 패키지</code>처럼 적어 주세요. 환경 변수 값은 이 컴퓨터에만 저장되지만 암호화되지는 않아요.</p>
+        <div className="agent-setup-actions">
+          <button type="submit" className="primary" disabled={!valid}>추가</button>
+        </div>
+      </form>
+    </div>
+  );
+}

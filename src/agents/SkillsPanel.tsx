@@ -1,0 +1,270 @@
+import { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Info, OctagonAlert, RefreshCw, Trash2 } from "lucide-react";
+import {
+  findSkills, installSkill, listSkills, RECOMMENDED, removeSkill, resolveRecommended, review,
+  type Candidate, type Check, type FoundSkill, type InstalledSkill,
+} from "./skills";
+import { setCodemapEnabled } from "./codemap";
+import { setSetting } from "../editor/settings";
+
+type Stage =
+  | { kind: "idle" }
+  | { kind: "loading"; text: string }
+  | { kind: "choose"; found: FoundSkill[]; picked: Set<string> }
+  | { kind: "review"; items: Candidate[]; pack: boolean }
+  | { kind: "error"; text: string };
+
+const ICON = { ok: CheckCircle2, info: Info, warn: AlertTriangle, danger: OctagonAlert };
+
+/** Skills every agent loads when a task needs them: what is installed, Pado's picks, and adding from GitHub. */
+export function SkillsPanel({ root }: { root: string | null }) {
+  const [installed, setInstalled] = useState<InstalledSkill[] | null>(null);
+  const [stage, setStage] = useState<Stage>({ kind: "idle" });
+  const [address, setAddress] = useState("");
+  const [done, setDone] = useState("");
+
+  const refresh = useCallback(async () => setInstalled(await listSkills()), []);
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const fail = (e: unknown) => setStage({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+
+  const reviewAll = async (found: FoundSkill[], pack: boolean) => {
+    const items: Candidate[] = [];
+    for (const f of found) {
+      setStage({ kind: "loading", text: `${f.name} 받아서 검사하는 중… (${items.length + 1}/${found.length})` });
+      items.push(await review(f));
+    }
+    setStage({ kind: "review", items, pack });
+  };
+
+  const loadAddress = async () => {
+    setDone("");
+    try {
+      setStage({ kind: "loading", text: "저장소에서 스킬을 찾는 중…" });
+      const found = await findSkills(address);
+      if (!found.length) return setStage({ kind: "error", text: "이 주소에서 SKILL.md가 있는 폴더를 찾지 못했어요." });
+      if (found.length === 1) return await reviewAll(found, false);
+      setStage({ kind: "choose", found, picked: new Set() });
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const loadPack = async () => {
+    setDone("");
+    try {
+      setStage({ kind: "loading", text: "추천 스킬의 최신 버전을 확인하는 중…" });
+      const found: FoundSkill[] = [];
+      for (const r of RECOMMENDED) found.push(await resolveRecommended(r));
+      await reviewAll(found, true);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const install = async (items: Candidate[], pack: boolean) => {
+    try {
+      const skipped: string[] = [];
+      for (const c of items) {
+        setStage({ kind: "loading", text: `${c.name} 설치하는 중…` });
+        for (const folder of await installSkill(c)) skipped.push(`${c.name} (${folder})`);
+      }
+      if (pack) {
+        await setSetting("pado.review.showImpact", true);
+        await setCodemapEnabled(true, root);
+      }
+      setStage({ kind: "idle" });
+      setDone(
+        `${items.length}개 설치했어요.${pack ? " 코드 지도와 영향 범위도 켰어요." : ""}` +
+          (skipped.length ? ` 같은 이름의 다른 스킬이 있어서 건너뛴 곳: ${skipped.join(", ")}` : "") +
+          " 새로 시작하는 대화부터 쓰여요.",
+      );
+      refresh();
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const busy = stage.kind === "loading";
+  const installedNames = new Set((installed ?? []).map((s) => s.name));
+
+  return (
+    <div className="agent-add skills-panel">
+      <h2>스킬</h2>
+      <p className="muted">
+        스킬은 에이전트가 필요할 때 꺼내 읽는 작업 설명서(SKILL.md)예요. 여기서 설치하면 내 컴퓨터의 공용 스킬 폴더에 들어가서,
+        Claude Code, Codex, OpenCode, Antigravity가 Pado 밖에서도 함께 써요.
+      </p>
+
+      <section className="skills-pack">
+        <div className="skills-pack-head">
+          <b>Pado 추천 세트</b>
+          <span className="spacer" />
+          <button type="button" className="primary" disabled={busy} onClick={loadPack}>검토하고 설치</button>
+        </div>
+        <ul>
+          <li><b>코드 지도</b> <span className="muted">· 에이전트가 grep 대신 함수 호출 관계로 찾아요 (MCP, Pado 기본 제공)</span></li>
+          <li><b>영향 범위</b> <span className="muted">· 변경 검토에서 바뀐 함수를 부르는 곳을 보여 줘요 (Pado 기본 제공)</span></li>
+          {RECOMMENDED.map((r) => (
+            <li key={r.found.name}>
+              <b>{r.title}</b> <span className="muted">· {r.why}</span>
+              {installedNames.has(r.found.name) && <span className="skills-tag">설치됨</span>}
+            </li>
+          ))}
+        </ul>
+        <p className="muted small">설치 전에 내용을 모두 받아 검사하고 보여 드려요. 확인하기 전에는 아무것도 저장하지 않아요.</p>
+      </section>
+
+      <form
+        className="skills-add"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (address.trim()) loadAddress();
+        }}
+      >
+        <label className="field">
+          <span>GitHub에서 추가</span>
+          <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="예: github.com/owner/repo 또는 스킬 폴더 주소" spellCheck={false} />
+        </label>
+        <button type="submit" className="secondary" disabled={busy || !address.trim()}>불러오기</button>
+      </form>
+
+      {stage.kind === "loading" && <p className="muted small"><RefreshCw size={12} className="spin" aria-hidden="true" /> {stage.text}</p>}
+      {stage.kind === "error" && <p className="skills-error" role="alert">{stage.text}</p>}
+      {done && <p className="skills-done" role="status">{done}</p>}
+
+      {stage.kind === "choose" && (
+        <div className="skills-choose">
+          <p>이 저장소에 스킬이 {stage.found.length}개 있어요. 설치할 것을 고르세요.</p>
+          <ul>
+            {stage.found.map((f) => (
+              <li key={f.dir}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={stage.picked.has(f.dir)}
+                    onChange={(e) => {
+                      const picked = new Set(stage.picked);
+                      if (e.target.checked) picked.add(f.dir);
+                      else picked.delete(f.dir);
+                      setStage({ ...stage, picked });
+                    }}
+                  />
+                  <b>{f.name}</b> <code className="muted">{f.dir || "/"}</code>
+                </label>
+              </li>
+            ))}
+          </ul>
+          <div className="agent-setup-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={!stage.picked.size}
+              onClick={() => reviewAll(stage.found.filter((f) => stage.picked.has(f.dir)), false).catch(fail)}
+            >
+              검사하기
+            </button>
+            <button type="button" className="secondary" onClick={() => setStage({ kind: "idle" })}>취소</button>
+          </div>
+        </div>
+      )}
+
+      {stage.kind === "review" && (
+        <div className="skills-review">
+          <p>설치하기 전에 확인해 주세요. 자동 검사는 흔한 위험 신호만 찾아요. 스킬 내용도 직접 읽어 보세요.</p>
+          {stage.items.map((c) => <ReviewCard key={c.source} c={c} />)}
+          <div className="agent-setup-actions">
+            <button
+              type="button"
+              className="primary"
+              onClick={() => install(stage.items, stage.pack)}
+            >
+              {stage.items.some((c) => c.checks.some((k) => k.level === "danger")) ? "위험 신호가 있지만 설치" : stage.pack ? "추천 세트 설치" : "설치"}
+            </button>
+            <button type="button" className="secondary" onClick={() => setStage({ kind: "idle" })}>취소</button>
+          </div>
+        </div>
+      )}
+
+      <div className="skills-installed-head">
+        <b>설치된 스킬</b>
+        <span className="spacer" />
+        <button type="button" className="icon-button" aria-label="다시 읽기" title="다시 읽기" onClick={refresh}>
+          <RefreshCw size={13} />
+        </button>
+      </div>
+      {!installed && <p className="muted small">읽는 중…</p>}
+      {installed && !installed.length && <p className="muted small">아직 설치된 스킬이 없어요.</p>}
+      {installed && installed.length > 0 && (
+        <ul className="mcp-list">
+          {installed.map((s) => (
+            <li key={s.name} className="mcp-row">
+              <div className="mcp-text">
+                <b>
+                  {s.name} <span className="muted">· {s.pado ? "Pado가 설치함" : "직접 또는 다른 도구가 설치함"}</span>
+                </b>
+                {s.description && <span className="muted small skills-desc">{s.description}</span>}
+                <span className="skills-agents">
+                  {s.agents.map((a) => <span key={a} className="skills-tag">{a}</span>)}
+                </span>
+                {s.pado && <span className="muted small">출처 {s.pado.source}</span>}
+              </div>
+              {s.pado && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={`${s.name} 지우기`}
+                  title="지우기"
+                  onClick={async () => {
+                    await removeSkill(s.name).catch(fail);
+                    refresh();
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function ReviewCard({ c }: { c: Candidate }) {
+  const [open, setOpen] = useState(false);
+  const size = c.files.reduce((n, f) => n + f.size, 0);
+  return (
+    <article className="skills-card">
+      <header>
+        <b>{c.name}</b>
+        <span className="muted small">파일 {c.files.length}개 · {size < 1024 ? `${size}B` : `${(size / 1024).toFixed(1)}KB`}</span>
+      </header>
+      {c.description && <p className="small">{c.description}</p>}
+      <code className="muted small skills-source">{c.source}</code>
+      <ul className="skills-checks">
+        {c.checks.map((k: Check, i) => {
+          const Icon = ICON[k.level];
+          return (
+            <li key={i} className={k.level}>
+              <Icon size={13} aria-hidden="true" /> <span>{k.text}</span>
+            </li>
+          );
+        })}
+      </ul>
+      <button type="button" className="link-button small" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />} SKILL.md 내용과 파일 목록 보기
+      </button>
+      {open && (
+        <>
+          <ul className="skills-files muted small">
+            {c.files.map((f) => <li key={f.path}><code>{f.path}</code> {f.size}B</li>)}
+          </ul>
+          <pre className="skills-md">{c.skillMd}</pre>
+        </>
+      )}
+    </article>
+  );
+}
