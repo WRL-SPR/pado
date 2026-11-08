@@ -70,6 +70,7 @@ fn open(app: &AppHandle, space: &str, n: u32, lite: &Lite) -> Result<(), String>
     // stops drawing, and automation waits for drawing.
     let webview = window.add_child(builder, LogicalPosition::new(-20000.0, 0.0), LogicalSize::new(1280.0, 800.0)).map_err(|e| e.to_string())?;
     block_heavy(&webview);
+    crate::login::give_lent(app, space, &webview);
     Ok(())
 }
 
@@ -109,6 +110,12 @@ pub fn stop(app: &AppHandle, space: &str, id: &str) {
     if let Some(w) = found.and_then(|l| app.get_webview(&l.id)) {
         let _ = w.close();
     }
+}
+
+/// The views of a space's light browsers.
+pub fn views(app: &AppHandle, space: &str) -> Vec<tauri::Webview> {
+    let ids: Vec<String> = app.state::<Lites>().spaces.lock().unwrap().get(space).map(|(_, l)| l.iter().map(|l| l.id.clone()).collect()).unwrap_or_default();
+    ids.iter().filter_map(|id| app.get_webview(id)).collect()
 }
 
 /// A light browser that closes when this is dropped.

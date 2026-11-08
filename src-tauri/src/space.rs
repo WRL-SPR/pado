@@ -90,6 +90,7 @@ pub async fn space_close(app: AppHandle, workspaces: State<'_, Workspaces>, id: 
     }
     crate::browser::close(&app, &id);
     crate::lite::close(&app, &id);
+    crate::login::close(&app, &id);
     if !remove_copy {
         return Ok(());
     }

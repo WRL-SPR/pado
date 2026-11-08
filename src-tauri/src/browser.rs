@@ -473,7 +473,7 @@ pub fn active_url(app: &AppHandle, space: &str) -> Option<String> {
     active(app, space).ok()?.url().ok().map(|u| u.to_string())
 }
 
-fn active(app: &AppHandle, space: &str) -> Result<tauri::Webview, String> {
+pub(crate) fn active(app: &AppHandle, space: &str) -> Result<tauri::Webview, String> {
     let id = app.state::<Browsers>().spaces.lock().unwrap().get(space).and_then(|b| b.active.clone()).ok_or("브라우저가 없어요")?;
     app.get_webview(&id).ok_or_else(|| "브라우저가 없어요".to_string())
 }
