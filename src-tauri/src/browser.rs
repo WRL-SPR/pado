@@ -84,6 +84,9 @@ const COMMANDS: [&str; 4] = ["focus-address", "new-tab", "close-tab", "devtools"
 const PAGE_SCRIPT: &str = r#"
 (() => {
   const send = (cmd, url) => { location.href = "pado-browser://" + cmd + (url ? "?u=" + encodeURIComponent(url) : ""); };
+  // Sent after the click has finished: a navigation started during it (even one that never loads)
+  // makes automation (Playwright) wait for it until it gives up.
+  const later = (cmd, url) => setTimeout(() => send(cmd, url), 50);
   addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase(), c = e.ctrlKey || e.metaKey;
     const cmd = c && k === "l" ? "focus-address" : c && k === "t" ? "new-tab" : c && k === "w" ? "close-tab"
@@ -101,12 +104,12 @@ const PAGE_SCRIPT: &str = r#"
     const blank = (a.target && a.target !== "_self" && a.target !== "_top" && a.target !== "_parent");
     if (!(blank || e.ctrlKey || e.metaKey || e.button === 1)) return;
     e.preventDefault();
-    send("open", a.href);
+    later("open", a.href);
   };
   addEventListener("click", onLink, true);
   addEventListener("auxclick", (e) => e.button === 1 && onLink(e), true);
   window.open = (url) => {
-    if (url) send("open", new URL(String(url), location.href).href);
+    if (url) later("open", new URL(String(url), location.href).href);
     return null;
   };
 })();
