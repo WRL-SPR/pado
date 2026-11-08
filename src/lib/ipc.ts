@@ -181,14 +181,36 @@ export const space = {
  * Pado's own browser, one per task space, drawn by Pado over a part of its window (CSS pixels).
  * The task's agents can drive the same browser. See src-tauri/src/browser.rs.
  */
+export interface BrowserTab {
+  id: string;
+  url: string;
+  title: string;
+  loading: boolean;
+}
+
+export interface BrowserTabs {
+  tabs: BrowserTab[];
+  active: string | null;
+}
+
 export const browser = {
   show: (space: string, x: number, y: number, width: number, height: number) => invoke<void>("browser_show", { space, x, y, width, height }),
   hide: (space: string) => invoke<void>("browser_hide", { space }),
+  tabs: (space: string) => invoke<BrowserTabs | null>("browser_tabs", { space }),
+  newTab: (space: string, url?: string) => invoke<void>("browser_new_tab", { space, url }),
+  selectTab: (space: string, tab: string) => invoke<void>("browser_select_tab", { space, tab }),
+  closeTab: (space: string, tab: string) => invoke<void>("browser_close_tab", { space, tab }),
   navigate: (space: string, url: string) => invoke<void>("browser_navigate", { space, url }),
-  go: (space: string, action: "back" | "forward" | "reload") => invoke<void>("browser_go", { space, action }),
-  url: (space: string) => invoke<string | null>("browser_url", { space }),
-  onUrl: (cb: (space: string, url: string, loading: boolean) => void): Promise<UnlistenFn> =>
-    listen<{ space: string; url: string; loading: boolean }>("browser-url", (e) => cb(e.payload.space, e.payload.url, e.payload.loading)),
+  go: (space: string, action: "back" | "forward" | "reload" | "stop" | "devtools") => invoke<void>("browser_go", { space, action }),
+  /** Shows a finished download in Explorer (files in the Downloads folder only). */
+  reveal: (path: string) => invoke<void>("browser_reveal", { path }),
+  onTabs: (cb: (space: string, tabs: BrowserTabs) => void): Promise<UnlistenFn> =>
+    listen<BrowserTabs & { space: string }>("browser-tabs", (e) => cb(e.payload.space, e.payload)),
+  /** Keys pressed inside a page (Ctrl+L, Ctrl+T, Ctrl+W, F12), which Pado handles. */
+  onCommand: (cb: (space: string, command: string) => void): Promise<UnlistenFn> =>
+    listen<{ space: string; command: string }>("browser-command", (e) => cb(e.payload.space, e.payload.command)),
+  onDownload: (cb: (space: string, path: string, success: boolean) => void): Promise<UnlistenFn> =>
+    listen<{ space: string; path: string; success: boolean }>("browser-download", (e) => cb(e.payload.space, e.payload.path, e.payload.success)),
 };
 
 /** A separate working copy per task (git worktree); see src-tauri/src/worktree.rs. */
