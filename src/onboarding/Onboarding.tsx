@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
 import { Check, Download, FolderOpen, GitBranch, LogIn, RefreshCw, X } from "lucide-react";
 import { BODY, HEAD } from "../components/PadoMark";
 import { Terminal } from "../components/Terminal";
@@ -12,7 +11,7 @@ import { PADO_INK, PADO_PAPER } from "../themes";
 import ink from "../themes/pado-ink-color-theme.json";
 import paper from "../themes/pado-paper-color-theme.json";
 import { findSources, importExtension, importSettings, type ExtensionResult, type Source } from "./importers";
-import { system } from "../lib/ipc";
+import { tools, workspace } from "../lib/ipc";
 import "./onboarding.css";
 
 const STEPS = ["theme", "keys", "import", "agents", "start"] as const;
@@ -438,21 +437,24 @@ function StartStep({ onOpenFolder }: { onOpenFolder: (dir: string) => Promise<vo
   const busy = useRef(false);
 
   const openDir = async () => {
-    const dir = await open({ directory: true, title: "폴더 열기" }).catch(() => null);
-    if (typeof dir === "string") await onOpenFolder(dir);
+    const dir = await workspace.pick("폴더 열기").catch(() => null);
+    if (dir) await onOpenFolder(dir);
   };
 
   const clone = async () => {
     if (busy.current || !url.trim()) return;
-    const parent = await open({ directory: true, title: "어디에 받을까요?" }).catch(() => null);
-    if (typeof parent !== "string") return;
+    const parent = await workspace.pick("어디에 받을까요?").catch(() => null);
+    if (!parent) return;
     busy.current = true;
     setState("받는 중…");
-    const name = url.trim().replace(/\.git$/, "").split(/[\\/]/).pop() || "repo";
-    const r = await system.run("git", ["clone", url.trim()], parent).catch((e) => ({ success: false, output: String(e) }));
-    busy.current = false;
-    if (!r.success) return setState(`받지 못했어요: ${r.output.trim().split("\n").pop()}`);
-    await onOpenFolder(`${parent}\\${name}`);
+    try {
+      const dir = await tools.gitClone(url.trim(), parent);
+      busy.current = false;
+      await onOpenFolder(dir);
+    } catch (e) {
+      busy.current = false;
+      setState(`받지 못했어요: ${e}`);
+    }
   };
 
   const valid = useMemo(() => /^(https?:\/\/|git@)\S+$/.test(url.trim()), [url]);

@@ -2,7 +2,7 @@
 // through their own CLIs; everything else speaks ACP: Antigravity CLI, OpenCode (its free default
 // model, the user's Copilot plan, or local models from Ollama / LM Studio), and any command the
 // user adds. Gemini CLI is left out: Google moved its subscriptions to Antigravity.
-import { fs, system } from "../lib/ipc";
+import { fs, tools } from "../lib/ipc";
 import { AcpSession, type AcpSpec } from "./acp";
 import { AgentSession, type AgentKind } from "./session";
 
@@ -75,18 +75,14 @@ function acpSpec(id: string, label: string, line: string, env?: Record<string, s
   return { id, label, program: program ?? "", args, env };
 }
 
-async function onPath(cmd: string) {
-  const r = await system.run("where", [cmd]).catch(() => null);
-  return !!r?.success;
-}
+const onPath = (cmd: string) => tools.exists(cmd).catch(() => false);
 
 /**
  * Whether OpenCode holds a GitHub Copilot sign-in. Asks OpenCode itself, which lists providers by
  * name only; the token file is never read here.
  */
 async function copilotSignedIn(opencodeInstalled: boolean) {
-  const [program, args] = opencodeInstalled ? ["opencode", ["auth", "list"]] : ["cmd", ["/C", "npx", "-y", "opencode-ai", "auth", "list"]];
-  const r = await system.run(program as string, args as string[]).catch(() => null);
+  const r = await tools.opencodeAuthList(opencodeInstalled).catch(() => null);
   return !!r?.output && /github copilot/i.test(r.output);
 }
 
@@ -98,8 +94,7 @@ async function copilotEnv(): Promise<Record<string, string>> {
   // GPT-4.1 works on every plan through OpenCode; Free and Student plans get little else, and some
   // newer models refuse OpenCode as the caller.
   const ids = new Set([COPILOT_BASE]);
-  const r = await system.run("cmd", ["/C", "echo %USERPROFILE%"]).catch(() => null);
-  const home = (r?.output ?? "").trim();
+  const home = (await tools.envDirs().catch(() => null))?.home ?? "";
   try {
     const catalog = JSON.parse(new TextDecoder().decode(await fs.readFile(`${home}\\.cache\\opencode\\models.json`)));
     for (const id of Object.keys(catalog["github-copilot"]?.models ?? {})) ids.add(id);

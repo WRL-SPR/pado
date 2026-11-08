@@ -207,41 +207,6 @@ pub fn lsp_stop(state: State<LspState>, id: String) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Serialize)]
-pub struct CommandOutput {
-    success: bool,
-    output: String,
-}
-
-/// Runs a one-off command (used to install language servers) and returns its combined output.
-#[tauri::command]
-pub async fn run_command(
-    program: String,
-    args: Vec<String>,
-    cwd: Option<String>,
-    env: Option<std::collections::HashMap<String, String>>,
-) -> Result<CommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = hidden_command(&program);
-        cmd.args(&args).envs(env.unwrap_or_default());
-        if let Some(dir) = &cwd {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            cmd.current_dir(dir);
-        }
-        let out = cmd.output().map_err(|e| format!("{program} 실행 실패: {e}"))?;
-        Ok(CommandOutput {
-            success: out.status.success(),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// Where Pado keeps the language servers it installs.
 #[tauri::command]
 pub fn servers_dir(app: AppHandle) -> Result<String, String> {

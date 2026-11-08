@@ -1,7 +1,7 @@
 // Bringing settings and extensions over from the editors on this computer: VS Code and the editors
 // built on it share one file layout. Extensions come from Open VSX, so ones published only on
 // Microsoft's marketplace are listed as missing.
-import { fs, system } from "../lib/ipc";
+import { fs, tools } from "../lib/ipc";
 import { install, listInstalled, lookup } from "../editor/extensions";
 import { setSetting } from "../editor/settings";
 
@@ -71,8 +71,8 @@ function parseJsonc(text: string): unknown {
 const readText = (path: string) => fs.readFile(path).then((b) => decoder.decode(b), () => null);
 
 async function envDirs() {
-  const env = (name: string) => system.run("cmd", ["/C", `echo %${name}%`]).then((r) => r.output.trim(), () => "");
-  return { appData: await env("APPDATA"), home: await env("USERPROFILE"), local: await env("LOCALAPPDATA"), programs: await env("ProgramFiles") };
+  const d = await tools.envDirs();
+  return { appData: d.app_data, home: d.home, local: d.local_app_data, programs: d.program_files };
 }
 
 const ICON = "resources\\app\\resources\\win32\\code_150x150.png";

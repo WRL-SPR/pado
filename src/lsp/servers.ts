@@ -1,7 +1,7 @@
 // Which language server handles which language, where it lives, and how to install it.
 // Servers Pado can install by itself go under the app's own data folder, not system-wide.
 import * as vscode from "vscode";
-import { fs, system } from "../lib/ipc";
+import { fs, tools } from "../lib/ipc";
 
 export interface Launch {
   command: string;
@@ -31,7 +31,7 @@ const exists = (p: string) => fs.stat(p).then(() => true, () => false);
 const join = (...parts: string[]) => parts.join("\\");
 
 async function npmInstall(dir: string, packages: string[]) {
-  const r = await system.run("cmd", ["/C", "npm", "install", "--no-fund", "--no-audit", ...packages], dir);
+  const r = await tools.npmInstallServers(dir, packages);
   if (!r.success) throw new Error(r.output);
 }
 
@@ -153,8 +153,9 @@ export const SERVERS: ServerDef[] = [
       const exe = join(dir, "csharp-ls", "csharp-ls.exe");
       return (await exists(exe)) ? { command: exe, args: [] } : null;
     },
-    async install(dir) {
-      const r = await system.run("dotnet", ["tool", "install", "csharp-ls", "--tool-path", join(dir, "csharp-ls")]);
+    async install() {
+      // Installs into <servers>/csharp-ls, where resolve() looks.
+      const r = await tools.installCsharpLs();
       if (!r.success) throw new Error(r.output);
     },
     manualInstall: ".NET SDK가 필요합니다: winget install Microsoft.DotNet.SDK.10",

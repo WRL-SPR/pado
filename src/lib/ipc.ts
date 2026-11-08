@@ -66,9 +66,32 @@ export const skillDirs = {
 };
 
 export const system = {
-  run: (program: string, args: string[], cwd?: string, env?: Record<string, string>) =>
-    invoke<{ success: boolean; output: string }>("run_command", { program, args, cwd, env }),
   serversDir: () => invoke<string>("servers_dir"),
+};
+
+type Output = { success: boolean; output: string };
+
+/**
+ * The programs Pado runs for its own features, one command each; see src-tauri/src/tools.rs.
+ * There is no way to run an arbitrary program from the page.
+ */
+export const tools = {
+  envDirs: () => invoke<{ home: string; app_data: string; local_app_data: string; program_files: string }>("env_dirs"),
+  exists: (name: string) => invoke<boolean>("tool_exists", { name }),
+  opencodeAuthList: (installed: boolean) => invoke<Output>("opencode_auth_list", { installed }),
+  gitClone: (url: string, parent: string) => invoke<string>("git_clone", { url, parent }),
+  npmInstallServers: (dir: string, packages: string[]) => invoke<Output>("npm_install_servers", { dir, packages }),
+  installCsharpLs: () => invoke<Output>("install_csharp_ls"),
+  codemapInfo: () => invoke<{ exe: string; cache: string; installed: boolean }>("codemap_paths_info"),
+  codemapInstall: () => invoke<void>("codemap_install"),
+  codemapIndex: (root: string) => invoke<Output>("codemap_index", { root }),
+};
+
+/** Folders the page may write in: picked in the folder dialog, then opened; see src-tauri/src/fs.rs. */
+export const workspace = {
+  /** Shows the folder dialog; null when cancelled. */
+  pick: (title: string) => invoke<string | null>("pick_folder", { title }),
+  open: (path: string) => invoke<void>("workspace_open", { path }),
 };
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or any ACP command); see src-tauri/src/agent.rs. */

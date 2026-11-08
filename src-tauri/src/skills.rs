@@ -11,7 +11,7 @@ fn home() -> Result<PathBuf, String> {
 }
 
 /// The user-level skill folders the agents read, in the order Pado installs to them.
-fn roots() -> Result<Vec<PathBuf>, String> {
+pub fn roots() -> Result<Vec<PathBuf>, String> {
     let h = home()?;
     Ok(vec![
         // Codex, Gemini CLI and OpenCode.
@@ -25,6 +25,10 @@ fn roots() -> Result<Vec<PathBuf>, String> {
 
 #[tauri::command]
 pub fn skill_roots() -> Result<Vec<String>, String> {
+    // Made here, so installing into a folder that didn't exist yet passes the write check.
+    for root in roots()? {
+        let _ = std::fs::create_dir_all(&root);
+    }
     Ok(roots()?.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
 

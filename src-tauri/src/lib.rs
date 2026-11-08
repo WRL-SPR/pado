@@ -7,6 +7,7 @@ mod migrate;
 mod pty;
 mod skills;
 mod taskstore;
+mod tools;
 mod worktree;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -19,6 +20,7 @@ pub fn run() {
         .manage(pty::PtyState::default())
         .manage(lsp::LspState::default())
         .manage(agent::AgentState::default())
+        .manage(fs::Workspaces::default())
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::stat,
@@ -26,6 +28,8 @@ pub fn run() {
             fs::write_file,
             fs::remove_file,
             fs::path_inside,
+            fs::pick_folder,
+            fs::workspace_open,
             pty::pty_spawn,
             pty::pty_write,
             pty::pty_resize,
@@ -33,7 +37,6 @@ pub fn run() {
             lsp::lsp_start,
             lsp::lsp_send,
             lsp::lsp_stop,
-            lsp::run_command,
             lsp::servers_dir,
             extensions::extensions_dir,
             extensions::extension_remove,
@@ -57,6 +60,15 @@ pub fn run() {
             taskstore::tasks_load,
             taskstore::tasks_save,
             taskstore::tasks_delete,
+            tools::env_dirs,
+            tools::tool_exists,
+            tools::opencode_auth_list,
+            tools::git_clone,
+            tools::npm_install_servers,
+            tools::install_csharp_ls,
+            tools::codemap_paths_info,
+            tools::codemap_install,
+            tools::codemap_index,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -2,12 +2,11 @@
 // in Pado's data folder, and every agent gets it as an MCP server, so it can search the graph
 // ("who calls this?", "what does this change touch?") instead of grepping. Off until turned on,
 // because the program is large; then Pado installs a pinned, checksum-verified release itself.
-import { fs, system } from "../lib/ipc";
+import { tools } from "../lib/ipc";
 import { setSetting, setting } from "../editor/settings";
 
+// The pinned version, its download and checksum live in src-tauri/src/tools.rs.
 const VERSION = "0.12.1";
-const ZIP_URL = `https://github.com/DeusData/codebase-memory-mcp/releases/download/v${VERSION}/codebase-memory-mcp-windows-amd64.zip`;
-const ZIP_SHA256 = "4e4e0f16b45233af5c757a1fcbe3c3b16e9056375b1fbe2ce020b6de75dedcc0";
 
 export type CodemapState =
   | { state: "off" }
@@ -33,12 +32,6 @@ export function onCodemapChange(cb: () => void) {
 
 export const codemapEnabled = () => setting("pado.codemap.enabled", false);
 
-let paths: Promise<{ dir: string; exe: string; cache: string }> | null = null;
-const getPaths = () =>
-  (paths ??= system.serversDir().then((servers) => {
-    const dir = `${servers}\\codebase-memory\\v${VERSION}`;
-    return { dir, exe: `${dir}\\codebase-memory-mcp.exe`, cache: servers.replace(/\\servers$/, "\\codemap") };
-  }));
 
 /** Set once the program is in place; the MCP list reads it synchronously. */
 let installed: { exe: string; cache: string } | null = null;
@@ -57,32 +50,12 @@ export function codemapServer() {
   };
 }
 
-const exists = (p: string) => fs.stat(p).then(() => true, () => false);
-
-/** Downloads the pinned release, refuses it unless its SHA-256 matches, and unpacks it. */
-async function install(dir: string) {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    // Started from PowerShell 7, Windows PowerShell inherits its module path and can't load its own
-    // Get-FileHash or Expand-Archive; the machine-wide path is Windows PowerShell's own.
-    "$env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')",
-    `New-Item -ItemType Directory -Force '${dir}' | Out-Null`,
-    `$zip = Join-Path '${dir}' 'cbm.zip'`,
-    `Invoke-WebRequest '${ZIP_URL}' -OutFile $zip -UseBasicParsing`,
-    `if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne '${ZIP_SHA256}') { Remove-Item $zip; throw 'checksum mismatch' }`,
-    `Expand-Archive $zip -DestinationPath '${dir}' -Force`,
-    "Remove-Item $zip",
-  ].join("; ");
-  const r = await system.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script]);
-  if (!r.success) throw new Error(`설치 실패: ${r.output.trim().slice(-600)}`);
-}
-
-/** Makes sure the program is there, installing it the first time. */
+/** Makes sure the program is there; the first time, downloads and checks the pinned release. */
 async function ensure() {
-  const p = await getPaths();
-  if (!(await exists(p.exe))) {
+  const p = await tools.codemapInfo();
+  if (!p.installed) {
     set({ state: "installing" });
-    await install(p.dir);
+    await tools.codemapInstall();
   }
   installed = { exe: p.exe, cache: p.cache };
   return installed;
@@ -100,9 +73,9 @@ export function indexFolder(root: string): Promise<void> {
   }
   running = (async () => {
     try {
-      const { exe, cache } = await ensure();
+      await ensure();
       set({ state: "indexing" });
-      const r = await system.run(exe, ["cli", "--quiet", "index_repository", JSON.stringify({ repo_path: root })], root, { CBM_CACHE_DIR: cache });
+      const r = await tools.codemapIndex(root);
       const line = r.output.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
       const result = line ? JSON.parse(line) : null;
       if (!r.success || result?.status !== "indexed") throw new Error(result?.error ?? r.output.trim().slice(-300));

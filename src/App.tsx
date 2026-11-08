@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
 import { Blocks, Files, Settings, GitCompareArrows, Maximize2, Plug, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { createModelReference, initEditorServices, monaco, setOpenEditorHandler } from "./editor/monaco";
 import { tauriFs } from "./editor/tauriFs";
@@ -26,7 +25,7 @@ import { StatusBar } from "./components/StatusBar";
 import { Terminal } from "./components/Terminal";
 import { TitleBar, type PanelState } from "./components/TitleBar";
 import { ensureLanguage, setWorkspace } from "./lsp/manager";
-import { baseName, fs } from "./lib/ipc";
+import { baseName, fs, workspace } from "./lib/ipc";
 import "./App.css";
 import "./workspace.css";
 
@@ -231,6 +230,13 @@ export default function App() {
   }, [adoptRef]);
 
   const openFolderAt = useCallback(async (dir: string) => {
+    // Pado writes only in folders the user picked in the folder dialog; anything else is refused.
+    try {
+      await workspace.open(dir);
+    } catch (e) {
+      console.warn("folder", e);
+      return;
+    }
     restoring.current = true;
     tabsRef.current.forEach((t) => t.ref.dispose());
     tabsRef.current = [];
@@ -277,8 +283,8 @@ export default function App() {
   }, [root, tabs, agentTabs, active, chatTaskId]);
 
   const openFolder = async () => {
-    const dir = await open({ directory: true, title: "폴더 열기" }).catch(() => null);
-    if (typeof dir === "string") await openFolderAt(dir);
+    const dir = await workspace.pick("폴더 열기").catch(() => null);
+    if (dir) await openFolderAt(dir);
   };
 
   // Start where the last session left off, if that folder is still there.
