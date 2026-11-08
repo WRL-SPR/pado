@@ -41,8 +41,8 @@ export function FlowRun({ space, prepare }: { space: string; prepare: () => Prom
     const id = crypto.randomUUID();
     setRun({ id, name, steps: [] });
     try {
-      // Unwatched runs use a light browser of their own, so the task's browser needn't be shown.
-      if (!unwatched) await prepare();
+      // Opens the task's space (not its browser); unwatched runs take a light browser of their own.
+      await prepare();
       const done = await flows.run(space, name, values, id, unwatched);
       setRun((r) => (r?.id === id ? { ...r, done } : r));
     } catch (e) {
