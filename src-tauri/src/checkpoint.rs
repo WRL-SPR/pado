@@ -102,7 +102,8 @@ fn snapshot(app: &AppHandle, root: &str) -> Result<String, String> {
 
 /// Records the folder as it is now and returns the snapshot id.
 #[tauri::command]
-pub async fn checkpoint_take(app: AppHandle, root: String) -> Result<String, String> {
+pub async fn checkpoint_take(app: AppHandle, state: tauri::State<'_, crate::fs::Workspaces>, root: String) -> Result<String, String> {
+    crate::fs::check_place(&app, &state, &root)?;
     tauri::async_runtime::spawn_blocking(move || {
         let tree = snapshot(&app, &root)?;
         let _guard = LOCK.lock().unwrap();
@@ -115,7 +116,8 @@ pub async fn checkpoint_take(app: AppHandle, root: String) -> Result<String, Str
 
 /// Files that differ between the snapshot `from` and the folder as it is now.
 #[tauri::command]
-pub async fn checkpoint_diff(app: AppHandle, root: String, from: String) -> Result<Vec<FileChange>, String> {
+pub async fn checkpoint_diff(app: AppHandle, state: tauri::State<'_, crate::fs::Workspaces>, root: String, from: String) -> Result<Vec<FileChange>, String> {
+    crate::fs::check_place(&app, &state, &root)?;
     tauri::async_runtime::spawn_blocking(move || {
         let to = snapshot(&app, &root)?;
         let repo = repo_dir(&app, &root)?;
@@ -134,7 +136,8 @@ pub async fn checkpoint_diff(app: AppHandle, root: String, from: String) -> Resu
 
 /// A file's text in a snapshot; None when it is not UTF-8 text (it then cannot be shown or put back).
 #[tauri::command]
-pub async fn checkpoint_read(app: AppHandle, root: String, tree: String, path: String) -> Result<Option<String>, String> {
+pub async fn checkpoint_read(app: AppHandle, state: tauri::State<'_, crate::fs::Workspaces>, root: String, tree: String, path: String) -> Result<Option<String>, String> {
+    crate::fs::check_place(&app, &state, &root)?;
     tauri::async_runtime::spawn_blocking(move || {
         let repo = repo_dir(&app, &root)?;
         let out = git(&repo, &root, &["cat-file", "blob", &format!("{tree}:{path}")])?;
@@ -160,7 +163,8 @@ pub struct Restored {
 /// Puts the folder back to the snapshot `tree`: files written since are deleted, changed ones get
 /// their old bytes back. Ignored and excluded files (node_modules, build output) are left alone.
 #[tauri::command]
-pub async fn checkpoint_restore(app: AppHandle, root: String, tree: String) -> Result<Restored, String> {
+pub async fn checkpoint_restore(app: AppHandle, state: tauri::State<'_, crate::fs::Workspaces>, root: String, tree: String) -> Result<Restored, String> {
+    crate::fs::check_place(&app, &state, &root)?;
     tauri::async_runtime::spawn_blocking(move || {
         let undo = snapshot(&app, &root)?;
         let repo = repo_dir(&app, &root)?;

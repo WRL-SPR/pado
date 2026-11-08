@@ -5,7 +5,9 @@
 use serde::Serialize;
 use std::io::Write;
 use std::process::{Output, Stdio};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
+
+use crate::fs::{check_place, in_copies, Workspaces};
 
 use crate::checkpoint::{folder_key, legacy_folder_key};
 
@@ -104,20 +106,31 @@ fn ok(out: Output) -> Result<String, String> {
     }
 }
 
+/// One of the tasks' own copies, never any other folder (removing deletes it).
+fn copy(app: &AppHandle, path: &str) -> Result<(), String> {
+    if in_copies(app, path) {
+        Ok(())
+    } else {
+        Err(format!("작업 복사본이 아니에요: {path}"))
+    }
+}
+
 fn lines(s: &str) -> Vec<String> {
     s.lines().filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
 /// Whether the folder is a git repository with at least one commit to start from.
 #[tauri::command]
-pub async fn worktree_supported(root: String) -> bool {
-    tauri::async_runtime::spawn_blocking(move || git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"], None).map(|o| o.status.success()).unwrap_or(false))
+pub async fn worktree_supported(app: AppHandle, state: State<'_, Workspaces>, root: String) -> Result<bool, String> {
+    check_place(&app, &state, &root)?;
+    Ok(tauri::async_runtime::spawn_blocking(move || git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"], None).map(|o| o.status.success()).unwrap_or(false))
         .await
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 #[tauri::command]
-pub async fn worktree_create(app: AppHandle, root: String, name: String) -> Result<Worktree, String> {
+pub async fn worktree_create(app: AppHandle, state: State<'_, Workspaces>, root: String, name: String) -> Result<Worktree, String> {
+    check_place(&app, &state, &root)?;
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(format!("잘못된 작업 공간 이름: {name}"));
     }
@@ -137,7 +150,9 @@ pub async fn worktree_create(app: AppHandle, root: String, name: String) -> Resu
 
 /// Brings everything the task changed since `base` into the open folder, without committing.
 #[tauri::command]
-pub async fn worktree_apply(root: String, path: String, base: String) -> Result<Applied, String> {
+pub async fn worktree_apply(app: AppHandle, state: State<'_, Workspaces>, root: String, path: String, base: String) -> Result<Applied, String> {
+    check_place(&app, &state, &root)?;
+    copy(&app, &path)?;
     tauri::async_runtime::spawn_blocking(move || {
         // Patch paths are relative to the repository's top folder.
         let root = ok(git(&root, &["rev-parse", "--show-toplevel"], None)?)?;
@@ -180,7 +195,8 @@ pub async fn worktree_apply(root: String, path: String, base: String) -> Result<
 /// Worktrees of this folder left from an earlier run (tasks only live while the app runs). Ones
 /// with nothing unapplied are deleted; the rest are returned so their work can still be kept.
 #[tauri::command]
-pub async fn worktree_leftovers(app: AppHandle, root: String, owned: Vec<String>) -> Result<Vec<Worktree>, String> {
+pub async fn worktree_leftovers(app: AppHandle, state: State<'_, Workspaces>, root: String, owned: Vec<String>) -> Result<Vec<Worktree>, String> {
+    check_place(&app, &state, &root)?;
     tauri::async_runtime::spawn_blocking(move || {
         let base = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("worktrees");
         // Opening the folder moves worktrees to the new folder name (taskstore.rs); one that was
@@ -221,7 +237,8 @@ pub async fn worktree_leftovers(app: AppHandle, root: String, owned: Vec<String>
 
 /// Files changed in the worktree since its last apply, i.e. what deleting it would lose.
 #[tauri::command]
-pub async fn worktree_unapplied(path: String) -> Result<Vec<String>, String> {
+pub async fn worktree_unapplied(app: AppHandle, path: String) -> Result<Vec<String>, String> {
+    copy(&app, &path)?;
     tauri::async_runtime::spawn_blocking(move || {
         // -z: names unquoted, and a rename's old name as the next entry. Not through `ok`, which
         // would trim the leading space of the first status (" M file").
@@ -249,7 +266,10 @@ pub async fn worktree_unapplied(path: String) -> Result<Vec<String>, String> {
 
 /// Deletes a worktree and the snapshots taken in it (`cwd`: where its agent worked).
 #[tauri::command]
-pub async fn worktree_remove(app: AppHandle, root: String, path: String, cwd: Option<String>) -> Result<(), String> {
+pub async fn worktree_remove(app: AppHandle, state: State<'_, Workspaces>, root: String, path: String, cwd: Option<String>) -> Result<(), String> {
+    check_place(&app, &state, &root)?;
+    // It deletes the folder, so only ever one of the tasks' copies.
+    copy(&app, &path)?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::checkpoint::forget(&app, &path);
         if let Some(cwd) = &cwd {

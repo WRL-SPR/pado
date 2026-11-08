@@ -206,6 +206,23 @@ pub fn is_open(state: &Workspaces, path: &str) -> bool {
     state.roots.lock().unwrap().iter().any(|r| inside(Path::new(r), Path::new(path)))
 }
 
+/// Whether `path` is one of the tasks' own working copies (or inside one), not the folder holding them.
+pub fn in_copies(app: &AppHandle, path: &str) -> bool {
+    let Ok(copies) = app.path().app_local_data_dir().map(|d| d.join("worktrees")) else { return false };
+    let p = Path::new(path);
+    inside(&copies, p) && real_path(p) != real_path(&copies)
+}
+
+/// Where the page may have Pado run git, snapshot, restore or start a program: an open folder, or
+/// a task's own copy. Restoring deletes files, so this is never anywhere else.
+pub fn check_place(app: &AppHandle, state: &Workspaces, path: &str) -> Result<(), String> {
+    if is_open(state, path) || in_copies(app, path) {
+        Ok(())
+    } else {
+        Err(format!("열린 폴더나 작업 복사본이 아니에요: {path}"))
+    }
+}
+
 /// Whether the page may write `path`: inside one of `roots`, and not in a `.git` folder.
 pub fn allowed(roots: &[PathBuf], path: &Path) -> bool {
     let Some(real) = real_path(path) else { return false };

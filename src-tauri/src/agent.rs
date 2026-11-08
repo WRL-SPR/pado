@@ -285,8 +285,7 @@ pub fn agent_start(
     options: Option<StartOptions>,
 ) -> Result<(), String> {
     // The open folder, or a task's own copy of it.
-    let copies = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("worktrees");
-    if !crate::fs::is_open(&workspaces, &cwd) && !crate::fs::inside(&copies, Path::new(&cwd)) {
+    if crate::fs::check_place(&app, &workspaces, &cwd).is_err() {
         return Err("열린 폴더에서만 에이전트를 시작할 수 있어요.".into());
     }
     let options = options.unwrap_or_default();
