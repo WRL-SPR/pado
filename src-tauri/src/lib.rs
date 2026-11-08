@@ -6,6 +6,7 @@ mod extensions;
 mod fs;
 pub mod gate;
 mod lsp;
+pub mod memory;
 mod migrate;
 mod pty;
 mod registry;
@@ -70,6 +71,9 @@ pub fn run() {
             gate::gate_policy_get,
             gate::gate_policy_set,
             gate::gate_cross_review,
+            memory::memory_list,
+            memory::memory_save,
+            memory::memory_delete,
             gate::gate_mcp_probe,
             gate::gate_test_info,
             gate::gate_test_set,

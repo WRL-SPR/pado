@@ -120,6 +120,8 @@ export interface StartOptions {
   github_write?: boolean;
   /** Hand the agent the library docs lookup (Context7). */
   docs?: boolean;
+  /** Hand the agent Pado's memory store. */
+  memory?: boolean;
 }
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */
@@ -244,6 +246,26 @@ export const browser = {
     listen<{ space: string; command: string }>("browser-command", (e) => cb(e.payload.space, e.payload.command)),
   onDownload: (cb: (space: string, path: string, success: boolean) => void): Promise<UnlistenFn> =>
     listen<{ space: string; path: string; success: boolean }>("browser-download", (e) => cb(e.payload.space, e.payload.path, e.payload.success)),
+};
+
+/** A note in Pado's memory store (engine 3, src-tauri/src/memory.rs). */
+export interface MemoryNote {
+  id: string;
+  kind: "project" | "site" | "task" | "note";
+  /** What it belongs to: a repository, a site's host, a task; empty for a general note. */
+  key: string;
+  title: string;
+  /** "user", or the agent that saved it. */
+  source: string;
+  updated: number;
+  text: string;
+}
+
+export const memory = {
+  list: () => invoke<MemoryNote[]>("memory_list"),
+  /** Saves as the user; a new note when id is "". */
+  save: (note: Omit<MemoryNote, "source" | "updated">) => invoke<MemoryNote>("memory_save", { note: { ...note, source: "user", updated: 0 } }),
+  remove: (id: string) => invoke<void>("memory_delete", { id }),
 };
 
 /** One finding of a check, in the form every check shares (engine 2, src-tauri/src/gate.rs). */

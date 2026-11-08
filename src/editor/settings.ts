@@ -70,6 +70,12 @@ configurationRegistry.registerConfiguration({
       description: "GitHub MCP에 쓰기도 허용하기(이슈·PR 만들기, 댓글, 병합). 끄면 읽기 전용이에요",
       scope: ConfigurationScope.APPLICATION,
     },
+    "pado.memory.enabled": {
+      type: "boolean",
+      default: false,
+      description: "에이전트에 Pado 기억 저장소(MCP)를 붙이기. 프로젝트·사이트·작업 메모를 모든 에이전트가 함께 찾고 저장해요",
+      scope: ConfigurationScope.APPLICATION,
+    },
     "pado.docs.enabled": {
       type: "boolean",
       default: false,

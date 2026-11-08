@@ -389,6 +389,7 @@ export class AgentSession {
       github: setting("pado.github.enabled", false),
       github_write: setting("pado.github.write", false),
       docs: setting("pado.docs.enabled", false),
+      memory: setting("pado.memory.enabled", false),
     };
     await agentProc.start(id, this.agentId, this.cwd, { ...options, ...extras }, this.space?.id);
     return id;

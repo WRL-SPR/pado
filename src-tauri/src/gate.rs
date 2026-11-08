@@ -322,7 +322,7 @@ pub fn gate_report(app: AppHandle, kind: String, subject: String, place: String,
 
 /// The project a folder belongs to: its repository (shared by the task copies made from it), or
 /// the folder itself outside git.
-fn project_key(cwd: &str) -> String {
+pub fn project_key(cwd: &str) -> String {
     let out = crate::lsp::hidden_command("git").args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).current_dir(cwd).output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_lowercase(),

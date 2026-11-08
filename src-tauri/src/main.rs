@@ -6,5 +6,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--mcp-gate") {
         std::process::exit(pado_lib::gate::relay_main());
     }
+    // The memory store as an MCP server for an agent (memory.rs): no window.
+    if std::env::args().nth(1).as_deref() == Some("--mcp-memory") {
+        std::process::exit(pado_lib::memory::server_main());
+    }
     pado_lib::run()
 }

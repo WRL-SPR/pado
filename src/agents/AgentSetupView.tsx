@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-react";
+import { BookOpen, Brain, Download, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-react";
 import { SkillsPanel } from "./SkillsPanel";
+import { MemoryPanel } from "./MemoryPanel";
 import { MarketPanel } from "./MarketPanel";
 import { Terminal } from "../components/Terminal";
 import { gate, registry, tools, type GateFinding } from "../lib/ipc";
@@ -22,7 +23,7 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
   const [selected, setSelected] = useState<string>("claude");
   const [login, setLogin] = useState<{ id: string; command: string; key: number } | null>(null);
   const [adding, setAdding] = useState(false);
-  const [common, setCommon] = useState<"market" | "mcp" | "skills" | null>(null);
+  const [common, setCommon] = useState<"market" | "mcp" | "skills" | "memory" | null>(null);
   // A skill picked in 찾아보기, which the skills panel then fetches and checks.
   const [skillAddress, setSkillAddress] = useState<string | undefined>();
   const mcpCount = useSyncExternalStore(onMcpChange, () => listMcp().filter((m) => m.enabled).length);
@@ -124,6 +125,13 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
           <span className="agent-setup-add-icon"><BookOpen size={14} /></span>
           <span className="agent-option-text"><span>스킬</span><span className="muted">에이전트가 꺼내 쓰는 작업 설명서</span></span>
         </button>
+        <button type="button" className={"agent-setup-row add" + (common === "memory" ? " active" : "")} onClick={() => {
+          setCommon("memory");
+          setAdding(false);
+        }}>
+          <span className="agent-setup-add-icon"><Brain size={14} /></span>
+          <span className="agent-option-text"><span>기억</span><span className="muted">프로젝트·사이트·작업 메모를 모든 에이전트가 함께 써요</span></span>
+        </button>
       </aside>
 
       <section className="agent-setup-detail" aria-label="에이전트 정보">
@@ -136,6 +144,8 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
           <McpPanel root={root} />
         ) : common === "skills" ? (
           <SkillsPanel key={skillAddress ?? ""} root={root} initialAddress={skillAddress} />
+        ) : common === "memory" ? (
+          <MemoryPanel />
         ) : adding ? (
           <AddCustom
             onAdded={(id) => {

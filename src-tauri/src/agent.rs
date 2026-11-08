@@ -92,6 +92,14 @@ pub struct StartOptions {
     /// Whether to hand the agent the library docs lookup (Context7).
     #[serde(default)]
     docs: bool,
+    /// Whether to hand the agent Pado's memory store (memory.rs).
+    #[serde(default)]
+    memory: bool,
+    /// The folder and agent id the run is for; set here, never by the page.
+    #[serde(skip)]
+    cwd: String,
+    #[serde(skip)]
+    agent: String,
     /// The task space the run belongs to; set here, never by the page.
     #[serde(skip)]
     space: Option<String>,
@@ -266,6 +274,19 @@ fn docs_server() -> crate::registry::McpServer {
     crate::registry::McpServer { id: "pado-docs".into(), name: "docs".into(), command, args, enabled: true, ..Default::default() }
 }
 
+/// Pado's memory store for this run: notes of its project (the repository, shared by task copies),
+/// its task, sites and general ones (memory.rs).
+fn memory_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::McpServer, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+    let env = [
+        ("PADO_MEMORY_DIR".to_string(), crate::memory::dir(app)?.to_string_lossy().into_owned()),
+        ("PADO_MEMORY_PROJECT".to_string(), crate::gate::project_key(&o.cwd)),
+        ("PADO_MEMORY_TASK".to_string(), o.space.clone().unwrap_or_default()),
+        ("PADO_MEMORY_AGENT".to_string(), o.agent.clone()),
+    ];
+    Ok(crate::registry::McpServer { id: "pado-memory".into(), name: "memory".into(), command: exe, args: vec!["--mcp-memory".into()], env: env.into(), enabled: true, ..Default::default() })
+}
+
 /// The registered servers that are on, plus Pado's own (the code map while it is on and
 /// installed, the task's browser while it is on), each under a key every agent accepts
 /// (letters, digits, - and _), made unique.
@@ -288,6 +309,11 @@ fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registr
     }
     if o.docs {
         list.push(docs_server());
+    }
+    if o.memory {
+        if let Ok(m) = memory_server(app, o) {
+            list.push(m);
+        }
     }
     list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !(m.command.is_empty() && m.url.is_empty())));
     let mut used = std::collections::HashSet::new();
@@ -437,6 +463,8 @@ pub async fn agent_start(
     }
     let mut options = options.unwrap_or_default();
     options.space = space.clone();
+    options.cwd = cwd.clone();
+    options.agent = agent.clone();
     let l = launch(&app, &agent, &options)?;
     let exe = l.program;
     let mcp = l.acp.then(|| acp_mcp_servers(&app, &options));
