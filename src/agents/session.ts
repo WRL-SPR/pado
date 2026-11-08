@@ -384,7 +384,9 @@ export class AgentSession {
   private async sendCodex(text: string) {
     const effort = this.optionValue("effort");
     const common = [
-      "--json", "--skip-git-repo-check", "-c", `sandbox_mode=${this.state.mode}`,
+      // The sandbox holds (read-only, or writes only in the folder; checked on Windows too), and
+      // "never" means a blocked command is never re-run outside it.
+      "--json", "--skip-git-repo-check", "-c", `sandbox_mode=${this.state.mode}`, "-c", "approval_policy=never",
       ...(effort ? ["-c", `model_reasoning_effort='${effort}'`] : []),
       ...codexMcpArgs(), "-",
     ];

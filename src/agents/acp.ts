@@ -315,6 +315,10 @@ export class AcpSession extends AgentSession {
     const list: ModeInfo[] = modes.availableModes.map((m: any) => ({ id: m.id, label: m.name ?? m.id, hint: m.description ?? "" }));
     this.set({ modes: list, mode: modes.currentModeId });
     const want = pickMode(list, this.wantedMode);
+    // Pado refuses writes made through it, but an agent editing files with its own tools can only
+    // be held back by a read-only mode of its own.
+    if (this.wantedMode === "pado:plan-only" && !want)
+      this.notice("이 에이전트에는 읽기 전용 모드가 없어요. Pado를 거치는 쓰기는 막지만, 에이전트가 직접 파일을 고치는 건 막지 못해요.", "error");
     if (want && want !== modes.currentModeId) {
       this.call("session/set_mode", { sessionId: this.acpSession, modeId: want })
         .then(() => this.set({ mode: want }))
