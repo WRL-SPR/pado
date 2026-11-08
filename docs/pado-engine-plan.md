@@ -45,6 +45,12 @@ Lightpanda에서 아이디어(화면을 그리지 않고 DOM, JS, CDP만)를 가
 | 네트워크 | hyper, rustls. 쿠키 저장소는 직접 만들어요. | MIT, Apache |
 | CDP 서버 | 직접 만들어요. Playwright가 쓰는 도메인만 구현해요: Target, Page, Runtime, DOM, Input, Network, Accessibility | — |
 
+- **Zig로 만들지 않아요.** Lightpanda는 Zig로 만들었지만 Pado 엔진은 Rust로 만들어요. 까닭은 네 가지예요.
+  - Pado의 백엔드가 Rust예요. 엔진까지 Zig로 하면 언어가 둘로 나뉘어요.
+  - Zig는 아직 1.0 전이라 버전마다 언어와 표준 라이브러리가 바뀌어요.
+  - 필요한 부품(html5ever, selectors, rusty_v8, hyper, rustls)이 Rust에 이미 있어요.
+  - 엔진은 웹 페이지를 직접 다루는 곳이라 메모리 안전성이 중요해요. Rust는 이를 컴파일할 때 보장해요.
+- Lightpanda의 Zig 코드는 AGPL-3.0이라 가져오지 않아요. 설계만 참고해요.
 - **범위를 좁혀요.** 그리기, 레이아웃, 스크린샷은 하지 않아요. 클릭 위치가 필요한 동작은 요소 기준으로 처리해요. 실패하면 "보이는 브라우저로 다시"로 넘겨요.
 - **만드는 순서:**
   1. 정적 페이지 읽기(DOM과 접근성 트리)
@@ -59,6 +65,11 @@ Lightpanda에서 아이디어(화면을 그리지 않고 DOM, JS, CDP만)를 가
 
 - Servo는 Rust 엔진이고 crates.io에 라이브러리로 올라와 있어요(MPL-2.0, 6개월 LTS).
 - 실제 사이트 호환성이 충분해지면, 보이는 Pado 브라우저의 엔진(WebView2) 후보로 시험해요.
+
+## 다른 운영체제
+
+- 1단계(WebView2)는 Windows용이에요. macOS·Linux에서는 각 운영체제의 웹뷰나 2단계 자체 엔진으로 대신해요.
+- **Zig는 빌드 도구로만 써요.** macOS·Linux판을 빌드할 때 `zig cc`와 `cargo-zigbuild`로 한 컴퓨터에서 다른 운영체제용으로 빌드해요(크로스 컴파일). 엔진 코드는 Rust 그대로예요.
 
 ## 정할 것
 
