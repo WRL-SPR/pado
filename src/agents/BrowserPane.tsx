@@ -112,7 +112,13 @@ export function BrowserPane({ session, busy, full, onToggleFull, onClose }: {
         {state.tabs.map((t) => (
           <div key={t.id} className={"browser-tab" + (t.id === state.active ? " active" : "")} role="tab" aria-selected={t.id === state.active}>
             <button type="button" className="browser-tab-title" title={t.url} onClick={() => void browser.selectTab(space, t.id).catch(fail)}>
-              {t.loading ? <RotateCw size={11} className="spin" aria-hidden="true" /> : <Globe size={11} aria-hidden="true" />}
+              {t.loading ? (
+                <RotateCw size={11} className="spin" aria-hidden="true" />
+              ) : t.id === state.agent ? (
+                <span title="에이전트가 쓰는 탭"><AgentAvatar id={session.agentId} size={13} /></span>
+              ) : (
+                <Globe size={11} aria-hidden="true" />
+              )}
               <span>{t.title || (t.url === "about:blank" ? "새 탭" : t.url.replace(/^https?:\/\//, ""))}</span>
             </button>
             <button type="button" className="browser-tab-close" aria-label="탭 닫기" title="탭 닫기 (Ctrl+W)" onClick={() => void browser.closeTab(space, t.id).catch(fail)}>

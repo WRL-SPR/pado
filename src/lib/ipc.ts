@@ -191,6 +191,8 @@ export interface BrowserTab {
 export interface BrowserTabs {
   tabs: BrowserTab[];
   active: string | null;
+  /** The tab the agent last worked in, as far as Pado can tell. */
+  agent?: string | null;
 }
 
 export const browser = {

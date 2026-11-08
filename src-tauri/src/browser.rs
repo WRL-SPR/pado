@@ -28,6 +28,8 @@ struct SpaceBrowser {
     port: u16,
     tabs: Vec<Tab>,
     active: Option<String>,
+    /// The tab the agent last worked in, as far as Pado can tell (see ollow_agent).
+    agent: Option<String>,
     /// Where the pane is, while it is shown (CSS pixels of the Pado window).
     bounds: Option<(f64, f64, f64, f64)>,
     next: u32,
@@ -43,6 +45,7 @@ pub struct TabsEvent {
     space: String,
     tabs: Vec<Tab>,
     active: Option<String>,
+    agent: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -108,6 +111,17 @@ const PAGE_SCRIPT: &str = r#"
   };
   addEventListener("click", onLink, true);
   addEventListener("auxclick", (e) => e.button === 1 && onLink(e), true);
+  // Input reaching a tab that isn't the one in front can only come from automation, i.e. the
+  // agent: Pado then brings this tab forward (Pado knows which tab is in front; input in that one
+  // is ignored). Told by a request Pado answers itself, not a navigation, so the agent's own
+  // action isn't held up.
+  let last = 0;
+  const agent = () => {
+    if (Date.now() - last < 500) return;
+    last = Date.now();
+    fetch("https://padobrowser.localhost/agent", { mode: "no-cors" }).catch(() => {});
+  };
+  for (const t of ["pointerdown", "keydown", "input", "wheel"]) addEventListener(t, agent, true);
   window.open = (url) => {
     if (url) later("open", new URL(String(url), location.href).href);
     return null;
@@ -129,7 +143,7 @@ fn emit_tabs(app: &AppHandle, space: &str) {
     let all = app.state::<Browsers>();
     let all = all.spaces.lock().unwrap();
     if let Some(b) = all.get(space) {
-        let _ = app.emit("browser-tabs", TabsEvent { space: space.into(), tabs: b.tabs.clone(), active: b.active.clone() });
+        let _ = app.emit("browser-tabs", TabsEvent { space: space.into(), tabs: b.tabs.clone(), active: b.active.clone(), agent: b.agent.clone() });
     }
 }
 
@@ -143,7 +157,9 @@ fn update_tab(app: &AppHandle, space: &str, tab: &str, f: impl FnOnce(&mut Tab))
     emit_tabs(app, space);
 }
 
-/// Puts the active tab over the pane (or hides it) and hides the rest.
+/// Puts the active tab over the pane and every other tab far outside the window. Tabs are never
+/// hidden: a hidden page stops drawing, and automation (the agent's clicks) waits for drawing, so
+/// an agent working in a tab the user isn't looking at would just stall.
 fn arrange(app: &AppHandle, space: &str) {
     let (tabs, active, bounds) = {
         let all = app.state::<Browsers>();
@@ -151,18 +167,17 @@ fn arrange(app: &AppHandle, space: &str) {
         let Some(b) = all.get(space) else { return };
         (b.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), b.active.clone(), b.bounds)
     };
+    // Off-screen tabs keep the pane's size, so pages lay out as they would in front.
+    let (width, height) = bounds.map(|(_, _, w, h)| (w.max(320.0), h.max(240.0))).unwrap_or((1280.0, 800.0));
     for id in tabs {
         let Some(w) = app.get_webview(&id) else { continue };
-        match (Some(&id) == active.as_ref(), bounds) {
-            (true, Some((x, y, width, height))) => {
-                let _ = w.set_position(LogicalPosition::new(x, y));
-                let _ = w.set_size(LogicalSize::new(width.max(0.0), height.max(0.0)));
-                let _ = w.show();
-            }
-            _ => {
-                let _ = w.hide();
-            }
-        }
+        let (x, y) = match (Some(&id) == active.as_ref(), bounds) {
+            (true, Some((x, y, _, _))) => (x, y),
+            _ => (-20000.0, 0.0),
+        };
+        let _ = w.set_position(LogicalPosition::new(x, y));
+        let _ = w.set_size(LogicalSize::new(width, height));
+        let _ = w.show();
     }
 }
 
@@ -204,6 +219,8 @@ fn new_tab(app: &AppHandle, space: &str, url: Option<Url>) -> Result<String, Str
         ))
         // Developer tools open in a window of Pado's own (open_devtools), the same in every build.
         .devtools(false)
+        // Pado's own schemes as https://…localhost, so https pages may reach `padobrowser`.
+        .use_https_scheme(true)
         .zoom_hotkeys_enabled(true)
         .initialization_script(PAGE_SCRIPT)
         .on_navigation(move |url| {
@@ -241,6 +258,10 @@ fn new_tab(app: &AppHandle, space: &str, url: Option<Url>) -> Result<String, Str
         .on_page_load(move |_, payload| {
             let loading = matches!(payload.event(), PageLoadEvent::Started);
             let url = payload.url().to_string();
+            // Only automation navigates a tab that isn't in front: that's the agent, so follow it.
+            if loading && !is_active(&load_app, &load_space, &load_id) {
+                follow_agent(&load_app, &load_space, &load_id);
+            }
             update_tab(&load_app, &load_space, &load_id, |t| {
                 t.loading = loading;
                 t.url = url;
@@ -273,6 +294,49 @@ fn new_tab(app: &AppHandle, space: &str, url: Option<Url>) -> Result<String, Str
         b.active = Some(id.clone());
     }
     Ok(id)
+}
+
+fn is_active(app: &AppHandle, space: &str, tab: &str) -> bool {
+    app.state::<Browsers>().spaces.lock().unwrap().get(space).is_some_and(|b| b.active.as_deref() == Some(tab))
+}
+
+/// The agent is working in `tab`: bring it forward and mark it as the agent's.
+fn follow_agent(app: &AppHandle, space: &str, tab: &str) {
+    {
+        let all = app.state::<Browsers>();
+        let mut all = all.spaces.lock().unwrap();
+        let Some(b) = all.get_mut(space) else { return };
+        if !b.tabs.iter().any(|t| t.id == tab) {
+            return;
+        }
+        b.active = Some(tab.to_string());
+        b.agent = Some(tab.to_string());
+    }
+    // From a page's event (the main thread): moving views waits for it, so do it elsewhere.
+    let (app, space) = (app.clone(), space.to_string());
+    tauri::async_runtime::spawn(async move {
+        arrange(&app, &space);
+        emit_tabs(&app, &space);
+    });
+}
+
+/// The `padobrowser` scheme (`https://padobrowser.localhost/…` from the browser's pages): how a
+/// page tells Pado something without navigating. Only `/agent` exists, and only views of the Pado
+/// browser are heard.
+pub fn signal(app: &AppHandle, webview: &str, request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+    let done = |status: u16| tauri::http::Response::builder().status(status).header("Access-Control-Allow-Origin", "*").body(Vec::new()).unwrap();
+    if !webview.starts_with("browser-") || request.uri().path() != "/agent" {
+        return done(404);
+    }
+    let space = {
+        let all = app.state::<Browsers>();
+        let all = all.spaces.lock().unwrap();
+        all.iter().find(|(_, b)| b.tabs.iter().any(|t| t.id == webview)).map(|(s, _)| s.clone())
+    };
+    if let Some(space) = space.filter(|s| !is_active(app, s, webview)) {
+        follow_agent(app, &space, webview);
+    }
+    done(204)
 }
 
 /// Opens `url` in a new tab from inside a page's event (which runs on the main thread, where a
@@ -338,7 +402,7 @@ pub async fn browser_hide(app: AppHandle, space: String) {
 pub async fn browser_tabs(app: AppHandle, space: String) -> Option<TabsEvent> {
     let all = app.state::<Browsers>();
     let all = all.spaces.lock().unwrap();
-    all.get(&space).map(|b| TabsEvent { space: space.clone(), tabs: b.tabs.clone(), active: b.active.clone() })
+    all.get(&space).map(|b| TabsEvent { space: space.clone(), tabs: b.tabs.clone(), active: b.active.clone(), agent: b.agent.clone() })
 }
 
 #[tauri::command]
@@ -371,6 +435,9 @@ pub async fn browser_close_tab(app: AppHandle, space: String, tab: String) -> Re
         let Some(b) = all.get_mut(&space) else { return Ok(()) };
         let Some(i) = b.tabs.iter().position(|t| t.id == tab) else { return Ok(()) };
         b.tabs.remove(i);
+        if b.agent.as_deref() == Some(tab.as_str()) {
+            b.agent = None;
+        }
         if b.active.as_deref() == Some(tab.as_str()) {
             b.active = b.tabs.get(i.min(b.tabs.len().saturating_sub(1))).map(|t| t.id.clone());
         }

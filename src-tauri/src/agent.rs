@@ -295,6 +295,10 @@ fn codex_mcp_args(app: &AppHandle, o: &StartOptions) -> Vec<String> {
         for (k, v) in &s.env {
             out.extend(["-c".into(), format!("mcp_servers.{key}.env.{k}={}", toml(v))]);
         }
+        // Pado runs Codex with approval "never" (it can't be asked mid-run), which otherwise
+        // refuses every MCP tool call. These servers are Pado's own or ones the user confirmed
+        // when registering them, so their tools may run.
+        out.extend(["-c".into(), format!("mcp_servers.{key}.default_tools_approval_mode='approve'")]);
     }
     out
 }

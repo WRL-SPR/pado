@@ -48,8 +48,9 @@ fn mime(path: &str) -> &'static str {
 
 /// The `padoext` scheme (`http://padoext.localhost/<extension id>/<file>` on Windows): serves the
 /// installed extensions' files, read-only, to the extension host. A real address lets an extension's
-/// code load its other files (webpack chunks) relative to itself.
-pub fn serve(app: &AppHandle, request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
+/// code load its other files (webpack chunks) relative to itself. Pages in the Pado browser (views
+/// labelled `browser-…`) get nothing: what a user has installed is not a website's business.
+pub fn serve(app: &AppHandle, webview: &str, request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     let respond = |status: u16, body: Vec<u8>, kind: &str| {
         tauri::http::Response::builder()
             .status(status)
@@ -58,6 +59,9 @@ pub fn serve(app: &AppHandle, request: &tauri::http::Request<Vec<u8>>) -> tauri:
             .body(body)
             .unwrap()
     };
+    if webview.starts_with("browser-") {
+        return respond(403, Vec::new(), "text/plain");
+    }
     let path = urlencoding::decode(request.uri().path()).map(|p| p.into_owned()).unwrap_or_default();
     let rel = path.trim_start_matches('/');
     // Only plain relative paths inside the extensions folder. An empty part also catches a leading
