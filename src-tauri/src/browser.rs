@@ -84,7 +84,7 @@ fn allowed(url: &Url) -> bool {
 /// open a tab with a page it could have opened anyway (up to the limit) or move the focus.
 const COMMAND_SCHEME: &str = "pado-browser";
 const COMMANDS: [&str; 4] = ["focus-address", "new-tab", "close-tab", "devtools"];
-const PAGE_SCRIPT: &str = r#"
+const PAGE_SCRIPT: &str = r##"
 (() => {
   const send = (cmd, url) => { location.href = "pado-browser://" + cmd + (url ? "?u=" + encodeURIComponent(url) : ""); };
   // Sent after the click has finished: a navigation started during it (even one that never loads)
@@ -122,12 +122,53 @@ const PAGE_SCRIPT: &str = r#"
     fetch("https://padobrowser.localhost/agent", { mode: "no-cors" }).catch(() => {});
   };
   for (const t of ["pointerdown", "keydown", "input", "wheel"]) addEventListener(t, agent, true);
+  // The agent's cursor: each pointer event's screen point goes to Pado, which compares it with
+  // where the real mouse is; when they differ the event was the agent's, and its cursor (and a
+  // ring on a click) is drawn there. Drawn in a closed shadow root that takes no clicks, so neither
+  // the page nor the agent's own clicks are affected; it fades when the agent stops.
+  let host = null, arrow = null, hide = 0, moved = 0;
+  const draw = (x, y, down) => {
+    if (!host) {
+      host = document.createElement("pado-agent-cursor");
+      host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+      const root = host.attachShadow({ mode: "closed" });
+      root.innerHTML = '<style>.c{position:fixed;left:0;top:0;transition:transform .12s ease-out,opacity .3s;will-change:transform}'
+        + '.r{position:fixed;width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #3b82f6;border-radius:50%;animation:p .5s ease-out forwards}'
+        + '@keyframes p{from{transform:scale(.3);opacity:1}to{transform:scale(1.4);opacity:0}}</style>'
+        + '<svg class="c" width="22" height="22" viewBox="0 0 22 22"><path d="M3 2l14 8-6 1.5L8 18z" fill="#3b82f6" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+      arrow = root.querySelector(".c");
+      (document.documentElement || document).appendChild(host);
+    }
+    if (!host.isConnected) document.documentElement.appendChild(host);
+    arrow.style.opacity = "1";
+    arrow.style.transform = "translate(" + x + "px," + y + "px)";
+    if (down) {
+      const r = document.createElement("div");
+      r.className = "r";
+      r.style.left = x + "px";
+      r.style.top = y + "px";
+      arrow.getRootNode().appendChild(r);
+      setTimeout(() => r.remove(), 600);
+    }
+    clearTimeout(hide);
+    hide = setTimeout(() => { arrow.style.opacity = "0"; }, 2000);
+  };
+  const pointer = (e) => {
+    const down = e.type === "pointerdown";
+    if (!down && Date.now() - moved < 40) return;
+    moved = Date.now();
+    const d = devicePixelRatio, x = e.clientX, y = e.clientY;
+    fetch("https://padobrowser.localhost/pointer?x=" + Math.round(e.screenX * d) + "&y=" + Math.round(e.screenY * d) + (down ? "&down=1" : ""))
+      .then((r) => r.text()).then((v) => { if (v === "agent") draw(x, y, down); }).catch(() => {});
+  };
+  addEventListener("pointermove", pointer, { capture: true, passive: true });
+  addEventListener("pointerdown", pointer, { capture: true, passive: true });
   window.open = (url) => {
     if (url) later("open", new URL(String(url), location.href).href);
     return null;
   };
 })();
-"#;
+"##;
 
 fn label(space: &str, n: u32) -> String {
     format!("browser-{space}-{n}")
@@ -320,23 +361,78 @@ fn follow_agent(app: &AppHandle, space: &str, tab: &str) {
     });
 }
 
+/// Where the real mouse is, in physical screen pixels. Read straight from Windows: this runs inside
+/// a page's request on the main thread, where asking Tauri would wait on that same thread.
+#[cfg(windows)]
+fn mouse_position() -> Option<(f64, f64)> {
+    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut p = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x as f64, p.y as f64))
+}
+#[cfg(not(windows))]
+fn mouse_position() -> Option<(f64, f64)> {
+    None
+}
+
+/// Whether a pointer event at physical screen point (x, y) came from automation: the user's own
+/// events happen where the mouse is, while the agent's (sent through CDP) leave it where it was.
+fn from_agent(x: f64, y: f64, mouse: Option<(f64, f64)>) -> bool {
+    mouse.is_some_and(|(mx, my)| (mx - x).abs() > 6.0 || (my - y).abs() > 6.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::from_agent;
+
+    #[test]
+    fn tells_agent_pointer_from_users() {
+        // The user's own event happens where the mouse is (give or take rounding).
+        assert!(!from_agent(500.0, 300.0, Some((502.0, 299.0))));
+        // The agent's lands elsewhere; the mouse stays put.
+        assert!(from_agent(500.0, 300.0, Some((1200.0, 40.0))));
+        // Without the mouse position nothing is drawn as the agent's.
+        assert!(!from_agent(500.0, 300.0, None));
+    }
+}
+
 /// The `padobrowser` scheme (`https://padobrowser.localhost/…` from the browser's pages): how a
-/// page tells Pado something without navigating. Only `/agent` exists, and only views of the Pado
-/// browser are heard.
+/// page tells Pado something without navigating. Only views of the Pado browser are heard.
+/// - `/agent`: input reached this tab; if it isn't the one in front, that's the agent.
+/// - `/pointer?x=&y=&down=`: a pointer event at that physical screen point; answers "agent" when it
+///   wasn't the user's mouse, so the page can draw the agent's cursor there.
 pub fn signal(app: &AppHandle, webview: &str, request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
-    let done = |status: u16| tauri::http::Response::builder().status(status).header("Access-Control-Allow-Origin", "*").body(Vec::new()).unwrap();
-    if !webview.starts_with("browser-") || request.uri().path() != "/agent" {
-        return done(404);
+    let reply = |status: u16, body: &str| {
+        tauri::http::Response::builder().status(status).header("Access-Control-Allow-Origin", "*").header("Content-Type", "text/plain").body(body.as_bytes().to_vec()).unwrap()
+    };
+    let path = request.uri().path();
+    if !webview.starts_with("browser-") || !matches!(path, "/agent" | "/pointer") {
+        return reply(404, "");
     }
     let space = {
         let all = app.state::<Browsers>();
         let all = all.spaces.lock().unwrap();
         all.iter().find(|(_, b)| b.tabs.iter().any(|t| t.id == webview)).map(|(s, _)| s.clone())
     };
-    if let Some(space) = space.filter(|s| !is_active(app, s, webview)) {
+    let Some(space) = space else { return reply(404, "") };
+    if path == "/agent" {
+        if !is_active(app, &space, webview) {
+            follow_agent(app, &space, webview);
+        }
+        return reply(204, "");
+    }
+    // Plain numbers and a flag only, so no decoding is needed.
+    let query: std::collections::HashMap<&str, &str> = request.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).collect();
+    let num = |k: &str| query.get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+    let (Some(x), Some(y)) = (num("x"), num("y")) else { return reply(400, "") };
+    if !from_agent(x, y, mouse_position()) {
+        return reply(200, "user");
+    }
+    // A click by the agent in the tab in front: mark the tab as the agent's too.
+    let marked = app.state::<Browsers>().spaces.lock().unwrap().get(&space).is_some_and(|b| b.agent.as_deref() == Some(webview));
+    if query.get("down") == Some(&"1") && !marked {
         follow_agent(app, &space, webview);
     }
-    done(204)
+    reply(200, "agent")
 }
 
 /// Opens `url` in a new tab from inside a page's event (which runs on the main thread, where a

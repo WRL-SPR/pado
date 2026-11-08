@@ -2426,6 +2426,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "urlencoding",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
