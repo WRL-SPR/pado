@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { Blocks, Download, LoaderCircle, Palette, Search, Trash2 } from "lucide-react";
 import {
-  DEFAULT_THEME, install, listInstalled, search, setTheme, uninstall, type Installed, type Listing,
+  commit, DEFAULT_THEME, listInstalled, lookup, prepare, search, setTheme, uninstall, type Installed, type Listing, type Prepared,
 } from "../editor/extensions";
 import { useSetting } from "../editor/useSetting";
+import { gate } from "../lib/ipc";
+import { Findings, needsLook } from "../agents/Findings";
 
 function count(n: number) {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}K` : String(n);
@@ -64,6 +66,59 @@ export function ExtensionsView() {
 
   const isInstalled = (id: string) => installed.some((e) => e.id.toLowerCase() === id.toLowerCase());
 
+  // The verification gate: an extension is checked before it is written. With nothing worth a look
+  // it installs at once; otherwise its report waits here for the user.
+  const [reviews, setReviews] = useState<Record<string, Prepared>>({});
+  const log = (p: Prepared, decision: string) =>
+    void gate.report("extension", `${p.item.displayName} ${p.item.version} ${decision}`, p.item.id, null, p.findings).catch(() => {});
+  const get = (listing: Listing) =>
+    run(listing.id, async (step) => {
+      const p = await prepare(listing, step);
+      if (needsLook(p.findings)) {
+        setReviews((r) => ({ ...r, [listing.id]: p }));
+        return;
+      }
+      await commit(p, step);
+      log(p, "설치");
+    });
+  const accept = (p: Prepared) => {
+    setReviews(({ [p.item.id]: _, ...rest }) => rest);
+    void run(p.item.id, async (step) => {
+      await commit(p, step);
+      log(p, "설치(검토 후)");
+    });
+  };
+  const decline = (p: Prepared) => {
+    setReviews(({ [p.item.id]: _, ...rest }) => rest);
+    log(p, "설치 안 함");
+  };
+  const review = (id: string) => {
+    const p = reviews[id];
+    if (!p) return null;
+    return (
+      <div className="ext-review">
+        <Findings findings={p.findings} />
+        <div className="permission-actions">
+          <button type="button" className="secondary" onClick={() => accept(p)}>그래도 설치</button>
+          <button type="button" className="link-button small" onClick={() => decline(p)}>취소</button>
+        </div>
+      </div>
+    );
+  };
+
+  // Newer releases of installed extensions, found on request.
+  const [updates, setUpdates] = useState<{ checking: boolean; found: Record<string, Listing>; note?: string }>({ checking: false, found: {} });
+  const checkUpdates = async () => {
+    setUpdates({ checking: true, found: {} });
+    const found: Record<string, Listing> = {};
+    for (const e of installed) {
+      const l = await lookup(e.id).catch(() => null);
+      if (l && l.version !== e.version) found[e.id] = l;
+    }
+    const n = Object.keys(found).length;
+    setUpdates({ checking: false, found, note: n ? `새 버전이 있는 확장 ${n}개` : "모두 최신이에요." });
+  };
+
   return (
     <div className="ext-view">
       <label className="ext-search">
@@ -75,7 +130,13 @@ export function ExtensionsView() {
 
       {installed.length > 0 && (
         <section>
-          <div className="task-group-label">설치됨 {installed.length}</div>
+          <div className="task-group-label ext-installed-head">
+            설치됨 {installed.length}
+            <button type="button" className="link-button small" disabled={updates.checking} onClick={() => void checkUpdates()}>
+              {updates.checking ? "확인하는 중…" : "업데이트 확인"}
+            </button>
+          </div>
+          {updates.note && <p className="muted small ext-note" role="status">{updates.note}</p>}
           {installed.map((e) => (
             <div key={e.id} className="ext-row">
               <Icon src={e.icon} />
@@ -94,6 +155,13 @@ export function ExtensionsView() {
                     </select>
                   </label>
                 )}
+                {updates.found[e.id] && !reviews[e.id] && (
+                  <span className="ext-update small">
+                    새 버전 {updates.found[e.id].version}
+                    <button type="button" className="link-button small" disabled={!!working[e.id]} onClick={() => get(updates.found[e.id])}>검사하고 업데이트</button>
+                  </span>
+                )}
+                {review(e.id)}
               </div>
               <button
                 type="button"
@@ -128,11 +196,12 @@ export function ExtensionsView() {
               <span className="ext-name" title={r.id}>{r.displayName}</span>
               <span className="ext-desc">{r.description}</span>
               <span className="muted ext-meta">{r.namespace} · {count(r.downloads)}회</span>
+              {!isInstalled(r.id) && review(r.id)}
             </div>
             {isInstalled(r.id) ? (
               <span className="muted ext-done">설치됨</span>
-            ) : (
-              <button type="button" className="secondary ext-install" disabled={!!working[r.id]} onClick={() => run(r.id, (step) => install(r, step))}>
+            ) : reviews[r.id] ? null : (
+              <button type="button" className="secondary ext-install" disabled={!!working[r.id]} onClick={() => get(r)}>
                 {working[r.id] ? <><LoaderCircle size={12} className="spin" /> {working[r.id]}</> : <><Download size={12} /> 설치</>}
               </button>
             )}

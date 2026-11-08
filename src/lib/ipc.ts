@@ -88,6 +88,8 @@ export const tools = {
   codemapInfo: () => invoke<{ exe: string; cache: string; installed: boolean }>("codemap_paths_info"),
   codemapInstall: () => invoke<void>("codemap_install"),
   codemapIndex: (root: string) => invoke<Output>("codemap_index", { root }),
+  /** An agent CLI's `--version` output (first line), by agent id; null when not installed. */
+  cliVersion: (id: string) => invoke<string | null>("cli_version", { id }),
   /** GitHub's MCP server: installed, and where its token would come from (a saved one, else the GitHub CLI's). */
   githubStatus: () => invoke<{ installed: boolean; saved: boolean; gh: boolean }>("github_status"),
   githubInstall: () => invoke<void>("github_install"),

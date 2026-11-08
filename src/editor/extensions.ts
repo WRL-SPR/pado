@@ -7,8 +7,10 @@ import { unzipSync } from "fflate";
 import { ExtensionHostKind, registerExtension, type IExtensionManifest } from "@codingame/monaco-vscode-api/extensions";
 import { getService, IWorkbenchThemeService } from "@codingame/monaco-vscode-api/services";
 import { setSetting, setting } from "./settings";
-import { extensions as extIpc, fs, type DirEntry } from "../lib/ipc";
+import { extensions as extIpc, fs, type DirEntry, type GateFinding } from "../lib/ipc";
+import { extensionFindings } from "../agents/incoming";
 
+const decoder = new TextDecoder();
 const OPEN_VSX = "https://open-vsx.org/api";
 /** Written beside each unpacked extension: what Open VSX said about it. */
 const META_FILE = ".pado.json";
@@ -24,6 +26,10 @@ export interface Listing {
   downloads: number;
   download: string;
   sha256?: string;
+  /** Open VSX has checked the publisher. */
+  verified?: boolean;
+  license?: string;
+  deprecated?: boolean;
 }
 
 export interface Installed {
@@ -53,6 +59,9 @@ function toListing(e: Raw): Listing {
     downloads: e.downloadCount ?? 0,
     download: e.files?.download,
     sha256: e.files?.sha256,
+    verified: e.verified,
+    license: e.license,
+    deprecated: e.deprecated,
   };
 }
 
@@ -83,8 +92,25 @@ async function sha256Hex(bytes: Uint8Array) {
 let rootDir: Promise<string> | null = null;
 const root = () => (rootDir ??= extIpc.dir());
 
+/** An extension downloaded, verified and unpacked in memory, with the gate's findings; nothing written yet. */
+export interface Prepared {
+  item: Listing;
+  files: Record<string, Uint8Array>;
+  findings: GateFinding[];
+}
+
 /** Downloads, verifies and unpacks an extension, then loads it. */
 export async function install(item: Listing, onStep?: (text: string) => void): Promise<void> {
+  await commit(await prepare(item, onStep), onStep);
+}
+
+/**
+ * Downloads and verifies an extension and checks what it is (publisher, use, what it can do, and
+ * what changed from the installed version), without writing anything.
+ */
+export async function prepare(listing: Listing, onStep?: (text: string) => void): Promise<Prepared> {
+  // The full entry: search results leave out the publisher check and the license.
+  const item = (await lookup(listing.id).catch(() => null)) ?? listing;
   onStep?.("내려받는 중…");
   const res = await fetch(item.download);
   if (!res.ok) throw new Error(`내려받기 실패 (${res.status})`);
@@ -103,6 +129,18 @@ export async function install(item: Listing, onStep?: (text: string) => void): P
   const bad = rels.find((rel) => rel.split(/[\\/]/).some((part) => !part || part === "." || part === ".." || part.includes(":")));
   if (bad !== undefined) throw new Error(`확장 패키지에 잘못된 경로가 있어 설치하지 않았어요: ${bad}`);
 
+  const manifest = JSON.parse(decoder.decode(files["extension/package.json"]));
+  const previous = await readJson(`${await root()}/${item.id}/package.json`).catch(() => undefined);
+  const findings = extensionFindings(
+    { id: item.id, verified: item.verified, license: item.license, downloads: item.downloads, deprecated: item.deprecated, sha256: item.sha256 },
+    manifest,
+    previous,
+  );
+  return { item, files, findings };
+}
+
+/** Writes a prepared extension into Pado's extensions folder (replacing the installed one) and loads it. */
+export async function commit({ item, files }: Prepared, onStep?: (text: string) => void): Promise<void> {
   await uninstall(item.id);
   // Forward slashes work on every platform, Windows included.
   const dir = `${await root()}/${item.id}`;
@@ -115,8 +153,7 @@ export async function install(item: Listing, onStep?: (text: string) => void): P
   await load(item.id);
 }
 
-const decoder = new TextDecoder();
-const readJson = async (path: string) => JSON.parse(decoder.decode(await fs.readFile(path)));
+const readJson =async (path: string) => JSON.parse(decoder.decode(await fs.readFile(path)));
 
 async function walk(dir: string, base = ""): Promise<string[]> {
   const out: string[] = [];

@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, ChevronDown, ChevronRight, ExternalLink, Plug2, RefreshCw, Search, ShieldCheck, Star, X } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight, ExternalLink, Plug2, RefreshCw, Search, Star, X } from "lucide-react";
 import { tools } from "../lib/ipc";
 import { addMcp, addRemoteMcp, listMcp } from "./mcp";
+import { gate } from "../lib/ipc";
+import { mcpFindings } from "./incoming";
+import { Findings } from "./Findings";
+
+/** A command line into its parts, honoring double quotes (as Pado's registry splits it). */
+const splitLine = (line: string) => [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
 import {
   addMarketSource, commandLine, envValues, marketSources, planFor, remoteValues, removeMarketSource, searchMarket,
   type InstallPlan, type MarketItem, type PlanInput, type RemotePlan, type SearchResult,
@@ -219,11 +225,19 @@ function RemoteInstall({ item, plan, onClose }: { item: MarketItem; plan: Remote
     // Not filled in yet; show the template.
   }
 
+  const findings = [
+    ...mcpFindings({ url: address, secrets: plan.headers.filter((h) => h.secret).map((h) => h.name) }),
+    { level: "info" as const, rule: "server-version", text: "서버 쪽 버전은 제공자가 바꿀 수 있어요. Pado가 고정할 수 없어요." },
+  ];
+
   const install = async () => {
     setError(null);
     try {
       const r = remoteValues(plan, values);
-      if (await addRemoteMcp(name.trim() || item.title, r.url, r.headers, { secrets: r.secrets })) setDone(true);
+      if (await addRemoteMcp(name.trim() || item.title, r.url, r.headers, { secrets: r.secrets })) {
+        setDone(true);
+        void gate.report("mcp", `${name.trim() || item.title} 등록 (원격)`, r.url, null, findings).catch(() => {});
+      }
     } catch (e) {
       setError(String((e as Error)?.message ?? e));
     }
@@ -233,13 +247,7 @@ function RemoteInstall({ item, plan, onClose }: { item: MarketItem; plan: Remote
     <div className="market-install">
       <h3>{item.title} <span className="muted">· 원격 서버{item.version ? ` v${item.version}` : ""}</span></h3>
       {item.description && <p className="muted">{item.description}</p>}
-      <ul className="skills-checks">
-        <li className="info"><span>이 컴퓨터에서 아무것도 실행하지 않고, 에이전트가 아래 주소의 서버에 연결해요. 서버 쪽 버전은 제공자가 바꿀 수 있어요.</span></li>
-        <li className="warn"><span>에이전트가 이 서버에 보내는 내용(코드 조각, 질문)은 그 회사로 가요. 믿을 수 있는 제공자인지 확인해 주세요.</span></li>
-        {plan.headers.some((h) => h.secret) && (
-          <li className="ok"><ShieldCheck size={13} aria-hidden="true" /> <span>비밀값(토큰·키)은 Windows 자격 증명 관리자에 저장하고, 에이전트를 시작할 때만 넘겨요.</span></li>
-        )}
-      </ul>
+      <Findings findings={findings} openQuiet />
       <label className="field">
         <span>이름</span>
         <input value={name} onChange={(e) => setName(e.target.value)} spellCheck={false} />
@@ -301,6 +309,14 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
     preview = commandLine({ ...plan, args: plan.args.map((a) => (a.input ? { flag: a.flag, fixed: `<${plan.inputs.find((x) => x.key === a.input)?.label}>` } : a)) }, {});
   }
   const already = listMcp().some((s) => s.name === name.trim());
+  const parts = splitLine(preview);
+  const findings = [
+    ...mcpFindings({ command: parts[0], args: parts.slice(1), secrets: plan.env.filter((e) => e.secret).map((e) => e.key) }),
+    { level: "info" as const, rule: "first-run", text: `${plan.runtime === "npx" ? "npm" : "PyPI"} 패키지 ${plan.package}를 ${plan.runtime}로 처음 실행할 때 내려받아요.` },
+    ...(runtimeMissing
+      ? [{ level: "warn" as const, rule: "runtime", text: plan.runtime === "npx" ? "Node.js(npx)가 없어요. 에이전트 연결에서 Node.js를 먼저 설치해 주세요." : "uv(uvx)가 없어요. winget install astral-sh.uv 로 설치해 주세요." }]
+      : []),
+  ];
 
   const install = async () => {
     setError(null);
@@ -308,7 +324,10 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
       const line = commandLine(plan, values);
       const env = envValues(plan, values);
       const secrets = plan.env.filter((e) => e.secret && env[e.key]).map((e) => e.key);
-      if (await addMcp(name.trim() || item.title, line, env, { secrets })) setDone(true);
+      if (await addMcp(name.trim() || item.title, line, env, { secrets })) {
+        setDone(true);
+        void gate.report("mcp", `${name.trim() || item.title} 등록`, line, null, findings).catch(() => {});
+      }
     } catch (e) {
       setError(String((e as Error)?.message ?? e));
     }
@@ -335,18 +354,7 @@ function McpInstall({ item, onClose }: { item: MarketItem; onClose: () => void }
     <div className="market-install">
       <h3>{item.title} <span className="muted">· {plan.package} v{plan.version}</span></h3>
       {item.description && <p className="muted">{item.description}</p>}
-      <ul className="skills-checks">
-        <li className="ok"><ShieldCheck size={13} aria-hidden="true" /> <span>버전 {plan.version}에 고정해서 설치해요. 새 버전이 나와도 저절로 바뀌지 않아요.</span></li>
-        <li className="info"><span>{plan.runtime === "npx" ? "npm" : "PyPI"} 패키지 <code>{plan.package}</code>를 {plan.runtime}로 처음 실행할 때 내려받아요.</span></li>
-        {runtimeMissing && (
-          <li className="warn">
-            <span>{plan.runtime === "npx" ? "Node.js(npx)가 없어요. 에이전트 연결에서 Node.js를 먼저 설치해 주세요." : "uv(uvx)가 없어요. winget install astral-sh.uv 로 설치해 주세요."}</span>
-          </li>
-        )}
-        {plan.env.some((e) => e.secret) && (
-          <li className="ok"><ShieldCheck size={13} aria-hidden="true" /> <span>비밀값은 Windows 자격 증명 관리자에 저장하고, 에이전트를 시작할 때만 넘겨요. Pado 화면으로는 다시 오지 않아요.</span></li>
-        )}
-      </ul>
+      <Findings findings={findings} openQuiet />
       <label className="field">
         <span>이름</span>
         <input value={name} onChange={(e) => setName(e.target.value)} spellCheck={false} />

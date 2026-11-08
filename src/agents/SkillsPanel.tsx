@@ -6,6 +6,7 @@ import {
 } from "./skills";
 import { setCodemapEnabled } from "./codemap";
 import { checkSkillUpdate, type SkillUpdate } from "./updates";
+import { gate } from "../lib/ipc";
 import { setSetting } from "../editor/settings";
 
 type Stage =
@@ -80,6 +81,8 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
       for (const c of items) {
         setStage({ kind: "loading", text: `${c.name} 설치하는 중…` });
         for (const folder of await installSkill(c)) skipped.push(`${c.name} (${folder})`);
+        // Into the verification gate's log, with the same check the user just saw.
+        void gate.report("skill", `${c.name} 설치`, c.source, null, c.checks.map((k) => ({ ...k, rule: "skill-check" }))).catch(() => {});
       }
       if (pack) {
         await setSetting("pado.review.showImpact", true);

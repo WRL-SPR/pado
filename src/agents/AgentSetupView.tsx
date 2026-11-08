@@ -3,7 +3,10 @@ import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Tr
 import { SkillsPanel } from "./SkillsPanel";
 import { MarketPanel } from "./MarketPanel";
 import { Terminal } from "../components/Terminal";
-import { registry, tools } from "../lib/ipc";
+import { gate, registry, tools, type GateFinding } from "../lib/ipc";
+import { latestVersion } from "./market";
+import { changelogUrl, cliFindings, mcpFindings } from "./incoming";
+import { Findings } from "./Findings";
 import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agents";
 import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
 import { addMcp, addRemoteMcp, listMcp, looksSecret, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
@@ -204,6 +207,10 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
               )}
             </div>
 
+            {CLI[agent.id] && agent.status !== "missing" && (
+              <CliVersion key={agent.id} id={agent.id} label={agent.label} onUpdate={(command) => setLogin({ id: agent.id, command, key: Date.now() })} />
+            )}
+
             {login && login.id === agent.id && (
               <div className="agent-login">
                 <div className="agent-login-head">
@@ -273,6 +280,49 @@ function AddCustom({ onAdded, onCancel }: { onAdded: (id: string) => void; onCan
 }
 
 /** MCP servers Pado hands to every agent it starts (ACP, Claude Code, Codex). */
+/** Agent CLIs published on npm: their package, and the update the user runs in the terminal. */
+const CLI: Record<string, { pkg: string; update: (version: string) => string }> = {
+  claude: { pkg: "@anthropic-ai/claude-code", update: () => "claude update" },
+  codex: { pkg: "@openai/codex", update: (v) => `npm install -g @openai/codex@${v}` },
+  opencode: { pkg: "opencode-ai", update: (v) => `npm install -g opencode-ai@${v}` },
+  copilot: { pkg: "opencode-ai", update: (v) => `npm install -g opencode-ai@${v}` },
+};
+
+/**
+ * The verification gate for an agent CLI: the installed version against the latest release, and
+ * the update run where the user sees it (never by itself).
+ */
+function CliVersion({ id, label, onUpdate }: { id: string; label: string; onUpdate: (command: string) => void }) {
+  const cli = CLI[id];
+  const [state, setState] = useState<{ checking: boolean; findings?: GateFinding[]; latest?: string; installed?: string | null; error?: string }>({ checking: false });
+  const check = async () => {
+    setState({ checking: true });
+    try {
+      const [out, latest] = await Promise.all([tools.cliVersion(id), latestVersion("npx", cli.pkg)]);
+      const installed = out?.match(/\d+\.\d+\.\d+[\w.+-]*/)?.[0] ?? null;
+      setState({ checking: false, installed, latest, findings: cliFindings(label, cli.pkg, installed, latest) });
+    } catch (e) {
+      setState({ checking: false, error: String(e) });
+    }
+  };
+  const newer = state.latest && state.installed && state.latest !== state.installed;
+  return (
+    <div className="cli-version">
+      <button type="button" className="link-button small" disabled={state.checking} onClick={() => void check()}>
+        {state.checking ? "확인하는 중…" : "버전 확인"}
+      </button>
+      {state.findings && <Findings findings={state.findings} openQuiet />}
+      {state.error && <span className="small mcp-state error">{state.error}</span>}
+      {newer && (
+        <div className="agent-setup-actions">
+          <button type="button" className="secondary" onClick={() => onUpdate(cli.update(state.latest!))}>터미널에서 {state.latest}로 업데이트</button>
+          <button type="button" className="link-button small" onClick={() => void tools.openLink(changelogUrl("npx", cli.pkg))}>바뀐 점</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * GitHub's own MCP server (pinned, checksum-checked): issues, pull requests, code search. Its token
  * is one saved here (Credential Manager) or, failing that, the GitHub CLI's sign-in; either way it
@@ -376,6 +426,15 @@ function McpPanel({ root }: { root: string | null }) {
   const [error, setError] = useState<string | null>(null);
   const remote = /^https?:\/\//i.test(command.trim());
   const valid = name.trim() && (remote || hasProgram(command));
+  // The gate's report on what is being added, as it is typed.
+  const preview = !command.trim()
+    ? []
+    : remote
+      ? mcpFindings({ url: command.trim() })
+      : (() => {
+          const parts = [...command.trim().matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+          return mcpFindings({ command: parts[0], args: parts.slice(1) });
+        })();
   const [updates, setUpdates] = useState<{ checking: boolean; found: McpUpdate[]; note?: string }>({ checking: false, found: [] });
 
   const checkUpdates = async () => {
@@ -405,6 +464,7 @@ function McpPanel({ root }: { root: string | null }) {
     try {
       const added = remote ? await addRemoteMcp(name, command.trim(), values, { secrets }) : await addMcp(name, command, values, { secrets });
       if (!added) return;
+      void gate.report("mcp", `${name.trim()} 등록`, command.trim(), null, [...preview, ...(secrets.length ? mcpFindings({ secrets }) : [])]).catch(() => {});
       setName("");
       setCommand("");
       setEnv("");
@@ -513,6 +573,7 @@ function McpPanel({ root }: { root: string | null }) {
                 {updates.found.filter((u) => u.server.id === s.id).map((u) => (
                   <span key={u.to} className="small mcp-update">
                     새 버전 {u.pkg} {u.from} → {u.to}
+                    <button type="button" className="link-button small" onClick={() => void tools.openLink(changelogUrl(u.runtime, u.pkg))}>바뀐 점</button>
                     <button type="button" className="secondary" onClick={() => void updateOne(u)}>업데이트</button>
                   </span>
                 ))}
@@ -540,6 +601,7 @@ function McpPanel({ root }: { root: string | null }) {
           <span>실행 명령 (stdio) 또는 원격 주소 (https://…)</span>
           <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="예: node C:\tools\server\index.js 또는 https://mcp.example.com/mcp" spellCheck={false} />
         </label>
+        {preview.length > 0 && <Findings findings={preview} openQuiet />}
         <label className="field">
           <span>{remote ? "헤더" : "환경 변수"} (선택, 한 줄에 하나씩 {remote ? "이름=값" : "KEY=값"})</span>
           <textarea value={env} onChange={(e) => setEnv(e.target.value)} rows={2} spellCheck={false} />

@@ -71,6 +71,26 @@ pub async fn tool_exists(name: String) -> Result<bool, String> {
     blocking(move || Ok(hidden_command("where").arg(&name).output().map(|o| o.status.success()).unwrap_or(false))).await
 }
 
+/// The installed version of an agent CLI Pado knows (by agent id), from its `--version`; None
+/// when it isn't installed or doesn't say.
+#[tauri::command]
+pub async fn cli_version(id: String) -> Result<Option<String>, String> {
+    let program = match id.as_str() {
+        "claude" => "claude",
+        "codex" => "codex",
+        "opencode" | "copilot" => "opencode",
+        "antigravity" => "agy",
+        _ => return Err("버전을 볼 수 없는 에이전트예요".into()),
+    };
+    blocking(move || {
+        // npm installs these as .cmd shims, so through cmd.
+        let out = hidden_command("cmd").args(["/d", "/c", program, "--version"]).output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(out.status.success().then(|| text.lines().map(str::trim).find(|l| !l.is_empty()).map(String::from)).flatten())
+    })
+    .await
+}
+
 /// The providers OpenCode holds a sign-in for, by name only (never the tokens).
 #[tauri::command]
 pub async fn opencode_auth_list(installed: bool) -> Result<Output, String> {
