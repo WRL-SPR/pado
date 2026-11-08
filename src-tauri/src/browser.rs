@@ -655,6 +655,7 @@ pub async fn browser_reveal(path: String) -> Result<(), String> {
 /// Closes the space's browser: every tab (the browser process ends with the last one) and its
 /// developer tools window.
 pub fn close(app: &AppHandle, space: &str) {
+    crate::gate::close_space(app, space);
     if let Some(w) = app.get_webview_window(&format!("devtools-{space}")) {
         let _ = w.close();
     }

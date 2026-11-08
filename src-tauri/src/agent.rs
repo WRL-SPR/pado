@@ -174,6 +174,11 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
             // MCP servers registered in Pado come on top of the user's own Claude Code settings.
             let (mcp, env) = claude_mcp_args(app, o)?;
             args.extend(mcp);
+            // The task's browser asks through the verification gate, only for risky actions; Claude
+            // Code's own card for every browser tool would ask twice.
+            if o.browser {
+                args.extend(["--allowedTools".into(), "mcp__browser".into()]);
+            }
             // npm installs these as .cmd shims on Windows; Rust runs .cmd files through cmd.exe safely.
             Launch { program: if cfg!(windows) { "claude.cmd".into() } else { "claude".into() }, args, env, acp: false }
         }
@@ -235,7 +240,20 @@ fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::
     args.extend(["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]);
     // Agents start MCP servers without a shell, and npx is a .cmd file on Windows.
     let (command, args) = if cfg!(windows) { ("cmd".to_string(), ["/c".to_string(), "npx".to_string()].into_iter().chain(args).collect()) } else { ("npx".to_string(), args) };
-    Ok(crate::registry::McpServer { id: "pado-browser".into(), name: "browser".into(), command, args, enabled: true, ..Default::default() })
+    // Behind the verification gate's relay (gate.rs), which holds risky actions until the user
+    // answers in the task. The port and token reach it like secrets: never in a file or command line.
+    let (port, token) = crate::gate::ensure(app)?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+    let args = ["--mcp-gate".to_string(), "--space".into(), space.to_string(), "--".into(), command].into_iter().chain(args).collect();
+    Ok(crate::registry::McpServer {
+        id: "pado-browser".into(),
+        name: "browser".into(),
+        command: exe,
+        args,
+        enabled: true,
+        given: vec![("PADO_GATE_PORT".into(), port.to_string()), ("PADO_GATE_TOKEN".into(), token)],
+        ..Default::default()
+    })
 }
 
 /// Library docs lookup (Context7): current documentation for the libraries in use, so code isn't

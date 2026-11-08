@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { monaco } from "../editor/monaco";
 import { baseName, fs } from "../lib/ipc";
+import { GateCards } from "./GateCards";
 import { BrowserPane } from "./BrowserPane";
 import { Splitter, usePersistentSize } from "../components/Splitter";
 import { AGENT_COLORS } from "./agents";
@@ -806,6 +807,7 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
             <Terminal space={session.space.id} prepare={() => session.openSpace()} />
           </div>
         )}
+        {session.space && <GateCards space={session.space.id} />}
         {!gone && <Composer session={session} state={state} />}
       </div>
       {withSide && !chatHidden && <Splitter axis="x" value={chatWidth} onChange={setChatWidth} />}

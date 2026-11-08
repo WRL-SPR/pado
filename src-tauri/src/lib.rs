@@ -4,6 +4,7 @@ mod appstate;
 mod checkpoint;
 mod extensions;
 mod fs;
+pub mod gate;
 mod lsp;
 mod migrate;
 mod pty;
@@ -28,6 +29,7 @@ pub fn run() {
         .manage(fs::Workspaces::default())
         .manage(space::Spaces::default())
         .manage(browser::Browsers::default())
+        .manage(gate::Gate::default())
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::stat,
@@ -62,6 +64,8 @@ pub fn run() {
             registry::registry_add,
             registry::registry_remove,
             registry::mcp_set_enabled,
+            gate::gate_pending,
+            gate::gate_answer,
             checkpoint::checkpoint_take,
             checkpoint::checkpoint_diff,
             checkpoint::checkpoint_read,

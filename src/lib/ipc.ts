@@ -244,6 +244,34 @@ export const browser = {
     listen<{ space: string; path: string; success: boolean }>("browser-download", (e) => cb(e.payload.space, e.payload.path, e.payload.success)),
 };
 
+/** One finding of a check, in the form every check shares (engine 2, src-tauri/src/gate.rs). */
+export interface GateFinding {
+  level: "ok" | "info" | "warn" | "danger";
+  rule: string;
+  text: string;
+}
+
+export interface GateReport {
+  id: string;
+  at: number;
+  kind: string;
+  subject: string;
+  place: string;
+  space: string | null;
+  findings: GateFinding[];
+  verdict: "go" | "ask" | "block";
+  decision: string | null;
+}
+
+/** The verification gate: questions held for the user (a risky browser action, for now). */
+export const gate = {
+  pending: (space: string) => invoke<GateReport[]>("gate_pending", { space }),
+  /** remember: in this task, don't ask again about these rules on this site. */
+  answer: (id: string, allow: boolean, remember = false) => invoke<void>("gate_answer", { id, allow, remember }),
+  onAsk: (cb: (r: GateReport) => void): Promise<UnlistenFn> => listen<GateReport>("gate-ask", (e) => cb(e.payload)),
+  onDone: (cb: (id: string) => void): Promise<UnlistenFn> => listen<string>("gate-done", (e) => cb(e.payload)),
+};
+
 /** A separate working copy per task (git worktree); see src-tauri/src/worktree.rs. */
 export const worktree = {
   supported: (root: string) => invoke<boolean>("worktree_supported", { root }),
