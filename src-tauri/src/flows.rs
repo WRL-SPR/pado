@@ -73,21 +73,36 @@ pub async fn flow_run(app: AppHandle, space: String, name: String, input: serde_
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let script = ensure_runner(&app2)?;
+        let dir = script.parent().unwrap();
+        // Playwright writes a little when it connects; it gets a temp folder of its own for that.
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        // Node's permission model: the runner may read only its own folder and the flow, write only
+        // its temp folder, and may not start processes, workers or addons. (Network stays open for
+        // CDP and the gate.)
         let mut child = hidden_command("node")
+            .args(["--permission", "--allow-net"])
+            .arg(format!("--allow-fs-read={}", dir.display()))
+            .arg(format!("--allow-fs-read={}", flow.display()))
+            .arg(format!("--allow-fs-write={}", tmp.display()))
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp)
             .arg(&script)
             .args([format!("http://127.0.0.1:{port}"), flow.to_string_lossy().into_owned(), space.clone(), url])
             .env("PADO_GATE_PORT", gate_port.to_string())
-            .env("PADO_GATE_TOKEN", token)
-            .current_dir(script.parent().unwrap())
+            .current_dir(dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("Node.js로 실행하지 못했어요: {e}"))?;
         {
+            // The gate token first (kept out of the environment), then the input.
             let mut stdin = child.stdin.take().unwrap();
-            let _ = stdin.write_all(serde_json::Value::Object(input).to_string().as_bytes());
+            let _ = stdin.write_all(format!("{token}\n{}", serde_json::Value::Object(input)).as_bytes());
         }
+        let stderr = child.stderr.take().unwrap();
+        let last_err = std::thread::spawn(move || BufReader::new(stderr).lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()).last());
         let pid = child.id();
         // Ends the run after the limit, unless told it finished first (the id could be reused later).
         let (finished, wait) = std::sync::mpsc::channel::<()>();
@@ -107,7 +122,13 @@ pub async fn flow_run(app: AppHandle, space: String, name: String, input: serde_
         }
         let _ = child.wait();
         let _ = finished.send(());
-        done.ok_or_else(|| "흐름 실행기가 멈췄어요".to_string())
+        // No "done" line: Node too old for --permission, or the runner died. Say what it said last.
+        let err = last_err.join().ok().flatten().unwrap_or_default();
+        done.ok_or_else(|| match err.contains("--permission") || err.contains("bad option") {
+            true => "흐름 실행에는 Node.js 23 이상이 필요해요".to_string(),
+            false if err.is_empty() => "흐름 실행기가 멈췄어요".to_string(),
+            false => format!("흐름 실행기가 멈췄어요: {err}"),
+        })
     })
     .await
     .map_err(|e| e.to_string())?
