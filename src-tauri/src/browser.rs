@@ -64,7 +64,7 @@ struct DownloadDone {
 /// Pages the browser may show: the web, and nothing of Pado's own. Pado's pages (its window, its
 /// extension server) would run with Pado's rights if loaded here, and other schemes (file:,
 /// javascript:, data:) are not for viewing a site.
-fn allowed(url: &Url) -> bool {
+pub(crate) fn allowed(url: &Url) -> bool {
     if url.as_str() == "about:blank" {
         return true;
     }
@@ -175,7 +175,7 @@ fn label(space: &str, n: u32) -> String {
 }
 
 /// A port free on 127.0.0.1 right now.
-fn free_port() -> Result<u16, String> {
+pub(crate) fn free_port() -> Result<u16, String> {
     let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Ok(l.local_addr().map_err(|e| e.to_string())?.port())
 }

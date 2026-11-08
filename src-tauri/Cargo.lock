@@ -2426,6 +2426,8 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "urlencoding",
+ "webview2-com",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
