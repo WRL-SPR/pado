@@ -58,6 +58,24 @@ configurationRegistry.registerConfiguration({
       description: "에이전트가 작업의 Pado 브라우저를 조작하게 하기(Playwright MCP). 작업마다 따로 쓰는 프로필이고, 작업을 지우면 기록도 지워져요",
       scope: ConfigurationScope.APPLICATION,
     },
+    "pado.github.enabled": {
+      type: "boolean",
+      default: false,
+      description: "에이전트에 GitHub MCP(github-mcp-server)를 붙이기. 토큰은 Pado에 저장한 것, 없으면 GitHub CLI 로그인을 써요",
+      scope: ConfigurationScope.APPLICATION,
+    },
+    "pado.github.write": {
+      type: "boolean",
+      default: false,
+      description: "GitHub MCP에 쓰기도 허용하기(이슈·PR 만들기, 댓글, 병합). 끄면 읽기 전용이에요",
+      scope: ConfigurationScope.APPLICATION,
+    },
+    "pado.docs.enabled": {
+      type: "boolean",
+      default: false,
+      description: "에이전트에 라이브러리 문서 찾기(Context7 MCP)를 붙이기",
+      scope: ConfigurationScope.APPLICATION,
+    },
     "pado.codemap.enabled": {
       type: "boolean",
       default: false,

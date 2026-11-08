@@ -302,7 +302,7 @@ function GithubRow() {
       setBusy(null);
       await refresh();
     }
-    await setSetting("pado.github.enabled", next);
+    await setSetting("pado.github.enabled", next).catch((e) => setError(String(e)));
   };
 
   const save = async (value: string) => {
