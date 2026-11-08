@@ -6,6 +6,7 @@ import {
 import { monaco } from "../editor/monaco";
 import { baseName, fs } from "../lib/ipc";
 import { GateCards } from "./GateCards";
+import { CheckCard } from "./CheckCard";
 import { BrowserPane } from "./BrowserPane";
 import { Splitter, usePersistentSize } from "../components/Splitter";
 import { AGENT_COLORS } from "./agents";
@@ -675,6 +676,7 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
           </div>,
         );
       else if (item.kind === "turn") out.push(<div key={item.id} className="turn-end"><span className="muted">{item.seconds}초 걸렸어요</span></div>);
+      else if (item.kind === "check") out.push(<CheckCard key={item.id} item={item} session={session} />);
       else if (item.kind === "permission")
         out.push(
           <div key={item.id} className={`permission-card ${item.state}`} role="group" aria-label="허락 요청">

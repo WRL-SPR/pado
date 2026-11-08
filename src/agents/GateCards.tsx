@@ -28,7 +28,7 @@ export function GateCards({ space }: { space: string }) {
       {asks.map((r) => {
         const danger = r.findings.some((f) => f.level === "danger");
         return (
-          <div key={r.id} className={"gate-card" + (danger ? " danger" : "")} role="alertdialog" aria-label="에이전트 동작 확인">
+          <div key={r.id} className={"gate-card" + (danger ? " is-danger" : "")} role="alertdialog" aria-label="에이전트 동작 확인">
             <div className="gate-head">
               {danger ? <OctagonAlert size={15} aria-hidden="true" /> : <ShieldAlert size={15} aria-hidden="true" />}
               <span>에이전트가 브라우저에서 이 동작을 하려고 해요</span>
@@ -39,7 +39,7 @@ export function GateCards({ space }: { space: string }) {
             </div>
             <ul className="gate-findings">
               {r.findings.map((f, i) => (
-                <li key={i} className={f.level}>{f.text}</li>
+                <li key={i} className={`lv-${f.level}`}>{f.text}</li>
               ))}
             </ul>
             <div className="permission-actions">

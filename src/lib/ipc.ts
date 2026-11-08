@@ -270,6 +270,15 @@ export const gate = {
   answer: (id: string, allow: boolean, remember = false) => invoke<void>("gate_answer", { id, allow, remember }),
   onAsk: (cb: (r: GateReport) => void): Promise<UnlistenFn> => listen<GateReport>("gate-ask", (e) => cb(e.payload)),
   onDone: (cb: (id: string) => void): Promise<UnlistenFn> => listen<string>("gate-done", (e) => cb(e.payload)),
+  /** Pado gives the verdict by its policy and logs it. */
+  report: (kind: string, subject: string, place: string, space: string | null, findings: GateFinding[]) =>
+    invoke<GateReport>("gate_report", { kind, subject, place, space, findings }),
+  /** The project's test command: confirmed, turned off, or only suggested. */
+  testInfo: (cwd: string) => invoke<{ command: string | null; off: boolean; suggestion: string | null }>("gate_test_info", { cwd }),
+  /** A command shows a native confirmation first (false when declined); null turns tests off. */
+  setTest: (cwd: string, command: string | null) => invoke<boolean>("gate_test_set", { cwd, command }),
+  runTests: (cwd: string) =>
+    invoke<{ command: string; success: boolean; code: number | null; seconds: number; output: string; timed_out: boolean }>("gate_test_run", { cwd }),
 };
 
 /** A separate working copy per task (git worktree); see src-tauri/src/worktree.rs. */

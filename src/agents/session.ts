@@ -1,7 +1,8 @@
 // One conversation with an agent CLI, turned from its JSON event stream into items the panel
 // draws. Claude Code stays running between turns (stream-json on stdin and stdout) and asks the
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
-import { agentProc, baseName, checkpoint, fs, space as taskSpace, type StartOptions } from "../lib/ipc";
+import { agentProc, baseName, checkpoint, fs, gate, space as taskSpace, type GateFinding, type StartOptions } from "../lib/ipc";
+import { riskSignals, type ChangedFile } from "./codecheck";
 import { codemapEnabled } from "./codemap";
 import { setting } from "../editor/settings";
 import { optionPrefs, rememberOption } from "./prefs";
@@ -32,7 +33,16 @@ export type Item =
     }
   /** `undo` is set on the note a restore leaves: the snapshot that takes the restore back. */
   | { kind: "notice"; id: string; text: string; tone: "info" | "error"; undo?: string }
-  | { kind: "turn"; id: string; files: string[]; seconds?: number };
+  | { kind: "turn"; id: string; files: string[]; seconds?: number }
+  /** The verification gate's look at what the turn changed (codecheck.ts): signals, blast radius, tests. */
+  | { kind: "check"; id: string; status: "checking" | "done"; files: number; findings: GateFinding[]; test?: TestState };
+
+export type TestState =
+  | { state: "ask"; suggestion: string | null }
+  | { state: "off" }
+  | { state: "running"; command: string }
+  | { state: "done"; command: string; success: boolean; seconds: number; output: string; timedOut: boolean }
+  | { state: "error"; message: string };
 
 export type Status = "idle" | "starting" | "running" | "waiting" | "error";
 
@@ -584,7 +594,101 @@ export class AgentSession {
       seconds: Math.round((Date.now() - this.turnStart) / 1000),
     });
     this.set({ status: "idle" });
-    this.collectChanges(id);
+    void this.collectChanges(id).then(() => this.checkTurn());
+  }
+
+  /** Each changed file as it was when the turn began (from the turn's snapshot), by lower-case path. */
+  private turnBefore = new Map<string, string | null | undefined>();
+
+  /**
+   * The verification gate's check of the turn just ended: risk signals, the blast radius, and the
+   * project's tests (once the user has confirmed the command). Never applies or merges anything.
+   */
+  private async checkTurn() {
+    const paths = [...this.turnFiles];
+    if (!paths.length) return;
+    const files: ChangedFile[] = await Promise.all(
+      paths.map(async (path) => {
+        const after = await fs.readFile(path).then((b) => decoder.decode(b), () => null);
+        const known = this.turnBefore.get(path.toLowerCase());
+        const baseline = known !== undefined ? known : this.state.changes.find((c) => c.path.toLowerCase() === path.toLowerCase())?.baseline;
+        // An unknown original is treated as unchanged rather than as all new.
+        return { path, before: baseline === undefined ? after : baseline, after };
+      }),
+    );
+    this.turnBefore.clear();
+    const id = this.nextId("c");
+    this.push({ kind: "check", id, status: "checking", files: files.length, findings: riskSignals(files) });
+    const impact = await this.impactFinding(files);
+    if (impact) this.patchCheck(id, (c) => ({ findings: [...c.findings, impact] }));
+    const info = await gate.testInfo(this.cwd).catch(() => null);
+    if (info?.command) await this.runCheckTests(id);
+    else this.patchCheck(id, () => ({ test: info?.off ? { state: "off" } : { state: "ask", suggestion: info?.suggestion ?? null } }));
+    this.patchCheck(id, () => ({ status: "done" }));
+    this.reportCheck(id);
+  }
+
+  /** Which changed functions other code calls, from the language servers (best effort, a few files). */
+  private async impactFinding(files: ChangedFile[]): Promise<GateFinding | null> {
+    const { impactOf } = await import("./impact");
+    const work = files.filter((f) => f.before !== null && f.after !== null).slice(0, 6);
+    const all = await Promise.race([
+      Promise.all(work.map((f) => impactOf(f.path, f.before, f.after!).catch(() => []))),
+      new Promise<never[]>((r) => setTimeout(() => r([]), 20000)),
+    ]);
+    const used = all.flat().filter((s) => s.callers.length);
+    if (!used.length) return null;
+    const callers = used.reduce((n, s) => n + s.callers.length, 0);
+    const where = new Set(used.flatMap((s) => s.callers.map((c) => c.path.toLowerCase()))).size;
+    const names = used.map((s) => s.name);
+    return {
+      level: "info",
+      rule: "impact",
+      text: `바뀐 ${names.length > 3 ? `${names.slice(0, 3).join(", ")} 외 ${names.length - 3}개` : names.join(", ")}를 ${where}개 파일의 ${callers}곳에서 불러요`,
+    };
+  }
+
+  private patchCheck(id: string, f: (c: Extract<Item, { kind: "check" }>) => Partial<Extract<Item, { kind: "check" }>>) {
+    const c = this.state.items.find((i): i is Extract<Item, { kind: "check" }> => i.id === id && i.kind === "check");
+    if (c) this.patchItem(id, f(c));
+  }
+
+  /** Runs the project's confirmed test command in the task's folder and puts the result in the check. */
+  async runCheckTests(id: string) {
+    this.patchCheck(id, () => ({ test: { state: "running", command: "" } }));
+    try {
+      const r = await gate.runTests(this.cwd);
+      const tests: GateFinding = r.timed_out
+        ? { level: "warn", rule: "tests", text: `테스트가 10분 안에 끝나지 않아 멈췄어요 (${r.command})` }
+        : r.success
+          ? { level: "ok", rule: "tests", text: `테스트 통과 (${r.command}, ${r.seconds}초)` }
+          : { level: "danger", rule: "tests", text: `테스트 실패 (${r.command}, 종료 코드 ${r.code ?? "?"})` };
+      this.patchCheck(id, (c) => ({
+        findings: [...c.findings.filter((f) => f.rule !== "tests"), tests],
+        test: { state: "done", command: r.command, success: r.success, seconds: r.seconds, output: r.output, timedOut: r.timed_out },
+      }));
+    } catch (e) {
+      this.patchCheck(id, () => ({ test: { state: "error", message: String(e) } }));
+    }
+  }
+
+  /** Sets the project's test command (Pado asks the user to confirm it first) and runs it; null turns tests off. */
+  async setCheckTests(id: string, command: string | null) {
+    const ok = await gate.setTest(this.cwd, command).catch((e) => {
+      this.patchCheck(id, () => ({ test: { state: "error", message: String(e) } }));
+      return false;
+    });
+    if (!ok) return;
+    if (command === null) this.patchCheck(id, () => ({ test: { state: "off" } }));
+    else {
+      await this.runCheckTests(id);
+      this.reportCheck(id);
+    }
+  }
+
+  private reportCheck(id: string) {
+    const c = this.state.items.find((i): i is Extract<Item, { kind: "check" }> => i.id === id && i.kind === "check");
+    if (c) void gate.report("code", `에이전트 차례: 파일 ${c.files}개`, this.cwd, this.space?.id ?? null, c.findings).catch(() => {});
   }
 
   /**
@@ -600,6 +704,7 @@ export class AgentSession {
       const path = this.absolute(d.path.replace(/\//g, "\\"));
       const baseline =
         d.status === "A" ? null : await checkpoint.read(this.cwd, from, d.path).then((t) => t ?? undefined, () => undefined);
+      this.turnBefore.set(path.toLowerCase(), baseline);
       this.trackChange(path, false, baseline);
       this.setBaseline(path, baseline);
     }
