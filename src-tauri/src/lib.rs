@@ -93,6 +93,9 @@ pub fn run() {
             tools::git_clone,
             tools::codemap_paths_info,
             tools::codemap_install,
+            tools::github_status,
+            tools::github_install,
+            tools::github_set_token,
             tools::codemap_index,
         ])
         .run(tauri::generate_context!())

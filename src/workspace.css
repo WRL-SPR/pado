@@ -361,6 +361,12 @@
 .skills-patch .add { color: var(--ok); }
 .skills-patch .del { color: var(--err); }
 .skills-patch .hunk { color: var(--fg-3); }
+.mcp-state.ready { color: var(--ok); }
+.mcp-state.error { color: var(--err); }
+.mcp-state.installing, .mcp-state.indexing { color: var(--fg-2); }
+.mcp-option {display: inline-flex; align-items: center; gap: 6px; }
+.mcp-token { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.mcp-token input { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--window); color: var(--fg); }
 .mcp-add textarea.mcp-secret { -webkit-text-security: disc; }
 .mcp-update {display: inline-flex; align-items: center; gap: 8px; color: var(--warn); }
 .skills-desc { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }

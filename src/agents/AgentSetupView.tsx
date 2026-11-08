@@ -3,7 +3,7 @@ import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Tr
 import { SkillsPanel } from "./SkillsPanel";
 import { MarketPanel } from "./MarketPanel";
 import { Terminal } from "../components/Terminal";
-import { registry } from "../lib/ipc";
+import { registry, tools } from "../lib/ipc";
 import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agents";
 import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
 import { addMcp, addRemoteMcp, listMcp, looksSecret, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
@@ -273,12 +273,102 @@ function AddCustom({ onAdded, onCancel }: { onAdded: (id: string) => void; onCan
 }
 
 /** MCP servers Pado hands to every agent it starts (ACP, Claude Code, Codex). */
+/**
+ * GitHub's own MCP server (pinned, checksum-checked): issues, pull requests, code search. Its token
+ * is one saved here (Credential Manager) or, failing that, the GitHub CLI's sign-in; either way it
+ * is read in Pado's process when an agent starts and never comes back to this page.
+ */
+function GithubRow() {
+  const on = useSetting("pado.github.enabled", false);
+  const write = useSetting("pado.github.write", false);
+  const [status, setStatus] = useState<{ installed: boolean; saved: boolean; gh: boolean } | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [token, setToken] = useState("");
+  const refresh = () => tools.githubStatus().then(setStatus, (e) => setError(String(e)));
+  useEffect(() => void refresh(), []);
+
+  const toggle = async (next: boolean) => {
+    setError(null);
+    if (next && status && !status.installed) {
+      setBusy("설치하는 중…");
+      try {
+        await tools.githubInstall();
+      } catch (e) {
+        setError(String(e));
+        setBusy(null);
+        return;
+      }
+      setBusy(null);
+      await refresh();
+    }
+    await setSetting("pado.github.enabled", next);
+  };
+
+  const save = async (value: string) => {
+    setError(null);
+    try {
+      await tools.githubSetToken(value);
+      setToken("");
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const source = !status ? "" : status.saved ? "Pado에 저장한 토큰을 써요." : status.gh ? "GitHub CLI(gh)에 로그인된 계정을 써요." : "토큰이 없어요. gh auth login으로 로그인하거나 아래에 토큰을 넣어 주세요.";
+  return (
+    <div className="mcp-row builtin">
+      <label className="mcp-toggle" title={on ? "끄기" : "켜기"}>
+        <input type="checkbox" checked={on} disabled={!!busy || !status} onChange={(e) => void toggle(e.target.checked)} />
+        <span className="sr-only">GitHub 사용</span>
+      </label>
+      <div className="mcp-text">
+        <b>GitHub <span className="muted">· Pado 기본 제공</span></b>
+        <span className="muted small">
+          에이전트가 이슈, PR, 리뷰, 코드 검색, Actions 기록을 GitHub에서 직접 읽어요. 기본은 읽기 전용이에요.
+        </span>
+        <span className="muted small">github-mcp-server 2.0.3 (MIT) · 처음 켤 때 약 10MB를 내려받고 체크섬을 확인해요.</span>
+        {busy && <span className="small mcp-state installing">{busy}</span>}
+        {status && <span className={"small mcp-state " + (status.saved || status.gh ? "ready" : "error")}>{source}</span>}
+        {on && (
+          <label className="small mcp-option">
+            <input type="checkbox" checked={write} onChange={(e) => void setSetting("pado.github.write", e.target.checked)} /> 쓰기도 허용 (이슈·PR 만들기, 댓글, 병합)
+          </label>
+        )}
+        <form
+          className="mcp-token"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (token.trim()) void save(token);
+          }}
+        >
+          <input
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder={status?.saved ? "저장된 토큰 바꾸기" : "토큰 저장 (선택: fine-grained 개인 액세스 토큰)"}
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="GitHub 토큰"
+          />
+          <button type="submit" className="secondary" disabled={!token.trim()}>저장</button>
+          {status?.saved && <button type="button" className="link-button small" onClick={() => void save("")}>저장한 토큰 지우기</button>}
+        </form>
+        <span className="muted small">저장한 토큰은 Windows 자격 증명 관리자에 들어가고, 에이전트를 시작할 때만 넘겨요. 새로 시작하는 대화부터 적용돼요.</span>
+        {error && <span className="small mcp-state error">{error}</span>}
+      </div>
+    </div>
+  );
+}
+
 function McpPanel({ root }: { root: string | null }) {
   const servers = useSyncExternalStore(onMcpChange, listMcp);
   const codemap = useSyncExternalStore(onCodemapChange, codemapState);
   const [codemapOn, setCodemapOn] = useState(codemapEnabled);
   const busy = codemap.state === "installing" || codemap.state === "indexing";
   const browserOn = useSetting("pado.browser.enabled", false);
+  const docsOn = useSetting("pado.docs.enabled", false);
   const [name, setName] = useState("");
   const [command, setCommand] = useState("");
   const [env, setEnv] = useState("");
@@ -375,6 +465,23 @@ function McpPanel({ root }: { root: string | null }) {
             작업을 지우면 기록도 함께 지워져요.
           </span>
           <span className="muted small">Playwright MCP 0.0.83 (Apache-2.0) · 처음 쓸 때 npx로 내려받아요 · 새로 시작하는 대화부터 적용돼요.</span>
+        </div>
+      </div>
+
+      <GithubRow />
+
+      <div className="mcp-row builtin">
+        <label className="mcp-toggle" title={docsOn ? "끄기" : "켜기"}>
+          <input type="checkbox" checked={docsOn} onChange={(e) => void setSetting("pado.docs.enabled", e.target.checked)} />
+          <span className="sr-only">문서 찾기 사용</span>
+        </label>
+        <div className="mcp-text">
+          <b>문서 찾기 <span className="muted">· Pado 기본 제공</span></b>
+          <span className="muted small">
+            에이전트가 쓰는 라이브러리의 최신 문서와 예제를 찾아 봐요. 오래된 API로 코드를 쓰는 실수를 줄여요.
+            찾는 라이브러리 이름과 질문이 Context7(Upstash) 서버로 가요. 내 코드는 보내지 않아요.
+          </span>
+          <span className="muted small">Context7 MCP 4.4.4 (MIT) · 처음 쓸 때 npx로 내려받아요 · 키 없이 무료 한도로 써요.</span>
         </div>
       </div>
 

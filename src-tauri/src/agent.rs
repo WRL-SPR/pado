@@ -84,6 +84,14 @@ pub struct StartOptions {
     /// Whether to let the agent drive the task's browser (Playwright MCP).
     #[serde(default)]
     browser: bool,
+    /// Whether to hand the agent GitHub's MCP server, and whether it may write (else read-only).
+    #[serde(default)]
+    github: bool,
+    #[serde(default)]
+    github_write: bool,
+    /// Whether to hand the agent the library docs lookup (Context7).
+    #[serde(default)]
+    docs: bool,
     /// The task space the run belongs to; set here, never by the page.
     #[serde(skip)]
     space: Option<String>,
@@ -230,6 +238,16 @@ fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::
     Ok(crate::registry::McpServer { id: "pado-browser".into(), name: "browser".into(), command, args, enabled: true, ..Default::default() })
 }
 
+/// Library docs lookup (Context7): current documentation for the libraries in use, so code isn't
+/// written against an old API. Pinned like the browser; without a key, at the free rate limit.
+const CONTEXT7_MCP: &str = "@upstash/context7-mcp@4.4.4";
+
+fn docs_server() -> crate::registry::McpServer {
+    let args: Vec<String> = vec!["-y".into(), CONTEXT7_MCP.into()];
+    let (command, args) = if cfg!(windows) { ("cmd".to_string(), ["/c".to_string(), "npx".to_string()].into_iter().chain(args).collect()) } else { ("npx".to_string(), args) };
+    crate::registry::McpServer { id: "pado-docs".into(), name: "docs".into(), command, args, enabled: true, ..Default::default() }
+}
+
 /// The registered servers that are on, plus Pado's own (the code map while it is on and
 /// installed, the task's browser while it is on), each under a key every agent accepts
 /// (letters, digits, - and _), made unique.
@@ -244,6 +262,14 @@ fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registr
         if let Ok(b) = browser_server(app, o) {
             list.push(b);
         }
+    }
+    if o.github {
+        if let Ok(g) = crate::tools::github_server(app, o.github_write) {
+            list.push(g);
+        }
+    }
+    if o.docs {
+        list.push(docs_server());
     }
     list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !(m.command.is_empty() && m.url.is_empty())));
     let mut used = std::collections::HashSet::new();

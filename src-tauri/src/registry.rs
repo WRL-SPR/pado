@@ -34,19 +34,23 @@ pub struct McpServer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
     pub enabled: bool,
+    /// Secret values Pado's own servers get at start (a token read just then); never stored.
+    #[serde(skip)]
+    pub given: Vec<(String, String)>,
 }
 
 impl McpServer {
-    /// The secret values, read from Credential Manager. A missing one is left out (the server then
-    /// starts without it and says so itself).
+    /// The secret values, read from Credential Manager (and any given at start). A missing one is
+    /// left out (the server then starts without it and says so itself).
     pub fn secret_values(&self) -> Vec<(String, String)> {
-        self.secrets.iter().filter_map(|k| secret::get(&self.id, k).map(|v| (k.clone(), v))).collect()
+        let stored = self.secrets.iter().filter_map(|k| secret::get(&self.id, k).map(|v| (k.clone(), v)));
+        self.given.iter().cloned().chain(stored).collect()
     }
 }
 
 /// Windows Credential Manager (keychain or secret service elsewhere), one entry per value:
 /// "Pado" / "mcp/<server id>/<name>".
-mod secret {
+pub mod secret {
     fn entry(id: &str, key: &str) -> Option<keyring::Entry> {
         keyring::Entry::new("Pado", &format!("mcp/{id}/{key}")).ok()
     }
@@ -304,6 +308,7 @@ pub async fn registry_add(app: AppHandle, agents: Vec<NewAgent>, mcp: Vec<NewMcp
             headers: m.headers,
             secrets: m.secrets,
             enabled: true,
+            given: vec![],
         });
     }
     update(&app, |r| {

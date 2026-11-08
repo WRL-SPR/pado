@@ -169,16 +169,21 @@ pub fn codemap_paths_info(app: AppHandle) -> Result<Codemap, String> {
 #[tauri::command]
 pub async fn codemap_install(app: AppHandle) -> Result<(), String> {
     let (dir, _, _) = codemap_paths(&app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    install_zip(&dir, CODEMAP_ZIP, CODEMAP_SHA256).await
+}
+
+/// Downloads a zip into `dir`, refuses it unless its SHA-256 matches, and unpacks it there.
+async fn install_zip(dir: &Path, url: &'static str, sha256: &'static str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let dir = dir.to_string_lossy().replace('\'', "''");
     let script = [
         "$ErrorActionPreference = 'Stop'".to_string(),
         // Started from PowerShell 7, Windows PowerShell inherits its module path and can't load its
         // own Get-FileHash or Expand-Archive; the machine-wide path is Windows PowerShell's own.
         "$env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')".to_string(),
-        format!("$zip = Join-Path '{dir}' 'cbm.zip'"),
-        format!("Invoke-WebRequest '{CODEMAP_ZIP}' -OutFile $zip -UseBasicParsing"),
-        format!("if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne '{CODEMAP_SHA256}') {{ Remove-Item $zip; throw 'checksum mismatch' }}"),
+        format!("$zip = Join-Path '{dir}' 'download.zip'"),
+        format!("Invoke-WebRequest '{url}' -OutFile $zip -UseBasicParsing"),
+        format!("if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne '{sha256}') {{ Remove-Item $zip; throw 'checksum mismatch' }}"),
         format!("Expand-Archive $zip -DestinationPath '{dir}' -Force"),
         "Remove-Item $zip".to_string(),
     ]
@@ -190,6 +195,85 @@ pub async fn codemap_install(app: AppHandle) -> Result<(), String> {
         let tail: String = out.output.trim().chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
         Err(format!("설치 실패: {tail}"))
     }
+}
+
+// GitHub's own MCP server (issues, pull requests, code search): one pinned, checksum-checked release.
+const GITHUB_MCP_VERSION: &str = "2.0.3";
+const GITHUB_MCP_ZIP: &str = "https://github.com/github/github-mcp-server/releases/download/v2.0.3/github-mcp-server_Windows_x86_64.zip";
+const GITHUB_MCP_SHA256: &str = "f0e1b9880a1b88730d1250d1c25cfee39617ec3e800a7a252f2279cd0c8394e0";
+/// Where a token saved in Pado is kept (Credential Manager, like registered servers' secrets).
+const GITHUB_SECRET: (&str, &str) = ("pado-github", "GITHUB_PERSONAL_ACCESS_TOKEN");
+
+fn github_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let dir = data_dir(app)?.join("servers").join("github-mcp-server").join(format!("v{GITHUB_MCP_VERSION}"));
+    Ok((dir.clone(), dir.join("github-mcp-server.exe")))
+}
+
+#[derive(Serialize)]
+pub struct GithubStatus {
+    installed: bool,
+    /// A token saved in Pado (used first).
+    saved: bool,
+    /// Signed in with the GitHub CLI (used when nothing is saved).
+    gh: bool,
+}
+
+/// The GitHub CLI's token, when it is signed in. Never leaves Rust except to the MCP server.
+fn gh_token() -> Option<String> {
+    let out = hidden_command("gh").args(["auth", "token", "--hostname", "github.com"]).output().ok()?;
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !t.is_empty() && !t.contains(char::is_whitespace)).then_some(t)
+}
+
+#[tauri::command]
+pub async fn github_status(app: AppHandle) -> Result<GithubStatus, String> {
+    let (_, exe) = github_paths(&app)?;
+    let saved = crate::registry::secret::get(GITHUB_SECRET.0, GITHUB_SECRET.1).is_some();
+    let gh = blocking(|| Ok(hidden_command("gh").args(["auth", "status", "--hostname", "github.com"]).output().map(|o| o.status.success()).unwrap_or(false))).await?;
+    Ok(GithubStatus { installed: exe.is_file(), saved, gh })
+}
+
+#[tauri::command]
+pub async fn github_install(app: AppHandle) -> Result<(), String> {
+    let (dir, _) = github_paths(&app)?;
+    install_zip(&dir, GITHUB_MCP_ZIP, GITHUB_MCP_SHA256).await
+}
+
+/// Saves a token (a fine-grained personal access token) in Credential Manager; empty forgets it.
+#[tauri::command]
+pub fn github_set_token(token: String) -> Result<(), String> {
+    let token = token.trim();
+    if token.is_empty() {
+        crate::registry::secret::delete(GITHUB_SECRET.0, GITHUB_SECRET.1);
+        return Ok(());
+    }
+    if token.len() > 400 || token.contains(char::is_whitespace) {
+        return Err("토큰 모양이 아니에요".into());
+    }
+    crate::registry::secret::set(GITHUB_SECRET.0, GITHUB_SECRET.1, token)
+}
+
+/// The GitHub MCP server, once installed and with a token (Pado's saved one, else the GitHub
+/// CLI's). Read-only unless `write`: then it can also open issues, comment, push and merge.
+pub fn github_server(app: &AppHandle, write: bool) -> Result<crate::registry::McpServer, String> {
+    let (_, exe) = github_paths(app)?;
+    if !exe.is_file() {
+        return Err("GitHub MCP가 설치되지 않았어요".into());
+    }
+    let token = crate::registry::secret::get(GITHUB_SECRET.0, GITHUB_SECRET.1).or_else(gh_token).ok_or("GitHub 토큰이 없어요")?;
+    let mut args = vec!["stdio".to_string()];
+    if !write {
+        args.push("--read-only".into());
+    }
+    Ok(crate::registry::McpServer {
+        id: "pado-github".into(),
+        name: "github".into(),
+        command: exe.to_string_lossy().into_owned(),
+        args,
+        enabled: true,
+        given: vec![(GITHUB_SECRET.1.into(), token)],
+        ..Default::default()
+    })
 }
 
 /// Indexes (or refreshes) a folder into the code map.

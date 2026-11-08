@@ -88,6 +88,11 @@ export const tools = {
   codemapInfo: () => invoke<{ exe: string; cache: string; installed: boolean }>("codemap_paths_info"),
   codemapInstall: () => invoke<void>("codemap_install"),
   codemapIndex: (root: string) => invoke<Output>("codemap_index", { root }),
+  /** GitHub's MCP server: installed, and where its token would come from (a saved one, else the GitHub CLI's). */
+  githubStatus: () => invoke<{ installed: boolean; saved: boolean; gh: boolean }>("github_status"),
+  githubInstall: () => invoke<void>("github_install"),
+  /** Saves a token in Credential Manager; "" forgets it. */
+  githubSetToken: (token: string) => invoke<void>("github_set_token", { token }),
 };
 
 /** Folders the page may write in: picked in the folder dialog, then opened; see src-tauri/src/fs.rs. */
@@ -108,6 +113,11 @@ export interface StartOptions {
   codemap?: boolean;
   /** Let the agent drive the task's browser (Playwright MCP). */
   browser?: boolean;
+  /** Hand the agent GitHub's MCP server; read-only unless github_write. */
+  github?: boolean;
+  github_write?: boolean;
+  /** Hand the agent the library docs lookup (Context7). */
+  docs?: boolean;
 }
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */
