@@ -183,8 +183,8 @@ pub async fn worktree_apply(root: String, path: String, base: String) -> Result<
 pub async fn worktree_leftovers(app: AppHandle, root: String, owned: Vec<String>) -> Result<Vec<Worktree>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("worktrees");
-        // Worktrees are not moved to the new folder name (git records their paths), so look under
-        // the name earlier versions used too.
+        // Opening the folder moves worktrees to the new folder name (taskstore.rs); one that was
+        // in use then is still under the name earlier versions used, so look there too.
         let mut keys = vec![folder_key(&root), legacy_folder_key(&root)];
         keys.dedup();
         let entries = keys.iter().filter_map(|k| std::fs::read_dir(base.join(k)).ok()).flatten();

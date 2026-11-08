@@ -19,12 +19,44 @@ fn file(app: &AppHandle, root: &str, id: &str) -> Result<PathBuf, String> {
 
 #[tauri::command]
 pub fn tasks_load(app: AppHandle, root: String) -> Result<Vec<String>, String> {
+    // The tasks' snapshots move to the stable folder name now too, not on their next use: the old
+    // name is std's DefaultHasher, which a Rust update may change, and then they'd be lost.
+    let base = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    folder_dir(&base.join("checkpoints"), &root);
+    let moved = move_worktrees(&base.join("worktrees"), &root);
     let Ok(entries) = std::fs::read_dir(dir(&app, &root)?) else { return Ok(vec![]) };
     Ok(entries
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            // Saved tasks name their worktree by full path (backslashes doubled in JSON).
+            let Some((old, new)) = &moved else { return Some(text) };
+            let (old, new) = (format!("\\\\{old}\\\\"), format!("\\\\{new}\\\\"));
+            if !text.contains(&old) {
+                return Some(text);
+            }
+            let text = text.replace(&old, &new);
+            let _ = std::fs::write(e.path(), &text);
+            Some(text)
+        })
         .collect())
+}
+
+/// Moves this folder's task worktrees from the old folder name to the stable one, and lets git
+/// fix its links both ways. Returns the old and new names when something moved.
+fn move_worktrees(base: &std::path::Path, root: &str) -> Option<(String, String)> {
+    let (old, new) = (crate::checkpoint::legacy_folder_key(root), crate::checkpoint::folder_key(root));
+    let (from, to) = (base.join(&old), base.join(&new));
+    if old == new || to.exists() || !from.is_dir() || std::fs::rename(&from, &to).is_err() {
+        return None;
+    }
+    for copy in std::fs::read_dir(&to).into_iter().flatten().flatten() {
+        if copy.path().join(".git").is_file() {
+            let _ = crate::lsp::hidden_command("git").arg("-C").arg(copy.path()).args(["worktree", "repair"]).output();
+        }
+    }
+    Some((old, new))
 }
 
 /// Writes through a temporary file so a crash mid-write never leaves half a task.
