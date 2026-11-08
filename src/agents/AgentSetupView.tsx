@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { BookOpen, Brain, Download, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-react";
+import { BookOpen, Brain, Download, Library, LogIn, Plug2, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-react";
 import { SkillsPanel } from "./SkillsPanel";
+import { ProcedurePanel } from "./ProcedurePanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { MarketPanel } from "./MarketPanel";
 import { Terminal } from "../components/Terminal";
@@ -23,7 +24,7 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
   const [selected, setSelected] = useState<string>("claude");
   const [login, setLogin] = useState<{ id: string; command: string; key: number } | null>(null);
   const [adding, setAdding] = useState(false);
-  const [common, setCommon] = useState<"market" | "mcp" | "skills" | "memory" | null>(null);
+  const [common, setCommon] = useState<"market" | "mcp" | "skills" | "memory" | "library" | null>(null);
   // A skill picked in 찾아보기, which the skills panel then fetches and checks.
   const [skillAddress, setSkillAddress] = useState<string | undefined>();
   const mcpCount = useSyncExternalStore(onMcpChange, () => listMcp().filter((m) => m.enabled).length);
@@ -125,6 +126,13 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
           <span className="agent-setup-add-icon"><BookOpen size={14} /></span>
           <span className="agent-option-text"><span>스킬</span><span className="muted">에이전트가 꺼내 쓰는 작업 설명서</span></span>
         </button>
+        <button type="button" className={"agent-setup-row add" + (common === "library" ? " active" : "")} onClick={() => {
+          setCommon("library");
+          setAdding(false);
+        }}>
+          <span className="agent-setup-add-icon"><Library size={14} /></span>
+          <span className="agent-option-text"><span>절차</span><span className="muted">스킬·역할·흐름을 만들고 고치고 되돌려요</span></span>
+        </button>
         <button type="button" className={"agent-setup-row add" + (common === "memory" ? " active" : "")} onClick={() => {
           setCommon("memory");
           setAdding(false);
@@ -146,6 +154,8 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
           <SkillsPanel key={skillAddress ?? ""} root={root} initialAddress={skillAddress} />
         ) : common === "memory" ? (
           <MemoryPanel />
+        ) : common === "library" ? (
+          <ProcedurePanel />
         ) : adding ? (
           <AddCustom
             onAdded={(id) => {

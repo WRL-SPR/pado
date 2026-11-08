@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowUp, GitBranch, LoaderCircle, Send } from "lucide-react";
-import { worktree } from "../lib/ipc";
+import { library, worktree, type Procedure } from "../lib/ipc";
+import { rolePreamble, seedRoles } from "./roles";
+import type { AgentSession } from "./session";
 import { getState, setState } from "../lib/state";
 import { createSession, detectAgents, type AgentInfo, type TaskModeId } from "./agents";
 import { phaseOf, type TaskStore } from "./tasks";
@@ -70,6 +72,24 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
     worktree.supported(store.root).then(setCanIsolate, () => setCanIsolate(false));
   }, [store.root]);
 
+  // Roles from the procedure library; the default ones are put there the first time.
+  const [roles, setRoles] = useState<Procedure[]>([]);
+  const [roleName, setRoleName] = useState("");
+  useEffect(() => {
+    seedRoles()
+      .catch(() => {})
+      .then(() => library.list())
+      .then((all) => setRoles(all.filter((p) => p.kind === "role")), () => {});
+  }, []);
+  /** A new task's session with the chosen role, which goes in front of its first message. */
+  const withRole = async (session: AgentSession) => {
+    if (roleName) {
+      const { skill_md } = await library.read(roleName);
+      session.setRole({ name: roleName, preamble: rolePreamble(roleName, skill_md) });
+    }
+    return session;
+  };
+
   const agent = agents?.find((a) => a.id === agentId);
   const ready = agents?.filter((a) => a.status === "ready") ?? [];
   const comparing = run === "compare";
@@ -113,7 +133,7 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
       try {
         for (const a of chosen) {
           const { copy, cwd } = await makeCopy();
-          started.push(store.create(createSession(a, cwd, taskMode), draft, { path: copy.path, base: copy.base }, { compare: { group } }).id);
+          started.push(store.create(await withRole(createSession(a, cwd, taskMode)), draft, { path: copy.path, base: copy.base }, { compare: { group } }).id);
         }
       } catch (e) {
         setError(`작업 공간을 만들지 못했어요: ${e}`);
@@ -142,7 +162,12 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
       }
     }
     const delegated = delegating;
-    const task = store.create(createSession(agent, cwd, taskMode), draft, copy && { path: copy.path, base: copy.base }, delegated ? { delegated } : undefined);
+    const session = await withRole(createSession(agent, cwd, taskMode)).catch((e) => {
+      setError(`역할을 불러오지 못했어요: ${e}`);
+      return null;
+    });
+    if (!session) return;
+    const task = store.create(session, draft, copy && { path: copy.path, base: copy.base }, delegated ? { delegated } : undefined);
     setDraft("");
     if (delegated) {
       setNotice(`${agent.label}에게 맡겼어요. 진행 상황은 사이드바에서 볼 수 있고, 끝나면 '확인 필요'에 올라와요.`);
@@ -188,6 +213,15 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
           />
           <div className="new-task-bar">
             {!comparing && <ModeMenu items={PERMISSION_MODES} mode={mode} onChange={(m) => { setMode(m); input.current?.focus(); }} placement={compact ? "up" : "down"} />}
+            {roles.length > 0 && (
+              <label className="role-select" title="이 작업에서 에이전트가 일하는 방식 (절차 라이브러리의 역할)">
+                <span className="sr-only">역할</span>
+                <select value={roleName} onChange={(e) => { setRoleName(e.target.value); input.current?.focus(); }}>
+                  <option value="">역할 없음</option>
+                  {roles.map((r) => <option key={r.name} value={r.name}>{r.description.split(":")[0] || r.name}</option>)}
+                </select>
+              </label>
+            )}
             {groups.length > 0 && (
               <ModelPicker
                 ref={picker}

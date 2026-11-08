@@ -257,6 +257,12 @@ function inspect(contents: Map<string, Uint8Array>, fm: Record<string, string>, 
   return checks;
 }
 
+/** The same checks for a procedure written in Pado's library (file name → text); no license needed. */
+export function checkProcedure(files: Record<string, string>): Check[] {
+  const contents = new Map(Object.entries(files).map(([p, t]) => [p, new TextEncoder().encode(t)]));
+  return inspect(contents, frontMatter(files["SKILL.md"] ?? ""), "직접 만든 절차");
+}
+
 // ---------------------------------------------------------------------------- Recommended
 
 export interface Recommended {

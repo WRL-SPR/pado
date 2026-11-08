@@ -248,6 +248,31 @@ export const browser = {
     listen<{ space: string; path: string; success: boolean }>("browser-download", (e) => cb(e.payload.space, e.payload.path, e.payload.success)),
 };
 
+/** A skill, role or flow in Pado's procedure library (engine 4, src-tauri/src/library.rs). */
+export interface Procedure {
+  name: string;
+  kind: "skill" | "role" | "flow";
+  description: string;
+  /** Earlier versions kept. */
+  versions: number;
+  /** Copied into the agents' skill folders. */
+  exported: boolean;
+  /** An exported copy was edited outside Pado since. */
+  changed_outside: boolean;
+  files: string[];
+}
+
+export const library = {
+  list: () => invoke<Procedure[]>("library_list"),
+  read: (name: string, version?: number) => invoke<{ skill_md: string; flow_js: string | null }>("library_read", { name, version }),
+  versions: (name: string) => invoke<number[]>("library_versions", { name }),
+  save: (name: string, skillMd: string, flowJs?: string) => invoke<number>("library_save", { name, skillMd, flowJs }),
+  rollback: (name: string, version: number) => invoke<number>("library_rollback", { name, version }),
+  /** Rejects with "changed" when a copy was edited in an agent's folder; force overwrites it. */
+  exportTo: (name: string, on: boolean, force = false) => invoke<void>("library_export", { name, on, force }),
+  remove: (name: string) => invoke<void>("library_delete", { name }),
+};
+
 /** A note in Pado's memory store (engine 3, src-tauri/src/memory.rs). */
 export interface MemoryNote {
   id: string;

@@ -744,6 +744,7 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
         <div className="task-head">
           <AgentAvatar id={session.agentId} />
           <span className="task-agent">{session.label}{state.model ? ` · ${state.model}` : ""}</span>
+          {state.role && <span className="memory-kind" title="절차 라이브러리의 역할">역할 · {state.role.name}</span>}
           {state.usage?.fiveHour !== undefined && <span className="muted">5시간 {Math.round(state.usage.fiveHour * 100)}%</span>}
           <span className="spacer" />
           {layout === "full" && !gone && session.space && (

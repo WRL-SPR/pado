@@ -10,6 +10,7 @@ pub mod memory;
 mod migrate;
 mod pty;
 mod registry;
+mod library;
 mod skills;
 mod space;
 mod taskstore;
@@ -55,6 +56,13 @@ pub fn run() {
             extensions::dev_log,
             skills::skill_roots,
             skills::skill_remove,
+            library::library_list,
+            library::library_read,
+            library::library_versions,
+            library::library_save,
+            library::library_rollback,
+            library::library_export,
+            library::library_delete,
             agent::agent_start,
             agent::agent_send,
             agent::agent_close_input,

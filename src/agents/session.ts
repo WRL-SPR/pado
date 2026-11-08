@@ -90,6 +90,8 @@ export interface SessionState {
   options?: SessionOption[];
   /** Raw event lines, newest last, for the "에이전트 기록" panel. */
   log: string[];
+  /** The task's role from the procedure library (roles.ts): its name, and the text sent before the first message. */
+  role?: { name: string; preamble: string };
 }
 
 /** One of an agent's own session settings (ACP "config options"): a choice among named values. */
@@ -526,7 +528,13 @@ export class AgentSession {
    * Shows the prompt and snapshots the folder, so the turn's changes can be found afterwards and
    * the folder can be put back to this point. Returns the text to send the agent.
    */
+  /** Gives the task a role; it takes effect with the first message (later, the agent already has its own way of working). */
+  setRole(role: { name: string; preamble: string } | undefined) {
+    this.set({ role });
+  }
+
   protected async beginTurn(text: string) {
+    const first = !this.state.items.some((i) => i.kind === "user");
     const id = this.nextId("u");
     this.push({ kind: "user", id, text });
     this.turnFiles.clear();
@@ -537,6 +545,7 @@ export class AgentSession {
     if (this.snapshot) this.patchItem(id, { checkpoint: this.snapshot });
     const note = this.restoreNote;
     this.restoreNote = null;
+    if (first && this.state.role) text = this.state.role.preamble + text;
     return note ? `${note}\n\n${text}` : text;
   }
 
