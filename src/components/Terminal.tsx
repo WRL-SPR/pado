@@ -5,8 +5,12 @@ import "@xterm/xterm/css/xterm.css";
 import { pty } from "../lib/ipc";
 import { onTerminalTheme, terminalTheme } from "../editor/appTheme";
 
-/** A terminal bound to its own pty. `command` runs inside the shell (e.g. `claude`). */
-export function Terminal({ cwd, command }: { cwd?: string; command?: string }) {
+/**
+ * A terminal bound to its own pty. `command` runs inside the shell (e.g. `claude`). With `space`
+ * (a task's), the shell opens in the task's folder and closes with the task; `prepare` opens the
+ * space first.
+ */
+export function Terminal({ cwd, command, space, prepare }: { cwd?: string; command?: string; space?: string; prepare?: () => Promise<void> }) {
   const host = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -48,7 +52,8 @@ export function Terminal({ cwd, command }: { cwd?: string; command?: string }) {
           term.write("\r\n\x1b[90m[세션이 종료되었습니다. Enter를 누르면 새로 시작해요]\x1b[0m\r\n");
         }),
       ];
-      pty.spawn(id, { cwd, command: run, cols: term.cols, rows: term.rows }).catch((e) => {
+      const shell = id;
+      Promise.resolve(prepare?.()).then(() => pty.spawn(shell, { cwd, command: run, cols: term.cols, rows: term.rows, space })).catch((e) => {
         alive = false;
         term.write(`\x1b[31m터미널 시작 실패: ${e}\x1b[0m\r\n`);
       });
@@ -78,7 +83,9 @@ export function Terminal({ cwd, command }: { cwd?: string; command?: string }) {
       pty.kill(id);
       term.dispose();
     };
-  }, [cwd, command]);
+    // `prepare` is a new function each render; the shell restarts only when where it runs changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cwd, command, space]);
 
   return <div ref={host} className="term-host" />;
 }

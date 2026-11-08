@@ -1,7 +1,7 @@
 // One conversation with an agent CLI, turned from its JSON event stream into items the panel
 // draws. Claude Code stays running between turns (stream-json on stdin and stdout) and asks the
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
-import { agentProc, baseName, checkpoint, fs, type StartOptions } from "../lib/ipc";
+import { agentProc, baseName, checkpoint, fs, space as taskSpace, type StartOptions } from "../lib/ipc";
 import { codemapEnabled } from "./codemap";
 import { optionPrefs, rememberOption } from "./prefs";
 
@@ -353,13 +353,22 @@ export class AgentSession {
     }
   }
 
+  /** The task this session belongs to: its agent runs in the task's space and stops with it. */
+  space?: { id: string; copy?: string };
+
+  /** Opens (or refreshes) the task's space, before anything starts in it. */
+  openSpace() {
+    return this.space ? taskSpace.open(this.space.id, this.cwd, this.space.copy) : Promise.resolve();
+  }
+
   /** Starts this agent; the command line itself is built in src-tauri/src/agent.rs from the agent id. */
   protected async spawn(options: StartOptions = {}) {
     const id = crypto.randomUUID();
     byProc.set(id, this);
     this.proc = id;
     this.set({ status: "starting" });
-    await agentProc.start(id, this.agentId, this.cwd, { ...options, codemap: codemapEnabled() });
+    await this.openSpace();
+    await agentProc.start(id, this.agentId, this.cwd, { ...options, codemap: codemapEnabled() }, this.space?.id);
     return id;
   }
 

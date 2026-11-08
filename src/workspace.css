@@ -101,6 +101,9 @@
 .task-badge.run { color: var(--fg); }
 .task-badge.warn { color: var(--warn); background: var(--warn-bg); }
 .task-pane .chat-list { padding-top: 14px; }
+.task-terminal { flex: 0 0 240px; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.task-terminal[hidden] { display: none; }
+.task-terminal-head { height: 30px; flex-shrink: 0; display: flex; align-items: center; gap: 4px; padding: 0 8px 0 14px; }
 .tool-group { border: 1px solid var(--line); border-radius: 9px; background: var(--sunken); }
 .tool-group > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 7px 10px; font-size: 12.5px; color: var(--fg-2); }
 .tool-group > summary::-webkit-details-marker { display: none; }

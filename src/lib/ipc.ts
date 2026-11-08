@@ -26,7 +26,8 @@ export const fs = {
 };
 
 export const pty = {
-  spawn: (id: string, opts: { cwd?: string; command?: string; cols: number; rows: number }) =>
+  /** With `space`, the shell opens in that task's folder and closes with the task. */
+  spawn: (id: string, opts: { cwd?: string; command?: string; cols: number; rows: number; space?: string }) =>
     invoke<void>("pty_spawn", { id, ...opts }),
   write: (id: string, data: string) => invoke<void>("pty_write", { id, data }),
   resize: (id: string, cols: number, rows: number) =>
@@ -107,8 +108,9 @@ export interface StartOptions {
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */
 export const agentProc = {
-  start: (id: string, agent: string, cwd: string, options: StartOptions = {}) =>
-    invoke<void>("agent_start", { id, agent, cwd, options }),
+  /** With `space`, the agent runs in that task's folder and is stopped with the task. */
+  start: (id: string, agent: string, cwd: string, options: StartOptions = {}, space?: string) =>
+    invoke<void>("agent_start", { id, agent, cwd, options, space }),
   send: (id: string, line: string) => invoke<void>("agent_send", { id, line }),
   closeInput: (id: string) => invoke<void>("agent_close_input", { id }),
   kill: (id: string) => invoke<void>("agent_kill", { id }),
@@ -160,6 +162,17 @@ export const checkpoint = {
   read: (root: string, tree: string, path: string) => invoke<string | null>("checkpoint_read", { root, tree, path }),
   /** Puts the folder back to a snapshot; returns the snapshot taken just before, to undo it. */
   restore: (root: string, tree: string) => invoke<{ undo: string; files: string[] }>("checkpoint_restore", { root, tree }),
+};
+
+/**
+ * A task's space: its folder (or its own copy) with the agents and terminals started in it, which
+ * stop together when it closes. See src-tauri/src/space.rs.
+ */
+export const space = {
+  /** Harmless to call again; it only refreshes where the task works. */
+  open: (id: string, cwd: string, copy?: string) => invoke<void>("space_open", { id, cwd, copy }),
+  /** Stops the task's processes; with `removeCopy`, deletes its copy too. */
+  close: (id: string, root: string, removeCopy: boolean) => invoke<void>("space_close", { id, root, removeCopy }),
 };
 
 /** A separate working copy per task (git worktree); see src-tauri/src/worktree.rs. */

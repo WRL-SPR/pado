@@ -8,6 +8,7 @@ mod migrate;
 mod pty;
 mod registry;
 mod skills;
+mod space;
 mod taskstore;
 mod tools;
 mod worktree;
@@ -23,6 +24,7 @@ pub fn run() {
         .manage(lsp::LspState::default())
         .manage(agent::AgentState::default())
         .manage(fs::Workspaces::default())
+        .manage(space::Spaces::default())
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::stat,
@@ -61,6 +63,8 @@ pub fn run() {
             checkpoint::checkpoint_diff,
             checkpoint::checkpoint_read,
             checkpoint::checkpoint_restore,
+            space::space_open,
+            space::space_close,
             worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,

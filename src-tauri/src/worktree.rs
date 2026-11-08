@@ -270,19 +270,20 @@ pub async fn worktree_remove(app: AppHandle, state: State<'_, Workspaces>, root:
     check_place(&app, &state, &root)?;
     // It deletes the folder, so only ever one of the tasks' copies.
     copy(&app, &path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::checkpoint::forget(&app, &path);
-        if let Some(cwd) = &cwd {
-            crate::checkpoint::forget(&app, cwd);
-        }
-        // git may unregister the worktree and still fail to delete a folder that is in use.
-        let _ = git(&root, &["worktree", "remove", "--force", &path], None);
-        if std::path::Path::new(&path).exists() {
-            std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
-        }
-        let _ = git(&root, &["worktree", "prune"], None);
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || remove_copy(&app, &root, &path, cwd.as_deref())).await.map_err(|e| e.to_string())?
+}
+
+/// Deletes a task's copy and its snapshots. Blocking; callers have checked both folders.
+pub fn remove_copy(app: &AppHandle, root: &str, path: &str, cwd: Option<&str>) -> Result<(), String> {
+    crate::checkpoint::forget(app, path);
+    if let Some(cwd) = cwd {
+        crate::checkpoint::forget(app, cwd);
+    }
+    // git may unregister the worktree and still fail to delete a folder that is in use.
+    let _ = git(root, &["worktree", "remove", "--force", path], None);
+    if std::path::Path::new(path).exists() {
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+    }
+    let _ = git(root, &["worktree", "prune"], None);
+    Ok(())
 }

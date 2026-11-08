@@ -283,7 +283,13 @@ pub fn agent_start(
     agent: String,
     cwd: String,
     options: Option<StartOptions>,
+    space: Option<String>,
 ) -> Result<(), String> {
+    // A task's agent runs in the task's space (and is stopped with it).
+    let cwd = match &space {
+        Some(s) => crate::space::join(&app, s, &id, false)?,
+        None => cwd,
+    };
     // The open folder, or a task's own copy of it.
     if crate::fs::check_place(&app, &workspaces, &cwd).is_err() {
         return Err("열린 폴더에서만 에이전트를 시작할 수 있어요.".into());
@@ -389,10 +395,14 @@ pub fn agent_close_input(state: State<AgentState>, id: String) -> Result<(), Str
 
 #[tauri::command]
 pub fn agent_kill(state: State<AgentState>, id: String) -> Result<(), String> {
-    if let Some(a) = state.agents.lock().unwrap().get_mut(&id) {
+    kill(&state, &id);
+    Ok(())
+}
+
+pub fn kill(state: &AgentState, id: &str) {
+    if let Some(a) = state.agents.lock().unwrap().get_mut(id) {
         kill_tree(&mut a.child);
     }
-    Ok(())
 }
 
 /// The CLI runs under cmd.exe on Windows, so kill the whole tree, not just the shim.

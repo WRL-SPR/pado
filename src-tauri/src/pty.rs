@@ -62,7 +62,13 @@ pub fn pty_spawn(
     command: Option<String>,
     cols: u16,
     rows: u16,
+    space: Option<String>,
 ) -> Result<(), String> {
+    // A task's terminal opens in the task's folder and closes with the task.
+    let cwd = match &space {
+        Some(s) => Some(crate::space::join(&app, s, &id, true)?),
+        None => cwd,
+    };
     let pair = native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
@@ -169,8 +175,16 @@ pub fn pty_resize(state: State<PtyState>, id: String, cols: u16, rows: u16) -> R
 
 #[tauri::command]
 pub fn pty_kill(state: State<PtyState>, id: String) -> Result<(), String> {
-    if let Some(mut s) = state.sessions.lock().unwrap().remove(&id) {
-        let _ = s.child.kill();
-    }
+    kill(&state, &id);
     Ok(())
+}
+
+/// Ends the shell and whatever it started (a dev server keeps running after its shell otherwise).
+pub fn kill(state: &PtyState, id: &str) {
+    let Some(mut s) = state.sessions.lock().unwrap().remove(id) else { return };
+    #[cfg(windows)]
+    if let Some(pid) = s.child.process_id() {
+        let _ = crate::lsp::hidden_command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+    }
+    let _ = s.child.kill();
 }

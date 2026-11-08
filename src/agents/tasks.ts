@@ -1,6 +1,6 @@
 // The tasks of the open folder. A task is one conversation with one agent; it shows up in the
 // sidebar and opens as an editor tab. Tasks are saved per folder, so they come back with it.
-import { savedTasks, worktree as wt } from "../lib/ipc";
+import { savedTasks, space, worktree as wt } from "../lib/ipc";
 import { AcpSession, type AcpSpec } from "./acp";
 import { AgentSession, type AgentKind, type SessionState } from "./session";
 
@@ -52,8 +52,15 @@ function revive(s: SavedTask): Task {
   session.restore(s.state);
   // An apply that was running when the app closed did not finish.
   const worktree = s.worktree && { ...s.worktree, state: s.worktree.state === "applying" ? ("open" as const) : s.worktree.state };
+  session.space = spaceOf(s.id, worktree);
   return { id: s.id, title: s.title, createdAt: s.createdAt, worktree, session, delegated: s.delegated, compare: s.compare };
 }
+
+/** A task's space: its id, and its copy while it has one. */
+const spaceOf = (id: string, w?: { path: string; state?: TaskWorktree["state"] }) => ({
+  id,
+  copy: w && w.state !== "removed" ? w.path : undefined,
+});
 
 export type TaskPhase = "attention" | "running" | "done";
 
@@ -212,6 +219,7 @@ export class TaskStore {
       worktree: worktree && { ...worktree, state: "open", applied: 0 },
       ...extra,
     };
+    session.space = spaceOf(task.id, worktree);
     this.watch(task);
     this.tasks = [task, ...this.tasks];
     this.emit();
@@ -282,13 +290,12 @@ export class TaskStore {
     if (!task || !w || w.state === "removed" || (task.session.busy && !evenIfBusy)) return;
     try {
       // The agent keeps running between turns with its working folder inside the copy, which
-      // Windows will not delete while it is in use.
+      // Windows will not delete while it is in use. Closing the space also ends the task's
+      // terminals (and what they started) before the copy goes.
       await task.session.shutdown();
-      const cwd = task.session.cwd;
-      await wt.remove(this.root, w.path, cwd).catch(async () => {
-        await new Promise((r) => setTimeout(r, 1500));
-        await wt.remove(this.root, w.path, cwd);
-      });
+      await task.session.openSpace().catch(() => {});
+      await space.close(id, this.root, true);
+      task.session.space = spaceOf(id);
       this.patchWorktree(id, { state: "removed" });
       // Nothing is left to review, so the task should stop asking for attention.
       task.session.acceptAll();
@@ -318,15 +325,19 @@ export class TaskStore {
     await task.session.shutdown();
     task.session.dispose();
     savedTasks.delete(this.root, id).catch(() => {});
-    if (task.worktree && task.worktree.state !== "removed") wt.remove(this.root, task.worktree.path, task.session.cwd).catch(() => {});
+    // Its agents, terminals and copy go together. The space is opened first in case nothing ran
+    // in it during this run, so Pado still knows which copy to delete.
+    await task.session.openSpace().catch(() => {});
+    space.close(id, this.root, true).catch(() => {});
   }
 
   /**
-   * Stops the agents when the folder closes. Conversations stay as they are (and saved), so the
-   * store still works if React reuses it, as StrictMode does right after mounting.
+   * Stops the agents and the tasks' terminals when the folder closes. Conversations and copies
+   * stay as they are (and saved), so the store still works if React reuses it, as StrictMode does
+   * right after mounting; a space opens again when something next starts in it.
    */
   disposeAll() {
     this.flush();
-    this.tasks.forEach((t) => void t.session.shutdown());
+    this.tasks.forEach((t) => void t.session.shutdown().finally(() => space.close(t.id, this.root, false).catch(() => {})));
   }
 }

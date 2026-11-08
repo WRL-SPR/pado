@@ -14,6 +14,7 @@ import { ModeMenu } from "./ModeMenu";
 import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
 import { groupFrom } from "./models";
 import { Markdown } from "./Markdown";
+import { Terminal } from "../components/Terminal";
 import { type AgentSession, type Change, type Item, type SessionState } from "./session";
 import type { Task, TaskStore } from "./tasks";
 
@@ -614,6 +615,8 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
   const { session } = task;
   const state = useSyncExternalStore(session.subscribe, session.getState);
   const [selected, setSelected] = useState<string | null>(focus?.path ?? null);
+  // The task's terminal: started the first time it is shown, then kept running while hidden.
+  const [terminal, setTerminal] = useState<"off" | "shown" | "hidden">("off");
 
   useEffect(() => {
     if (focus) setSelected(focus.path);
@@ -718,6 +721,18 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
           <span className="task-agent">{session.label}{state.model ? ` · ${state.model}` : ""}</span>
           {state.usage?.fiveHour !== undefined && <span className="muted">5시간 {Math.round(state.usage.fiveHour * 100)}%</span>}
           <span className="spacer" />
+          {layout === "full" && !gone && session.space && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-pressed={terminal === "shown"}
+              title={task.worktree ? "이 작업의 복사본에서 여는 터미널" : "이 작업의 터미널"}
+              onClick={() => setTerminal((t) => (t === "shown" ? "hidden" : "shown"))}
+            >
+              <SquareTerminal size={14} aria-hidden="true" />
+              <span className="sr-only">작업 터미널</span>
+            </button>
+          )}
           <span className={`task-badge ${state.status === "waiting" ? "warn" : busy ? "run" : ""}`}>
             {state.status === "waiting" ? "허락 대기" : busy ? "작업 중" : state.status === "error" ? "오류" : "대기"}
           </span>
@@ -741,6 +756,22 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
             <ChangesCard changes={state.changes} selected={layout === "panel" ? null : selected} onSelect={select} onAcceptAll={() => session.acceptAll()} onRevertAll={() => void session.revertAll()} />
           )}
         </div>
+        {/* Runs in the task's folder (its own copy, when it has one) and closes with the task. */}
+        {terminal !== "off" && !gone && session.space && (
+          <div className="task-terminal" hidden={terminal === "hidden"}>
+            <div className="task-terminal-head">
+              <span className="muted small">터미널 · {task.worktree ? "이 작업의 복사본" : "열린 폴더"}</span>
+              <span className="spacer" />
+              <button type="button" className="icon-button" aria-label="터미널 숨기기" title="숨기기 (계속 실행돼요)" onClick={() => setTerminal("hidden")}>
+                <ChevronDown size={14} />
+              </button>
+              <button type="button" className="icon-button" aria-label="터미널 닫기" title="닫기 (실행 중인 것도 끝나요)" onClick={() => setTerminal("off")}>
+                <X size={14} />
+              </button>
+            </div>
+            <Terminal space={session.space.id} prepare={() => session.openSpace()} />
+          </div>
+        )}
         {!gone && <Composer session={session} state={state} />}
       </div>
       {showDiff && change && <DiffPane session={session} change={change} onOpenFile={onOpenFile} />}
