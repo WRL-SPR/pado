@@ -174,6 +174,19 @@ pub struct Gate {
     pending: Mutex<HashMap<String, (Report, mpsc::Sender<bool>)>>,
     /// (space, rule, host) the user said not to ask about again in that task.
     remembered: Mutex<HashSet<(String, String, String)>>,
+    /// Each task's allowed browser actions, in order, for saving as a flow (engine 4).
+    steps: Mutex<HashMap<String, Vec<serde_json::Value>>>,
+}
+
+/// The browser actions a task's agent took (as flow steps), oldest first.
+#[tauri::command]
+pub fn gate_steps(app: AppHandle, space: String) -> Vec<serde_json::Value> {
+    app.state::<Gate>().steps.lock().unwrap().get(&space).cloned().unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn gate_steps_clear(app: AppHandle, space: String) {
+    app.state::<Gate>().steps.lock().unwrap().remove(&space);
 }
 
 /// What a relay sends: a held call and what was found about it.
@@ -185,6 +198,9 @@ struct Ask {
     place: String,
     host: String,
     findings: Vec<Finding>,
+    /// The action as a flow step, kept for the task when it is allowed (engine 4).
+    #[serde(default)]
+    step: Option<serde_json::Value>,
 }
 
 /// The local port and token relays use to ask; listening starts on first use.
@@ -225,7 +241,16 @@ fn serve(app: &AppHandle, token: &str, stream: TcpStream) -> std::io::Result<()>
     if ask.token != token {
         return Ok(());
     }
+    let (space, step) = (ask.space.clone(), ask.step.clone());
     let allow = decide(app, ask);
+    if let (true, Some(step)) = (allow, step) {
+        let gate = app.state::<Gate>();
+        let mut all = gate.steps.lock().unwrap();
+        let list = all.entry(space).or_default();
+        if list.len() < 500 {
+            list.push(step);
+        }
+    }
     let mut stream = stream;
     writeln!(stream, "{}", serde_json::json!({ "allow": allow }))
 }
@@ -306,6 +331,7 @@ pub fn close_space(app: &AppHandle, space: &str) {
     let gate = app.state::<Gate>();
     gate.pending.lock().unwrap().retain(|_, (r, _)| r.space.as_deref() != Some(space));
     gate.remembered.lock().unwrap().retain(|(s, _, _)| s != space);
+    gate.steps.lock().unwrap().remove(space);
 }
 
 /// A report made in the page (the code check at the end of an agent's turn): Pado gives the verdict
@@ -937,7 +963,8 @@ pub fn relay_main() -> i32 {
         }
         let place = page.lock().unwrap().url.clone();
         let place = if tool == "browser_navigate" { call["params"]["arguments"]["url"].as_str().unwrap_or("").to_string() } else { place };
-        let ask = serde_json::json!({ "token": token, "space": space, "subject": subject, "place": place, "host": host, "findings": findings });
+        let step = step_of(&tool, &call["params"]["arguments"], &page.lock().unwrap(), &findings);
+        let ask = serde_json::json!({ "token": token, "space": space, "subject": subject, "place": place, "host": host, "findings": findings, "step": step });
         let (to, out, id, line) = (to_server.clone(), to_agent.clone(), call["id"].clone(), line.clone());
         std::thread::spawn(move || {
             let allow = port.is_some_and(|p| ask_pado(p, &ask).unwrap_or(false));
@@ -959,6 +986,57 @@ pub fn relay_main() -> i32 {
     let _ = child.wait();
     let _ = reader.join();
     0
+}
+
+/// One browser action as a flow step (engine 4): what was done to which element (its role and name
+/// from the page), on which page. A value typed into a secret field is never kept.
+fn step_of(tool: &str, args: &serde_json::Value, page: &Page, findings: &[Finding]) -> serde_json::Value {
+    let target = |args: &serde_json::Value, prefix: &str| {
+        let t = args.get(format!("{prefix}target")).or_else(|| args.get(format!("{prefix}ref"))).and_then(|v| v.as_str()).unwrap_or("");
+        let (role, name) = page.refs.get(t).cloned().unwrap_or_default();
+        let element = args.get(format!("{prefix}element")).and_then(|v| v.as_str()).unwrap_or("");
+        serde_json::json!({ "role": role, "name": name, "element": element })
+    };
+    let secret = findings.iter().any(|f| f.rule == "sensitive-input");
+    let mut step = serde_json::json!({ "tool": tool, "url": page.url });
+    match tool {
+        "browser_navigate" => step["to"] = args["url"].clone(),
+        "browser_click" | "browser_select_option" | "browser_type" | "browser_hover" => {
+            step["target"] = target(args, "");
+            if tool == "browser_type" {
+                step["text"] = if secret { serde_json::Value::Null } else { args["text"].clone() };
+                step["secret"] = secret.into();
+                step["submit"] = args["submit"].clone();
+            }
+            if tool == "browser_select_option" {
+                step["values"] = args["values"].clone();
+            }
+        }
+        "browser_fill_form" => {
+            let fields: Vec<serde_json::Value> = args["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let mut t = target(f, "");
+                    let sensitive = matches(&format!("{} {} {}", f["name"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""), t["element"].as_str().unwrap_or("")), SENSITIVE).is_some();
+                    t["field"] = f["name"].clone();
+                    t["value"] = if sensitive { serde_json::Value::Null } else { f["value"].clone() };
+                    t["secret"] = sensitive.into();
+                    t
+                })
+                .collect();
+            step["fields"] = fields.into();
+        }
+        "browser_drag" => {
+            step["from"] = target(args, "start");
+            step["to"] = target(args, "end");
+        }
+        "browser_press_key" => step["key"] = args["key"].clone(),
+        "browser_handle_dialog" => step["accept"] = args["accept"].clone(),
+        _ => {}
+    }
+    step
 }
 
 /// Asks Pado and waits for the user's answer. Anything wrong on the way counts as "no".
@@ -1007,6 +1085,19 @@ mod tests {
         assert_eq!(rules("browser_evaluate", json!({ "function": "() => 1" }))[0].0, "script");
         assert!(rules("browser_snapshot", json!({})).is_empty());
         assert!(rules("browser_fill_form", json!({ "fields": [{ "name": "Card number", "type": "textbox", "ref": "e99", "value": "4111" }] })).iter().any(|(r, l)| r == "sensitive-input" && *l == Level::Danger));
+    }
+
+    #[test]
+    fn flow_steps_name_the_element_and_drop_secrets() {
+        let p = page();
+        let pay = step_of("browser_click", &json!({ "element": "pay", "target": "e5" }), &p, &[]);
+        assert_eq!((pay["target"]["role"].as_str(), pay["target"]["name"].as_str()), (Some("button"), Some("결제하기")));
+        let sensitive = [Finding { level: Level::Danger, rule: "sensitive-input".into(), text: String::new() }];
+        let pw = step_of("browser_type", &json!({ "element": "pw", "target": "e6", "text": "hunter2" }), &p, &sensitive);
+        assert!(pw["text"].is_null() && pw["secret"] == true);
+        let form = step_of("browser_fill_form", &json!({ "fields": [{ "name": "Card number", "target": "e9", "value": "4111" }, { "name": "검색", "target": "e7", "value": "shoes" }] }), &p, &[]);
+        assert!(form["fields"][0]["value"].is_null() && form["fields"][1]["value"] == "shoes");
+        assert_eq!(step_of("browser_navigate", &json!({ "url": "https://x.test/" }), &p, &[])["to"], "https://x.test/");
     }
 
     #[test]

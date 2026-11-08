@@ -335,6 +335,11 @@
 .procedure-editor textarea { width: 100%; resize: vertical; font-family: "JetBrains Mono Variable", monospace; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--window); color: var(--fg); }
 .procedure-history ul { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .procedure-history li { display: flex; align-items: center; gap: 10px; }
+.task-head { position: relative; }
+.flow-save { position: absolute; top: 42px; left: 10px; right: 10px; z-index: 5; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3); }
+.flow-save form { display: flex; flex-direction: column; gap: 6px; }
+.flow-save input { font: inherit; font-size: 12.5px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--window); color: var(--fg); }
+.flow-save p { margin: 0; }
 .role-select select { font: inherit; font-size: 12px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--fg-2); }
 .memory-toggle { margin: 6px 0; }
 .memory-bar { display: flex; gap: 8px; margin: 12px 0 8px; }

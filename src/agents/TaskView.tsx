@@ -7,6 +7,7 @@ import { monaco } from "../editor/monaco";
 import { baseName, fs } from "../lib/ipc";
 import { GateCards } from "./GateCards";
 import { CheckCard } from "./CheckCard";
+import { FlowSave } from "./FlowSave";
 import { BrowserPane } from "./BrowserPane";
 import { Splitter, usePersistentSize } from "../components/Splitter";
 import { AGENT_COLORS } from "./agents";
@@ -745,6 +746,7 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
           <AgentAvatar id={session.agentId} />
           <span className="task-agent">{session.label}{state.model ? ` · ${state.model}` : ""}</span>
           {state.role && <span className="memory-kind" title="절차 라이브러리의 역할">역할 · {state.role.name}</span>}
+          {session.space && !gone && <FlowSave space={session.space.id} />}
           {state.usage?.fiveHour !== undefined && <span className="muted">5시간 {Math.round(state.usage.fiveHour * 100)}%</span>}
           <span className="spacer" />
           {layout === "full" && !gone && session.space && (

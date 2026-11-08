@@ -332,6 +332,9 @@ export const gate = {
   setPolicy: (askAt: GateFinding["level"], blockDanger: boolean) => invoke<boolean>("gate_policy_set", { askAt, blockDanger }),
   /** Another vendor's agent reviews a diff read-only in the task folder; its answer as text. */
   crossReview: (cwd: string, reviewer: "claude" | "codex", diff: string) => invoke<string>("gate_cross_review", { cwd, reviewer, diff }),
+  /** A task's browser actions as flow steps (engine 4), oldest first. */
+  steps: (space: string) => invoke<Record<string, unknown>[]>("gate_steps", { space }),
+  clearSteps: (space: string) => invoke<void>("gate_steps_clear", { space }),
   /** Starts a registered MCP server once in an empty folder and lists its tools. */
   mcpProbe: (id: string) =>
     invoke<{ server: string; version: string; seconds: number; tools: { name: string; description: string }[] }>("gate_mcp_probe", { id }),

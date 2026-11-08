@@ -79,6 +79,8 @@ pub fn run() {
             gate::gate_policy_get,
             gate::gate_policy_set,
             gate::gate_cross_review,
+            gate::gate_steps,
+            gate::gate_steps_clear,
             memory::memory_list,
             memory::memory_save,
             memory::memory_delete,
