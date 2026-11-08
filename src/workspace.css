@@ -566,6 +566,12 @@
 .browser-note { margin: 6px 10px 0; display: flex; align-items: center; gap: 6px; }
 .browser-note .icon-button { margin-left: auto; }
 .browser-host { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; background: var(--window); }
+/* Lending a login (BrowserPane LendLogin): under the address bar, over the page (which steps aside). */
+.browser-pane { position: relative; }
+.lend-login { top: 74px; display: flex; flex-direction: column; gap: 6px; }
+.lend-list { margin: 0; padding-left: 18px; }
+.lend-list li { display: flex; align-items: center; gap: 8px; }
+.icon-button.lend-on { color: var(--fg); background: var(--line); }
 
 .market-panel { max-width: 760px; }
 .market-search { display: flex; gap: 8px; align-items: center; }
@@ -597,3 +603,4 @@
 .flow-step-failed, .flow-step-refused { color: var(--warn, #d9a441); }
 .flow-log { list-style: none; font-family: var(--mono, monospace); }
 .flow-input input { min-width: 0; width: 100%; box-sizing: border-box; }
+.flow-check { display: flex; align-items: center; gap: 6px; }

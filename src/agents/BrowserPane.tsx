@@ -3,8 +3,8 @@
 // page, this keeps it on the spot every frame, and steps it aside while it is not on screen or a
 // Pado menu or dialog would be covered by it.
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Code2, Download, Globe, Lock, Maximize2, Minimize2, Plus, RotateCw, Square, TriangleAlert, X } from "lucide-react";
-import { browser, type BrowserTabs } from "../lib/ipc";
+import { ArrowLeft, ArrowRight, Code2, Download, Globe, KeyRound, Lock, Maximize2, Minimize2, Plus, RotateCw, Square, TriangleAlert, X } from "lucide-react";
+import { browser, login, type BrowserTabs } from "../lib/ipc";
 import type { AgentSession } from "./session";
 import { AgentAvatar } from "./TaskView";
 
@@ -31,6 +31,64 @@ function security(url: string) {
     // Not a URL yet.
   }
   return "none";
+}
+
+/** A site's login, lent from Pado's personal browser to this task (src-tauri/src/login.rs). */
+function LendLogin({ space, url, onError }: { space: string; url: string; onError: (e: unknown) => void }) {
+  const [open, setOpen] = useState(false);
+  const [lent, setLent] = useState<string[]>([]);
+  const [done, setDone] = useState<string | null>(null);
+  const site = /^https?:\/\//.test(url) && security(url) !== "local" ? new URL(url).hostname : "";
+  const refresh = () => void login.lent(space).then(setLent, onError);
+  const lend = () =>
+    login.lend(space, url).then((r) => {
+      setDone(`${r.site} 로그인을 빌려줬어요. 페이지를 새로 고치면 로그인된 상태로 보여요.`);
+      refresh();
+    }, onError);
+
+  return (
+    <>
+      <button
+        type="button"
+        className={"icon-button" + (lent.length ? " lend-on" : "")}
+        aria-label="로그인 빌려주기"
+        title="개인 브라우저의 로그인을 이 작업에 빌려주기"
+        onClick={() => (open ? setOpen(false) : (setDone(null), refresh(), setOpen(true)))}
+      >
+        <KeyRound size={14} />
+      </button>
+      {open && (
+        <div className="flow-save lend-login small" role="dialog" aria-label="로그인 빌려주기">
+          <b>로그인 빌려주기</b>
+          <span className="muted">
+            Pado 개인 브라우저에서 로그인한 사이트를 이 작업에만 빌려줘요. 에이전트가 그 사이트에서 내 계정으로 움직일 수 있어요. 제출·결제·삭제는 매번 물어요.
+          </span>
+          {site ? (
+            <div className="agent-setup-actions">
+              <button type="button" className="secondary" onClick={() => void login.open(url).catch(onError)}>개인 브라우저에서 로그인</button>
+              <button type="button" className="primary" onClick={() => void lend()}>{site} 빌려주기</button>
+            </div>
+          ) : (
+            <span className="muted">사이트를 연 다음 빌려줄 수 있어요.</span>
+          )}
+          {done && <span>{done}</span>}
+          {lent.length > 0 && (
+            <ul className="lend-list">
+              {lent.map((s) => (
+                <li key={s}>
+                  {s}
+                  <button type="button" className="link-button" onClick={() => void login.takeBack(space, s).then(refresh, onError)}>돌려받기</button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="agent-setup-actions">
+            <button type="button" className="secondary" onClick={() => setOpen(false)}>닫기</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function BrowserPane({ session, busy, full, onToggleFull, onClose }: {
@@ -166,6 +224,7 @@ export function BrowserPane({ session, busy, full, onToggleFull, onClose }: {
             aria-label="주소"
           />
         </form>
+        <LendLogin space={space} url={url} onError={fail} />
         <button type="button" className="icon-button" aria-label="개발자 도구" title="개발자 도구 (F12)" onClick={() => void browser.go(space, "devtools").catch(fail)}><Code2 size={14} /></button>
         {busy && (
           <button type="button" className="secondary browser-stop" title="에이전트 멈추기" onClick={() => session.stop()}>

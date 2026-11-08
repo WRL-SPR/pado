@@ -290,9 +290,25 @@ fn serve(app: &AppHandle, token: &str, stream: TcpStream) -> std::io::Result<()>
     writeln!(stream, "{}", serde_json::json!({ "allow": allow }))
 }
 
-fn decide(app: &AppHandle, ask: Ask) -> bool {
+/// Rules that always ask on a site whose login the user lent to the task (login.rs), whatever the
+/// policy, and that "don't ask again" can't silence there.
+const LENT_ASK: &[&str] = &["irreversible", "submit", "upload", "sensitive-input", "script"];
+
+/// The verdict, made stricter on a lent site: what acts there acts as the user.
+fn lent_verdict(verdict: Verdict, lent: bool, findings: &[Finding]) -> Verdict {
+    match verdict {
+        Verdict::Go if lent && findings.iter().any(|f| LENT_ASK.contains(&f.rule.as_str())) => Verdict::Ask,
+        v => v,
+    }
+}
+
+fn decide(app: &AppHandle, mut ask: Ask) -> bool {
     let gate = app.state::<Gate>();
-    let verdict = policy(app).verdict(&ask.findings);
+    let lent = crate::login::is_lent(app, &ask.space, &ask.host);
+    let verdict = lent_verdict(policy(app).verdict(&ask.findings), lent, &ask.findings);
+    if lent && verdict == Verdict::Ask {
+        ask.findings.push(Finding { level: Level::Info, rule: "lent-login".into(), text: "로그인을 빌려준 사이트예요. 여기서는 매번 물어요.".into() });
+    }
     let report = Report {
         id: format!("gate-{:x}", rand_u128()),
         at: now_ms(),
@@ -317,7 +333,7 @@ fn decide(app: &AppHandle, ask: Ask) -> bool {
     let ask_at = policy(app).ask_at;
     let asking: Vec<&Finding> = report.findings.iter().filter(|f| f.level >= ask_at).collect();
     let known = gate.remembered.lock().unwrap();
-    if !asking.is_empty() && asking.iter().all(|f| known.contains(&(ask.space.clone(), f.rule.clone(), ask.host.clone()))) {
+    if !lent && !asking.is_empty() && asking.iter().all(|f| known.contains(&(ask.space.clone(), f.rule.clone(), ask.host.clone()))) {
         drop(known);
         return finish(report, "remembered", true);
     }
@@ -1154,6 +1170,16 @@ mod tests {
         assert!(nav("https://shop.example.com/other").is_empty());
         assert!(nav("http://localhost:5173/").is_empty());
         assert!(nav("http://app.localhost/").is_empty());
+    }
+
+    #[test]
+    fn lent_sites_always_ask_before_acting() {
+        let submit = vec![Finding { level: Level::Warn, rule: "submit".into(), text: String::new() }];
+        let new_site = vec![Finding { level: Level::Warn, rule: "new-site".into(), text: String::new() }];
+        assert_eq!(lent_verdict(Verdict::Go, true, &submit), Verdict::Ask);
+        assert_eq!(lent_verdict(Verdict::Go, false, &submit), Verdict::Go);
+        assert_eq!(lent_verdict(Verdict::Go, true, &new_site), Verdict::Go);
+        assert_eq!(lent_verdict(Verdict::Block, true, &submit), Verdict::Block);
     }
 
     #[test]

@@ -59,16 +59,23 @@ struct StepEvent {
 }
 
 /// Runs a flow in a task's browser with `input`; returns the runner's "done" line. Steps arrive as
-/// `flow-step` events first. The gate's questions wait in the task as usual.
+/// `flow-step` events first. The gate's questions wait in the task as usual. With `unwatched`, it
+/// runs in a light browser of the task (lite.rs) opened at the page in front, closed afterwards.
 #[tauri::command]
-pub async fn flow_run(app: AppHandle, space: String, name: String, input: serde_json::Map<String, serde_json::Value>, run: String) -> Result<serde_json::Value, String> {
+pub async fn flow_run(app: AppHandle, space: String, name: String, input: serde_json::Map<String, serde_json::Value>, run: String, unwatched: Option<bool>) -> Result<serde_json::Value, String> {
     crate::space::check_open(&app, &space)?;
     let flow = crate::library::dir(&app)?.join(&name).join("flow.js");
     if !flow.is_file() || name.contains(['/', '\\', '.']) {
         return Err("그런 흐름이 없어요".into());
     }
-    let port = crate::browser::ensure(&app, &space)?;
-    let url = crate::browser::active_url(&app, &space).unwrap_or_default();
+    let (port, url, _lite) = match unwatched.unwrap_or(false) {
+        true => {
+            let at = crate::browser::active_url(&app, &space).unwrap_or_default();
+            let lite = crate::lite::borrow(&app, &space, &at)?;
+            (lite.lite.port, at, Some(lite))
+        }
+        false => (crate::browser::ensure(&app, &space)?, crate::browser::active_url(&app, &space).unwrap_or_default(), None),
+    };
     let (gate_port, token) = crate::gate::ensure(&app)?;
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {

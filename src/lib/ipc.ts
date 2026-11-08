@@ -248,6 +248,15 @@ export const browser = {
     listen<{ space: string; path: string; success: boolean }>("browser-download", (e) => cb(e.payload.space, e.payload.path, e.payload.success)),
 };
 
+/** Lending the personal browser's login on a site to a task (src-tauri/src/login.rs). */
+export const login = {
+  /** Opens Pado's personal browser at the site of `url`, to sign in there. */
+  open: (url: string) => invoke<void>("login_open", { url }),
+  lend: (space: string, url: string) => invoke<{ site: string; cookies: number }>("login_lend", { space, url }),
+  takeBack: (space: string, site: string) => invoke<void>("login_take_back", { space, site }),
+  lent: (space: string) => invoke<string[]>("login_lent", { space }),
+};
+
 /** A skill, role or flow in Pado's procedure library (engine 4, src-tauri/src/library.rs). */
 export interface Procedure {
   name: string;
@@ -292,8 +301,9 @@ export interface FlowDone {
 }
 
 export const flows = {
-  /** Runs a saved flow in the task's browser; every step goes through the gate. */
-  run: (space: string, name: string, input: Record<string, string>, run: string) => invoke<FlowDone>("flow_run", { space, name, input, run }),
+  /** Runs a saved flow in the task's browser (or, unwatched, a light one); every step goes through the gate. */
+  run: (space: string, name: string, input: Record<string, string>, run: string, unwatched = false) =>
+    invoke<FlowDone>("flow_run", { space, name, input, run, unwatched }),
   onStep: (cb: (space: string, run: string, step: FlowStep) => void): Promise<UnlistenFn> =>
     listen<{ space: string; run: string; step: FlowStep }>("flow-step", (e) => cb(e.payload.space, e.payload.run, e.payload.step)),
 };

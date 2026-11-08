@@ -5,6 +5,8 @@ mod checkpoint;
 mod extensions;
 mod fs;
 pub mod gate;
+mod lite;
+mod login;
 mod lsp;
 pub mod memory;
 mod migrate;
@@ -32,6 +34,8 @@ pub fn run() {
         .manage(fs::Workspaces::default())
         .manage(space::Spaces::default())
         .manage(browser::Browsers::default())
+        .manage(lite::Lites::default())
+        .manage(login::Logins::default())
         .manage(gate::Gate::default())
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
@@ -105,6 +109,12 @@ pub fn run() {
             browser::browser_select_tab,
             browser::browser_close_tab,
             browser::browser_reveal,
+            lite::lite_start,
+            lite::lite_stop,
+            login::login_open,
+            login::login_lend,
+            login::login_take_back,
+            login::login_lent,
             space::space_open,
             space::space_close,
             worktree::worktree_supported,

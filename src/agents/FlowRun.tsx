@@ -14,6 +14,7 @@ export function FlowRun({ space, prepare }: { space: string; prepare: () => Prom
   const [inputs, setInputs] = useState<Draft["inputs"]>([]);
   const [values, setValues] = useState<Record<string, string>>({});
   const [run, setRun] = useState<Run | null>(null);
+  const [unwatched, setUnwatched] = useState(false);
 
   useEffect(() => {
     const off = flows.onStep((s, id, step) => {
@@ -40,8 +41,9 @@ export function FlowRun({ space, prepare }: { space: string; prepare: () => Prom
     const id = crypto.randomUUID();
     setRun({ id, name, steps: [] });
     try {
-      await prepare();
-      const done = await flows.run(space, name, values, id);
+      // Unwatched runs use a light browser of their own, so the task's browser needn't be shown.
+      if (!unwatched) await prepare();
+      const done = await flows.run(space, name, values, id, unwatched);
       setRun((r) => (r?.id === id ? { ...r, done } : r));
     } catch (e) {
       setRun((r) => (r?.id === id ? { ...r, error: String(e) } : r));
@@ -77,6 +79,10 @@ export function FlowRun({ space, prepare }: { space: string; prepare: () => Prom
                       />
                     </label>
                   ))}
+                  <label className="flow-check small" title="화면 밖의 가벼운 브라우저에서 실행해요. 이미지·글꼴·미디어는 받지 않고, 로그인은 없어요.">
+                    <input type="checkbox" checked={unwatched} onChange={(e) => setUnwatched(e.target.checked)} />
+                    <span>보지 않고 실행 (가벼운 모드)</span>
+                  </label>
                   <span className="muted small">AI 없이 바로 실행해요. 위험한 단계는 관문이 물어봐요. 2분까지.</span>
                 </>
               )}
