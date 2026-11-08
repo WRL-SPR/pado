@@ -55,13 +55,7 @@ configurationRegistry.registerConfiguration({
     "pado.browser.enabled": {
       type: "boolean",
       default: false,
-      description: "에이전트에게 작업마다 따로 쓰는 브라우저(Edge, Playwright MCP)를 주기. 내 브라우저와 프로필이 분리되고, 작업을 지우면 기록도 지워져요",
-      scope: ConfigurationScope.APPLICATION,
-    },
-    "pado.browser.headless": {
-      type: "boolean",
-      default: false,
-      description: "에이전트의 브라우저를 화면에 띄우지 않고 돌리기",
+      description: "에이전트가 작업의 Pado 브라우저를 조작하게 하기(Playwright MCP). 작업마다 따로 쓰는 프로필이고, 작업을 지우면 기록도 지워져요",
       scope: ConfigurationScope.APPLICATION,
     },
     "pado.codemap.enabled": {

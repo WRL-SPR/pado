@@ -104,9 +104,8 @@ export interface StartOptions {
   effort?: string;
   /** Hand the agent the code map's MCP server. */
   codemap?: boolean;
-  /** Hand the agent a browser of its own task's (Playwright MCP); `headless` keeps it unseen. */
+  /** Let the agent drive the task's browser (Playwright MCP). */
   browser?: boolean;
-  headless?: boolean;
 }
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */
@@ -176,6 +175,20 @@ export const space = {
   open: (id: string, cwd: string, copy?: string) => invoke<void>("space_open", { id, cwd, copy }),
   /** Stops the task's processes; with `removeCopy`, deletes its copy too. */
   close: (id: string, root: string, removeCopy: boolean) => invoke<void>("space_close", { id, root, removeCopy }),
+};
+
+/**
+ * Pado's own browser, one per task space, drawn by Pado over a part of its window (CSS pixels).
+ * The task's agents can drive the same browser. See src-tauri/src/browser.rs.
+ */
+export const browser = {
+  show: (space: string, x: number, y: number, width: number, height: number) => invoke<void>("browser_show", { space, x, y, width, height }),
+  hide: (space: string) => invoke<void>("browser_hide", { space }),
+  navigate: (space: string, url: string) => invoke<void>("browser_navigate", { space, url }),
+  go: (space: string, action: "back" | "forward" | "reload") => invoke<void>("browser_go", { space, action }),
+  url: (space: string) => invoke<string | null>("browser_url", { space }),
+  onUrl: (cb: (space: string, url: string, loading: boolean) => void): Promise<UnlistenFn> =>
+    listen<{ space: string; url: string; loading: boolean }>("browser-url", (e) => cb(e.payload.space, e.payload.url, e.payload.loading)),
 };
 
 /** A separate working copy per task (git worktree); see src-tauri/src/worktree.rs. */

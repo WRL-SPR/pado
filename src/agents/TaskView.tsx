@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
-  ArrowUp, Check, ChevronDown, ChevronRight, ChevronUp, CircleExclamationPoint, FilePen, FileText, GitBranch, Globe, Hammer, ListChecks,
+  ArrowLeft, ArrowRight, ArrowUp, Check, RotateCw, ChevronDown, ChevronRight, ChevronUp, CircleExclamationPoint, FilePen, FileText, GitBranch, Globe, Hammer, ListChecks,
   LoaderCircle, Search, ShieldQuestionMark, Square, SquareTerminal, Undo2, X,
 } from "lucide-react";
 import { monaco } from "../editor/monaco";
-import { baseName, fs } from "../lib/ipc";
+import { baseName, browser as browserIpc, fs } from "../lib/ipc";
 import { AGENT_COLORS } from "./agents";
 import { splice } from "./hunks";
 import { impactOf, type ChangedSymbol } from "./impact";
@@ -602,6 +602,98 @@ function UserMessage({ item, session, busy }: { item: UserItem; session: AgentSe
  * right-side chat: conversation only, and a changed file opens for review elsewhere. "review" is
  * that elsewhere: the changed files and the diff, without the conversation.
  */
+/**
+ * The task's Pado browser. The page itself is a native view Pado places over `host`, so this
+ * keeps it on the spot (and hides it when the pane is not on screen, e.g. another tab is open).
+ */
+function BrowserPane({ session, busy, onClose }: { session: AgentSession; busy: boolean; onClose: () => void }) {
+  const space = session.space!.id;
+  const host = useRef<HTMLDivElement>(null);
+  const [url, setUrl] = useState("");
+  const [typed, setTyped] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    let last = "";
+    // Moves without a size change (a side panel opening) don't reach a ResizeObserver; check often.
+    const place = () => {
+      const el = host.current;
+      if (!alive || !el) return;
+      const r = el.getBoundingClientRect();
+      const key = el.offsetParent && r.width > 0 && r.height > 0 ? `${r.left},${r.top},${r.width},${r.height}` : "hidden";
+      if (key === last) return;
+      last = key;
+      (key === "hidden" ? browserIpc.hide(space) : browserIpc.show(space, r.left, r.top, r.width, r.height)).catch((e) => setError(String(e)));
+    };
+    let timer = 0;
+    session.openSpace().then(() => {
+      if (!alive) return;
+      place();
+      timer = window.setInterval(place, 250);
+      browserIpc.url(space).then((u) => alive && u && setUrl(u), () => {});
+    }, (e) => setError(String(e)));
+    const off = browserIpc.onUrl((s, u, isLoading) => {
+      if (s !== space) return;
+      setUrl(u);
+      setLoading(isLoading);
+    });
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      off.then((f) => f());
+      void browserIpc.hide(space).catch(() => {});
+    };
+  }, [space, session]);
+
+  const go = (target: string) => {
+    setError(null);
+    setTyped(null);
+    browserIpc.navigate(space, target).catch((e) => setError(String(e)));
+  };
+
+  return (
+    <div className="browser-pane">
+      <div className="browser-bar">
+        <AgentAvatar id={session.agentId} size={18} />
+        <button type="button" className="icon-button" aria-label="뒤로" title="뒤로" onClick={() => void browserIpc.go(space, "back")}><ArrowLeft size={14} /></button>
+        <button type="button" className="icon-button" aria-label="앞으로" title="앞으로" onClick={() => void browserIpc.go(space, "forward")}><ArrowRight size={14} /></button>
+        <button type="button" className="icon-button" aria-label="새로 고침" title="새로 고침" onClick={() => void browserIpc.go(space, "reload")}>
+          <RotateCw size={13} className={loading ? "spin" : ""} />
+        </button>
+        <form
+          className="browser-address"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (typed?.trim()) go(typed);
+          }}
+        >
+          <input
+            value={typed ?? (url === "about:blank" ? "" : url)}
+            onChange={(e) => setTyped(e.target.value)}
+            onFocus={(e) => e.target.select()}
+            onBlur={() => setTyped(null)}
+            placeholder="주소 입력 (예: localhost:5173)"
+            spellCheck={false}
+            aria-label="주소"
+          />
+        </form>
+        {busy && (
+          <button type="button" className="secondary browser-stop" title="에이전트 멈추기" onClick={() => session.stop()}>
+            <Square size={11} aria-hidden="true" /> 멈추기
+          </button>
+        )}
+        <button type="button" className="icon-button" aria-label="브라우저 닫기" title="닫기 (작업을 지울 때까지 페이지는 남아 있어요)" onClick={onClose}><X size={14} /></button>
+      </div>
+      {error && <div className="notice error browser-error">{error}</div>}
+      <div className="browser-host" ref={host}>
+        {!url || url === "about:blank" ? <p className="muted">이 작업 전용 브라우저예요. 개발 서버 주소를 넣거나, 에이전트가 열면 여기 보여요.</p> : null}
+      </div>
+    </div>
+  );
+}
+
 export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full", onReview, focus }: {
   task: Task;
   store: TaskStore;
@@ -617,6 +709,7 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
   const [selected, setSelected] = useState<string | null>(focus?.path ?? null);
   // The task's terminal: started the first time it is shown, then kept running while hidden.
   const [terminal, setTerminal] = useState<"off" | "shown" | "hidden">("off");
+  const [browserOpen, setBrowserOpen] = useState(false);
 
   useEffect(() => {
     if (focus) setSelected(focus.path);
@@ -691,7 +784,8 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
   // Once its copy is deleted, the task's files are gone; only the conversation remains.
   const gone = task.worktree?.state === "removed";
   const hasChanges = state.changes.length > 0 && !gone;
-  const showDiff = layout === "full" && hasChanges;
+  const showBrowser = layout === "full" && browserOpen && !gone && !!session.space;
+  const showDiff = layout === "full" && hasChanges && !showBrowser;
   const select = layout === "panel" && onReview
     ? (p: string) => {
         setSelected(p);
@@ -715,12 +809,24 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
 
   return (
     <div className={"task-view" + (layout === "panel" ? " in-panel" : "")}>
-      <div className={"task-pane" + (showDiff ? " with-diff" : "")}>
+      <div className={"task-pane" + (showDiff || showBrowser ? " with-diff" : "")}>
         <div className="task-head">
           <AgentAvatar id={session.agentId} />
           <span className="task-agent">{session.label}{state.model ? ` · ${state.model}` : ""}</span>
           {state.usage?.fiveHour !== undefined && <span className="muted">5시간 {Math.round(state.usage.fiveHour * 100)}%</span>}
           <span className="spacer" />
+          {layout === "full" && !gone && session.space && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-pressed={browserOpen}
+              title="이 작업의 Pado 브라우저"
+              onClick={() => setBrowserOpen((o) => !o)}
+            >
+              <Globe size={14} aria-hidden="true" />
+              <span className="sr-only">작업 브라우저</span>
+            </button>
+          )}
           {layout === "full" && !gone && session.space && (
             <button
               type="button"
@@ -775,6 +881,7 @@ export function TaskView({ task, store, onOpenFile, onOpenTask, layout = "full",
         {!gone && <Composer session={session} state={state} />}
       </div>
       {showDiff && change && <DiffPane session={session} change={change} onOpenFile={onOpenFile} />}
+      {showBrowser && <BrowserPane session={session} busy={busy} onClose={() => setBrowserOpen(false)} />}
     </div>
   );
 }

@@ -77,11 +77,9 @@ pub struct StartOptions {
     /// Whether to hand the agent the code map's MCP server.
     #[serde(default)]
     codemap: bool,
-    /// Whether to hand the agent a browser of its own (Playwright MCP), and whether to keep it unseen.
+    /// Whether to let the agent drive the task's browser (Playwright MCP).
     #[serde(default)]
     browser: bool,
-    #[serde(default)]
-    headless: bool,
     /// The task space the run belongs to; set here, never by the page.
     #[serde(skip)]
     space: Option<String>,
@@ -211,17 +209,16 @@ pub fn browser_dir(app: &AppHandle, space: Option<&str>) -> Result<std::path::Pa
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("browser").join(space.unwrap_or("shared")))
 }
 
-/// The task's browser as an MCP server: Edge (always on Windows, nothing to download) with the
-/// space's own profile. Tools a page registers for agents (WebMCP) are off, so a page can't hand
-/// the agent instructions dressed as tools.
+/// The task's browser as an MCP server: Playwright MCP attached to Pado's own browser for this
+/// task (browser.rs), so the user sees what the agent does in Pado. Tools a page registers for
+/// agents (WebMCP) are off, so a page can't hand the agent instructions dressed as tools.
 fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::McpServer, String> {
-    let dir = browser_dir(app, o.space.as_deref())?;
-    let mut args: Vec<String> = vec!["-y".into(), PLAYWRIGHT_MCP.into(), "--browser".into(), "msedge".into(), "--no-webmcp".into()];
-    args.extend(["--user-data-dir".into(), dir.join("profile").to_string_lossy().into_owned()]);
+    let space = o.space.as_deref().ok_or("작업 공간 밖에서는 브라우저를 쓸 수 없어요")?;
+    let port = crate::browser::ensure(app, space)?;
+    let dir = browser_dir(app, Some(space))?;
+    let mut args: Vec<String> = vec!["-y".into(), PLAYWRIGHT_MCP.into(), "--no-webmcp".into()];
+    args.extend(["--cdp-endpoint".into(), format!("http://127.0.0.1:{port}")]);
     args.extend(["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]);
-    if o.headless {
-        args.push("--headless".into());
-    }
     // Agents start MCP servers without a shell, and npx is a .cmd file on Windows.
     let (command, args) = if cfg!(windows) { ("cmd".to_string(), ["/c".to_string(), "npx".to_string()].into_iter().chain(args).collect()) } else { ("npx".to_string(), args) };
     Ok(crate::registry::McpServer { id: "pado-browser".into(), name: "browser".into(), command, args, env: Default::default(), enabled: true })
@@ -314,11 +311,12 @@ fn acp_mcp_servers(app: &AppHandle, o: &StartOptions) -> serde_json::Value {
 }
 
 /// Starts agent `agent` (an id: "claude", "codex", "opencode", a registered custom agent, ...).
+// Async, so off the main thread: starting the task's browser (browser.rs) waits for it.
 #[tauri::command]
-pub fn agent_start(
+pub async fn agent_start(
     app: AppHandle,
-    state: State<AgentState>,
-    workspaces: State<crate::fs::Workspaces>,
+    state: State<'_, AgentState>,
+    workspaces: State<'_, crate::fs::Workspaces>,
     id: String,
     agent: String,
     cwd: String,

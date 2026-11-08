@@ -369,7 +369,7 @@ export class AgentSession {
     this.proc = id;
     this.set({ status: "starting" });
     await this.openSpace();
-    const extras = { codemap: codemapEnabled(), browser: setting("pado.browser.enabled", false), headless: setting("pado.browser.headless", false) };
+    const extras = { codemap: codemapEnabled(), browser: setting("pado.browser.enabled", false) };
     await agentProc.start(id, this.agentId, this.cwd, { ...options, ...extras }, this.space?.id);
     return id;
   }

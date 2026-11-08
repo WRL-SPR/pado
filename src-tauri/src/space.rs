@@ -1,7 +1,7 @@
-//! A task's space: everything that belongs to one task, made and cleared together. Today that is
-//! its working folder (the open folder, or its own git worktree), its agent processes and the
-//! terminals opened for it. Its browser space and virtual cursor are meant to join here later, so
-//! that closing a task never leaves one of them behind.
+//! A task's space: everything that belongs to one task, made and cleared together: its working
+//! folder (the open folder, or its own git worktree), its agent processes, the terminals opened
+//! for it, and its browser (browser.rs). A virtual cursor is meant to join here later, so that
+//! closing a task never leaves one of them behind.
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
@@ -51,6 +51,14 @@ pub fn space_open(app: AppHandle, workspaces: State<Workspaces>, spaces: State<S
     Ok(())
 }
 
+/// Whether Pado opened space `id` (so something may be made for it).
+pub fn check_open(app: &AppHandle, id: &str) -> Result<(), String> {
+    match app.state::<Spaces>().spaces.lock().unwrap().contains_key(id) {
+        true => Ok(()),
+        false => Err("작업 공간이 열려 있지 않아요.".into()),
+    }
+}
+
 /// The folder a process of space `id` runs in, recording the process as part of the space.
 /// Unknown spaces are refused, so a process can only join a space Pado opened.
 pub fn join(app: &AppHandle, id: &str, process: &str, terminal: bool) -> Result<String, String> {
@@ -80,6 +88,7 @@ pub async fn space_close(app: AppHandle, workspaces: State<'_, Workspaces>, id: 
     for t in &space.terminals {
         crate::pty::kill(&app.state::<crate::pty::PtyState>(), t);
     }
+    crate::browser::close(&app, &id);
     if !remove_copy {
         return Ok(());
     }

@@ -1,4 +1,5 @@
 mod agent;
+mod browser;
 mod appstate;
 mod checkpoint;
 mod extensions;
@@ -25,6 +26,7 @@ pub fn run() {
         .manage(agent::AgentState::default())
         .manage(fs::Workspaces::default())
         .manage(space::Spaces::default())
+        .manage(browser::Browsers::default())
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::stat,
@@ -63,6 +65,11 @@ pub fn run() {
             checkpoint::checkpoint_diff,
             checkpoint::checkpoint_read,
             checkpoint::checkpoint_restore,
+            browser::browser_show,
+            browser::browser_hide,
+            browser::browser_navigate,
+            browser::browser_go,
+            browser::browser_url,
             space::space_open,
             space::space_close,
             worktree::worktree_supported,

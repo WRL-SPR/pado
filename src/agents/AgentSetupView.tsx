@@ -262,7 +262,6 @@ function McpPanel({ root }: { root: string | null }) {
   const [codemapOn, setCodemapOn] = useState(codemapEnabled);
   const busy = codemap.state === "installing" || codemap.state === "indexing";
   const browserOn = useSetting("pado.browser.enabled", false);
-  const headless = useSetting("pado.browser.headless", false);
   const [name, setName] = useState("");
   const [command, setCommand] = useState("");
   const [env, setEnv] = useState("");
@@ -331,14 +330,11 @@ function McpPanel({ root }: { root: string | null }) {
         <div className="mcp-text">
           <b>브라우저 <span className="muted">· Pado 기본 제공</span></b>
           <span className="muted small">
-            에이전트가 페이지를 열고, 누르고, 입력하고, 스크린샷과 콘솔 오류를 볼 수 있어요. 작업마다 따로 쓰는 Edge 프로필이라
-            내 브라우저의 로그인이나 쿠키를 쓰지 않고, 작업을 지우면 기록도 함께 지워져요.
+            에이전트가 작업 화면의 Pado 브라우저에서 페이지를 열고, 누르고, 입력하고, 스크린샷과 콘솔 오류를 볼 수 있어요.
+            하는 일은 그 브라우저에서 바로 보여요. 작업마다 따로 쓰는 프로필이라 내 브라우저의 로그인이나 쿠키를 쓰지 않고,
+            작업을 지우면 기록도 함께 지워져요.
           </span>
           <span className="muted small">Playwright MCP 0.0.83 (Apache-2.0) · 처음 쓸 때 npx로 내려받아요 · 새로 시작하는 대화부터 적용돼요.</span>
-          <label className="small mcp-sub">
-            <input type="checkbox" checked={headless} disabled={!browserOn} onChange={(e) => void setSetting("pado.browser.headless", e.target.checked)} />
-            화면에 띄우지 않고 돌리기
-          </label>
         </div>
       </div>
 
