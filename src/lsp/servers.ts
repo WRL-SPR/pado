@@ -1,23 +1,16 @@
-// Which language server handles which language, where it lives, and how to install it.
-// Servers Pado can install by itself go under the app's own data folder, not system-wide.
+// Which language server handles which language, and what it needs from the editor. Where each one
+// lives, how it starts and how it is installed are decided in src-tauri/src/lsp.rs, by id; servers
+// Pado can install by itself go under the app's own data folder, not system-wide.
 import * as vscode from "vscode";
-import { fs, tools } from "../lib/ipc";
-
-export interface Launch {
-  command: string;
-  args: string[];
-  initializationOptions?: unknown;
-}
+import { fs } from "../lib/ipc";
 
 export interface ServerDef {
   id: string;
   name: string;
   /** VSCode language ids this server handles. */
   languages: string[];
-  /** Finds an installed server; null when it is not installed. */
-  resolve(dir: string): Promise<Launch | null>;
-  /** Installs into `dir`. Absent when the user must install it (shown as `manualInstall`). */
-  install?(dir: string): Promise<void>;
+  /** Whether Pado installs it by itself; otherwise the user does (shown as `manualInstall`). */
+  installable?: boolean;
   manualInstall?: string;
   /** Whether the project uses this tool; servers without it run for every project. */
   appliesTo?(workspace: string): Promise<boolean>;
@@ -29,19 +22,6 @@ export interface ServerDef {
 
 const exists = (p: string) => fs.stat(p).then(() => true, () => false);
 const join = (...parts: string[]) => parts.join("\\");
-
-/** One npm install at a time: servers share one folder (and its package.json), and opening a
- *  TypeScript file starts the TypeScript and ESLint servers together. */
-let npmQueue: Promise<unknown> = Promise.resolve();
-
-function npmInstall(dir: string, packages: string[]) {
-  const run = npmQueue.then(async () => {
-    const r = await tools.npmInstallServers(dir, packages);
-    if (!r.success) throw new Error(r.output);
-  });
-  npmQueue = run.catch(() => {});
-  return run;
-}
 
 /** Whether package.json lists `name` in any of its dependency groups. */
 async function hasDependency(workspace: string, name: string) {
@@ -105,27 +85,19 @@ const tailwindSettings = {
   },
 };
 
-async function nodeServer(dir: string, script: string[], args: string[]): Promise<Launch | null> {
-  const path = join(dir, "node_modules", ...script);
-  return (await exists(path)) ? { command: "node", args: [path, ...args] } : null;
-}
-
 export const SERVERS: ServerDef[] = [
   {
     id: "typescript",
     name: "TypeScript/JavaScript",
     languages: ["typescript", "typescriptreact", "javascript", "javascriptreact"],
-    // TypeScript 7 (the native Go compiler) has its own language server built in.
-    resolve: (dir) => nodeServer(dir, ["typescript", "bin", "tsc"], ["--lsp", "--stdio"]),
-    install: (dir) => npmInstall(dir, ["typescript@7"]),
+    installable: true,
   },
   {
     // Runs the project's own ESLint (from its node_modules) with the project's config.
     id: "eslint",
     name: "ESLint",
     languages: ["javascript", "javascriptreact", "typescript", "typescriptreact"],
-    resolve: (dir) => nodeServer(dir, ["vscode-langservers-extracted", "bin", "vscode-eslint-language-server"], ["--stdio"]),
-    install: (dir) => npmInstall(dir, ["vscode-langservers-extracted@4"]),
+    installable: true,
     appliesTo: async (ws) => (await anyExists(ws, ESLINT_CONFIGS)) || hasDependency(ws, "eslint"),
     settings: (_section, ws) => eslintSettings(ws),
     requests: {
@@ -140,8 +112,7 @@ export const SERVERS: ServerDef[] = [
     id: "tailwind",
     name: "Tailwind CSS",
     languages: ["html", "css", "javascriptreact", "typescriptreact"],
-    resolve: (dir) => nodeServer(dir, ["@tailwindcss", "language-server", "bin", "tailwindcss-language-server"], ["--stdio"]),
-    install: (dir) => npmInstall(dir, ["@tailwindcss/language-server"]),
+    installable: true,
     appliesTo: async (ws) =>
       (await hasDependency(ws, "tailwindcss")) || anyExists(ws, ["tailwind.config.js", "tailwind.config.ts", "tailwind.config.cjs", "tailwind.config.mjs"]),
     settings: (section) => (section === "tailwindCSS" ? tailwindSettings : section === "editor" ? { tabSize: 2 } : {}),
@@ -150,37 +121,20 @@ export const SERVERS: ServerDef[] = [
     id: "python",
     name: "Python",
     languages: ["python"],
-    resolve: (dir) => nodeServer(dir, ["basedpyright", "langserver.index.js"], ["--stdio"]),
-    install: (dir) => npmInstall(dir, ["basedpyright"]),
+    installable: true,
   },
   {
     id: "csharp",
     name: "C#",
     languages: ["csharp"],
-    async resolve(dir) {
-      const exe = join(dir, "csharp-ls", "csharp-ls.exe");
-      return (await exists(exe)) ? { command: exe, args: [] } : null;
-    },
-    async install() {
-      // Installs into <servers>/csharp-ls, where resolve() looks.
-      const r = await tools.installCsharpLs();
-      if (!r.success) throw new Error(r.output);
-    },
+    // A .NET tool; installing it needs the .NET SDK.
+    installable: true,
     manualInstall: ".NET SDK가 필요합니다: winget install Microsoft.DotNet.SDK.10",
   },
   {
     id: "cpp",
     name: "C/C++",
     languages: ["c", "cpp"],
-    async resolve() {
-      const candidates = ["C:\\Program Files\\LLVM\\bin\\clangd.exe", "C:\\Program Files (x86)\\LLVM\\bin\\clangd.exe"];
-      for (const exe of candidates) {
-        if (await exists(exe)) {
-          return { command: exe, args: ["--background-index", "--clang-tidy", "--header-insertion=never"] };
-        }
-      }
-      return null;
-    },
     manualInstall: "LLVM(clangd)이 필요합니다: winget install LLVM.LLVM",
   },
 ];

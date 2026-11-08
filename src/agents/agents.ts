@@ -2,7 +2,8 @@
 // through their own CLIs; everything else speaks ACP: Antigravity CLI, OpenCode (its free default
 // model, the user's Copilot plan, or local models from Ollama / LM Studio), and any command the
 // user adds. Gemini CLI is left out: Google moved its subscriptions to Antigravity.
-import { fs, tools } from "../lib/ipc";
+import { registry, tools } from "../lib/ipc";
+import { getState, setState } from "../lib/state";
 import { AcpSession, type AcpSpec } from "./acp";
 import { AgentSession, type AgentKind } from "./session";
 
@@ -30,50 +31,41 @@ export interface AgentInfo {
   modelNotes?: Record<string, string>;
 }
 
-export interface CustomAgent {
-  id: string;
-  label: string;
-  command: string;
+/** Chosen model per local server (Ollama, LM Studio). */
+const LOCAL_MODELS = "pado.localModels";
+const chosenModels = () => getState<Record<string, string>>(LOCAL_MODELS, {});
+
+export function setLocalModel(agentId: string, model: string) {
+  setState(LOCAL_MODELS, { ...chosenModels(), [agentId]: model });
 }
 
-interface AgentSettings {
-  custom: CustomAgent[];
-  /** Chosen model per local server. */
-  models: Record<string, string>;
-}
-
-const SETTINGS_KEY = "pado.agents";
-
-export function loadSettings(): AgentSettings {
+/**
+ * Commands an older version kept in browser storage (its own ACP agents, MCP servers), registered
+ * again the new way: the user confirms them once in Pado's dialog. Local model choices just move.
+ */
+export async function bringOverCommands() {
+  let agents: { label: string; command: string }[] = [];
+  let mcp: { name: string; command: string; env?: Record<string, string> }[] = [];
   try {
-    const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
-    return { custom: Array.isArray(s.custom) ? s.custom : [], models: s.models ?? {} };
+    const old = JSON.parse(localStorage.getItem("pado.agents") ?? "{}");
+    if (old.models && !Object.keys(chosenModels()).length) setState(LOCAL_MODELS, old.models);
+    agents = Array.isArray(old.custom) ? old.custom : [];
+    const servers = JSON.parse(localStorage.getItem("pado.mcpServers") ?? "[]");
+    mcp = (Array.isArray(servers) ? servers : [])
+      .filter((s) => s.enabled && s.command)
+      .map((s) => ({ name: s.name, command: [s.command, ...s.args].map((a: string) => (/\s/.test(a) ? `"${a}"` : a)).join(" "), env: s.env }));
+    localStorage.removeItem("pado.agents");
+    localStorage.removeItem("pado.mcpServers");
   } catch {
-    return { custom: [], models: {} };
+    return;
   }
+  if (agents.length || mcp.length) await registry.add(agents, mcp).catch((e) => console.warn("[agents] bring over", e));
 }
 
-export function saveSettings(s: AgentSettings) {
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
-  } catch {
-    // Settings just won't persist.
-  }
-}
+/** Whether a command line has a program in it (quotes group words, as Pado splits it). */
+export const hasProgram = (line: string) => line.replace(/"/g, "").trim().length > 0;
 
-/** Splits a command line into program and arguments, honoring double quotes. */
-export function splitCommand(line: string): string[] {
-  const out: string[] = [];
-  const re = /"([^"]*)"|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(line))) out.push(m[1] ?? m[2]);
-  return out;
-}
-
-function acpSpec(id: string, label: string, line: string, env?: Record<string, string>): AcpSpec {
-  const [program, ...args] = splitCommand(line);
-  return { id, label, program: program ?? "", args, env };
-}
+const acpSpec = (id: string, label: string, localModel?: string): AcpSpec => ({ id, label, localModel });
 
 const onPath = (cmd: string) => tools.exists(cmd).catch(() => false);
 
@@ -86,25 +78,9 @@ async function copilotSignedIn(opencodeInstalled: boolean) {
   return !!r?.output && /github copilot/i.test(r.output);
 }
 
-/**
- * OpenCode (1.19) keeps a Copilot sign-in but leaves the provider out until the config names its
- * models, so the agent offers none. Names them from OpenCode's own model catalog (no credentials).
- */
-async function copilotEnv(): Promise<Record<string, string>> {
-  // GPT-4.1 works on every plan through OpenCode; Free and Student plans get little else, and some
-  // newer models refuse OpenCode as the caller.
-  const ids = new Set([COPILOT_BASE]);
-  const home = (await tools.envDirs().catch(() => null))?.home ?? "";
-  try {
-    const catalog = JSON.parse(new TextDecoder().decode(await fs.readFile(`${home}\\.cache\\opencode\\models.json`)));
-    for (const id of Object.keys(catalog["github-copilot"]?.models ?? {})) ids.add(id);
-  } catch {
-    // No catalog yet; the base model alone.
-  }
-  const models = Object.fromEntries([...ids].map((id) => [id, {}]));
-  return { OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { "github-copilot": { models } } }) };
-}
-
+/** GPT-4.1 works on every Copilot plan through OpenCode; Free and Student plans get little else,
+ *  and some newer models refuse OpenCode as the caller. (Its models are named to OpenCode in
+ *  src-tauri/src/agent.rs.) */
 const COPILOT_BASE = "gpt-4.1";
 
 /**
@@ -128,21 +104,12 @@ async function localModels(url: string, pick: (json: any) => string[]) {
   }
 }
 
-/** OpenCode reads extra config from this variable; it points OpenCode at a local OpenAI-style server. */
-function localModelEnv(provider: string, name: string, baseURL: string, model: string) {
-  return {
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({
-      provider: { [provider]: { npm: "@ai-sdk/openai-compatible", name, options: { baseURL }, models: { [model]: { name: model } } } },
-      model: `${provider}/${model}`,
-    }),
-  };
-}
-
-/** Checks what is installed or running, and builds how to start each agent. */
+/** Checks what is installed or running, and what each agent needs before it can be used. */
 export async function detectAgents(): Promise<AgentInfo[]> {
-  const settings = loadSettings();
+  const chosen = chosenModels();
   const ollamaNotes: Record<string, string> = {};
-  const [claude, codex, opencode, npx, ollama, lms, agy] = await Promise.all([
+  const [registered, claude, codex, opencode, npx, ollama, lms, agy] = await Promise.all([
+    registry.get().catch(() => ({ custom: [], mcp: [] })),
     onPath("claude"),
     onPath("codex"),
     onPath("opencode"),
@@ -158,7 +125,6 @@ export async function detectAgents(): Promise<AgentInfo[]> {
     onPath("agy"),
   ]);
   const copilot = opencode || npx ? await copilotSignedIn(opencode) : false;
-  const copilotModels = copilot ? await copilotEnv() : undefined;
   // Installed tools run directly; otherwise npx fetches them on first use.
   const opencodeCmd = opencode ? "opencode acp" : "npx -y opencode-ai acp";
   const viaNpx = (installed: boolean) => (installed ? undefined : npx ? "처음 실행 때 내려받아요" : undefined);
@@ -166,8 +132,8 @@ export async function detectAgents(): Promise<AgentInfo[]> {
   // An npm package needs Node.js first; once that is in, its own install.
   const viaNpm = (cmd: string) => (npx ? cmd : NODE_INSTALL);
 
-  const local = (id: string, label: string, provider: string, url: string, models: string[] | null): AgentInfo => {
-    const model = models?.includes(settings.models[id]) ? settings.models[id] : models?.[0];
+  const local = (id: string, label: string, url: string, models: string[] | null): AgentInfo => {
+    const model = models?.includes(chosen[id]) ? chosen[id] : models?.[0];
     const base: AgentInfo = {
       id,
       label,
@@ -186,7 +152,7 @@ export async function detectAgents(): Promise<AgentInfo[]> {
       status: npx || opencode ? "ready" : "missing",
       model,
       note: `${model}${models.length > 1 ? ` 외 ${models.length - 1}개` : ""}`,
-      acp: acpSpec(id, label, opencodeCmd, localModelEnv(provider, label, url, model!)),
+      acp: acpSpec(id, label, model),
     };
   };
 
@@ -229,7 +195,7 @@ export async function detectAgents(): Promise<AgentInfo[]> {
         : "설치하면 Google 계정으로 쓸 수 있어요",
       login: "agy acp --login",
       install: INSTALL.antigravity,
-      acp: acpSpec("antigravity", "Antigravity", "agy acp"),
+      acp: acpSpec("antigravity", "Antigravity"),
     },
     {
       // OpenCode with the user's Copilot plan; GitHub officially supports this for Pro, Pro+, Business, Enterprise.
@@ -243,7 +209,7 @@ export async function detectAgents(): Promise<AgentInfo[]> {
       note: needNode ?? (copilot ? viaNpx(opencode) : "GitHub로 로그인해야 해요 (Copilot Pro·Pro+·Business·Enterprise)"),
       login: opencode ? "opencode auth login -p github-copilot" : "npx -y opencode-ai auth login -p github-copilot",
       install: viaNpm(INSTALL.opencode),
-      acp: { ...acpSpec("copilot", "GitHub Copilot", opencodeCmd, copilotModels), modelPrefix: "github-copilot/",
+      acp: { ...acpSpec("copilot", "GitHub Copilot"), modelPrefix: "github-copilot/",
         defaultModel: `github-copilot/${COPILOT_BASE}` },
     },
     {
@@ -257,11 +223,11 @@ export async function detectAgents(): Promise<AgentInfo[]> {
       note: needNode ?? viaNpx(opencode),
       login: opencode ? "opencode auth login" : "npx -y opencode-ai auth login",
       install: viaNpm(INSTALL.opencode),
-      acp: acpSpec("opencode", "OpenCode", opencodeCmd),
+      acp: acpSpec("opencode", "OpenCode"),
     },
-    local("ollama", "Ollama", "ollama", "http://localhost:11434/v1", ollama),
-    local("lmstudio", "LM Studio", "lmstudio", "http://localhost:1234/v1", lms),
-    ...settings.custom.map<AgentInfo>((c) => ({
+    local("ollama", "Ollama", "http://localhost:11434/v1", ollama),
+    local("lmstudio", "LM Studio", "http://localhost:1234/v1", lms),
+    ...registered.custom.map<AgentInfo>((c) => ({
       id: c.id,
       label: c.label,
       via: "직접 추가한 ACP 에이전트",
@@ -269,7 +235,7 @@ export async function detectAgents(): Promise<AgentInfo[]> {
       kind: "acp",
       command: c.command,
       status: "ready",
-      acp: acpSpec(c.id, c.label, c.command),
+      acp: acpSpec(c.id, c.label),
     })),
   ];
   return agents;

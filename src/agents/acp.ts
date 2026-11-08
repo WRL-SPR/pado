@@ -3,17 +3,15 @@
 // same way. Pado is the client: it reads and writes files for the agent, which is how every edit
 // gets a baseline for review, and it answers the agent's permission requests.
 import { agentProc, baseName, fs, isInside } from "../lib/ipc";
-import { acpMcpServers } from "./mcp";
 import { optionPrefs, rememberOffered, rememberOption } from "./prefs";
 import { AgentSession, type ModeInfo, type SessionOption, type SessionState, type ToolStatus } from "./session";
 
 export interface AcpSpec {
-  /** Registry id, for the avatar color and name (e.g. "gemini", "custom-1"). */
+  /** The agent's id, which is also how it is started (see src-tauri/src/agent.rs) and its avatar. */
   id: string;
   label: string;
-  program: string;
-  args: string[];
-  env?: Record<string, string>;
+  /** The model a local server (Ollama, LM Studio) runs. */
+  localModel?: string;
   /** Until a model is chosen, the first offered model whose id starts with this (e.g. "github-copilot/"). */
   modelPrefix?: string;
   /** Tried before the first such model, when offered. */
@@ -215,7 +213,7 @@ export class AcpSession extends AgentSession {
 
   /** Starts the agent process and opens (or reopens) the conversation. */
   private async connect() {
-    await this.spawn(this.spec.args, this.spec.program, this.spec.env);
+    await this.spawn({ model: this.spec.localModel });
     const init = await this.call("initialize", {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
@@ -230,13 +228,14 @@ export class AcpSession extends AgentSession {
       if (previous && this.canLoad) {
         this.replaying = true;
         try {
-          session = await this.call("session/load", { sessionId: previous, cwd: this.cwd, mcpServers: acpMcpServers() });
+          // The MCP servers are filled in by Pado's own process (src-tauri/src/agent.rs).
+          session = await this.call("session/load", { sessionId: previous, cwd: this.cwd, mcpServers: [] });
         } finally {
           this.replaying = false;
         }
         session = { ...session, sessionId: previous };
       } else {
-        session = await this.call("session/new", { cwd: this.cwd, mcpServers: acpMcpServers() });
+        session = await this.call("session/new", { cwd: this.cwd, mcpServers: [] });
         if (previous) this.notice("이 에이전트는 이전 대화를 이어받지 못해서 새 대화로 시작했어요.");
       }
     } catch (e) {

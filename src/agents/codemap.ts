@@ -33,32 +33,14 @@ export function onCodemapChange(cb: () => void) {
 export const codemapEnabled = () => setting("pado.codemap.enabled", false);
 
 
-/** Set once the program is in place; the MCP list reads it synchronously. */
-let installed: { exe: string; cache: string } | null = null;
-
-/** The built-in MCP server entry, while the code map is on and installed. */
-export function codemapServer() {
-  if (!installed || !codemapEnabled()) return null;
-  return {
-    id: "pado-codemap",
-    name: "codemap",
-    command: installed.exe,
-    args: [] as string[],
-    // The agents' server reads the same index Pado builds.
-    env: { CBM_CACHE_DIR: installed.cache },
-    enabled: true,
-  };
-}
-
-/** Makes sure the program is there; the first time, downloads and checks the pinned release. */
+/** Makes sure the program is there; the first time, downloads and checks the pinned release. While
+ *  the code map is on, agents get it as an MCP server (added in src-tauri/src/agent.rs). */
 async function ensure() {
   const p = await tools.codemapInfo();
   if (!p.installed) {
     set({ state: "installing" });
     await tools.codemapInstall();
   }
-  installed = { exe: p.exe, cache: p.cache };
-  return installed;
 }
 
 let running: Promise<void> | null = null;

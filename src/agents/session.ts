@@ -1,8 +1,8 @@
 // One conversation with an agent CLI, turned from its JSON event stream into items the panel
 // draws. Claude Code stays running between turns (stream-json on stdin and stdout) and asks the
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
-import { agentProc, baseName, checkpoint, fs } from "../lib/ipc";
-import { claudeMcpArgs, codexMcpArgs } from "./mcp";
+import { agentProc, baseName, checkpoint, fs, type StartOptions } from "../lib/ipc";
+import { codemapEnabled } from "./codemap";
 import { optionPrefs, rememberOption } from "./prefs";
 
 export type AgentKind = "claude" | "codex" | "acp";
@@ -353,48 +353,27 @@ export class AgentSession {
     }
   }
 
-  protected async spawn(args: string[], program?: string, env?: Record<string, string>) {
+  /** Starts this agent; the command line itself is built in src-tauri/src/agent.rs from the agent id. */
+  protected async spawn(options: StartOptions = {}) {
     const id = crypto.randomUUID();
     byProc.set(id, this);
     this.proc = id;
     this.set({ status: "starting" });
-    await agentProc.start(id, this.kind, args, this.cwd, program, env);
+    await agentProc.start(id, this.agentId, this.cwd, { ...options, codemap: codemapEnabled() });
     return id;
   }
 
   private async sendClaude(text: string) {
     if (!this.proc) {
-      const args = [
-        "-p",
-        "--output-format", "stream-json",
-        "--input-format", "stream-json",
-        "--verbose",
-        "--permission-mode", this.state.mode,
-        "--permission-prompt-tool", "stdio",
-      ];
-      if (this.state.sessionId) args.push("--resume", this.state.sessionId);
-      // MCP servers registered in Pado come on top of the user's own Claude Code settings.
-      const model = this.optionValue("model");
-      if (model) args.push("--model", model);
-      args.push(...(await claudeMcpArgs()));
-      await this.spawn(args);
+      await this.spawn({ mode: this.state.mode, resume: this.state.sessionId, model: this.optionValue("model") || undefined });
     }
     this.set({ status: "running" });
     await agentProc.send(this.proc!, JSON.stringify({ type: "user", message: { role: "user", content: text } }));
   }
 
   private async sendCodex(text: string) {
-    const effort = this.optionValue("effort");
-    const common = [
-      // The sandbox holds (read-only, or writes only in the folder; checked on Windows too), and
-      // "never" means a blocked command is never re-run outside it.
-      "--json", "--skip-git-repo-check", "-c", `sandbox_mode=${this.state.mode}`, "-c", "approval_policy=never",
-      ...(effort ? ["-c", `model_reasoning_effort='${effort}'`] : []),
-      ...codexMcpArgs(), "-",
-    ];
-    const args = this.state.sessionId ? ["exec", "resume", this.state.sessionId, ...common] : ["exec", ...common];
     this.codexRun = Date.now().toString(36);
-    const id = await this.spawn(args);
+    const id = await this.spawn({ mode: this.state.mode, resume: this.state.sessionId, effort: this.optionValue("effort") || undefined });
     this.set({ status: "running" });
     await agentProc.send(id, text);
     await agentProc.closeInput(id);

@@ -1,7 +1,7 @@
 //! The external programs the app runs for its own features, one command per purpose. The page
 //! can't run an arbitrary program through these: each takes only checked values, and paths,
-//! versions and checksums are fixed here. (Agents, MCP servers, language servers and terminals
-//! start programs by design; see agent.rs, lsp.rs and pty.rs.)
+//! versions and checksums are fixed here. (Agents, MCP servers and language servers are started
+//! by id in agent.rs and lsp.rs; only the terminal runs whatever the user types, see pty.rs.)
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
@@ -14,7 +14,7 @@ pub struct Output {
     pub output: String,
 }
 
-fn run(cmd: &mut std::process::Command) -> Result<Output, String> {
+pub fn run(cmd: &mut std::process::Command) -> Result<Output, String> {
     let out = cmd.output().map_err(|e| format!("실행 실패: {e}"))?;
     Ok(Output {
         success: out.status.success(),
@@ -28,14 +28,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_local_data_dir().map_err(|e| e.to_string())
-}
-
-/// `dir` itself or a folder inside it, after resolving `..` and links.
-fn inside(dir: &Path, path: &Path) -> bool {
-    match (dir.canonicalize(), path.canonicalize()) {
-        (Ok(d), Ok(p)) => p.starts_with(d),
-        _ => false,
-    }
 }
 
 #[derive(Serialize)]
@@ -113,49 +105,6 @@ pub async fn git_clone(app: AppHandle, url: String, parent: String) -> Result<St
     .await
 }
 
-/// An npm package name, optionally with a version: `name`, `@scope/name`, `name@1.2.3`.
-fn npm_package(spec: &str) -> bool {
-    let (name, version) = match spec.rfind('@') {
-        Some(i) if i > 0 => (&spec[..i], Some(&spec[i + 1..])),
-        _ => (spec, None),
-    };
-    let part = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-._~".contains(c)) && !s.starts_with(['.', '-']);
-    let name_ok = match name.strip_prefix('@') {
-        Some(rest) => rest.split_once('/').is_some_and(|(scope, n)| part(scope) && part(n)),
-        None => part(name),
-    };
-    let version_ok = version.is_none_or(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-^~".contains(c)));
-    name_ok && version_ok
-}
-
-/// Installs language server packages from npm into a folder under the servers folder.
-#[tauri::command]
-pub async fn npm_install_servers(app: AppHandle, dir: String, packages: Vec<String>) -> Result<Output, String> {
-    if packages.is_empty() || !packages.iter().all(|p| npm_package(p)) {
-        return Err("잘못된 패키지 이름".into());
-    }
-    let servers = data_dir(&app)?.join("servers");
-    let dir = PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if !inside(&servers, &dir) {
-        return Err("언어 서버 폴더 밖에는 설치할 수 없어요".into());
-    }
-    blocking(move || {
-        run(hidden_command("cmd")
-            .current_dir(&dir)
-            .args(["/C", "npm", "install", "--no-fund", "--no-audit"])
-            .args(&packages))
-    })
-    .await
-}
-
-/// Installs the C# language server (a .NET tool) under the servers folder.
-#[tauri::command]
-pub async fn install_csharp_ls(app: AppHandle) -> Result<Output, String> {
-    let dir = data_dir(&app)?.join("servers").join("csharp-ls");
-    blocking(move || run(hidden_command("dotnet").args(["tool", "install", "csharp-ls", "--tool-path"]).arg(&dir))).await
-}
-
 // The code map (Codebase Memory MCP): one pinned, checksum-checked release.
 const CODEMAP_VERSION: &str = "0.12.1";
 const CODEMAP_ZIP: &str = "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-windows-amd64.zip";
@@ -172,6 +121,22 @@ pub struct Codemap {
     exe: String,
     cache: String,
     installed: bool,
+}
+
+/// The code map's MCP server, once installed: the same program, reading the index Pado builds.
+pub fn codemap_server(app: &AppHandle) -> Result<crate::registry::McpServer, String> {
+    let (_, exe, cache) = codemap_paths(app)?;
+    if !exe.is_file() {
+        return Err("코드 지도가 설치되지 않았어요".into());
+    }
+    Ok(crate::registry::McpServer {
+        id: "pado-codemap".into(),
+        name: "codemap".into(),
+        command: exe.to_string_lossy().into_owned(),
+        args: vec![],
+        env: [("CBM_CACHE_DIR".to_string(), cache.to_string_lossy().into_owned())].into(),
+        enabled: true,
+    })
 }
 
 /// Where the code map program and its index live, and whether it is installed.
@@ -220,19 +185,4 @@ pub async fn codemap_index(app: AppHandle, root: String) -> Result<Output, Strin
     }
     let arg = serde_json::json!({ "repo_path": root }).to_string();
     blocking(move || run(hidden_command(&exe.to_string_lossy()).current_dir(&root).env("CBM_CACHE_DIR", &cache).args(["cli", "--quiet", "index_repository", &arg]))).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::npm_package;
-
-    #[test]
-    fn npm_names() {
-        for ok in ["basedpyright", "@tailwindcss/language-server", "typescript@7.0.0", "vscode-langservers-extracted@4.10.0"] {
-            assert!(npm_package(ok), "{ok}");
-        }
-        for bad in ["", "a & calc", "--global", "../x", "@scope", "A", "x@1|2", ".hidden"] {
-            assert!(!npm_package(bad), "{bad}");
-        }
-    }
 }

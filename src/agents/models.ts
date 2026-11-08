@@ -1,7 +1,8 @@
 // Every agent's models in one shape, for the model picker: what each can run, what is chosen,
 // its thinking levels when it has them, and why an agent can't be used right now.
-import { loadSettings, saveSettings, type AgentInfo } from "./agents";
-import { optionPrefs, readJson, rememberedOptions, rememberOption, writeJson } from "./prefs";
+import { getState, setState } from "../lib/state";
+import { setLocalModel, type AgentInfo } from "./agents";
+import { optionPrefs, rememberedOptions, rememberOption } from "./prefs";
 import { cliOptions, type SessionOption } from "./session";
 
 export interface PickModel {
@@ -72,10 +73,8 @@ export function catalog(agents: AgentInfo[]): PickGroup[] {
 
 /** Chooses a model for an agent's next conversations. */
 export function chooseModel(group: PickGroup, value: string) {
-  if (group.modelOption === "local") {
-    const s = loadSettings();
-    saveSettings({ ...s, models: { ...s.models, [group.agentId]: value } });
-  } else if (group.modelOption) rememberOption(group.agentId, group.modelOption, value);
+  if (group.modelOption === "local") setLocalModel(group.agentId, value);
+  else if (group.modelOption) rememberOption(group.agentId, group.modelOption, value);
   pushRecent(group.agentId, value);
 }
 
@@ -90,11 +89,11 @@ export interface Recent {
 
 const RECENT = "pado.recentModels";
 
-export const recentModels = () => readJson<Recent[]>(RECENT, []);
+export const recentModels = () => getState<Recent[]>(RECENT, []);
 
 function pushRecent(agentId: string, value: string) {
   const list = recentModels().filter((r) => !(r.agentId === agentId && r.value === value));
-  writeJson(RECENT, [{ agentId, value }, ...list].slice(0, 5));
+  setState(RECENT, [{ agentId, value }, ...list].slice(0, 5));
 }
 
 /** The label of what is chosen, for the chip: "Claude Sonnet 5.5 · Low". */

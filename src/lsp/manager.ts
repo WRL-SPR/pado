@@ -3,7 +3,7 @@
 import * as vscode from "vscode";
 import { CloseAction, ErrorAction } from "vscode-languageclient/browser";
 import { MonacoLanguageClient } from "monaco-languageclient";
-import { baseName, lsp, system } from "../lib/ipc";
+import { baseName, lsp } from "../lib/ipc";
 import { serversForLanguage, SERVERS, type ServerDef } from "./servers";
 import { createTransports, onServerExit, releaseTransports } from "./transport";
 
@@ -21,7 +21,6 @@ const listeners = new Set<Listener>();
 const clients = new Map<string, MonacoLanguageClient>();
 const pending = new Map<string, Promise<void>>();
 let root: string | null = null;
-let serversDir: Promise<string> | null = null;
 
 function setStatus(id: string, status: ServerStatus) {
   statuses[id] = status;
@@ -38,18 +37,18 @@ export function onStatusChange(listener: Listener) {
 async function start(def: ServerDef, workspace: string) {
   // ESLint and Tailwind only matter in projects that use them.
   if (def.appliesTo && !(await def.appliesTo(workspace).catch(() => false))) return;
-  const dir = await (serversDir ??= system.serversDir());
-  let launch = await def.resolve(dir);
-  if (!launch && def.install) {
+  let installed = await lsp.installed(def.id);
+  if (!installed && def.installable) {
     setStatus(def.id, { state: "installing" });
     try {
-      await def.install(dir);
+      const r = await lsp.install(def.id);
+      if (!r.success) throw new Error(r.output);
     } catch (e) {
       return setStatus(def.id, { state: "error", message: `설치 실패: ${e}` });
     }
-    launch = await def.resolve(dir);
+    installed = await lsp.installed(def.id);
   }
-  if (!launch) {
+  if (!installed) {
     return setStatus(def.id, { state: "missing", hint: def.manualInstall ?? "설치되어 있지 않습니다." });
   }
 
@@ -59,7 +58,7 @@ async function start(def: ServerDef, workspace: string) {
   const id = `${def.id}:${workspace}`;
   const transports = createTransports(id);
   try {
-    await lsp.start(id, launch.command, launch.args, workspace);
+    await lsp.start(id, def.id, workspace);
   } catch (e) {
     releaseTransports(id);
     return setStatus(def.id, { state: "error", message: String(e) });
@@ -71,7 +70,6 @@ async function start(def: ServerDef, workspace: string) {
     clientOptions: {
       documentSelector: def.languages.map((language) => ({ scheme: "file", language })),
       workspaceFolder: { index: 0, name: baseName(workspace), uri: vscode.Uri.file(workspace) },
-      initializationOptions: launch.initializationOptions,
       middleware: def.settings
         ? {
             workspace: {

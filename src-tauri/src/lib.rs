@@ -1,10 +1,12 @@
 mod agent;
+mod appstate;
 mod checkpoint;
 mod extensions;
 mod fs;
 mod lsp;
 mod migrate;
 mod pty;
+mod registry;
 mod skills;
 mod taskstore;
 mod tools;
@@ -37,6 +39,8 @@ pub fn run() {
             lsp::lsp_start,
             lsp::lsp_send,
             lsp::lsp_stop,
+            lsp::lsp_installed,
+            lsp::lsp_install,
             lsp::servers_dir,
             extensions::extensions_dir,
             extensions::extension_remove,
@@ -47,6 +51,12 @@ pub fn run() {
             agent::agent_send,
             agent::agent_close_input,
             agent::agent_kill,
+            appstate::state_load,
+            appstate::state_set,
+            registry::registry_get,
+            registry::registry_add,
+            registry::registry_remove,
+            registry::mcp_set_enabled,
             checkpoint::checkpoint_take,
             checkpoint::checkpoint_diff,
             checkpoint::checkpoint_read,
@@ -64,8 +74,6 @@ pub fn run() {
             tools::tool_exists,
             tools::opencode_auth_list,
             tools::git_clone,
-            tools::npm_install_servers,
-            tools::install_csharp_ls,
             tools::codemap_paths_info,
             tools::codemap_install,
             tools::codemap_index,

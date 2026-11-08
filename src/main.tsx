@@ -5,6 +5,7 @@ import "@fontsource-variable/jetbrains-mono";
 import "@fontsource/plus-jakarta-sans/700.css";
 import App from "./App";
 import { invoke } from "@tauri-apps/api/core";
+import { loadState } from "./lib/state";
 
 // In development the webview console is out of reach of the terminal; copy warnings and errors there.
 if (import.meta.env.DEV && "__TAURI_INTERNALS__" in window) {
@@ -36,8 +37,11 @@ if ("__TAURI_INTERNALS__" in window) {
   });
 }
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
+// What the app remembers (last folder, tabs, chosen models) is read before the first draw.
+loadState().finally(() =>
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>,
+  ),
 );

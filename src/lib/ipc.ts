@@ -42,9 +42,11 @@ export const pty = {
     }),
 };
 
+/** Language servers by id ("typescript", "python", ...); how each runs is decided in src-tauri/src/lsp.rs. */
 export const lsp = {
-  start: (id: string, command: string, args: string[], cwd?: string) =>
-    invoke<void>("lsp_start", { id, command, args, cwd }),
+  installed: (server: string) => invoke<boolean>("lsp_installed", { server }),
+  install: (server: string) => invoke<{ success: boolean; output: string }>("lsp_install", { server }),
+  start: (id: string, server: string, cwd: string) => invoke<void>("lsp_start", { id, server, cwd }),
   send: (id: string, message: string) => invoke<void>("lsp_send", { id, message }),
   stop: (id: string) => invoke<void>("lsp_stop", { id }),
   onMessage: (cb: (id: string, message: string) => void): Promise<UnlistenFn> =>
@@ -80,8 +82,6 @@ export const tools = {
   exists: (name: string) => invoke<boolean>("tool_exists", { name }),
   opencodeAuthList: (installed: boolean) => invoke<Output>("opencode_auth_list", { installed }),
   gitClone: (url: string, parent: string) => invoke<string>("git_clone", { url, parent }),
-  npmInstallServers: (dir: string, packages: string[]) => invoke<Output>("npm_install_servers", { dir, packages }),
-  installCsharpLs: () => invoke<Output>("install_csharp_ls"),
   codemapInfo: () => invoke<{ exe: string; cache: string; installed: boolean }>("codemap_paths_info"),
   codemapInstall: () => invoke<void>("codemap_install"),
   codemapIndex: (root: string) => invoke<Output>("codemap_index", { root }),
@@ -94,10 +94,21 @@ export const workspace = {
   open: (path: string) => invoke<void>("workspace_open", { path }),
 };
 
-/** Headless agents speaking JSON lines (Claude Code, Codex, or any ACP command); see src-tauri/src/agent.rs. */
+/** What a run may choose; the rest of the command line is decided in src-tauri/src/agent.rs. */
+export interface StartOptions {
+  mode?: string;
+  /** The conversation to continue. */
+  resume?: string;
+  model?: string;
+  effort?: string;
+  /** Hand the agent the code map's MCP server. */
+  codemap?: boolean;
+}
+
+/** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */
 export const agentProc = {
-  start: (id: string, kind: "claude" | "codex" | "acp", args: string[], cwd: string, program?: string, env?: Record<string, string>) =>
-    invoke<void>("agent_start", { id, kind, args, cwd, program, env }),
+  start: (id: string, agent: string, cwd: string, options: StartOptions = {}) =>
+    invoke<void>("agent_start", { id, agent, cwd, options }),
   send: (id: string, line: string) => invoke<void>("agent_send", { id, line }),
   closeInput: (id: string) => invoke<void>("agent_close_input", { id }),
   kill: (id: string) => invoke<void>("agent_kill", { id }),
@@ -107,6 +118,38 @@ export const agentProc = {
     listen<{ id: string; code: number | null; stderr: string }>("agent-exit", (e) =>
       cb(e.payload.id, e.payload.code, e.payload.stderr),
     ),
+};
+
+export interface CustomAgent {
+  id: string;
+  label: string;
+  command: string;
+}
+
+export interface McpServer {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface Registered {
+  custom: CustomAgent[];
+  mcp: McpServer[];
+}
+
+/**
+ * The user's own ACP agents and MCP servers, kept where the page can't write. Adding shows a
+ * native dialog with the exact commands; null when the user declines. See src-tauri/src/registry.rs.
+ */
+export const registry = {
+  get: () => invoke<Registered>("registry_get"),
+  add: (agents: { label: string; command: string }[], mcp: { name: string; command: string; env?: Record<string, string> }[]) =>
+    invoke<Registered | null>("registry_add", { agents, mcp }),
+  remove: (id: string) => invoke<Registered>("registry_remove", { id }),
+  setMcpEnabled: (id: string, enabled: boolean) => invoke<Registered>("mcp_set_enabled", { id, enabled }),
 };
 
 /** Snapshots of a folder in a private git repository, to see what an agent turn changed; see src-tauri/src/checkpoint.rs. */

@@ -1,11 +1,15 @@
 //! Runs the vendors' agent CLIs (Claude Code, Codex) headless with JSON-line output, so the
 //! webview can draw the conversation itself. Each stdout line is emitted as one `agent-line`
-//! event; the webview writes JSON lines back with `agent_send`. Besides those two, any agent
-//! that speaks ACP (Agent Client Protocol: Gemini CLI, OpenCode, adapters, custom commands) runs
-//! as kind "acp" with the program the user configured. Prompts always go through stdin.
-use serde::Serialize;
+//! event; the webview writes JSON lines back with `agent_send`. Besides those two, agents that
+//! speak ACP (Agent Client Protocol: Antigravity, OpenCode, commands the user registered) run the
+//! same way. The page names an agent by id; the program, arguments, environment and MCP servers
+//! are decided here, so a compromised page can't start a program of its choosing. Prompts always
+//! go through stdin.
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,6 +19,8 @@ use crate::lsp::hidden_command;
 struct Agent {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// For an ACP agent, the MCP servers its conversations get (whatever the page sends).
+    mcp: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -35,55 +41,261 @@ struct AgentExit {
     stderr: String,
 }
 
-fn program(kind: &str, custom: Option<String>) -> Result<String, String> {
-    if kind == "acp" {
-        let p = custom.filter(|p| !p.trim().is_empty()).ok_or("실행할 명령이 비어 있어요.")?;
-        return Ok(resolve(p.trim()));
-    }
-    // npm installs these as .cmd shims on Windows; Rust runs .cmd files through cmd.exe safely.
-    match (kind, cfg!(windows)) {
-        ("claude", true) => Ok("claude.cmd".into()),
-        ("claude", false) => Ok("claude".into()),
-        ("codex", true) => Ok("codex.cmd".into()),
-        ("codex", false) => Ok("codex".into()),
-        _ => Err(format!("알 수 없는 에이전트: {kind}")),
-    }
-}
-
-/// Finds a bare command name on PATH. Windows only appends ".exe" by itself, but npm tools are
-/// ".cmd" shims, so try every PATHEXT extension.
-fn resolve(program: &str) -> String {
-    if !cfg!(windows) || std::path::Path::new(program).extension().is_some() || program.contains(['/', '\\']) {
-        return program.to_string();
-    }
-    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    let path = std::env::var_os("PATH").unwrap_or_default();
+/// Finds a bare command name on PATH (the PATH Windows has now). Windows only appends ".exe" by
+/// itself, but npm tools are ".cmd" shims, so try every PATHEXT extension.
+fn on_path(program: &str) -> Option<String> {
+    let path = crate::lsp::current_path();
+    let exts = if cfg!(windows) { std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()) } else { String::new() };
     for dir in std::env::split_paths(&path) {
-        for ext in exts.split(';').filter(|e| !e.is_empty()) {
+        for ext in std::iter::once("").chain(exts.split(';').filter(|e| !e.is_empty())) {
             let candidate = dir.join(format!("{program}{}", ext.to_lowercase()));
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
+            if candidate.is_file() && (cfg!(not(windows)) || !ext.is_empty()) {
+                return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
-    program.to_string()
+    None
 }
 
+/// A program the user wrote: a path as given, a bare name found on PATH.
+fn resolve(program: &str) -> String {
+    if Path::new(program).extension().is_some() || program.contains(['/', '\\']) {
+        return program.to_string();
+    }
+    on_path(program).unwrap_or_else(|| program.to_string())
+}
+
+/// What the page may choose about a run. The program, its other arguments and its environment are
+/// decided here, from the agent's id.
+#[derive(Deserialize, Default)]
+pub struct StartOptions {
+    mode: Option<String>,
+    /// The conversation to continue.
+    resume: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    /// Whether to hand the agent the code map's MCP server.
+    #[serde(default)]
+    codemap: bool,
+}
+
+struct Launch {
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    acp: bool,
+}
+
+/// A value that becomes one argument: never an option of its own.
+fn plain(v: &Option<String>, what: &str) -> Result<Option<String>, String> {
+    match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) if s.len() <= 200 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@[]-".contains(c)) => Ok(Some(s.into())),
+        Some(s) => Err(format!("잘못된 {what}: {s}")),
+    }
+}
+
+fn one_of(v: &Option<String>, allowed: &[&str], what: &str) -> Result<Option<String>, String> {
+    match v.as_deref().filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) if allowed.contains(&s) => Ok(Some(s.into())),
+        Some(s) => Err(format!("잘못된 {what}: {s}")),
+    }
+}
+
+/// OpenCode as installed, or fetched by npx on first use.
+fn opencode() -> (String, Vec<String>) {
+    match on_path("opencode") {
+        Some(p) => (p, vec!["acp".into()]),
+        None => (resolve("npx"), ["-y", "opencode-ai", "acp"].map(String::from).to_vec()),
+    }
+}
+
+/// OpenCode (1.19) keeps a Copilot sign-in but leaves the provider out until the config names its
+/// models. Named from OpenCode's own model catalog (no credentials). GPT-4.1 works on every plan.
+fn copilot_env() -> String {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let catalog: serde_json::Value = std::fs::read_to_string(Path::new(&home).join(".cache").join("opencode").join("models.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let mut models = serde_json::Map::new();
+    models.insert("gpt-4.1".into(), json!({}));
+    if let Some(m) = catalog["github-copilot"]["models"].as_object() {
+        for id in m.keys() {
+            models.insert(id.clone(), json!({}));
+        }
+    }
+    json!({ "provider": { "github-copilot": { "models": models } } }).to_string()
+}
+
+/// Points OpenCode at a local OpenAI-style server.
+fn local_env(provider: &str, name: &str, url: &str, model: &str) -> String {
+    json!({
+        "provider": { provider: { "npm": "@ai-sdk/openai-compatible", "name": name, "options": { "baseURL": url }, "models": { model: { "name": model } } } },
+        "model": format!("{provider}/{model}"),
+    })
+    .to_string()
+}
+
+fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, String> {
+    let acp = |(program, args): (String, Vec<String>), env: Vec<(String, String)>| Launch { program, args, env, acp: true };
+    let resume = plain(&o.resume, "대화 id")?;
+    Ok(match agent {
+        "claude" => {
+            let mode = one_of(&o.mode, &["default", "acceptEdits", "plan"], "방식")?.unwrap_or("default".into());
+            let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-mode", &mode, "--permission-prompt-tool", "stdio"]
+                .map(String::from)
+                .to_vec();
+            if let Some(r) = resume {
+                args.extend(["--resume".into(), r]);
+            }
+            if let Some(m) = one_of(&o.model, &["opus", "sonnet", "haiku"], "모델")? {
+                args.extend(["--model".into(), m]);
+            }
+            // MCP servers registered in Pado come on top of the user's own Claude Code settings.
+            args.extend(claude_mcp_args(app, o.codemap)?);
+            // npm installs these as .cmd shims on Windows; Rust runs .cmd files through cmd.exe safely.
+            Launch { program: if cfg!(windows) { "claude.cmd".into() } else { "claude".into() }, args, env: vec![], acp: false }
+        }
+        "codex" => {
+            let mode = one_of(&o.mode, &["workspace-write", "read-only"], "방식")?.unwrap_or("workspace-write".into());
+            let mut args = vec!["exec".to_string()];
+            if let Some(r) = resume {
+                args.extend(["resume".into(), r]);
+            }
+            // The sandbox holds (read-only, or writes only in the folder; checked on Windows too), and
+            // "never" means a blocked command is never re-run outside it.
+            args.extend(["--json", "--skip-git-repo-check", "-c"].map(String::from));
+            args.push(format!("sandbox_mode={mode}"));
+            args.extend(["-c".into(), "approval_policy=never".into()]);
+            if let Some(e) = one_of(&o.effort, &["low", "medium", "high"], "생각 깊이")? {
+                args.extend(["-c".into(), format!("model_reasoning_effort='{e}'")]);
+            }
+            args.extend(codex_mcp_args(app, o.codemap));
+            args.push("-".into());
+            Launch { program: if cfg!(windows) { "codex.cmd".into() } else { "codex".into() }, args, env: vec![], acp: false }
+        }
+        // Google's subscription agent (Gemini CLI's successor).
+        "antigravity" => acp((resolve("agy"), vec!["acp".into()]), vec![]),
+        "opencode" => acp(opencode(), vec![]),
+        "copilot" => acp(opencode(), vec![("OPENCODE_CONFIG_CONTENT".into(), copilot_env())]),
+        "ollama" | "lmstudio" => {
+            let model = o.model.as_deref().map(str::trim).filter(|m| !m.is_empty() && m.len() <= 200).ok_or("로컬 모델을 골라 주세요")?;
+            let (name, url) = if agent == "ollama" { ("Ollama", "http://localhost:11434/v1") } else { ("LM Studio", "http://localhost:1234/v1") };
+            acp(opencode(), vec![("OPENCODE_CONFIG_CONTENT".into(), local_env(agent, name, url, model))])
+        }
+        custom => {
+            let entry = crate::registry::load(app).custom.into_iter().find(|c| c.id == custom).ok_or(format!("알 수 없는 에이전트: {custom}"))?;
+            let mut parts = crate::registry::split_command(&entry.command).into_iter();
+            let program = parts.next().ok_or("실행할 명령이 비어 있어요.")?;
+            acp((resolve(&program), parts.collect()), vec![])
+        }
+    })
+}
+
+/// The registered servers that are on, plus the code map's while it is on and installed, each
+/// under a key every agent accepts (letters, digits, - and _), made unique.
+fn mcp_servers(app: &AppHandle, codemap: bool) -> Vec<(String, crate::registry::McpServer)> {
+    let mut list = Vec::new();
+    if codemap {
+        if let Ok(c) = crate::tools::codemap_server(app) {
+            list.push(c);
+        }
+    }
+    list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !m.command.is_empty()));
+    let mut used = std::collections::HashSet::new();
+    list.into_iter()
+        .map(|s| {
+            let base: String = s.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+            let base = match base.trim_matches('_') {
+                "" => s.id.clone(),
+                b => b.to_string(),
+            };
+            let mut key = base.clone();
+            let mut n = 2;
+            while !used.insert(key.clone()) {
+                key = format!("{base}_{n}");
+                n += 1;
+            }
+            (key, s)
+        })
+        .collect()
+}
+
+/// Claude Code reads extra servers from a file given to --mcp-config. A file rather than inline JSON,
+/// because on Windows the CLI is a .cmd shim and JSON on its command line does not survive cmd.exe.
+fn claude_mcp_args(app: &AppHandle, codemap: bool) -> Result<Vec<String>, String> {
+    let servers = mcp_servers(app, codemap);
+    if servers.is_empty() {
+        return Ok(vec![]);
+    }
+    let config: serde_json::Map<String, serde_json::Value> =
+        servers.into_iter().map(|(k, s)| (k, json!({ "command": s.command, "args": s.args, "env": s.env }))).collect();
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("mcp");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("claude-mcp.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&json!({ "mcpServers": config })).unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok(vec!["--mcp-config".into(), path.to_string_lossy().into_owned()])
+}
+
+/// A TOML string for a Codex -c override. Codex runs through a .cmd shim on Windows, where cmd.exe
+/// strips double quotes, so literal (single-quoted) strings are used whenever the value allows it.
+fn toml(v: &str) -> String {
+    if v.contains(['\'', '\r', '\n']) {
+        serde_json::to_string(v).unwrap_or_default()
+    } else {
+        format!("'{v}'")
+    }
+}
+
+/// Codex takes config overrides as TOML values.
+fn codex_mcp_args(app: &AppHandle, codemap: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, s) in mcp_servers(app, codemap) {
+        out.extend(["-c".into(), format!("mcp_servers.{key}.command={}", toml(&s.command))]);
+        out.extend(["-c".into(), format!("mcp_servers.{key}.args=[{}]", s.args.iter().map(|a| toml(a)).collect::<Vec<_>>().join(","))]);
+        for (k, v) in &s.env {
+            out.extend(["-c".into(), format!("mcp_servers.{key}.env.{k}={}", toml(v))]);
+        }
+    }
+    out
+}
+
+/// For ACP session/new and session/load.
+fn acp_mcp_servers(app: &AppHandle, codemap: bool) -> serde_json::Value {
+    mcp_servers(app, codemap)
+        .into_iter()
+        .map(|(key, s)| {
+            let env: Vec<_> = s.env.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+            json!({ "name": key, "command": s.command, "args": s.args, "env": env })
+        })
+        .collect()
+}
+
+/// Starts agent `agent` (an id: "claude", "codex", "opencode", a registered custom agent, ...).
 #[tauri::command]
 pub fn agent_start(
     app: AppHandle,
     state: State<AgentState>,
+    workspaces: State<crate::fs::Workspaces>,
     id: String,
-    kind: String,
-    args: Vec<String>,
+    agent: String,
     cwd: String,
-    program: Option<String>,
-    env: Option<HashMap<String, String>>,
+    options: Option<StartOptions>,
 ) -> Result<(), String> {
-    let exe = self::program(&kind, program)?;
+    // The open folder, or a task's own copy of it.
+    let copies = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("worktrees");
+    if !crate::fs::is_open(&workspaces, &cwd) && !crate::fs::inside(&copies, Path::new(&cwd)) {
+        return Err("열린 폴더에서만 에이전트를 시작할 수 있어요.".into());
+    }
+    let options = options.unwrap_or_default();
+    let l = launch(&app, &agent, &options)?;
+    let exe = l.program;
+    let mcp = l.acp.then(|| acp_mcp_servers(&app, options.codemap));
     let mut cmd = hidden_command(&exe);
-    cmd.envs(env.unwrap_or_default())
-        .args(&args)
+    cmd.envs(l.env)
+        .args(&l.args)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -93,7 +305,7 @@ pub fn agent_start(
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     // Registered before the readers start, so an agent that exits at once is still found and reaped.
-    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin });
+    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin, mcp });
 
     let tail = Arc::new(Mutex::new(String::new()));
     let tail_w = tail.clone();
@@ -144,12 +356,27 @@ pub fn agent_start(
 pub fn agent_send(state: State<AgentState>, id: String, line: String) -> Result<(), String> {
     let mut agents = state.agents.lock().unwrap();
     let a = agents.get_mut(&id).ok_or("에이전트가 실행 중이 아닙니다.")?;
+    // An ACP conversation's MCP servers are programs the agent starts, so they come from here.
+    let line = match &a.mcp {
+        Some(servers) => with_mcp(&line, servers),
+        None => line,
+    };
     let stdin = a.stdin.as_mut().ok_or("입력이 이미 닫혔습니다.")?;
     stdin
         .write_all(line.as_bytes())
         .and_then(|_| stdin.write_all(b"\n"))
         .and_then(|_| stdin.flush())
         .map_err(|e| e.to_string())
+}
+
+/// Replaces the MCP servers in a session/new or session/load request; other lines pass as they are.
+fn with_mcp(line: &str, servers: &serde_json::Value) -> String {
+    let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(line) else { return line.to_string() };
+    if !matches!(msg["method"].as_str(), Some("session/new" | "session/load")) || !msg["params"].is_object() {
+        return line.to_string();
+    }
+    msg["params"]["mcpServers"] = servers.clone();
+    msg.to_string()
 }
 
 /// Closes stdin, which tells a one-shot CLI (Codex) that the prompt is complete.

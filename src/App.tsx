@@ -26,6 +26,8 @@ import { Terminal } from "./components/Terminal";
 import { TitleBar, type PanelState } from "./components/TitleBar";
 import { ensureLanguage, setWorkspace } from "./lsp/manager";
 import { baseName, fs, workspace } from "./lib/ipc";
+import { getState, setState } from "./lib/state";
+import { bringOverCommands } from "./agents/agents";
 import "./App.css";
 import "./workspace.css";
 
@@ -65,13 +67,7 @@ interface SavedTabs {
 
 const tabsKey = (root: string) => `pado.tabs:${root.toLowerCase()}`;
 
-function loadTabs(root: string): SavedTabs | null {
-  try {
-    return JSON.parse(localStorage.getItem(tabsKey(root)) ?? "null");
-  } catch {
-    return null;
-  }
-}
+const loadTabs = (root: string) => getState<SavedTabs | null>(tabsKey(root), null);
 
 function loadPanels(): PanelState {
   try {
@@ -255,11 +251,7 @@ export default function App() {
     setAgentTabs(saved?.agentTabs.length ? saved.agentTabs : [NEW_TAB]);
     setActive(saved?.active ?? NEW_TAB);
     setChatTaskId(saved?.chat ?? null);
-    try {
-      localStorage.setItem("pado.lastFolder", dir);
-    } catch {
-      // Next start just begins without a folder.
-    }
+    setState("pado.lastFolder", dir);
     // The code map (when turned on) indexes the folder in the background.
     void indexFolder(dir);
     for (const path of saved?.files ?? []) {
@@ -281,11 +273,7 @@ export default function App() {
   useEffect(() => {
     if (!root || restoring.current) return;
     const saved: SavedTabs = { files: tabs.map((t) => t.path), agentTabs, active, chat: chatTaskId };
-    try {
-      localStorage.setItem(tabsKey(root), JSON.stringify(saved));
-    } catch {
-      // The tabs just won't come back.
-    }
+    setState(tabsKey(root), saved);
   }, [root, tabs, agentTabs, active, chatTaskId]);
 
   const openFolder = async () => {
@@ -299,14 +287,11 @@ export default function App() {
     // StrictMode runs this twice in development; open the folder once.
     if (!servicesReady || reopened.current) return;
     reopened.current = true;
-    let last: string | null = null;
-    try {
-      last = localStorage.getItem("pado.lastFolder");
-    } catch {
-      // No remembered folder.
-    }
+    // Agents and MCP servers an older version kept in browser storage, confirmed once.
+    void bringOverCommands();
+    const last = getState<string | null>("pado.lastFolder", null);
     if (!last) return;
-    fs.stat(last).then((s) => void (s.is_dir && openFolderAt(last!)), () => {});
+    fs.stat(last).then((s) => void (s.is_dir && openFolderAt(last)), () => {});
   }, [servicesReady, openFolderAt]);
 
   const closeTab = (key: string) => {
@@ -576,11 +561,7 @@ export default function App() {
                 cwd={root}
                 root={root}
                 onStartTask={(agentId) => {
-                  try {
-                    localStorage.setItem("pado.lastAgent", agentId);
-                  } catch {
-                    // The picker just starts on its default.
-                  }
+                  setState("pado.lastAgent", agentId);
                   openNewTask();
                 }}
               />

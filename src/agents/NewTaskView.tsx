@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowUp, GitBranch, LoaderCircle, Send } from "lucide-react";
 import { worktree } from "../lib/ipc";
+import { getState, setState } from "../lib/state";
 import { createSession, detectAgents, type AgentInfo, type TaskModeId } from "./agents";
 import { phaseOf, type TaskStore } from "./tasks";
 import { ModeMenu, PERMISSION_MODES, nextMode, type PermissionMode } from "./ModeMenu";
@@ -36,7 +37,7 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
 }) {
   const tasks = useSyncExternalStore(store.subscribe, store.getTasks);
   const [agents, setAgents] = useState<AgentInfo[] | null>(null);
-  const [agentId, setAgentId] = useState(() => localStorage.getItem("pado.lastAgent") ?? "claude");
+  const [agentId, setAgentId] = useState(() => getState("pado.lastAgent", "claude"));
   // The default may name a run style (older settings); split it into the two choices.
   const initial = setting<TaskModeId>("pado.task.defaultMode", "plan");
   const [mode, setMode] = useState<PermissionMode>(initial === "delegate" || initial === "compare" ? "quick" : initial);
@@ -126,11 +127,7 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
     }
 
     if (!agent) return;
-    try {
-      localStorage.setItem("pado.lastAgent", agent.id);
-    } catch {
-      // Next time just starts on the default agent.
-    }
+    setState("pado.lastAgent", agent.id);
     let copy: { path: string; base: string } | undefined;
     let cwd = store.root;
     if (isolated) {

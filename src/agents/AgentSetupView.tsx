@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { BookOpen, Download, LogIn, Plug2, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { SkillsPanel } from "./SkillsPanel";
 import { Terminal } from "../components/Terminal";
-import { detectAgents, loadSettings, saveSettings, splitCommand, type AgentInfo } from "./agents";
+import { registry } from "../lib/ipc";
+import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agents";
 import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
-import { addMcp, listMcp, onMcpChange, removeMcp, updateMcp } from "./mcp";
+import { addMcp, listMcp, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
 import { CODEMAP_INFO, codemapEnabled, codemapState, onCodemapChange, setCodemapEnabled } from "./codemap";
 import { AgentAvatar } from "./TaskView";
 
@@ -31,14 +32,12 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
   const agent = agents?.find((a) => a.id === selected) ?? agents?.[0];
 
   const setModel = (id: string, model: string) => {
-    const s = loadSettings();
-    saveSettings({ ...s, models: { ...s.models, [id]: model } });
+    setLocalModel(id, model);
     refresh();
   };
 
-  const removeCustom = (id: string) => {
-    const s = loadSettings();
-    saveSettings({ ...s, custom: s.custom.filter((c) => c.id !== id) });
+  const removeCustom = async (id: string) => {
+    await registry.remove(id).catch(() => {});
     setSelected("claude");
     refresh();
   };
@@ -210,13 +209,20 @@ export function AgentSetupView({ cwd, root, onStartTask }: { cwd: string; root: 
 function AddCustom({ onAdded, onCancel }: { onAdded: (id: string) => void; onCancel: () => void }) {
   const [label, setLabel] = useState("");
   const [command, setCommand] = useState("");
-  const valid = label.trim() && splitCommand(command).length > 0;
-  const save = () => {
+  const [error, setError] = useState<string | null>(null);
+  const valid = label.trim() && hasProgram(command);
+  // Pado asks in its own dialog, with the exact command, before registering it.
+  const save = async () => {
     if (!valid) return;
-    const s = loadSettings();
-    const id = `custom-${Date.now().toString(36)}`;
-    saveSettings({ ...s, custom: [...s.custom, { id, label: label.trim(), command: command.trim() }] });
-    onAdded(id);
+    setError(null);
+    try {
+      const before = new Set((await registry.get()).custom.map((c) => c.id));
+      const r = await registry.add([{ label: label.trim(), command: command.trim() }], []);
+      const added = r?.custom.find((c) => !before.has(c.id));
+      if (added) onAdded(added.id);
+    } catch (e) {
+      setError(String(e));
+    }
   };
   return (
     <form
@@ -237,6 +243,8 @@ function AddCustom({ onAdded, onCancel }: { onAdded: (id: string) => void; onCan
         <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="예: npx -y @qwen-code/qwen-code --acp" spellCheck={false} />
       </label>
       <p className="muted small">예시: <code>npx -y @agentclientprotocol/claude-agent-acp</code>, <code>npx -y @zed-industries/codex-acp</code></p>
+      <p className="muted small">추가를 누르면 Pado가 이 명령을 한 번 더 보여 주고 확인을 받아요.</p>
+      {error && <p className="small mcp-state error">{error}</p>}
       <div className="agent-setup-actions">
         <button type="submit" className="primary" disabled={!valid}>추가</button>
         <button type="button" className="secondary" onClick={onCancel}>취소</button>
@@ -254,17 +262,23 @@ function McpPanel({ root }: { root: string | null }) {
   const [name, setName] = useState("");
   const [command, setCommand] = useState("");
   const [env, setEnv] = useState("");
-  const valid = name.trim() && splitCommand(command).length > 0;
+  const [error, setError] = useState<string | null>(null);
+  const valid = name.trim() && hasProgram(command);
 
-  const add = () => {
+  const add = async () => {
     if (!valid) return;
+    setError(null);
     const vars = Object.fromEntries(
       env.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
     );
-    addMcp(name, command, vars);
-    setName("");
-    setCommand("");
-    setEnv("");
+    try {
+      if (!(await addMcp(name, command, vars))) return;
+      setName("");
+      setCommand("");
+      setEnv("");
+    } catch (e) {
+      setError(String(e));
+    }
   };
 
   return (
@@ -310,7 +324,7 @@ function McpPanel({ root }: { root: string | null }) {
           {servers.map((s) => (
             <li key={s.id} className={"mcp-row" + (s.enabled ? "" : " off")}>
               <label className="mcp-toggle" title={s.enabled ? "끄기" : "켜기"}>
-                <input type="checkbox" checked={s.enabled} onChange={(e) => updateMcp(s.id, { enabled: e.target.checked })} />
+                <input type="checkbox" checked={s.enabled} onChange={(e) => void setMcpEnabled(s.id, e.target.checked)} />
                 <span className="sr-only">{s.name} 사용</span>
               </label>
               <div className="mcp-text">
@@ -318,7 +332,7 @@ function McpPanel({ root }: { root: string | null }) {
                 <code>{[s.command, ...s.args].join(" ")}</code>
                 {Object.keys(s.env).length > 0 && <span className="muted small">환경 변수 {Object.keys(s.env).join(", ")}</span>}
               </div>
-              <button type="button" className="icon-button" aria-label={`${s.name} 지우기`} title="지우기" onClick={() => removeMcp(s.id)}>
+              <button type="button" className="icon-button" aria-label={`${s.name} 지우기`} title="지우기" onClick={() => void removeMcp(s.id)}>
                 <Trash2 size={13} />
               </button>
             </li>
@@ -345,7 +359,8 @@ function McpPanel({ root }: { root: string | null }) {
           <span>환경 변수 (선택, 한 줄에 하나씩 KEY=값)</span>
           <textarea value={env} onChange={(e) => setEnv(e.target.value)} rows={2} spellCheck={false} />
         </label>
-        <p className="muted small">npx로 실행하는 서버는 Windows에서 <code>cmd /c npx -y 패키지</code>처럼 적어 주세요. 환경 변수 값은 이 컴퓨터에만 저장되지만 암호화되지는 않아요.</p>
+        <p className="muted small">npx로 실행하는 서버는 Windows에서 <code>cmd /c npx -y 패키지</code>처럼 적어 주세요. 환경 변수 값은 이 컴퓨터에만 저장되지만 암호화되지는 않아요. 추가를 누르면 Pado가 명령을 한 번 더 보여 주고 확인을 받아요.</p>
+        {error && <p className="small mcp-state error">{error}</p>}
         <div className="agent-setup-actions">
           <button type="submit" className="primary" disabled={!valid}>추가</button>
         </div>
