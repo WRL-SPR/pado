@@ -16,7 +16,7 @@ const MAX_PER_SPACE: usize = 3;
 #[derive(Clone, Serialize)]
 pub struct Lite {
     id: String,
-    port: u16,
+    pub port: u16,
 }
 
 #[derive(Default)]
@@ -109,6 +109,32 @@ pub fn stop(app: &AppHandle, space: &str, id: &str) {
     if let Some(w) = found.and_then(|l| app.get_webview(&l.id)) {
         let _ = w.close();
     }
+}
+
+/// A light browser that closes when this is dropped.
+pub struct Borrowed {
+    app: AppHandle,
+    space: String,
+    pub lite: Lite,
+}
+
+impl Drop for Borrowed {
+    fn drop(&mut self) {
+        stop(&self.app, &self.space, &self.lite.id);
+    }
+}
+
+/// A light browser for one job, opened at `url` (when it is one the browser may open), closed
+/// when the job lets go of it.
+pub fn borrow(app: &AppHandle, space: &str, url: &str) -> Result<Borrowed, String> {
+    let lite = start(app, space)?;
+    let borrowed = Borrowed { app: app.clone(), space: space.to_string(), lite };
+    if let Some(url) = url.parse().ok().filter(crate::browser::allowed) {
+        if let Some(w) = app.get_webview(&borrowed.lite.id) {
+            w.navigate(url).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(borrowed)
 }
 
 /// Closes every light browser of a space (its profiles are deleted with the space's browser folder).

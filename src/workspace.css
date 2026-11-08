@@ -597,3 +597,4 @@
 .flow-step-failed, .flow-step-refused { color: var(--warn, #d9a441); }
 .flow-log { list-style: none; font-family: var(--mono, monospace); }
 .flow-input input { min-width: 0; width: 100%; box-sizing: border-box; }
+.flow-check { display: flex; align-items: center; gap: 6px; }
