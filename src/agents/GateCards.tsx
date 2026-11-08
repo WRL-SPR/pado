@@ -31,7 +31,7 @@ export function GateCards({ space }: { space: string }) {
           <div key={r.id} className={"gate-card" + (danger ? " is-danger" : "")} role="alertdialog" aria-label="에이전트 동작 확인">
             <div className="gate-head">
               {danger ? <OctagonAlert size={15} aria-hidden="true" /> : <ShieldAlert size={15} aria-hidden="true" />}
-              <span>에이전트가 브라우저에서 이 동작을 하려고 해요</span>
+              <span>{r.subject.startsWith("흐름: ") ? "저장한 흐름이 브라우저에서 이 동작을 하려고 해요" : "에이전트가 브라우저에서 이 동작을 하려고 해요"}</span>
             </div>
             <div className="gate-subject">
               <b>{r.subject}</b>

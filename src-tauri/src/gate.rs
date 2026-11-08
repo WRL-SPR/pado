@@ -201,6 +201,29 @@ struct Ask {
     /// The action as a flow step, kept for the task when it is allowed (engine 4).
     #[serde(default)]
     step: Option<serde_json::Value>,
+    /// From the flow runner: Pado works out the findings from `step` itself (same rules).
+    #[serde(default)]
+    classify: bool,
+}
+
+/// A flow runner's step judged by the same rules as the agent's browser calls.
+pub fn classify_step(step: &serde_json::Value) -> (String, String, Vec<Finding>) {
+    let tool = step["tool"].as_str().unwrap_or("");
+    let t = &step["target"];
+    let mut page = Page { url: step["url"].as_str().unwrap_or("").to_string(), ..Default::default() };
+    let host = host_of(&page.url);
+    if !host.is_empty() {
+        page.hosts.insert(host);
+    }
+    page.refs.insert("x".into(), (t["role"].as_str().unwrap_or("").to_string(), t["name"].as_str().unwrap_or("").to_string()));
+    let mut args = serde_json::json!({ "element": t["element"].as_str().unwrap_or(""), "target": "x" });
+    match tool {
+        "browser_navigate" => args = serde_json::json!({ "url": step["to"] }),
+        "browser_select_option" => args["values"] = step["values"].clone(),
+        "browser_press_key" => args["key"] = step["key"].clone(),
+        _ => {}
+    }
+    classify(tool, &args, &page)
 }
 
 /// The local port and token relays use to ask; listening starts on first use.
@@ -237,9 +260,21 @@ fn rand_u128() -> u128 {
 fn serve(app: &AppHandle, token: &str, stream: TcpStream) -> std::io::Result<()> {
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).read_line(&mut line)?;
-    let Ok(ask) = serde_json::from_str::<Ask>(&line) else { return Ok(()) };
+    let Ok(mut ask) = serde_json::from_str::<Ask>(&line) else { return Ok(()) };
     if ask.token != token {
         return Ok(());
+    }
+    if ask.classify {
+        if let Some(step) = &ask.step {
+            let (subject, host, mut findings) = classify_step(step);
+            if findings.is_empty() {
+                findings.push(Finding { level: Level::Info, rule: "action".into(), text: "흐름이 브라우저에서 동작해요".into() });
+            }
+            ask.place = if step["tool"] == "browser_navigate" { step["to"].as_str().unwrap_or("").to_string() } else { step["url"].as_str().unwrap_or("").to_string() };
+            ask.subject = format!("흐름: {subject}");
+            ask.host = host;
+            ask.findings = findings;
+        }
     }
     let (space, step) = (ask.space.clone(), ask.step.clone());
     let allow = decide(app, ask);
@@ -1085,6 +1120,17 @@ mod tests {
         assert_eq!(rules("browser_evaluate", json!({ "function": "() => 1" }))[0].0, "script");
         assert!(rules("browser_snapshot", json!({})).is_empty());
         assert!(rules("browser_fill_form", json!({ "fields": [{ "name": "Card number", "type": "textbox", "ref": "e99", "value": "4111" }] })).iter().any(|(r, l)| r == "sensitive-input" && *l == Level::Danger));
+    }
+
+    #[test]
+    fn runner_steps_follow_the_same_rules() {
+        let pay = classify_step(&json!({ "tool": "browser_click", "url": "http://localhost:5199/", "target": { "role": "button", "name": "결제하기" } }));
+        assert_eq!(pay.2[0].rule, "irreversible");
+        let pw = classify_step(&json!({ "tool": "browser_type", "url": "https://a.test/", "target": { "role": "textbox", "name": "비밀번호" } }));
+        assert_eq!(pw.2[0].level, Level::Danger);
+        assert!(classify_step(&json!({ "tool": "browser_type", "url": "https://a.test/", "target": { "role": "textbox", "name": "검색" } })).2.is_empty());
+        assert_eq!(classify_step(&json!({ "tool": "browser_navigate", "url": "about:blank", "to": "https://new.example/" })).2[0].rule, "new-site");
+        assert!(classify_step(&json!({ "tool": "browser_navigate", "url": "about:blank", "to": "http://localhost:5199/" })).2.is_empty());
     }
 
     #[test]

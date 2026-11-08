@@ -132,3 +132,13 @@ ${inputLines.join("\n")}
 `;
   return { skillMd, flowJs, inputs };
 }
+
+/** A flow's inputs, read back from the "## 입력값" list of its SKILL.md (as draftFlow writes it). */
+export function flowInputs(skillMd: string): Draft["inputs"] {
+  const section = skillMd.split(/^## 입력값\s*$/m)[1]?.split(/^## /m)[0] ?? "";
+  return [...section.matchAll(/^- `([^`]+)`(.*)$/gm)].map(([, name, rest]) => ({
+    name,
+    secret: /비밀/.test(rest),
+    example: /녹화할 때: (.*)\)\s*$/.exec(rest)?.[1],
+  }));
+}

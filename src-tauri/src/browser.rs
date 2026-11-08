@@ -468,6 +468,11 @@ pub fn ensure(app: &AppHandle, space: &str) -> Result<u16, String> {
     Ok(app.state::<Browsers>().spaces.lock().unwrap().get(space).map(|b| b.port).unwrap_or(0))
 }
 
+/// The address of the tab in front in a space's browser (how the flow runner finds it over CDP).
+pub fn active_url(app: &AppHandle, space: &str) -> Option<String> {
+    active(app, space).ok()?.url().ok().map(|u| u.to_string())
+}
+
 fn active(app: &AppHandle, space: &str) -> Result<tauri::Webview, String> {
     let id = app.state::<Browsers>().spaces.lock().unwrap().get(space).and_then(|b| b.active.clone()).ok_or("브라우저가 없어요")?;
     app.get_webview(&id).ok_or_else(|| "브라우저가 없어요".to_string())

@@ -588,3 +588,12 @@
 .market-install h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
 .market-required { color: var(--warn); font-weight: 600; font-size: 11px; }
 .market-command { display: block; padding: 8px 10px; border-radius: 8px; background: var(--sunken); border: 1px solid var(--line); overflow-wrap: anywhere; white-space: pre-wrap; }
+.flow-run select { font: inherit; font-size: 12.5px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--window); color: var(--fg); }
+.flow-input { display: grid; grid-template-columns: minmax(0, 90px) minmax(0, 1fr); align-items: center; gap: 8px; }
+.flow-input span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-run-card { margin-top: 8px; max-height: 300px; overflow: auto; }
+.flow-run-card ol { margin: 6px 0; padding-left: 22px; }
+.flow-run-card pre { white-space: pre-wrap; font-size: 11.5px; max-height: 160px; overflow: auto; margin: 4px 0; }
+.flow-step-failed, .flow-step-refused { color: var(--warn, #d9a441); }
+.flow-log { list-style: none; font-family: var(--mono, monospace); }
+.flow-input input { min-width: 0; width: 100%; box-sizing: border-box; }

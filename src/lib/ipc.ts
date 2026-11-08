@@ -276,6 +276,28 @@ export const library = {
   revealPack: (pack: string) => invoke<void>("library_reveal_pack", { pack }),
 };
 
+/** One step of a flow run (code mode, src-tauri/src/runner.mjs), or a console line from the flow. */
+export type FlowStep =
+  | { type: "step"; n: number; what: string; status: "ok" | "failed" | "refused"; ms?: number; error?: string }
+  | { type: "log"; text: string };
+
+export interface FlowDone {
+  ok: boolean;
+  steps: number;
+  result?: string | null;
+  refused?: boolean;
+  failedStep?: number;
+  error?: string;
+  snapshot?: string;
+}
+
+export const flows = {
+  /** Runs a saved flow in the task's browser; every step goes through the gate. */
+  run: (space: string, name: string, input: Record<string, string>, run: string) => invoke<FlowDone>("flow_run", { space, name, input, run }),
+  onStep: (cb: (space: string, run: string, step: FlowStep) => void): Promise<UnlistenFn> =>
+    listen<{ space: string; run: string; step: FlowStep }>("flow-step", (e) => cb(e.payload.space, e.payload.run, e.payload.step)),
+};
+
 /** A note in Pado's memory store (engine 3, src-tauri/src/memory.rs). */
 export interface MemoryNote {
   id: string;

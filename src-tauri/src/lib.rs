@@ -10,6 +10,7 @@ pub mod memory;
 mod migrate;
 mod pty;
 mod registry;
+mod flows;
 mod library;
 mod skills;
 mod space;
@@ -64,6 +65,7 @@ pub fn run() {
             library::library_export,
             library::library_delete,
             library::library_pack,
+            flows::flow_run,
             library::library_reveal_pack,
             agent::agent_start,
             agent::agent_send,
