@@ -11,9 +11,7 @@
 
 **내 구독 그대로, 내 PC 안에서. 여러 AI를 안전하게 함께 부리는 한국어 코드 에디터예요.**
 
-<!-- 화면: docs/images/에 스크린샷을 넣고 아래 줄의 주석을 풀어요.
-<p align="center"><img src="docs/images/pado-main.png" alt="Pado 작업 화면: 편집기, 에이전트 대화, Pado 브라우저" width="900"></p>
--->
+<p align="center"><img src="docs/images/pado-main.png" alt="Pado 작업 화면: 왼쪽은 에이전트에게 맡긴 작업, 오른쪽은 에이전트가 바꾼 곳을 편집기 안에서 블록마다 수락·되돌리기 하는 모습" width="900"></p>
 
 이미 쓰고 있는 구독(Claude, ChatGPT, Google, GitHub Copilot)을 각 회사의 공식 CLI로 그대로 써요. 편집기는 VS Code 수준의 언어 기능을 갖췄어요. 텔레메트리도, Pado 서버도 없어요. 코드와 키는 내 PC와 AI 회사 사이만 오가요.
 
