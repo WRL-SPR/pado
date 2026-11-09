@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { monaco } from "../editor/monaco";
 import { InlineReview } from "../editor/inlineReview";
+import { LineBlame } from "../editor/lineBlame";
 import type { AgentSession } from "../agents/session";
 import { PadoMark } from "./PadoMark";
 
@@ -43,7 +44,9 @@ export function Editor({ model, onSave, onCursor, hasFolder, sessions }: {
     editor.current = ed;
     current = ed;
     review.current = new InlineReview(ed, () => saveRef.current());
+    const blame = new LineBlame(ed);
     return () => {
+      blame.dispose();
       review.current?.dispose();
       review.current = null;
       sub.dispose();

@@ -377,6 +377,21 @@ export const gate = {
     invoke<{ command: string; success: boolean; code: number | null; seconds: number; output: string; timed_out: boolean }>("gate_test_run", { cwd }),
 };
 
+export interface BlameCommit {
+  sha: string;
+  author: string;
+  /** Seconds since 1970. */
+  time: number;
+  summary: string;
+  agent: string | null;
+}
+
+/** Who last changed each line of a file; see src-tauri/src/blame.rs. */
+export const blame = {
+  /** `lines[i]` indexes `commits` for line i + 1; a `null` commit means not committed yet. */
+  get: (path: string, text: string) => invoke<{ commits: (BlameCommit | null)[]; lines: number[] }>("git_blame", { path, text }),
+};
+
 /** A separate working copy per task (git worktree); see src-tauri/src/worktree.rs. */
 export const worktree = {
   supported: (root: string) => invoke<boolean>("worktree_supported", { root }),

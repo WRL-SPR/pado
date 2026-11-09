@@ -14,7 +14,7 @@ const SECTIONS: { title: string; keys: string[] }[] = [
     keys: [
       "editor.tabSize", "editor.insertSpaces", "editor.wordWrap", "editor.lineNumbers", "editor.renderWhitespace",
       "editor.formatOnSave", "editor.formatOnPaste", "editor.bracketPairColorization.enabled", "editor.inlayHints.enabled",
-      "editor.cursorBlinking", "editor.smoothScrolling", "editor.stickyScroll.enabled",
+      "editor.cursorBlinking", "editor.smoothScrolling", "editor.stickyScroll.enabled", "pado.editor.lineBlame",
     ],
   },
 ];
