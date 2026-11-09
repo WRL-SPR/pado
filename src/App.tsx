@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { Blocks, Files, Settings, GitCompareArrows, LayoutDashboard, Maximize2, Plug, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { createModelReference, initEditorServices, monaco, setOpenEditorHandler } from "./editor/monaco";
 import { tauriFs } from "./editor/tauriFs";
@@ -297,16 +298,18 @@ export default function App() {
     fs.stat(last).then((s) => void (s.is_dir && openFolderAt(last)), () => {});
   }, [servicesReady, openFolderAt]);
 
-  const closeTab = (key: string) => {
+  const closeTab = async (key: string) => {
     const order = [...agentTabs, ...tabs.map((t) => t.path)];
     const rest = order.filter((k) => k !== key);
     if (agentTabs.includes(key)) {
       setAgentTabs((ts) => ts.filter((k) => k !== key));
     } else {
       const tab = tabs.find((t) => t.path === key);
-      if (tab?.dirty && !confirm(`${baseName(key)}의 변경 사항을 저장하지 않고 닫을까요?`)) return;
+      // window.confirm() shows nothing in this webview and says yes, so the system dialog asks.
+      const discard = () => ask(`${baseName(key)}의 변경 사항을 저장하지 않고 닫을까요?`, { title: "Pado", kind: "warning", okLabel: "저장하지 않고 닫기", cancelLabel: "취소" });
+      if (tab?.dirty && !(await discard().catch(() => false))) return;
       tab?.ref.dispose();
-      setTabs(tabs.filter((t) => t.path !== key));
+      setTabs((ts) => ts.filter((t) => t.path !== key));
     }
     if (active === key) setActive(rest[rest.length - 1] ?? null);
   };
