@@ -20,6 +20,7 @@ mod taskstore;
 mod tools;
 mod worktree;
 mod blame;
+mod profiles;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -119,6 +120,9 @@ pub fn run() {
             space::space_open,
             space::space_close,
             blame::git_blame,
+            profiles::profiles_get,
+            profiles::profiles_save,
+            profiles::profiles_remove,
             worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,

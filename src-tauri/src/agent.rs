@@ -95,6 +95,10 @@ pub struct StartOptions {
     /// Whether to hand the agent Pado's memory store (memory.rs).
     #[serde(default)]
     memory: bool,
+    /// The session profile whose environment variables the agent gets (profiles.rs). Only its id
+    /// comes from the page; the values are read here.
+    #[serde(default)]
+    profile: Option<String>,
     /// The folder and agent id the run is for; set here, never by the page.
     #[serde(skip)]
     cwd: String,
@@ -470,8 +474,14 @@ pub async fn agent_start(
     let l = launch(&app, &agent, &options)?;
     let exe = l.program;
     let mcp = l.acp.then(|| acp_mcp_servers(&app, &options));
+    // The profile's variables first, so Pado's own (MCP secrets, configs) win over a clash.
+    let profile_env = match &options.profile {
+        Some(p) => crate::profiles::env_of(&app, p)?,
+        None => vec![],
+    };
     let mut cmd = hidden_command(&exe);
-    cmd.envs(l.env)
+    cmd.envs(profile_env)
+        .envs(l.env)
         .args(&l.args)
         .current_dir(&cwd)
         .stdin(Stdio::piped())

@@ -607,3 +607,30 @@
 .flow-log { list-style: none; font-family: var(--mono, monospace); }
 .flow-input input { min-width: 0; width: 100%; box-sizing: border-box; }
 .flow-check { display: flex; align-items: center; gap: 6px; }
+
+/* Session board (src/agents/SessionBoard.tsx). */
+.session-board { flex: 1; min-height: 0; overflow: auto; padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 12px; }
+.session-board h1 { font-size: 18px; margin: 0; }
+.session-board h2 { font-size: 14px; margin: 0; }
+.board-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.board-box { max-width: none; }
+.board-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.board-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.board-card.chosen { border-color: var(--line-focus); background: var(--raised); }
+.board-card-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.board-pick { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.board-num { font-family: var(--mono, monospace); font-size: 11px; color: var(--placeholder); }
+.board-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.board-meta { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.board-now { margin: 0; color: var(--fg-strong); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.board-foot { display: flex; justify-content: space-between; gap: 8px; }
+.board-queued { display: inline-flex; gap: 6px; color: var(--warn); }
+.board-profiles { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.board-profile-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.board-profile-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--sunken); min-width: 0; }
+.board-profile-list li .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.board-profile-form { display: grid; grid-template-columns: 1fr; gap: 8px; max-width: 560px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.board-profile-form > label { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
+.board-env { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.board-env legend { padding: 0 4px; font-size: 12px; }
+.board-env-row { display: grid; grid-template-columns: 1fr 1fr auto auto; gap: 6px; align-items: center; }

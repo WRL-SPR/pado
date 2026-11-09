@@ -92,6 +92,37 @@ export interface SessionState {
   log: string[];
   /** The task's role from the procedure library (roles.ts): its name, and the text sent before the first message. */
   role?: { name: string; preamble: string };
+  /** The session profile it was started from (profiles.rs): its variables go to the agent process. */
+  profile?: { id: string; name: string };
+  /** The profile's model and thinking choices, by option id, over the ones remembered for the agent. */
+  presets?: Record<string, string>;
+  /** Tokens the agent reported for this conversation, added up turn by turn. */
+  tokens?: TokenCount;
+  /** How full the agent says its context window is (ACP agents that report it). */
+  context?: { used: number; size: number };
+  /** Messages sent while a turn was running, sent one by one as turns end. */
+  queued?: string[];
+}
+
+export interface TokenCount {
+  input: number;
+  output: number;
+  /** Input read from the provider's prompt cache (part of, or on top of, `input` as the agent counts it). */
+  cached: number;
+}
+
+/** Adds one turn's usage, whichever names the agent uses for it. */
+export function addUsage(total: TokenCount | undefined, u: any): TokenCount | undefined {
+  if (!u || typeof u !== "object") return total;
+  const n = (...keys: string[]) => keys.reduce((s, k) => s + (Number.isFinite(u[k]) ? Number(u[k]) : 0), 0);
+  const turn = {
+    input: n("input_tokens", "inputTokens", "cache_creation_input_tokens", "cachedWriteTokens"),
+    output: n("output_tokens", "outputTokens", "thoughtTokens"),
+    cached: n("cache_read_input_tokens", "cached_input_tokens", "cachedReadTokens"),
+  };
+  if (!turn.input && !turn.output && !turn.cached) return total;
+  const t = total ?? { input: 0, output: 0, cached: 0 };
+  return { input: t.input + turn.input, output: t.output + turn.output, cached: t.cached + turn.cached };
 }
 
 /** One of an agent's own session settings (ACP "config options"): a choice among named values. */
@@ -392,6 +423,7 @@ export class AgentSession {
       github_write: setting("pado.github.write", false),
       docs: setting("pado.docs.enabled", false),
       memory: setting("pado.memory.enabled", false),
+      profile: this.state.profile?.id,
     };
     await agentProc.start(id, this.agentId, this.cwd, { ...options, ...extras }, this.space?.id);
     return id;
@@ -483,7 +515,7 @@ export class AgentSession {
       this.proc = null;
     }
     this.permissionInput.clear();
-    this.set({ items: [], status: "idle", sessionId: undefined, plan: undefined, changes: [], log: [] });
+    this.set({ items: [], status: "idle", sessionId: undefined, plan: undefined, changes: [], log: [], tokens: undefined, context: undefined, queued: undefined });
   }
 
   /** What is worth keeping when the app closes; the raw event log is trimmed. */
@@ -505,7 +537,7 @@ export class AgentSession {
     // Keep new item ids clear of the restored ones.
     this.seq = Math.max(0, ...items.map((i) => Number(i.id.split("-").pop()) || 0));
     if (busy) items.push({ kind: "notice", id: this.nextId("n"), tone: "info", text: "앱이 닫혀서 작업이 중간에 멈췄어요. 이어서 말하면 다시 시작해요." });
-    this.state = { ...saved, items, status: saved.status === "error" ? "error" : "idle" };
+    this.state = { ...saved, items, status: saved.status === "error" ? "error" : "idle", queued: undefined };
     // Tasks saved before the CLIs had options get them now.
     if (this.kind !== "acp" && !saved.options) this.state.options = cliOptions(this.kind);
   }
@@ -531,6 +563,24 @@ export class AgentSession {
   /** Gives the task a role; it takes effect with the first message (later, the agent already has its own way of working). */
   setRole(role: { name: string; preamble: string } | undefined) {
     this.set({ role });
+  }
+
+  /** Starts this session the way a profile says: its variables, and its model and thinking choices. */
+  useProfile(profile: { id: string; name: string }, presets: Record<string, string>) {
+    const options = this.state.options?.map((o) => (o.choices.some((c) => c.value === presets[o.id]) ? { ...o, value: presets[o.id] } : o));
+    this.set({ profile, presets, options });
+  }
+
+  /** Sends now, or after the running turn ends (the session board's way to give a busy session work). */
+  sendOrQueue(text: string) {
+    if (!text.trim()) return;
+    if (this.busy) this.set({ queued: [...(this.state.queued ?? []), text] });
+    else void this.send(text);
+  }
+
+  /** Drops the messages waiting for the turn to end. */
+  clearQueue() {
+    this.set({ queued: undefined });
   }
 
   protected async beginTurn(text: string) {
@@ -599,7 +649,14 @@ export class AgentSession {
   protected endTurn() {
     if (this.stopTimer) window.clearTimeout(this.stopTimer);
     this.stopTimer = null;
+    // A turn the user stopped keeps its queue for them to look at; any other goes on to the next.
+    const stopped = this.stopping;
     this.stopping = false;
+    const [next, ...rest] = this.state.queued ?? [];
+    if (next !== undefined && !stopped) {
+      this.set({ queued: rest.length ? rest : undefined });
+      window.setTimeout(() => void this.send(next), 0);
+    }
     const id = this.nextId("t");
     this.push({
       kind: "turn",
@@ -864,6 +921,7 @@ export class AgentSession {
       case "result":
         if (ev.is_error && ev.result) this.push({ kind: "notice", id: this.nextId("n"), tone: "error", text: String(ev.result) });
         if (ev.session_id) this.set({ sessionId: ev.session_id });
+        this.set({ tokens: addUsage(this.state.tokens, ev.usage) });
         this.endTurn();
         return;
     }
@@ -921,6 +979,7 @@ export class AgentSession {
         return;
       }
       case "turn.completed":
+        this.set({ tokens: addUsage(this.state.tokens, ev.usage) });
         this.endTurn();
         return;
       case "turn.failed":

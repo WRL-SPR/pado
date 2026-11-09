@@ -4,7 +4,7 @@
 // gets a baseline for review, and it answers the agent's permission requests.
 import { agentProc, baseName, fs, isInside } from "../lib/ipc";
 import { optionPrefs, rememberOffered, rememberOption } from "./prefs";
-import { AgentSession, type ModeInfo, type SessionOption, type SessionState, type ToolStatus } from "./session";
+import { AgentSession, addUsage, type ModeInfo, type SessionOption, type SessionState, type ToolStatus } from "./session";
 
 export interface AcpSpec {
   /** The agent's id, which is also how it is started (see src-tauri/src/agent.rs) and its avatar. */
@@ -264,7 +264,8 @@ export class AcpSession extends AgentSession {
     this.set({ options });
     this.showModel(options);
     if (!restoreChoices) return;
-    const prefs = optionPrefs(this.spec.id);
+    // A session profile's choices come over the ones remembered for the agent.
+    const prefs = { ...optionPrefs(this.spec.id), ...this.state.presets };
     for (const o of options)
       if (prefs[o.id] && prefs[o.id] !== o.value && o.choices.some((c) => c.value === prefs[o.id])) await this.changeOption(o.id, prefs[o.id]);
     // An agent that is one provider inside a bigger tool (Copilot inside OpenCode) starts on its own models.
@@ -333,6 +334,7 @@ export class AcpSession extends AgentSession {
       if (!this.proc || !this.acpSession) await this.connect();
       this.set({ status: "running" });
       const res = await this.call("session/prompt", { sessionId: this.acpSession, prompt: [{ type: "text", text }] });
+      this.set({ tokens: addUsage(this.state.tokens, res?.usage) });
       if (res?.stopReason === "cancelled") this.notice("멈췄어요.");
       else if (res?.stopReason === "refusal") this.notice("에이전트가 이 요청을 거절했어요.", "error");
       else if (res?.stopReason === "max_tokens" || res?.stopReason === "max_turn_requests") this.notice("한도에 닿아 중간에 멈췄어요. 이어서 말하면 계속해요.");
@@ -548,6 +550,7 @@ export class AcpSession extends AgentSession {
       case "usage_update": {
         const model = u._meta?.["_claude/model"];
         if (typeof model === "string" && model !== this.state.model) this.set({ model });
+        if (Number.isFinite(u.used) && Number.isFinite(u.size) && u.size > 0) this.set({ context: { used: u.used, size: u.size } });
         return;
       }
       case "plan":

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Blocks, Files, Settings, GitCompareArrows, Maximize2, Plug, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { Blocks, Files, Settings, GitCompareArrows, LayoutDashboard, Maximize2, Plug, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { createModelReference, initEditorServices, monaco, setOpenEditorHandler } from "./editor/monaco";
 import { tauriFs } from "./editor/tauriFs";
 import { AgentLog } from "./agents/AgentLog";
 import { AgentSetupView } from "./agents/AgentSetupView";
 import { NewTaskView } from "./agents/NewTaskView";
+import { SessionBoard } from "./agents/SessionBoard";
 import { TaskList } from "./agents/TaskList";
 import { AgentAvatar, TaskView } from "./agents/TaskView";
 import { TaskStore, phaseOf, type Task } from "./agents/tasks";
@@ -50,8 +51,9 @@ interface FileTab {
 const NEW_TAB = "new";
 const AGENTS_TAB = "agents";
 const SETTINGS_TAB = "settings";
+const BOARD_TAB = "board";
 const isTaskKey = (key: string | null) => !!key && (key.startsWith("task:") || key.startsWith("review:"));
-const isPageTab = (key: string | null) => !!key && (key === NEW_TAB || key === AGENTS_TAB || key === SETTINGS_TAB || isTaskKey(key));
+const isPageTab = (key: string | null) => !!key && (key === NEW_TAB || key === AGENTS_TAB || key === SETTINGS_TAB || key === BOARD_TAB || isTaskKey(key));
 const taskKey = (id: string) => `task:${id}`;
 const reviewKey = (id: string) => `review:${id}`;
 const taskIdOf = (key: string) => key.slice(key.indexOf(":") + 1);
@@ -200,6 +202,7 @@ export default function App() {
   const openNewTask = useCallback(() => root && openAgentTab(NEW_TAB), [root, openAgentTab]);
   const openAgentSetup = useCallback(() => root && openAgentTab(AGENTS_TAB), [root, openAgentTab]);
   const openSettings = useCallback(() => openAgentTab(SETTINGS_TAB), [openAgentTab]);
+  const openBoard = useCallback(() => root && openAgentTab(BOARD_TAB), [root, openAgentTab]);
 
   // "Go to Definition" and similar land here when the target is another file.
   useEffect(() => {
@@ -458,6 +461,16 @@ export default function App() {
           <div className="rail-spacer" />
           <button
             type="button"
+            className={"rail-button" + (active === BOARD_TAB ? " active" : "")}
+            aria-label="세션 보드"
+            title="세션 보드: 모든 세션을 한눈에 보고 명령 보내기"
+            onClick={openBoard}
+            disabled={!root}
+          >
+            <LayoutDashboard size={19} />
+          </button>
+          <button
+            type="button"
             className={"rail-button" + (active === SETTINGS_TAB ? " active" : "")}
             aria-label="설정"
             title="설정 (Ctrl+,)"
@@ -514,12 +527,12 @@ export default function App() {
                   const task = isTaskKey(key) ? tasks.find((t) => t.id === taskIdOf(key)) : null;
                   if (isTaskKey(key) && !task) return null;
                   const review = key.startsWith("review:");
-                  const name = task ? (review ? `변경 검토 · ${task.title}` : task.title) : key === AGENTS_TAB ? "에이전트 연결" : key === SETTINGS_TAB ? "설정" : "새 작업";
+                  const name = task ? (review ? `변경 검토 · ${task.title}` : task.title) : key === AGENTS_TAB ? "에이전트 연결" : key === SETTINGS_TAB ? "설정" : key === BOARD_TAB ? "세션 보드" : "새 작업";
                   const attention = task && phaseOf(task.session.state) === "attention";
                   return (
                     <div key={key} className={"tab agent-tab" + (key === active ? " active" : "")}>
                       <button type="button" role="tab" aria-selected={key === active} className="tab-label" onClick={() => setActive(key)}>
-                        {review ? <GitCompareArrows size={13} aria-hidden="true" /> : task ? <AgentAvatar id={task.session.agentId} size={16} /> : key === AGENTS_TAB ? <Plug size={13} aria-hidden="true" /> : key === SETTINGS_TAB ? <Settings size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
+                        {review ? <GitCompareArrows size={13} aria-hidden="true" /> : task ? <AgentAvatar id={task.session.agentId} size={16} /> : key === AGENTS_TAB ? <Plug size={13} aria-hidden="true" /> : key === SETTINGS_TAB ? <Settings size={13} aria-hidden="true" /> : key === BOARD_TAB ? <LayoutDashboard size={13} aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
                         {name}
                         {attention && <span className="attention-dot" aria-label="확인 필요" />}
                       </button>
@@ -555,6 +568,7 @@ export default function App() {
               </div>
             )}
             {active === SETTINGS_TAB && <SettingsView onOpenFile={openFile} />}
+            {active === BOARD_TAB && store && <SessionBoard store={store} onOpenTask={openTask} />}
             {active === NEW_TAB && store && <NewTaskView store={store} onOpenTask={openTask} onManageAgents={openAgentSetup} />}
             {active === AGENTS_TAB && root && (
               <AgentSetupView

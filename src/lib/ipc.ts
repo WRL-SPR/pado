@@ -122,7 +122,36 @@ export interface StartOptions {
   docs?: boolean;
   /** Hand the agent Pado's memory store. */
   memory?: boolean;
+  /** The session profile whose environment variables the agent gets (read by Pado, not sent from here). */
+  profile?: string;
 }
+
+export interface ProfileEnv {
+  name: string;
+  /** Empty for a secret that is already stored; a value typed in replaces it. */
+  value: string;
+  secret: boolean;
+}
+
+export interface SessionProfile {
+  /** Empty for a new profile. */
+  id: string;
+  name: string;
+  agent: string;
+  mode: "quick" | "plan" | "plan-only";
+  place: "folder" | "copy";
+  role: string;
+  options: Record<string, string>;
+  env: ProfileEnv[];
+}
+
+/** Session profiles; see src-tauri/src/profiles.rs. Changed variables are confirmed in a native dialog. */
+export const profiles = {
+  list: () => invoke<SessionProfile[]>("profiles_get"),
+  /** Null when the user declined the variables. */
+  save: (profile: SessionProfile) => invoke<SessionProfile[] | null>("profiles_save", { profile }),
+  remove: (id: string) => invoke<SessionProfile[]>("profiles_remove", { id }),
+};
 
 /** Headless agents speaking JSON lines (Claude Code, Codex, or ACP), started by agent id; see src-tauri/src/agent.rs. */
 export const agentProc = {
