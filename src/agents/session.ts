@@ -105,9 +105,10 @@ export interface SessionState {
 }
 
 export interface TokenCount {
+  /** Input not read from the cache. */
   input: number;
   output: number;
-  /** Input read from the provider's prompt cache (part of, or on top of, `input` as the agent counts it). */
+  /** Input read from the provider's prompt cache. */
   cached: number;
 }
 
@@ -115,10 +116,13 @@ export interface TokenCount {
 export function addUsage(total: TokenCount | undefined, u: any): TokenCount | undefined {
   if (!u || typeof u !== "object") return total;
   const n = (...keys: string[]) => keys.reduce((s, k) => s + (Number.isFinite(u[k]) ? Number(u[k]) : 0), 0);
+  const cached = n("cache_read_input_tokens", "cached_input_tokens", "cachedReadTokens");
+  // Codex (OpenAI) counts cached input inside input_tokens; Claude counts it apart.
+  const inside = n("cached_input_tokens");
   const turn = {
-    input: n("input_tokens", "inputTokens", "cache_creation_input_tokens", "cachedWriteTokens"),
+    input: Math.max(0, n("input_tokens", "inputTokens", "cache_creation_input_tokens", "cachedWriteTokens") - inside),
     output: n("output_tokens", "outputTokens", "thoughtTokens"),
-    cached: n("cache_read_input_tokens", "cached_input_tokens", "cachedReadTokens"),
+    cached,
   };
   if (!turn.input && !turn.output && !turn.cached) return total;
   const t = total ?? { input: 0, output: 0, cached: 0 };
