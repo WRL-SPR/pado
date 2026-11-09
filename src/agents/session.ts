@@ -652,11 +652,6 @@ export class AgentSession {
     // A turn the user stopped keeps its queue for them to look at; any other goes on to the next.
     const stopped = this.stopping;
     this.stopping = false;
-    const [next, ...rest] = this.state.queued ?? [];
-    if (next !== undefined && !stopped) {
-      this.set({ queued: rest.length ? rest : undefined });
-      window.setTimeout(() => void this.send(next), 0);
-    }
     const id = this.nextId("t");
     this.push({
       kind: "turn",
@@ -665,7 +660,17 @@ export class AgentSession {
       seconds: Math.round((Date.now() - this.turnStart) / 1000),
     });
     this.set({ status: "idle" });
-    void this.collectChanges(id).then(() => this.checkTurn());
+    // The next queued message waits for this turn's changes and check: they read the turn's files,
+    // which the next turn starts over.
+    void this.collectChanges(id)
+      .then(() => this.checkTurn())
+      .catch(() => {})
+      .then(() => {
+        const [next, ...rest] = this.state.queued ?? [];
+        if (next === undefined || stopped || this.busy) return;
+        this.set({ queued: rest.length ? rest : undefined });
+        void this.send(next);
+      });
   }
 
   /** Each changed file as it was when the turn began (from the turn's snapshot), by lower-case path. */

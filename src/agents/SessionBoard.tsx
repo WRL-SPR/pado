@@ -262,7 +262,7 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
     setDraft("");
     setNote({
       tone: "info",
-      text: `${r.to.map((n) => `@${n}`).join(", ")}에 보냈어요.${queued.length ? ` ${queued.map((n) => `@${n}`).join(", ")}는 지금 차례가 끝나면 받아요.` : ""}`,
+      text: `${r.to.map((n) => `@${n}`).join(", ")}에 보냈어요.${queued.length ? ` ${queued.map((n) => `@${n}`).join(", ")}는 지금 차례와 그 검사가 끝나면 받아요.` : ""}`,
     });
   };
 
@@ -327,7 +327,7 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
           id="board-input"
           rows={2}
           value={draft}
-          placeholder="고른 세션에 보낼 명령. @2 처럼 번호로 고를 수도 있어요. 일하는 중인 세션은 지금 차례가 끝나면 받아요."
+          placeholder="고른 세션에 보낼 명령. @2 처럼 번호로 고를 수도 있어요. 일하는 중인 세션은 지금 차례와 그 검사가 끝나면 받아요."
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
