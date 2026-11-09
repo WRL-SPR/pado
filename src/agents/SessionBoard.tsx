@@ -224,11 +224,13 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
     return () => offs.forEach((off) => off());
   }, [tasks]);
 
+  // The chosen profile may have been deleted (here or on disk); fall back to the first one.
   useEffect(() => {
-    profileApi.list().then((l) => {
-      setList(l);
-      setStartWith((id) => id || l[0]?.id || "");
-    }, () => {});
+    if (!list.some((p) => p.id === startWith)) setStartWith(list[0]?.id ?? "");
+  }, [list, startWith]);
+
+  useEffect(() => {
+    profileApi.list().then(setList, () => {});
     detectAgents().then(setAgents, () => {});
     seedRoles().catch(() => {}).then(() => library.list()).then((all) => setRoles(all.filter((p) => p.kind === "role")), () => {});
     worktree.supported(store.root).then(setCanCopy, () => setCanCopy(false));
@@ -268,7 +270,11 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
   const start = async () => {
     const p = list.find((x) => x.id === startWith);
     const text = draft.trim();
-    if (!p || !text) return;
+    if (!text) return;
+    if (!p) {
+      setNote({ tone: "error", text: "시작할 프로필을 골라 주세요." });
+      return;
+    }
     const agent = agents.find((a) => a.id === p.agent);
     if (!agent || agent.status !== "ready") {
       setNote({ tone: "error", text: `${agent?.label ?? p.agent}을(를) 지금 쓸 수 없어요. 에이전트 연결 화면에서 확인해 주세요.` });
@@ -388,7 +394,6 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
             onCancel={() => setEditing(null)}
             onSaved={(l) => {
               setList(l);
-              setStartWith((id) => id || l[0]?.id || "");
               setEditing(null);
             }}
           />
