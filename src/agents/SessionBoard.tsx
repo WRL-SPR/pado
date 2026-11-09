@@ -306,9 +306,11 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
     }
   };
 
+  // Asked on the spot, in two clicks: the webview's confirm() shows no dialog here.
+  const [removing, setRemoving] = useState<string | null>(null);
   const remove = async (p: SessionProfile) => {
-    if (!window.confirm(`'${p.name}' 프로필을 지울까요? 저장한 비밀값도 함께 지워져요.`)) return;
-    setList(await profileApi.remove(p.id));
+    setRemoving(null);
+    setList(await profileApi.remove(p.id).catch((e) => (setNote({ tone: "error", text: String(e) }), list)));
   };
 
   return (
@@ -413,7 +415,15 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
                   </span>
                   <span className="spacer" />
                   <button type="button" className="icon-button" aria-label={`${p.name} 고치기`} onClick={() => setEditing(p)}><Pencil size={12} /></button>
-                  <button type="button" className="icon-button" aria-label={`${p.name} 지우기`} onClick={() => void remove(p)}><Trash2 size={12} /></button>
+                  {removing === p.id ? (
+                    <span className="small">
+                      비밀값도 함께 지울까요?{" "}
+                      <button type="button" className="link-button small" onClick={() => void remove(p)}>지우기</button>{" "}
+                      <button type="button" className="link-button small" onClick={() => setRemoving(null)}>취소</button>
+                    </span>
+                  ) : (
+                    <button type="button" className="icon-button" aria-label={`${p.name} 지우기`} onClick={() => setRemoving(p.id)}><Trash2 size={12} /></button>
+                  )}
                 </li>
               );
             })}
