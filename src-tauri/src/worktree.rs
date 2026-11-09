@@ -83,7 +83,7 @@ fn mark_applied(path: &str) -> Result<String, String> {
     ok(git(path, &["rev-parse", "HEAD"], None)?)
 }
 
-fn git(dir: &str, args: &[&str], input: Option<&[u8]>) -> Result<Output, String> {
+pub(crate) fn git(dir: &str, args: &[&str], input: Option<&[u8]>) -> Result<Output, String> {
     let mut child = hidden_command("git")
         .args(["-C", dir])
         .args(args)

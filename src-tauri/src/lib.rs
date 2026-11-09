@@ -19,6 +19,7 @@ mod space;
 mod taskstore;
 mod tools;
 mod worktree;
+mod blame;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -117,6 +118,7 @@ pub fn run() {
             login::login_lent,
             space::space_open,
             space::space_close,
+            blame::git_blame,
             worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,

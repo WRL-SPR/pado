@@ -40,6 +40,12 @@ configurationRegistry.registerConfiguration({
       description: "에이전트가 바꾼 부분을 편집기 안에서 바로 보여 주고 블록마다 수락·되돌리기 하기",
       scope: ConfigurationScope.APPLICATION,
     },
+    "pado.editor.lineBlame": {
+      type: "boolean",
+      default: true,
+      description: "커서가 있는 줄 끝에 그 줄을 마지막으로 바꾼 사람과 커밋 보여 주기(git blame). 에이전트가 함께 쓴 커밋은 따로 표시해요",
+      scope: ConfigurationScope.APPLICATION,
+    },
     "pado.appearance.colorLogos": {
       type: "boolean",
       default: false,

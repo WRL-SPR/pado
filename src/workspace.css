@@ -274,6 +274,9 @@
 .task-view.review .review-list > p { margin: 4px; font-size: 12.5px; }
 
 /* Agent changes inline in the code editor. */
+/* Who last changed the cursor's line (src/editor/lineBlame.ts). */
+.monaco-editor .line-blame { color: var(--placeholder); font-style: italic; }
+.monaco-editor .line-blame.agent { color: color-mix(in srgb, var(--warn) 55%, var(--placeholder)); }
 .monaco-editor .inline-add-line { background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .monaco-editor .inline-add-gutter { border-left: 3px solid var(--ok); margin-left: 3px; }
 .monaco-editor .inline-del-zone {

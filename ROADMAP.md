@@ -62,6 +62,7 @@ Cursor나 Zed와 편집 기능이나 자동완성으로 겨루지 않아요. 대
   - VS Code 설정 체계, 앱 전체 테마, Pado Ink·Pado Paper
   - 첫 실행 설정 화면
 - Open VSX 확장(1단계), ESLint·Tailwind 내장
+- 줄마다 마지막으로 바꾼 사람과 커밋(git blame), 에이전트가 함께 쓴 커밋 표시
 
 ## 다음
 
