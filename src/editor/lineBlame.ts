@@ -84,6 +84,8 @@ export class LineBlame {
     this.decorations.set([{
       range: new monaco.Range(pos.lineNumber, end, pos.lineNumber, end),
       options: {
+        // An empty range at the line's end; Monaco draws it only with showIfCollapsed.
+        showIfCollapsed: true,
         after: { content: `    ${note(commit)}`, inlineClassName: commit?.agent ? "line-blame agent" : "line-blame" },
         hoverMessage: hover(commit),
       },
