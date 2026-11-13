@@ -255,7 +255,7 @@ export class WorkBoard {
   /** The message a session gets for an item: its starting bundle and the item itself. */
   private async briefFor(it: BoardItem, cwd: string) {
     // The code is read for the worker up front: every worker reading the project again is where parallel work spends its tokens.
-    const [commits, info, code] = await Promise.all([boardApi.commits(cwd).catch(() => []), gate.testInfo(cwd).catch(() => null), boardApi.packet(cwd, it.files).catch(() => "")]);
+    const [commits, info, code] = await Promise.all([boardApi.commits(cwd).catch(() => []), gate.testInfo(cwd).catch(() => null), boardApi.packet(cwd, it.files, `${it.title} ${it.goal}`).catch(() => "")]);
     return brief(it, this.state.board, { progress: this.state.progress, commits, testCommand: info?.command ?? null, code }, this.state.flow);
   }
 
@@ -392,7 +392,7 @@ export class WorkBoard {
       const from = items.findIndex((i) => i.kind === "user" && i.text.includes(tag(it.id)));
       const brief = items[from];
       const steps = items.slice(from + 1).flatMap((i) => (i.kind === "tool" ? [{ title: i.title, file: i.file && relative(task.session.cwd, i.file) }] : []));
-      const start = { at: Date.now(), packet: brief?.kind === "user" && brief.text.includes("\n## 코드"), ...explored(steps, it.files) };
+      const start = { at: Date.now(), packet: brief?.kind === "user" && (brief.text.includes("\n## 코드") || brief.text.includes("\n## 해도")), ...explored(steps, it.files) };
       await this.save({ ...this.state.board, starts: kept(this.state.board.starts ?? [], start) });
     }
     switch (v.kind) {

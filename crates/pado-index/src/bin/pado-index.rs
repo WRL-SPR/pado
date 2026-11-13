@@ -6,6 +6,8 @@
 //!   pado-index batch <requests.jsonl>
 //!   pado-index packet <folder> <budget> <file or folder>...
 //!   pado-index uses <folder> <file or folder> <file or folder>
+//!   pado-index route <folder> <goal in words>
+//!   pado-index find <folder> <name>
 //!
 //! `packet` prints what a worker would be handed for a task that may touch those paths, and how
 //! it compares with reading the files; `uses` prints what the first path takes from the second.
@@ -114,6 +116,14 @@ fn main() {
             }
             updates.sort_by(f64::total_cmp);
             println!("update of one large file: median {:.2} ms, worst {:.2} ms", updates[updates.len() / 2], updates[updates.len() - 1]);
+            // The whole project's map, as a planner is sent it: every file's ties to the others.
+            let fresh = Index::build(Path::new(root));
+            let t = Instant::now();
+            let map = fresh.map();
+            let first = t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let again = fresh.map().len();
+            println!("map: {} files with ties in {:.1} ms, again in {:.1} ms", map.len().max(again), first, t.elapsed().as_secs_f64() * 1000.0);
             if args.iter().any(|a| a == "--hold") {
                 std::thread::sleep(std::time::Duration::from_secs(4));
             }
@@ -168,6 +178,18 @@ fn main() {
                 built.as_secs_f64() * 1000.0
             );
             println!("# packet about {size} characters; the {} files it stands for are {whole} bytes", read.len());
+        }
+        "route" | "find" => {
+            // The chart as an agent is answered, and what looking at the folder again costs.
+            let mut chart = pado_index::chart::Chart::open(Path::new(root));
+            let t = Instant::now();
+            let changed = chart.refresh();
+            let look = t.elapsed().as_secs_f64() * 1000.0;
+            let (tool, key) = if mode == "route" { ("chart_route", "goal") } else { ("chart_find", "name") };
+            let t = Instant::now();
+            let answer = chart.call(tool, &json!({ key: args[2..].join(" ") })).unwrap_or_else(|e| e);
+            println!("{answer}");
+            println!("# answered in {:.1} ms (a look at the folder that found {changed} changed: {look:.1} ms; built in {:.0} ms)", t.elapsed().as_secs_f64() * 1000.0, built.as_secs_f64() * 1000.0);
         }
         "uses" => {
             let (Some(a), Some(b)) = (args.get(2), args.get(3)) else {

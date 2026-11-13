@@ -126,7 +126,7 @@ pub fn changed(path: &str, before: &str, after: &str) -> Vec<Change> {
 }
 
 impl Index {
-    fn all(&self) -> impl Iterator<Item = (u32, &File)> {
+    pub(crate) fn all(&self) -> impl Iterator<Item = (u32, &File)> {
         self.files.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (i as u32, f)))
     }
 
@@ -139,7 +139,7 @@ impl Index {
 
     /// What `file` imports from other files of the project: (file, symbol in it or None for the
     /// whole module, the name as defined).
-    fn taken(&self, file: &File) -> Vec<(u32, Option<u32>, String)> {
+    pub(crate) fn taken(&self, file: &File) -> Vec<(u32, Option<u32>, String)> {
         let Some(lang) = Lang::of(&file.path) else { return vec![] };
         let mut out = vec![];
         for imp in imports::of(&file.path, &file.text) {
@@ -165,9 +165,11 @@ impl Index {
                     found = same;
                 }
             }
-            if found.is_empty() {
-                // The file is there and the name isn't (any more): still a tie to that file. A
-                // declaration that was just removed is found by who was using it this way.
+            // The file is there and the name isn't (any more): still a tie to that file. A
+            // declaration that was just removed is found by who was using it this way. Not for
+            // Rust, where a `use` names a module and not a file: `std::path::Path` would tie
+            // every file to whichever of the project's is called path.rs.
+            if found.is_empty() && lang != Lang::Rust {
                 out.extend(sources.iter().map(|(id, _)| (*id, None, imp.name.clone())));
             }
             out.extend(found.into_iter().map(|(f, s)| (f, Some(s), imp.name.clone())));

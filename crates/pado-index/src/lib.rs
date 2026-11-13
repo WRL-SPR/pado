@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+pub mod chart;
 pub mod imports;
 pub mod symbols;
 pub mod work;

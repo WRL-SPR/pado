@@ -26,6 +26,11 @@ mod board;
 mod plan;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// `pado --mcp-chart`: the chart (해도) as an MCP server for an agent, no window.
+pub fn chart_main() -> i32 {
+    pado_index::chart::server_main()
+}
+
 pub fn run() {
     migrate::data_folder();
     tauri::Builder::default()
@@ -137,6 +142,7 @@ pub fn run() {
             plan::board_breaches,
             plan::board_plan_brief,
             plan::board_plan_parse,
+            plan::chart_stats,
             worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,
@@ -151,13 +157,10 @@ pub fn run() {
             tools::tool_exists,
             tools::opencode_auth_list,
             tools::git_clone,
-            tools::codemap_paths_info,
-            tools::codemap_install,
             tools::cli_version,
             tools::github_status,
             tools::github_install,
             tools::github_set_token,
-            tools::codemap_index,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

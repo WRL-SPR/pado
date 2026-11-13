@@ -51,10 +51,10 @@ export function StatusBar({ folder, languageId, cursor, agents }: {
       {codemap.state !== "off" && (
         <span
           className={`status-server ${codemap.state === "ready" ? "ready" : codemap.state === "error" ? "error" : "starting"}`}
-          title={codemap.state === "error" ? codemap.message : "해도: 에이전트가 길을 찾는 코드 지도예요 (Codebase Memory MCP)"}
+          title={codemap.state === "error" ? codemap.message : `해도: 에이전트가 길을 찾는 코드 지도예요${codemap.state === "ready" ? ` (선언 ${codemap.symbols.toLocaleString()}개)` : ""}`}
         >
           <span className="status-dot" aria-hidden="true" />
-          해도 {codemap.state === "ready" ? `${codemap.nodes.toLocaleString()}개` : codemap.state === "indexing" ? "색인 중" : codemap.state === "installing" ? "설치 중" : "오류"}
+          해도 {codemap.state === "ready" ? `파일 ${codemap.files.toLocaleString()}개` : codemap.state === "indexing" ? "읽는 중" : "오류"}
         </span>
       )}
       <div className="spacer" />

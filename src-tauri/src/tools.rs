@@ -143,55 +143,6 @@ pub async fn git_clone(app: AppHandle, url: String, parent: String) -> Result<St
     .await
 }
 
-// The code map (Codebase Memory MCP): one pinned, checksum-checked release.
-const CODEMAP_VERSION: &str = "0.12.1";
-const CODEMAP_ZIP: &str = "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-windows-amd64.zip";
-const CODEMAP_SHA256: &str = "4e4e0f16b45233af5c757a1fcbe3c3b16e9056375b1fbe2ce020b6de75dedcc0";
-
-fn codemap_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let base = data_dir(app)?;
-    let dir = base.join("servers").join("codebase-memory").join(format!("v{CODEMAP_VERSION}"));
-    Ok((dir.clone(), dir.join("codebase-memory-mcp.exe"), base.join("codemap")))
-}
-
-#[derive(Serialize)]
-pub struct Codemap {
-    exe: String,
-    cache: String,
-    installed: bool,
-}
-
-/// The code map's MCP server, once installed: the same program, reading the index Pado builds.
-pub fn codemap_server(app: &AppHandle) -> Result<crate::registry::McpServer, String> {
-    let (_, exe, cache) = codemap_paths(app)?;
-    if !exe.is_file() {
-        return Err("해도가 설치되지 않았어요".into());
-    }
-    Ok(crate::registry::McpServer {
-        id: "pado-codemap".into(),
-        name: "codemap".into(),
-        command: exe.to_string_lossy().into_owned(),
-        args: vec![],
-        env: [("CBM_CACHE_DIR".to_string(), cache.to_string_lossy().into_owned())].into(),
-        enabled: true,
-        ..Default::default()
-    })
-}
-
-/// Where the code map program and its index live, and whether it is installed.
-#[tauri::command]
-pub fn codemap_paths_info(app: AppHandle) -> Result<Codemap, String> {
-    let (_, exe, cache) = codemap_paths(&app)?;
-    Ok(Codemap { installed: exe.is_file(), exe: exe.to_string_lossy().into_owned(), cache: cache.to_string_lossy().into_owned() })
-}
-
-/// Downloads the pinned release, refuses it unless its SHA-256 matches, and unpacks it.
-#[tauri::command]
-pub async fn codemap_install(app: AppHandle) -> Result<(), String> {
-    let (dir, _, _) = codemap_paths(&app)?;
-    install_zip(&dir, CODEMAP_ZIP, CODEMAP_SHA256).await
-}
-
 /// Downloads a zip into `dir`, refuses it unless its SHA-256 matches, and unpacks it there.
 async fn install_zip(dir: &Path, url: &'static str, sha256: &'static str) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -294,20 +245,6 @@ pub fn github_server(app: &AppHandle, write: bool) -> Result<crate::registry::Mc
         given: vec![(GITHUB_SECRET.1.into(), token)],
         ..Default::default()
     })
-}
-
-/// Indexes (or refreshes) a folder into the code map.
-#[tauri::command]
-pub async fn codemap_index(app: AppHandle, root: String) -> Result<Output, String> {
-    let (_, exe, cache) = codemap_paths(&app)?;
-    if !exe.is_file() {
-        return Err("해도가 설치되지 않았어요".into());
-    }
-    if !Path::new(&root).is_dir() {
-        return Err("폴더가 아니에요".into());
-    }
-    let arg = serde_json::json!({ "repo_path": root }).to_string();
-    blocking(move || run(hidden_command(&exe.to_string_lossy()).current_dir(&root).env("CBM_CACHE_DIR", &cache).args(["cli", "--quiet", "index_repository", &arg]))).await
 }
 
 #[cfg(test)]

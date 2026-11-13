@@ -13,7 +13,7 @@ import { detectAgents, hasProgram, setLocalModel, type AgentInfo } from "./agent
 import { GROUP_LABEL, STATUS_TEXT } from "./NewTaskView";
 import { addMcp, addRemoteMcp, listMcp, looksSecret, onMcpChange, removeMcp, setMcpEnabled } from "./mcp";
 import { applyMcpUpdate, checkMcpUpdates, type McpUpdate } from "./updates";
-import { CODEMAP_INFO, codemapEnabled, codemapState, onCodemapChange, setCodemapEnabled } from "./codemap";
+import { codemapEnabled, codemapState, onCodemapChange, setCodemapEnabled } from "./codemap";
 import { AgentAvatar } from "./TaskView";
 import { setSetting } from "../editor/settings";
 import { useSetting } from "../editor/useSetting";
@@ -516,7 +516,7 @@ function McpPanel({ root }: { root: string | null }) {
   const servers = useSyncExternalStore(onMcpChange, listMcp);
   const codemap = useSyncExternalStore(onCodemapChange, codemapState);
   const [codemapOn, setCodemapOn] = useState(codemapEnabled);
-  const busy = codemap.state === "installing" || codemap.state === "indexing";
+  const busy = codemap.state === "indexing";
   const browserOn = useSetting("pado.browser.enabled", false);
   const docsOn = useSetting("pado.docs.enabled", false);
   const [name, setName] = useState("");
@@ -598,15 +598,15 @@ function McpPanel({ root }: { root: string | null }) {
         <div className="mcp-text">
           <b>해도 <span className="muted">· Pado 기본 제공</span></b>
           <span className="muted small">
-            폴더를 함수 호출 그래프로 색인해서, 에이전트가 grep 대신 "이 함수를 부르는 곳", "이 변경이 닿는 곳"을 바로 찾게 해요.
-            색인은 이 컴퓨터에만 저장되고 밖으로 보내지 않아요.
+            폴더의 코드를 읽어 둔 지도예요. 에이전트가 grep 대신 "이 일은 어느 파일부터 볼까"(항로), "이 이름은 어디서 정의하고 어디서 쓰나"를 바로 물어요.
+            Pado가 직접 읽고, 디스크에 남기지 않고, 밖으로 보내지 않아요.
           </span>
           <span className="muted small">
-            {CODEMAP_INFO.name} {CODEMAP_INFO.version} ({CODEMAP_INFO.license}) · 처음 켤 때 약 49MB를 내려받고 체크섬을 확인해요.
+            내려받는 것이 없어요. 켜면 에이전트 세션마다 작은 프로그램 하나가 더 돌고, 처음 물을 때 폴더를 읽어요.
           </span>
           {codemap.state !== "off" && (
             <span className={"small mcp-state " + codemap.state}>
-              {codemap.state === "installing" ? "설치하는 중…" : codemap.state === "indexing" ? "색인하는 중…" : codemap.state === "error" ? `오류: ${codemap.message}` : `준비됨 · 노드 ${codemap.nodes.toLocaleString()}개, 연결 ${codemap.edges.toLocaleString()}개`}
+              {codemap.state === "indexing" ? "읽는 중…" : codemap.state === "error" ? `오류: ${codemap.message}` : `준비됨 · 파일 ${codemap.files.toLocaleString()}개, 선언 ${codemap.symbols.toLocaleString()}개`}
             </span>
           )}
         </div>

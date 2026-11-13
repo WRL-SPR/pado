@@ -91,7 +91,7 @@ configurationRegistry.registerConfiguration({
     "pado.codemap.enabled": {
       type: "boolean",
       default: false,
-      description: "해도(코드 지도, Codebase Memory MCP)로 폴더를 색인해서 모든 에이전트에 MCP로 제공하기. 처음 켤 때 약 49MB를 내려받아요",
+      description: "해도(코드 지도)를 모든 에이전트에 MCP로 제공하기. 에이전트가 항로, 정의, 쓰는 곳을 물어요. 내려받는 것은 없고, 세션마다 작은 프로그램 하나가 더 돌아요",
       scope: ConfigurationScope.APPLICATION,
     },
   },

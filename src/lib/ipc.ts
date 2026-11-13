@@ -86,9 +86,8 @@ export const tools = {
   exists: (name: string) => invoke<boolean>("tool_exists", { name }),
   opencodeAuthList: (installed: boolean) => invoke<Output>("opencode_auth_list", { installed }),
   gitClone: (url: string, parent: string) => invoke<string>("git_clone", { url, parent }),
-  codemapInfo: () => invoke<{ exe: string; cache: string; installed: boolean }>("codemap_paths_info"),
-  codemapInstall: () => invoke<void>("codemap_install"),
-  codemapIndex: (root: string) => invoke<Output>("codemap_index", { root }),
+  /** How much the chart (해도) of a folder holds: Pado's own index, nothing to install. */
+  chartStats: (root: string) => invoke<{ files: number; symbols: number }>("chart_stats", { root }),
   /** An agent CLI's `--version` output (first line), by agent id; null when not installed. */
   cliVersion: (id: string) => invoke<string | null>("cli_version", { id }),
   /** GitHub's MCP server: installed, and where its token would come from (a saved one, else the GitHub CLI's). */
@@ -445,7 +444,7 @@ export const boardApi = {
   /** Commits only these files (relative to `cwd`); the new commit's short id. */
   commit: (cwd: string, files: string[], message: string) => invoke<string>("board_commit", { cwd, files, message }),
   /** The code an item's worker is handed before it starts: what its files define and take from outside. */
-  packet: (cwd: string, files: string[]) => invoke<string>("board_packet", { cwd, files }),
+  packet: (cwd: string, files: string[], goal: string) => invoke<string>("board_packet", { cwd, files, goal }),
   /** What stands in the way of working on the open items side by side, from the code index. */
   plan: (root: string, board: Board) => invoke<PlanProblem[]>("board_plan", { root, board }),
   /** Declarations an item reshaped that code outside its range takes. `before`: each changed file as it was when the item's work began. */

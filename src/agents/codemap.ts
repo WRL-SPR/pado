@@ -1,18 +1,14 @@
-// The code map: Codebase Memory MCP (DeusData, MIT) indexes the open folder into a call graph kept
-// in Pado's data folder, and every agent gets it as an MCP server, so it can search the graph
-// ("who calls this?", "what does this change touch?") instead of grepping. Off until turned on,
-// because the program is large; then Pado installs a pinned, checksum-verified release itself.
+// 해도, the chart: Pado's own index of the open folder (crates/pado-index), which every agent gets
+// as an MCP server while this is on, so it can ask for a route, a definition or the places a name
+// is used instead of grepping. Nothing is installed or downloaded and nothing is kept on disk;
+// the server is Pado itself started with --mcp-chart (src-tauri/src/plan.rs).
 import { tools } from "../lib/ipc";
 import { setSetting, setting } from "../editor/settings";
 
-// The pinned version, its download and checksum live in src-tauri/src/tools.rs.
-const VERSION = "0.12.1";
-
 export type CodemapState =
   | { state: "off" }
-  | { state: "installing" }
   | { state: "indexing" }
-  | { state: "ready"; nodes: number; edges: number }
+  | { state: "ready"; files: number; symbols: number }
   | { state: "error"; message: string };
 
 let state: CodemapState = { state: "off" };
@@ -32,21 +28,14 @@ export function onCodemapChange(cb: () => void) {
 
 export const codemapEnabled = () => setting("pado.codemap.enabled", false);
 
-
-/** Makes sure the program is there; the first time, downloads and checks the pinned release. While
- *  the code map is on, agents get it as an MCP server (added in src-tauri/src/agent.rs). */
-async function ensure() {
-  const p = await tools.codemapInfo();
-  if (!p.installed) {
-    set({ state: "installing" });
-    await tools.codemapInstall();
-  }
-}
-
 let running: Promise<void> | null = null;
 let again: string | null = null;
 
-/** Indexes (or refreshes) a folder. Calls during a run are folded into one more run after it. */
+/**
+ * Reads how much the chart of a folder holds, for the status bar. The agents' servers read the
+ * folder themselves; this only tells the user the chart is there. Calls during a run are folded
+ * into one more run after it.
+ */
 export function indexFolder(root: string): Promise<void> {
   if (!codemapEnabled()) return Promise.resolve();
   if (running) {
@@ -55,16 +44,12 @@ export function indexFolder(root: string): Promise<void> {
   }
   running = (async () => {
     try {
-      await ensure();
-      set({ state: "indexing" });
-      const r = await tools.codemapIndex(root);
-      const line = r.output.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
-      const result = line ? JSON.parse(line) : null;
-      if (!r.success || result?.status !== "indexed") throw new Error(result?.error ?? r.output.trim().slice(-300));
-      set({ state: "ready", nodes: result.nodes ?? 0, edges: result.edges ?? 0 });
+      if (state.state !== "ready") set({ state: "indexing" });
+      const r = await tools.chartStats(root);
+      set({ state: "ready", files: r.files, symbols: r.symbols });
     } catch (e) {
       const message = String((e as Error)?.message ?? e);
-      console.warn("[codemap]", message);
+      console.warn("[chart]", message);
       set({ state: "error", message });
     } finally {
       running = null;
@@ -78,14 +63,14 @@ export function indexFolder(root: string): Promise<void> {
 
 let timer: number | undefined;
 
-/** Refreshes the map a little after agents stop changing files. */
+/** Counts again a little after agents stop changing files. */
 export function scheduleReindex(root: string) {
   if (!codemapEnabled() || state.state === "off") return;
   window.clearTimeout(timer);
   timer = window.setTimeout(() => void indexFolder(root), 4000);
 }
 
-/** Turns the code map on (installing and indexing `root`) or off. */
+/** Turns the chart on (for `root`, when a folder is open) or off. */
 export async function setCodemapEnabled(on: boolean, root: string | null) {
   await setSetting("pado.codemap.enabled", on);
   if (!on) {
@@ -93,14 +78,5 @@ export async function setCodemapEnabled(on: boolean, root: string | null) {
     return;
   }
   if (root) await indexFolder(root);
-  else {
-    try {
-      await ensure();
-      set({ state: "ready", nodes: 0, edges: 0 });
-    } catch (e) {
-      set({ state: "error", message: String((e as Error)?.message ?? e) });
-    }
-  }
+  else set({ state: "ready", files: 0, symbols: 0 });
 }
-
-export const CODEMAP_INFO = { name: "Codebase Memory MCP", version: VERSION, license: "MIT", url: "https://github.com/DeusData/codebase-memory-mcp" };

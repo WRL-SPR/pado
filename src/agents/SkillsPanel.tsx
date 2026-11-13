@@ -141,7 +141,7 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
           <button type="button" className="primary" disabled={busy} onClick={loadPack}>검토하고 설치</button>
         </div>
         <ul>
-          <li><b>해도</b> <span className="muted">· 코드 지도예요. 에이전트가 grep 대신 함수 호출 관계로 찾아요 (MCP, Pado 기본 제공)</span></li>
+          <li><b>해도</b> <span className="muted">· 코드 지도예요. 에이전트가 grep 대신 항로와 정의, 쓰는 곳을 물어요 (MCP, Pado가 직접 만든 것)</span></li>
           <li><b>영향 범위</b> <span className="muted">· 변경 검토에서 바뀐 함수를 부르는 곳을 보여 줘요 (Pado 기본 제공)</span></li>
           {RECOMMENDED.map((r) => (
             <li key={r.found.name}>

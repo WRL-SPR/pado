@@ -23,14 +23,18 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// The part of a worker's brief about the code its item may touch; empty when the item names no
 /// files or the index reads none of them.
 #[tauri::command]
-pub async fn board_packet(app: AppHandle, state: State<'_, Workspaces>, cwd: String, files: Vec<String>) -> Result<String, String> {
+pub async fn board_packet(app: AppHandle, state: State<'_, Workspaces>, cwd: String, files: Vec<String>, goal: String) -> Result<String, String> {
     check_place(&app, &state, &cwd)?;
-    blocking(move || packet_of(&cwd, &files)).await
+    blocking(move || packet_of(&cwd, &files, &goal)).await
 }
 
-fn packet_of(cwd: &str, files: &[String]) -> String {
+fn packet_of(cwd: &str, files: &[String], goal: &str) -> String {
     if files.is_empty() {
-        return String::new();
+        // No range was given: the route for the goal's words stands in, so the worker still
+        // starts from the right files rather than from a search.
+        return pado_index::chart::route_text(&Index::build(Path::new(cwd)), goal, 6)
+            .map(|route| format!("## 해도 (Pado가 미리 그려 둔 항로예요. 이 파일들부터 보면 찾아다니지 않아도 돼요)\n{route}"))
+            .unwrap_or_default();
     }
     let packet = Index::build(Path::new(cwd)).packet(files, PACKET_BUDGET);
     let needs: Vec<String> = packet.needs.iter().map(|n| format!("{}:{} {}", n.path, n.line + 1, n.signature)).collect();
@@ -64,6 +68,38 @@ fn plan_brief_of(root: &str, id: &str, goal: &str) -> String {
 #[tauri::command]
 pub fn board_plan_parse(text: String) -> Result<Vec<plan::Draft>, String> {
     plan::parse_plan(&text)
+}
+
+/// The chart (해도) for a session's agent: this program again with `--mcp-chart`, reading the
+/// folder the session works in. Nothing to install and nothing kept on disk.
+pub fn chart_server(cwd: &str) -> Result<crate::registry::McpServer, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+    Ok(crate::registry::McpServer {
+        id: "pado-chart".into(),
+        name: "chart".into(),
+        command: exe,
+        args: vec!["--mcp-chart".into()],
+        env: [("PADO_CHART_ROOT".to_string(), cwd.to_string())].into(),
+        enabled: true,
+        ..Default::default()
+    })
+}
+
+#[derive(serde::Serialize)]
+pub struct ChartStats {
+    files: usize,
+    symbols: usize,
+}
+
+/// How much the chart of a folder holds, for the status bar.
+#[tauri::command]
+pub async fn chart_stats(app: AppHandle, state: State<'_, Workspaces>, root: String) -> Result<ChartStats, String> {
+    check_place(&app, &state, &root)?;
+    blocking(move || {
+        let stats = Index::build(Path::new(&root)).stats();
+        ChartStats { files: stats.files, symbols: stats.symbols }
+    })
+    .await
 }
 
 fn facts(index: &Index, board: &Board) -> Facts {
@@ -186,10 +222,13 @@ mod tests {
     fn a_real_folder_gives_a_packet_a_plan_check_and_a_planning_brief() {
         let p = Project::new("plan", &[("src/store.ts", STORE), ("src/ui/panel.ts", PANEL), ("src/reset.ts", RESET), ("notes.lua", "x = 1\n")]);
         // The packet for the panel: what it takes from the store, then what it defines itself.
-        let packet = packet_of(&p.cwd(), &["src/ui".to_string()]);
+        let packet = packet_of(&p.cwd(), &["src/ui".to_string()], "");
         assert!(packet.starts_with("## 코드"), "{packet}");
         assert!(packet.contains("- src/store.ts:2 function load(root: string): Item[]") && packet.contains("- src/ui/panel.ts (5줄)") && packet.contains("  - function Panel(root: string): Item[]"), "{packet}");
-        assert_eq!(packet_of(&p.cwd(), &[]), "");
+        // With no range, the route for the goal's words stands in; with neither, nothing.
+        let route = packet_of(&p.cwd(), &[], "Panel이 load를 부르는 방식 바꾸기");
+        assert!(route.starts_with("## 해도") && route.contains("1. src/store.ts (5줄)") && route.contains("2. src/ui/panel.ts (5줄) ← src/store.ts"), "{route}");
+        assert_eq!(packet_of(&p.cwd(), &[], "아무 이름도 없는 목표"), "");
         // The plan: the panel builds on the store, and nothing says which goes first.
         let board = Board { items: vec![item("store", &["src/store.ts"], &[]), item("ui", &["src/ui"], &[]), item("misc", &["notes.lua"], &[])], ..Default::default() };
         let found = problems_of(&p.cwd(), &board);

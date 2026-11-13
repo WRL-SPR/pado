@@ -240,13 +240,13 @@ fn memory_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::M
     Ok(crate::registry::McpServer { id: "pado-memory".into(), name: "memory".into(), command: exe, args: vec!["--mcp-memory".into()], env: env.into(), enabled: true, ..Default::default() })
 }
 
-/// The registered servers that are on, plus Pado's own (the code map while it is on and
-/// installed, the task's browser while it is on), each under a key every agent accepts
+/// The registered servers that are on, plus Pado's own (the chart while it is on, the task's
+/// browser while it is on), each under a key every agent accepts
 /// (letters, digits, - and _), made unique.
 fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registry::McpServer)> {
     let mut list = Vec::new();
     if o.codemap {
-        if let Ok(c) = crate::tools::codemap_server(app) {
+        if let Ok(c) = crate::plan::chart_server(&o.cwd) {
             list.push(c);
         }
     }
