@@ -593,10 +593,10 @@ function McpPanel({ root }: { root: string | null }) {
               void setCodemapEnabled(e.target.checked, root);
             }}
           />
-          <span className="sr-only">코드 지도 사용</span>
+          <span className="sr-only">해도 사용</span>
         </label>
         <div className="mcp-text">
-          <b>코드 지도 <span className="muted">· Pado 기본 제공</span></b>
+          <b>해도 <span className="muted">· Pado 기본 제공</span></b>
           <span className="muted small">
             폴더를 함수 호출 그래프로 색인해서, 에이전트가 grep 대신 "이 함수를 부르는 곳", "이 변경이 닿는 곳"을 바로 찾게 해요.
             색인은 이 컴퓨터에만 저장되고 밖으로 보내지 않아요.

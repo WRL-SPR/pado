@@ -462,7 +462,7 @@ function StartStep({ onOpenFolder }: { onOpenFolder: (dir: string) => Promise<vo
   return (
     <section className="ob-step">
       <h2>무엇부터 할까요?</h2>
-      <p className="ob-lead">폴더를 열면 Pado가 코드 지도를 만들고, 에이전트에게 바로 일을 맡길 수 있어요.</p>
+      <p className="ob-lead">폴더를 열면 Pado가 해도(코드 지도)를 만들고, 에이전트에게 바로 일을 맡길 수 있어요.</p>
       <div className="ob-cards two">
         <button type="button" className="ob-card action" onClick={() => void openDir()}>
           <FolderOpen size={22} aria-hidden="true" />

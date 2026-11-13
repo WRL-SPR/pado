@@ -188,7 +188,7 @@ function GoalForm({ board, sessions, onClose }: { board: WorkBoard; sessions: { 
       ) : (
         <p className="small muted">계획을 세울 세션이 없어요. 세션을 하나 시작해 주세요.</p>
       )}
-      <p className="small muted">세션은 계획만 세워요. Pado가 코드 지도를 같이 보내고, 온 계획은 '결정했어요'를 누르기 전에는 시작되지 않아요. 한 번만 쓰니 생각을 잘하는 모델의 세션을 골라 주세요.</p>
+      <p className="small muted">세션은 계획만 세워요. Pado가 해도(코드 지도)를 같이 보내고, 온 계획은 '결정했어요'를 누르기 전에는 시작되지 않아요. 한 번만 쓰니 생각을 잘하는 모델의 세션을 골라 주세요.</p>
       {error && <p className="notice error small">{error}</p>}
       <div className="agent-setup-actions">
         <button type="button" className="secondary" onClick={onClose}>취소</button>

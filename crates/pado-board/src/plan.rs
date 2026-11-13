@@ -311,7 +311,7 @@ pub fn plan_brief(id: &str, goal: &str, map: &str) -> String {
         "## 목표",
         goal.trim(),
         "",
-        "## 코드 지도 (Pado가 읽어 둔 것이에요: 파일, 줄 수, 정의하는 것, ← 가져다 쓰는 파일)",
+        "## 해도 (Pado가 읽어 둔 코드 지도예요: 파일, 줄 수, 정의하는 것, ← 가져다 쓰는 파일)",
         if map.is_empty() { "(읽을 수 있는 코드가 없어요.)" } else { map },
         "",
         "## 쪼개는 규칙",

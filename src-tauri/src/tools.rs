@@ -165,7 +165,7 @@ pub struct Codemap {
 pub fn codemap_server(app: &AppHandle) -> Result<crate::registry::McpServer, String> {
     let (_, exe, cache) = codemap_paths(app)?;
     if !exe.is_file() {
-        return Err("코드 지도가 설치되지 않았어요".into());
+        return Err("해도가 설치되지 않았어요".into());
     }
     Ok(crate::registry::McpServer {
         id: "pado-codemap".into(),
@@ -301,7 +301,7 @@ pub fn github_server(app: &AppHandle, write: bool) -> Result<crate::registry::Mc
 pub async fn codemap_index(app: AppHandle, root: String) -> Result<Output, String> {
     let (_, exe, cache) = codemap_paths(&app)?;
     if !exe.is_file() {
-        return Err("코드 지도가 설치되지 않았어요".into());
+        return Err("해도가 설치되지 않았어요".into());
     }
     if !Path::new(&root).is_dir() {
         return Err("폴더가 아니에요".into());
