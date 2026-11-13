@@ -158,8 +158,7 @@ impl Index {
         }
         // Tests answer to the same words as the code they test; the code comes first.
         for (id, file) in self.all() {
-            let p = file.path.to_lowercase();
-            if p.starts_with("tests/") || p.contains("/tests/") || p.contains("/test/") || p.contains("test_") || p.contains(".test.") || p.contains("_test.") {
+            if crate::work::is_test(&file.path) {
                 seed[id as usize] *= 0.4;
             }
         }

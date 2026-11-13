@@ -316,6 +316,19 @@ pub fn hold_outside(v: Verdict, out: &[&str]) -> Verdict {
     }
 }
 
+/// Work that would close on its own waits for the user instead when its item asked for tests and
+/// no test reaches some of the code it changed: the tests passing says nothing about that code.
+/// `files` are the changed files no test takes from or names (the code index finds them).
+pub fn hold_untested(v: Verdict, item: &Item, files: &[&str]) -> Verdict {
+    match v {
+        Verdict::Done { result, checked } if item.tests && !files.is_empty() => {
+            let shown = if files.len() > 5 { format!("{} 외 {}개", files[..5].join(", "), files.len() - 5) } else { files.join(", ") };
+            Verdict::Review { result, checked, at: Stage::Tests, reason: format!("테스트는 통과했지만 바뀐 코드를 다루는 테스트를 찾지 못했어요: {shown}. 통과가 이 변경을 확인해 준 것은 아니에요.") }
+        }
+        v => v,
+    }
+}
+
 /// Where an item is at one step of the flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageState {
@@ -641,5 +654,17 @@ mod tests {
         let b = board(vec![item("a"), Item { tests: false, ..item("b") }]);
         assert!(brief(&b.items[0], &b, &Bundle::default(), &flow()).contains("테스트는 Pado가 돌려요"));
         assert!(!brief(&b.items[1], &b, &Bundle::default(), &flow()).contains("테스트는 Pado가 돌려요"));
+    }
+
+    #[test]
+    fn passing_tests_do_not_close_work_they_never_touch() {
+        let done = || Verdict::Done { result: "했어요".into(), checked: "테스트 통과".into() };
+        assert_eq!(kind(&hold_untested(done(), &item("a"), &[])), "done");
+        match hold_untested(done(), &item("a"), &["src/reset.ts"]) {
+            Verdict::Review { reason, at, .. } => assert!(reason.contains("src/reset.ts") && reason.contains("통과했지만") && at == Stage::Tests),
+            other => panic!("{}", kind(&other)),
+        }
+        // An item that didn't ask for tests isn't held to them.
+        assert_eq!(kind(&hold_untested(done(), &Item { tests: false, ..item("a") }, &["src/reset.ts"])), "done");
     }
 }

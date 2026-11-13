@@ -549,3 +549,13 @@ export function heldOutside(v: Verdict, out: string[]): Verdict {
   if (v.kind !== "done" || !out.length) return v;
   return { kind: "review", at: "danger", result: v.result, checked: v.checked, reason: `건드리기로 한 범위 밖의 파일을 바꿨어요: ${some(out, 5)}. 맡긴 범위가 맞는지 확인해 주세요.` };
 }
+
+/**
+ * Work that would close on its own waits for the user instead when its item asked for tests and no
+ * test reaches some of the code it changed: the tests passing says nothing about that code.
+ * `files` are the changed files no test takes from or names (the code index finds them).
+ */
+export function heldUntested(v: Verdict, item: Pick<BoardItem, "tests">, files: string[]): Verdict {
+  if (v.kind !== "done" || !item.tests || !files.length) return v;
+  return { kind: "review", at: "tests", result: v.result, checked: v.checked, reason: `테스트는 통과했지만 바뀐 코드를 다루는 테스트를 찾지 못했어요: ${some(files, 5)}. 통과가 이 변경을 확인해 준 것은 아니에요.` };
+}

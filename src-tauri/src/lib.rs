@@ -146,6 +146,7 @@ pub fn run() {
             plan::board_packet,
             plan::board_plan,
             plan::board_breaches,
+            plan::board_untested,
             plan::board_plan_brief,
             plan::board_plan_parse,
             plan::chart_stats,

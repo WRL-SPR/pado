@@ -464,6 +464,8 @@ export const boardApi = {
   plan: (root: string, board: Board) => invoke<PlanProblem[]>("board_plan", { root, board }),
   /** Declarations an item reshaped that code outside its range takes. `before`: each changed file as it was when the item's work began. */
   breaches: (cwd: string, board: Board, id: string, before: [string, string][]) => invoke<{ text: string; conflict: boolean }[]>("board_breaches", { cwd, board, id, before }),
+  /** The changed files no test takes from or names; empty when the folder has no tests at all. */
+  untested: (cwd: string, files: string[]) => invoke<string[]>("board_untested", { cwd, files }),
   /** What a session is asked to split a goal into items: the goal, the code map and the rules. */
   planBrief: (root: string, id: string, goal: string) => invoke<string>("board_plan_brief", { root, id, goal }),
   /** The plan in a session's answer; rejects with what is wrong with it. `after` holds numbers from 1. */

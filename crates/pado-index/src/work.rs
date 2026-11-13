@@ -26,6 +26,13 @@ pub fn within(path: &str, ranges: &[String]) -> bool {
     ranges.iter().map(|r| low(r)).any(|r| !r.is_empty() && (p == r || p.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))))
 }
 
+/// Whether a path is a test by where it is or what it is called: `tests/`, `test_x.py`,
+/// `x.test.ts`, `x_test.go`, `x.spec.ts`.
+pub fn is_test(path: &str) -> bool {
+    let p = low(path);
+    p.starts_with("tests/") || p.starts_with("test/") || p.contains("/tests/") || p.contains("/test/") || p.contains("/__tests__/") || p.contains("test_") || p.contains(".test.") || p.contains("_test.") || p.contains(".spec.")
+}
+
 /// One file taking a declaration from another.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Use {
@@ -269,6 +276,34 @@ impl Index {
         let mut out: Vec<&str> = self.all().filter(|(_, f)| self.taken(f).iter().any(|(g, _, n)| *g == id && (n == base || n == "*"))).map(|(_, f)| f.path.as_str()).collect();
         out.sort_unstable();
         out
+    }
+
+    /// The files among `files` whose code no test reaches: no test file takes anything from them
+    /// and none names one of their declarations. None when the project has no test files at all,
+    /// which is a different thing to say; files in a language the index can't read, and tests
+    /// themselves, are left out.
+    ///
+    /// Passing tests say nothing about code they never touch. This is a look at names, not a
+    /// coverage run: a test that reaches a file only through another file is not seen.
+    pub fn untested<'a>(&self, files: &'a [String]) -> Option<Vec<&'a str>> {
+        let tests: Vec<(u32, &File)> = self.all().filter(|(_, f)| is_test(&f.path)).collect();
+        if tests.is_empty() {
+            return None;
+        }
+        let mut out = vec![];
+        for path in files {
+            let Some(&id) = self.by_path.get(&crate::norm_path(path)) else { continue };
+            let Some(file) = self.files[id as usize].as_ref() else { continue };
+            if is_test(&file.path) || Lang::of(&file.path).is_none() || file.symbols.is_empty() {
+                continue;
+            }
+            let taken = tests.iter().any(|(_, t)| self.taken(t).iter().any(|(g, _, _)| *g == id));
+            let named = || file.symbols.iter().filter(|s| s.parent.is_none() && s.name.len() >= 4).take(20).any(|s| self.references(&s.name, 200).iter().any(|r| is_test(&r.path)));
+            if !taken && !named() {
+                out.push(path.as_str());
+            }
+        }
+        Some(out)
     }
 
     /// The whole project as a planner needs it: what each file defines and which files it leans
@@ -533,5 +568,24 @@ mod tests {
                 "src/ui/panel.ts [\"Panel\"] <- [\"src/store.ts\", \"src/format.ts\"] (0 users)",
             ]
         );
+    }
+
+    #[test]
+    fn changed_code_no_test_reaches_is_named() {
+        let i = index(&[
+            ("src/store.ts", STORE),
+            ("src/format.ts", FORMAT),
+            ("src/reset.ts", OTHER),
+            ("src/store.test.ts", "import { load } from \"./store\";\ntest(\"loads\", () => load(\".\"));\n"),
+            ("tests/titles.py", "# checks title() by hand\n"),
+            ("notes.lua", "x = 1\n"),
+        ]);
+        assert!(is_test("src/store.test.ts") && is_test("tests/a.py") && is_test("pkg/x_test.go") && is_test("a/test_x.py") && is_test("web/x.spec.ts"));
+        assert!(!is_test("src/store.ts") && !is_test("src/contest.ts") && !is_test("latest/x.ts"));
+        // The store is imported by a test; format.ts is only named in one; reset.ts is neither.
+        let changed = s(&["src/store.ts", "src/format.ts", "src/reset.ts", "src/store.test.ts", "notes.lua", "gone.ts"]);
+        assert_eq!(i.untested(&changed), Some(vec!["src/reset.ts"]));
+        // A project without tests: nothing to say file by file.
+        assert_eq!(project().untested(&s(&["src/store.ts"])), None);
     }
 }

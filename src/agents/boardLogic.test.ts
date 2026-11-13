@@ -1,7 +1,7 @@
 // node --test src/agents/boardLogic.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, explored, flagsOf, heldOutside, kept, ownChanges, nextFor, outside, overlaps, parseReply, queueFull, relative, report, reviewQueue, signalsOf, stages, startTally, tally, REVIEW_KEEP, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic.ts";
+import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, explored, flagsOf, heldOutside, heldUntested, kept, ownChanges, nextFor, outside, overlaps, parseReply, queueFull, relative, report, reviewQueue, signalsOf, stages, startTally, tally, REVIEW_KEEP, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic.ts";
 
 const BOUNCE_LIMIT = DEFAULT_FLOW.bounce_limit;
 const RESULT_LIMIT = DEFAULT_FLOW.result_limit;
@@ -286,4 +286,13 @@ test("work that left its range waits for the user instead of closing on its own"
   const bundle = { progress: [], commits: [], testCommand: null };
   assert.match(brief(b.items[0], b, bundle), /테스트는 Pado가 돌려요/);
   assert.doesNotMatch(brief(b.items[1], b, bundle), /테스트는 Pado가 돌려요/);
+});
+
+test("passing tests do not close work they never touch", () => {
+  const done = { kind: "done", result: "했어요", checked: "테스트 통과" } as const;
+  assert.deepEqual(heldUntested(done, { tests: true }, []), done);
+  const held = heldUntested(done, { tests: true }, ["src/reset.ts"]);
+  assert.ok(held.kind === "review" && held.at === "tests" && held.reason.includes("src/reset.ts") && held.reason.includes("통과했지만"));
+  // An item that didn't ask for tests isn't held to them.
+  assert.deepEqual(heldUntested(done, { tests: false }, ["src/reset.ts"]), done);
 });

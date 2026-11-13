@@ -192,6 +192,18 @@ fn breaches_of(cwd: &str, board: &Board, id: &str, before: &[(String, String)]) 
     })
 }
 
+/// The changed files of a turn that no test reaches; empty when every one is reached, or when
+/// the folder has no tests to speak of.
+#[tauri::command]
+pub async fn board_untested(app: AppHandle, state: State<'_, Workspaces>, cwd: String, files: Vec<String>) -> Result<Vec<String>, String> {
+    check_place(&app, &state, &cwd)?;
+    blocking(move || untested_of(&cwd, &files)).await?
+}
+
+fn untested_of(cwd: &str, files: &[String]) -> Result<Vec<String>, String> {
+    with_index(cwd, |index| index.untested(files).unwrap_or_default().into_iter().map(String::from).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +273,19 @@ mod tests {
         // The planning brief carries the map of this folder.
         let brief = plan_brief_of(&p.cwd(), "p1", "저장에 재시도 넣기").unwrap();
         assert!(brief.contains("- src/store.ts (5줄): Item, load, save") && brief.contains("- src/ui/panel.ts (5줄): Panel ← src/store.ts"), "{brief}");
+    }
+
+    #[test]
+    fn changed_code_no_test_reaches_is_found_in_a_real_folder() {
+        let test = "import { load } from \"./store\";\ntest(\"loads\", () => load(\".\"));\n".replace("\n", "
+");
+        let p = Project::new("untested", &[("src/store.ts", STORE), ("src/ui/panel.ts", PANEL), ("src/reset.ts", RESET), ("src/store.test.ts", &test)]);
+        let changed = vec!["src/store.ts".to_string(), "src/reset.ts".to_string(), "src/ui/panel.ts".to_string()];
+        // The store has a test that imports it; the other two have none.
+        assert_eq!(untested_of(&p.cwd(), &changed).unwrap(), ["src/reset.ts", "src/ui/panel.ts"]);
+        // A folder with no tests at all: nothing is said file by file.
+        let bare = Project::new("untested-none", &[("src/store.ts", STORE), ("src/reset.ts", RESET)]);
+        assert!(untested_of(&bare.cwd(), &changed).unwrap().is_empty());
     }
 
     #[test]

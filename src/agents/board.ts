@@ -3,7 +3,7 @@
 // turn ends Pado reads the closing line, runs the checks and decides whether the item is done. The
 // rules themselves are in boardLogic.ts; this file ties them to the sessions and to disk.
 import { boardApi, checkpoint, gate, type PlanProblem } from "../lib/ipc";
-import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, heldOutside, isReady, judge, kept, nextFor, outside, ownChanges, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
+import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, heldOutside, heldUntested, isReady, judge, kept, nextFor, outside, ownChanges, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
 import type { Item, TurnEnd } from "./session";
 import type { Task, TaskStore } from "./tasks";
 
@@ -385,6 +385,14 @@ export class WorkBoard {
     }
     // Told to stay in its range, it didn't: a person looks before this closes.
     v = heldOutside(v, outside({ files: it.files, changed }));
+    // Tests that passed say nothing about changed code no test reaches.
+    if (v.kind === "done" || v.kind === "review") {
+      const bare = await boardApi.untested(task.session.cwd, changed.filter((f) => !/^([a-zA-Z]:|\/)/.test(f)).slice(0, 60)).catch(() => []);
+      if (bare.length) {
+        signals = [...signalsOf([{ level: "warn", rule: "untested", text: `바뀐 코드를 다루는 테스트를 찾지 못했어요: ${bare.slice(0, 5).join(", ")}${bare.length > 5 ? ` 외 ${bare.length - 5}개` : ""}` }]), ...signals].slice(0, 10);
+        v = heldUntested(v, it, bare);
+      }
+    }
     // How much the worker had to find out for itself before its first edit: the packet's report card.
     if ((v.kind === "done" || v.kind === "review") && !this.counted.has(it.id)) {
       this.counted.add(it.id);
