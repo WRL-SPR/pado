@@ -9,6 +9,15 @@ pub enum Lang {
     TypeScript,
     Tsx,
     Python,
+    Go,
+    Java,
+    CSharp,
+    C,
+    Cpp,
+    Ruby,
+    Php,
+    Kotlin,
+    Swift,
 }
 
 impl Lang {
@@ -20,6 +29,16 @@ impl Lang {
             "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Lang::TypeScript),
             "tsx" | "jsx" => Some(Lang::Tsx),
             "py" | "pyi" => Some(Lang::Python),
+            "go" => Some(Lang::Go),
+            "java" => Some(Lang::Java),
+            "cs" => Some(Lang::CSharp),
+            "c" => Some(Lang::C),
+            // A header may be either; the C++ grammar reads both.
+            "h" | "hpp" | "hh" | "hxx" | "cpp" | "cc" | "cxx" => Some(Lang::Cpp),
+            "rb" => Some(Lang::Ruby),
+            "php" => Some(Lang::Php),
+            "kt" | "kts" => Some(Lang::Kotlin),
+            "swift" => Some(Lang::Swift),
             _ => None,
         }
     }
@@ -30,6 +49,15 @@ impl Lang {
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
+            Lang::Go => tree_sitter_go::LANGUAGE.into(),
+            Lang::Java => tree_sitter_java::LANGUAGE.into(),
+            Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Lang::C => tree_sitter_c::LANGUAGE.into(),
+            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
         }
     }
 }
@@ -71,6 +99,28 @@ impl Parsers {
         walk(tree.root_node(), text.as_bytes(), lang, None, 0, &mut out);
         out
     }
+
+    /// The syntax tree of `text` as the grammar sees it, for finding out what a language's
+    /// declarations are called when teaching this file a new one.
+    pub fn tree(&mut self, path: &str, text: &str) -> Option<String> {
+        let lang = Lang::of(path)?;
+        let tree = self.get(lang)?.parse(text, None)?;
+        fn show(node: Node, depth: usize, field: Option<&str>, out: &mut String) {
+            if depth > 7 {
+                return;
+            }
+            out.push_str(&format!("{}{}{}\n", "  ".repeat(depth), field.map(|f| format!("{f}: ")).unwrap_or_default(), node.kind()));
+            let mut cursor = node.walk();
+            for (i, child) in node.children(&mut cursor).enumerate() {
+                if child.is_named() {
+                    show(child, depth + 1, node.field_name_for_child(i as u32), out);
+                }
+            }
+        }
+        let mut out = String::new();
+        show(tree.root_node(), 0, None, &mut out);
+        Some(out)
+    }
 }
 
 /// How a node kind counts: a definition of some kind, a container to look inside, or neither.
@@ -78,6 +128,8 @@ enum Role {
     Define(&'static str),
     /// Holds definitions; its own name becomes their parent when it has one.
     Inside,
+    /// Holds definitions without owning them: a namespace, a header guard, a list of declarations.
+    Through,
     Skip,
 }
 
@@ -105,7 +157,86 @@ fn role(lang: Lang, kind: &str) -> Role {
             "module" | "decorated_definition" | "block" => Inside,
             _ => Skip,
         },
+        Lang::Go => match kind {
+            "function_declaration" | "method_declaration" | "method_elem" => Define("function"),
+            "type_spec" | "type_alias" => Define("type"),
+            "const_spec" | "var_spec" => Define("const"),
+            "source_file" | "type_declaration" | "const_declaration" | "var_declaration" | "var_spec_list" => Through,
+            _ => Skip,
+        },
+        Lang::Java => match kind {
+            "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration" | "annotation_type_declaration" => Define("type"),
+            "method_declaration" | "constructor_declaration" => Define("function"),
+            "program" | "enum_body_declarations" => Through,
+            _ => Skip,
+        },
+        Lang::CSharp => match kind {
+            "class_declaration" | "struct_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration" | "delegate_declaration" => Define("type"),
+            "method_declaration" | "constructor_declaration" => Define("function"),
+            "property_declaration" => Define("const"),
+            "compilation_unit" | "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => Through,
+            _ => Skip,
+        },
+        Lang::C | Lang::Cpp => match kind {
+            "function_definition" | "declaration" | "field_declaration" | "preproc_function_def" => Define("function"),
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" | "type_definition" | "alias_declaration" | "concept_definition" => Define("type"),
+            "preproc_def" => Define("const"),
+            "translation_unit" | "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" | "linkage_specification" | "declaration_list" | "namespace_definition" | "template_declaration" => Through,
+            _ => Skip,
+        },
+        Lang::Ruby => match kind {
+            "method" | "singleton_method" => Define("function"),
+            "class" | "module" => Define("type"),
+            "program" | "body_statement" => Through,
+            _ => Skip,
+        },
+        Lang::Php => match kind {
+            "function_definition" | "method_declaration" => Define("function"),
+            "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => Define("type"),
+            "program" | "namespace_definition" | "compound_statement" | "declaration_list" => Through,
+            _ => Skip,
+        },
+        Lang::Kotlin => match kind {
+            "function_declaration" => Define("function"),
+            "class_declaration" | "object_declaration" | "type_alias" => Define("type"),
+            "source_file" | "class_body" | "enum_class_body" | "companion_object" => Through,
+            _ => Skip,
+        },
+        Lang::Swift => match kind {
+            "function_declaration" | "protocol_function_declaration" | "init_declaration" => Define("function"),
+            "class_declaration" | "protocol_declaration" | "typealias_declaration" => Define("type"),
+            "source_file" | "class_body" | "protocol_body" | "enum_class_body" => Through,
+            _ => Skip,
+        },
     }
+}
+
+/// The name a definition gives. Most grammars have a field for it; C's is at the bottom of its
+/// declarator (`int *(*name)(void)`), and there only a declaration of a function is one of ours.
+fn name_of<'a>(node: Node, src: &'a [u8], lang: Lang) -> Option<&'a str> {
+    if let Some(name) = node.child_by_field_name("name") {
+        // `A::B` and `A\B` name B.
+        return text_of(name, src).rsplit([':', '\\', '.']).next();
+    }
+    // Kotlin's `typealias Id = Int` keeps its name under "type".
+    if (lang, node.kind()) == (Lang::Kotlin, "type_alias") {
+        return node.child_by_field_name("type").map(|n| text_of(n, src));
+    }
+    if !matches!(lang, Lang::C | Lang::Cpp) {
+        return None;
+    }
+    let wants_function = matches!(node.kind(), "declaration" | "field_declaration");
+    let (mut at, mut function) = (node, false);
+    while let Some(next) = at.child_by_field_name("declarator") {
+        function |= next.kind() == "function_declarator";
+        at = next;
+    }
+    if at.id() == node.id() || (wants_function && !function) {
+        return None;
+    }
+    // `Type::method` defined outside its class: the method.
+    let leaf = if at.kind() == "qualified_identifier" { at.child_by_field_name("name").unwrap_or(at) } else { at };
+    matches!(leaf.kind(), "identifier" | "field_identifier" | "type_identifier").then(|| text_of(leaf, src))
 }
 
 fn text_of<'a>(node: Node, src: &'a [u8]) -> &'a str {
@@ -113,10 +244,26 @@ fn text_of<'a>(node: Node, src: &'a [u8]) -> &'a str {
 }
 
 /// The declaration without its body, squeezed onto one line and cut to a sensible length.
-fn signature(node: Node, src: &[u8]) -> String {
+fn signature(node: Node, src: &[u8], lang: Lang) -> String {
     let end = node.child_by_field_name("body").map_or(node.end_byte(), |b| b.start_byte());
     let raw = std::str::from_utf8(&src[node.start_byte()..end.max(node.start_byte())]).unwrap_or("");
-    let mut out = String::new();
+    let raw = match (lang, node.kind()) {
+        // A typedef's name comes after its body, so it is kept whole.
+        (Lang::C | Lang::Cpp, "type_definition") => raw,
+        // A method with nothing in it has no body to stop at; its first line is the declaration.
+        (Lang::Ruby, _) => raw.split(['\n', ';']).next().unwrap_or(raw),
+        // Where the grammar has no field for the body, the opening brace still ends the declaration.
+        _ if node.child_by_field_name("body").is_none() => raw.split_once('{').map_or(raw, |(head, _)| head),
+        _ => raw,
+    };
+    // Go writes the keyword once for a group; each declaration is shown with its own.
+    let keyword = match (lang, node.kind()) {
+        (Lang::Go, "type_spec" | "type_alias") => "type ",
+        (Lang::Go, "const_spec") => "const ",
+        (Lang::Go, "var_spec") => "var ",
+        _ => "",
+    };
+    let mut out = String::from(keyword.trim_end());
     for word in raw.split_whitespace() {
         if out.len() + word.len() > 240 {
             out.push('…');
@@ -139,13 +286,14 @@ fn walk(node: Node, src: &[u8], lang: Lang, parent: Option<&str>, depth: u32, ou
     for child in node.named_children(&mut cursor) {
         match role(lang, child.kind()) {
             Role::Skip => {}
+            Role::Through => walk(child, src, lang, parent, depth + 1, out),
             Role::Inside => {
                 // `impl Foo { … }` and `mod foo { … }` name what their contents belong to.
                 let named = child.child_by_field_name("type").or_else(|| child.child_by_field_name("name")).map(|n| text_of(n, src));
                 walk(child, src, lang, named.or(parent), depth + 1, out);
             }
             Role::Define(kind) => {
-                let Some(name) = child.child_by_field_name("name").map(|n| text_of(n, src)) else { continue };
+                let Some(name) = name_of(child, src, lang) else { continue };
                 // Destructuring (`const { a, b } = …`) has a pattern for a name; not one symbol.
                 if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
                     continue;
@@ -156,12 +304,15 @@ fn walk(node: Node, src: &[u8], lang: Lang, parent: Option<&str>, depth: u32, ou
                     kind,
                     line: child.start_position().row as u32,
                     end: child.end_position().row as u32,
-                    signature: signature(child, src),
+                    signature: signature(child, src, lang),
                     parent: parent.map(str::to_string),
                 });
                 // A type's methods are worth knowing by name too.
                 if kind == "type" {
-                    if let Some(body) = child.child_by_field_name("body") {
+                    // Not every grammar names the body; then the members are among the children.
+                    // In C what is among them is the type being named again, not a member.
+                    let body = child.child_by_field_name("body").or((!matches!(lang, Lang::C | Lang::Cpp)).then_some(child));
+                    if let Some(body) = body {
                         walk(body, src, lang, Some(name), depth + 1, out);
                     }
                 }
@@ -201,6 +352,52 @@ mod tests {
         let src = "import os\n\ndef add(a, b):\n    def helper():\n        pass\n    return a + b\n\nclass Calc:\n    def mul(self, a, b):\n        return a * b\n\n@decorated\ndef wrapped():\n    pass\n";
         assert_eq!(names("a.py", src), ["function add", "type Calc", "function Calc.mul", "function wrapped"]);
         assert_eq!(Parsers::default().symbols("a.py", src)[0].signature, "def add(a, b)");
+    }
+
+    fn lines(path: &str, text: &str) -> Vec<String> {
+        Parsers::default().symbols(path, text).iter().map(|s| format!("{}{}", if s.parent.is_some() { "  " } else { "" }, s.signature)).collect()
+    }
+
+    #[test]
+    fn go_java_and_c_sharp_definitions() {
+        let go = "package store\n\nimport \"fmt\"\n\nconst Limit = 3\n\ntype Item struct {\n\tID string\n}\n\ntype Reader interface {\n\tRead(id string) (Item, error)\n}\n\nfunc Load(root string) ([]Item, error) {\n\treturn nil, nil\n}\n\nfunc (i *Item) Title() string { return fmt.Sprint(i.ID) }\n";
+        assert_eq!(lines("a.go", go), ["const Limit = 3", "type Item struct", "type Reader interface", "func Load(root string) ([]Item, error)", "func (i *Item) Title() string"]);
+        let java = "package app.model;\n\npublic class User implements Named {\n    private final String name;\n    public User(String name) { this.name = name; }\n    public String name() { return name; }\n}\ninterface Named { String name(); }\nenum Kind { A, B; int size() { return 1; } }\nrecord Point(int x, int y) {}\n";
+        assert_eq!(lines("A.java", java), ["public class User implements Named", "  public User(String name)", "  public String name()", "interface Named", "  String name();", "enum Kind", "  int size()", "record Point(int x, int y)"]);
+        assert_eq!(names("A.java", java)[1], "method User.User");
+        let cs = "using System;\nnamespace App.Models\n{\n    public class User : INamed\n    {\n        public string Name { get; set; }\n        public User(string name) { Name = name; }\n        public string Title() => Name;\n    }\n    public interface INamed { string Title(); }\n    public enum Kind { A, B }\n    public struct Size { public int W; }\n}\n";
+        // A namespace holds its types without owning them.
+        assert_eq!(lines("A.cs", cs), ["public class User : INamed", "  public string Name", "  public User(string name)", "  public string Title()", "public interface INamed", "  string Title();", "public enum Kind", "public struct Size"]);
+    }
+
+    #[test]
+    fn c_and_cpp_definitions() {
+        let h = "#ifndef STORE_H\n#define STORE_H\n#define LIMIT 3\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\ntypedef struct item { int id; } item_t;\nstruct board { int n; };\nenum kind { KIND_A, KIND_B };\nint load(const char *root, item_t *out);\nstatic inline int size(void) { return 1; }\nextern int counter;\n#endif\n";
+        // Inside the header guard; a variable is not a declaration anyone calls.
+        assert_eq!(
+            names("a.h", h),
+            ["const STORE_H", "const LIMIT", "function MAX", "type item_t", "type board", "type kind", "function load", "function size"]
+        );
+        assert_eq!(lines("a.h", h)[3], "typedef struct item { int id; } item_t;");
+        assert_eq!(names("a.c", "#include \"a.h\"\nint counter = 0;\nint load(const char *root, item_t *out) { return 0; }\nstatic int helper(int x) { return x; }\n"), ["function load", "function helper"]);
+        let cpp = "namespace app {\nclass Board {\npublic:\n    Board(int n);\n    int size() const;\n    void add(int x) { n_ += x; }\nprivate:\n    int n_;\n};\ntemplate <typename T> T twice(T x) { return x + x; }\nusing Id = int;\nint Board::size() const { return n_; }\n}\n";
+        assert_eq!(names("a.cpp", cpp), ["type Board", "method Board.Board", "method Board.size", "method Board.add", "function twice", "type Id", "function size"]);
+    }
+
+    #[test]
+    fn ruby_php_kotlin_and_swift_definitions() {
+        let rb = "module App\n  class User < Base\n    def initialize(name)\n      @name = name\n    end\n    def self.find(id)\n    end\n    def title; @name; end\n  end\nend\ndef top_level(x)\nend\n";
+        assert_eq!(lines("a.rb", rb), ["module App", "  class User < Base", "  def initialize(name)", "  def self.find(id)", "  def title", "def top_level(x)"]);
+        assert_eq!(names("a.rb", rb)[2], "method User.initialize");
+        let php = "<?php\nnamespace App\\Models;\ninterface Named { public function name(): string; }\nclass User implements Named {\n    public function name(): string { return $this->name; }\n    public static function find(int $id): ?User { return null; }\n}\nenum Kind: string { case A = 'a'; }\nfunction slug(string $s): string { return $s; }\n";
+        assert_eq!(lines("a.php", php), ["interface Named", "  public function name(): string;", "class User implements Named", "  public function name(): string", "  public static function find(int $id): ?User", "enum Kind: string", "function slug(string $s): string"]);
+        let kt = "package app.model\n\nclass User(val name: String) : Named {\n    fun title(): String = name\n\n    companion object {\n        fun make(): User = User(\"x\")\n    }\n}\n\ninterface Named {\n    fun title(): String\n}\n\nobject Registry {\n    fun find(id: Int): User? = null\n}\n\ntypealias Id = Int\n\nfun topLevel(x: Int): Int = x\n";
+        assert_eq!(names("a.kt", kt), ["type User", "method User.title", "method User.make", "type Named", "method Named.title", "type Registry", "method Registry.find", "type Id", "function topLevel"]);
+        let swift = "protocol Named { func title() -> String }\nclass User: Named {\n    let name: String\n    init(name: String) { self.name = name }\n    func title() -> String { return name }\n}\nstruct Point { var x: Int }\nextension User { func shout() -> String { name } }\ntypealias Id = Int\nfunc topLevel(x: Int) -> Int { x }\n";
+        assert_eq!(
+            lines("a.swift", swift),
+            ["protocol Named", "  func title() -> String", "class User: Named", "  init(name: String)", "  func title() -> String", "struct Point", "extension User", "  func shout() -> String", "typealias Id = Int", "func topLevel(x: Int) -> Int"]
+        );
     }
 
     #[test]

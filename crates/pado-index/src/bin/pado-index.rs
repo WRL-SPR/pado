@@ -4,6 +4,11 @@
 //!   pado-index bench <folder>
 //!   pado-index context <folder> <file> <line from 1> [budget]
 //!   pado-index batch <requests.jsonl>
+//!   pado-index packet <folder> <budget> <file or folder>...
+//!   pado-index uses <folder> <file or folder> <file or folder>
+//!
+//! `packet` prints what a worker would be handed for a task that may touch those paths, and how
+//! it compares with reading the files; `uses` prints what the first path takes from the second.
 //!
 //! `batch` answers many cursors in one run, for measurements. Each line of the file is one request:
 //! `{"root", "path", "text", "line" (from 0), "budget", "edits": [{"path", "line", "before", "after"}]}`.
@@ -56,8 +61,14 @@ fn main() {
     if let (Some("batch"), Some(file)) = (args.first().map(String::as_str), args.get(1)) {
         return batch(file);
     }
+    // The syntax tree of one file, for teaching symbols.rs a language.
+    if let (Some("tree"), Some(file)) = (args.first().map(String::as_str), args.get(1)) {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        print!("{}", pado_index::symbols::Parsers::default().tree(file, &text).unwrap_or_else(|| "no grammar for this file\n".into()));
+        return;
+    }
     let (Some(mode), Some(root)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: pado-index bench <folder> | context <folder> <file> <line> [budget] | batch <requests.jsonl>");
+        eprintln!("usage: pado-index bench <folder> | context <folder> <file> <line> [budget] | batch <requests.jsonl> | packet <folder> <budget> <path>... | uses <folder> <path> <path>");
         std::process::exit(2);
     };
     let started = Instant::now();
@@ -119,6 +130,52 @@ fn main() {
             println!("# {} snippets in {:.2} ms (index built in {:.0} ms)", got.len(), t.elapsed().as_secs_f64() * 1000.0, built.as_secs_f64() * 1000.0);
             for s in got {
                 println!("--- {:?} {}:{} (score {:.2})\n{}", s.kind, s.path, s.line + 1, s.score, s.text);
+            }
+        }
+        "packet" => {
+            let budget = args.get(2).and_then(|b| b.parse().ok()).unwrap_or(6000);
+            let ranges: Vec<String> = args.iter().skip(3).cloned().collect();
+            let t = Instant::now();
+            let packet = index.packet(&ranges, budget);
+            let took = t.elapsed();
+            let mut size = 0;
+            for n in &packet.needs {
+                let line = format!("{}:{} {}", n.path, n.line + 1, n.signature);
+                size += line.len() + 3;
+                println!("need  {line}  ({} files)", n.users);
+            }
+            for o in &packet.outlines {
+                size += o.path.len() + 12 + o.symbols.iter().map(|s| s.len() + 5).sum::<usize>();
+                println!("file  {} ({} lines)", o.path, o.lines);
+                for s in &o.symbols {
+                    println!("        {s}");
+                }
+            }
+            // What a worker would otherwise open: the task's own files and each file it takes from.
+            let mut read: Vec<&str> = index.files_in(&ranges);
+            let from: Vec<String> = packet.needs.iter().map(|n| n.path.clone()).collect();
+            read.extend(from.iter().map(String::as_str));
+            read.sort_unstable();
+            read.dedup();
+            let whole: u64 = read.iter().filter_map(|p| std::fs::metadata(Path::new(root).join(p)).ok()).map(|m| m.len()).sum();
+            println!(
+                "# {} needs, {} files outlined, {} left out, {} unread, in {:.2} ms (index built in {:.0} ms)",
+                packet.needs.len(),
+                packet.outlines.len(),
+                packet.left_out,
+                packet.unread.len(),
+                took.as_secs_f64() * 1000.0,
+                built.as_secs_f64() * 1000.0
+            );
+            println!("# packet about {size} characters; the {} files it stands for are {whole} bytes", read.len());
+        }
+        "uses" => {
+            let (Some(a), Some(b)) = (args.get(2), args.get(3)) else {
+                eprintln!("uses needs two paths");
+                std::process::exit(2);
+            };
+            for u in index.uses(std::slice::from_ref(a), std::slice::from_ref(b)) {
+                println!("{} takes {} from {}", u.path, u.name, u.from);
             }
         }
         _ => std::process::exit(2),

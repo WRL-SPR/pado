@@ -15,6 +15,7 @@ use std::path::Path;
 
 pub mod imports;
 pub mod symbols;
+pub mod work;
 pub use symbols::{Lang, Symbol};
 
 /// Lines of code per piece compared for similarity, and how far the next piece starts after it.
@@ -201,6 +202,13 @@ fn family(lang: Lang) -> u8 {
         Lang::Rust => 0,
         Lang::TypeScript | Lang::Tsx => 1,
         Lang::Python => 2,
+        Lang::Go => 3,
+        Lang::Java | Lang::Kotlin => 4,
+        Lang::CSharp => 5,
+        Lang::C | Lang::Cpp => 6,
+        Lang::Ruby => 7,
+        Lang::Php => 8,
+        Lang::Swift => 9,
     }
 }
 
