@@ -20,9 +20,11 @@ pub struct Prompt {
     pub text: String,
     pub selection: Range<usize>,
     pub marked: Option<Range<usize>>,
+    pub multiline: bool,
 }
 
 impl Prompt {
+    pub fn chat()->Self{Self{multiline:true,..Default::default()}}
     fn byte_at(&self, units: usize) -> usize {
         let mut seen = 0;
         for (byte, c) in self.text.char_indices() {
@@ -39,9 +41,8 @@ impl Prompt {
         let start = self.byte_at(range.start);
         let end = self.byte_at(range.end.max(range.start));
         let units = self.text[..start].encode_utf16().count();
-        // A prompt is one line, with a small fixed cap; never grow a document in this field.
-        let text: String = text.chars().filter(|c| *c != '\r' && *c != '\n').take(2000).collect();
-        if self.text.len() - (end-start) + text.len() > 8192 { return; }
+        let text: String = text.chars().filter(|c| self.multiline || (*c != '\r' && *c != '\n')).take(if self.multiline{16000}else{2000}).collect();
+        if self.text.len() - (end-start) + text.len() > if self.multiline{16000}else{8192} { return; }
         self.text.replace_range(start..end, &text);
         let len = text.encode_utf16().count();
         self.selection = selected.map(|r| units+r.start.min(len)..units+r.end.min(len)).unwrap_or(units+len..units+len);
@@ -203,5 +204,11 @@ mod tests {
         p.selection = 0..2;
         p.replace(None, "다시", None, false);
         assert_eq!(p.text, "다시");
+    }
+    #[test]
+    fn chat_paste_keeps_lines_and_unicode_but_respects_its_budget(){
+        let mut p=Prompt::chat();p.replace(None,"첫 줄😀\n둘째 줄",None,false);assert_eq!(p.text,"첫 줄😀\n둘째 줄");
+        p.selection=0..p.text.encode_utf16().count();p.replace(None,"가".repeat(6000).as_str(),None,false);assert_eq!(p.text,"첫 줄😀\n둘째 줄");
+        let mut inline=Prompt::default();inline.replace(None,"a\nb",None,false);assert_eq!(inline.text,"ab");
     }
 }

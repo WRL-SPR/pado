@@ -1,6 +1,6 @@
-# Pado 네이티브 편집기 시험 셸
+# Pado 네이티브 편집기
 
-제품 목표·구현 상태·한도·AI 제공자 설정·미완료 항목은 [네이티브 편집기 검증표](../../docs/native-editor.md)에 있습니다. 기존 Tauri 앱과 별도로 실행합니다. 사용자의 프로젝트를 인자로 받으면 파일 또는 폴더를 엽니다.
+제품 목표·구현 상태·한도·AI 제공자 설정·미완료 항목은 [네이티브 편집기 검증표](../../docs/native-editor.md)에 있습니다. 개발 기본 실행은 저장소 루트에서 `npm run dev -- C:/path/to/project`입니다. 기존 Tauri 화면은 `npm run dev:legacy`로 실행합니다. 설치 앱 교체와 전체 기능 이식은 아직 완료되지 않았습니다.
 
 Windows PowerShell, 저장소 루트에서:
 

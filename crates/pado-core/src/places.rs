@@ -62,6 +62,10 @@ pub struct Workspaces {
     roots: Mutex<Vec<String>>,
 }
 
+impl Clone for Workspaces {
+    fn clone(&self) -> Self { Self { roots: Mutex::new(self.roots()) } }
+}
+
 impl Workspaces {
     /// The folders open in this run.
     pub fn roots(&self) -> Vec<String> {

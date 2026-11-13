@@ -5,7 +5,6 @@ use tauri::AppHandle;
 use crate::fs::{Workspaces, check_place};
 use crate::host::TauriHost;
 pub use pado_core::checkpoint::{FileChange, Restored};
-pub use pado_core::folders::folder_dir;
 
 /// Runs one blocking snapshot call for `root`, after checking that Pado may act there.
 async fn run<T: Send + 'static>(

@@ -5,8 +5,13 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
+    "dev": "node scripts/native.mjs dev",
+    "build": "node scripts/native.mjs build",
+    "test:native": "node scripts/native.mjs test",
+    "dev:web": "vite",
+    "build:web": "tsc && vite build",
+    "dev:legacy": "tauri dev",
+    "build:legacy": "tauri build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

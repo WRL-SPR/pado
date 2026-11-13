@@ -1,14 +1,15 @@
-//! Pado native shell, trial 5 (several cursors, whole-line moves, a tree that shows git's changes): one gpui window with the folder's tree down the side and a tab
-//! for each open file; it colours the code, edits it with undo, and asks the file's language
-//! server where names are defined and what is wrong. It exists to measure memory and start time against the Tauri app, not to be kept
-//! as is. The text, its undo and its colours are `pado-editor`'s and the talk with the server is
-//! `pado-lsp`'s; this file only draws them and passes on the keys.
+//! Pado's native workbench. The editor uses pado-editor and pado-lsp;
+//! workspace views reuse pado-core stores/processes and the shared chart service.
+//! Product parity and actual-window verification are tracked in docs/native-editor.md.
 //!
 //! Written from gpui's own examples and documentation (Apache-2.0). Zed's `editor` crate (GPL) was
 //! not read.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
 mod git_info;
+mod workspace;
+mod native_ui;
+mod theme;
 
 use std::io::{BufReader, BufWriter};
 use std::ops::Range;
@@ -20,7 +21,7 @@ use gpui::{
     App, Application, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, TitlebarOptions, UTF16Selection,
-    Window, WindowBounds, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
+    Window, WindowBounds, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
 use pado_editor::buffer::Done;
 use pado_editor::cursors::{self, Outcome};
@@ -35,26 +36,18 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory,
     ]
 );
 
 static START: OnceLock<Instant> = OnceLock::new();
 const PLAIN: u32 = 0xd7dae0;
+fn rgb(value:u32)->gpui::Rgba{gpui::rgb(theme::remap(value))}
+fn rgba(value:u32)->gpui::Rgba{gpui::rgba((theme::remap(value>>8)<<8)|(value&255))}
 
 /// The colour of each kind of code (Pado Ink, after One Dark).
 fn colour(kind: Kind) -> u32 {
-    match kind {
-        Kind::Keyword => 0xc678dd,
-        Kind::String => 0x98c379,
-        Kind::Comment => 0x6b7280,
-        Kind::Number | Kind::Constant | Kind::Attribute => 0xd19a66,
-        Kind::Function => 0x61afef,
-        Kind::Type => 0xe5c07b,
-        Kind::Property => 0xe06c75,
-        Kind::Operator => 0x56b6c2,
-        Kind::Punctuation => 0xabb2bf,
-    }
+    theme::syntax(kind)
 }
 const GUTTER: f32 = 64.;
 const ASYNC_SYNTAX_BYTES: usize = 128 * 1024;
@@ -86,6 +79,9 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 struct Editor {
+    workspace: Option<workspace::Workspace>,
+    native_input_bounds: Option<Bounds<Pixels>>,
+    native_input_focus: FocusHandle,
     document_epoch: u64,
     syntax_job: Option<Receiver<(PathBuf, u64, u64, Option<Syntax>)>>,
     syntax_requested: Option<(PathBuf, u64, u64)>,
@@ -163,6 +159,9 @@ impl Editor {
         })
         .detach();
         Editor {
+            workspace: None,
+            native_input_bounds: None,
+            native_input_focus: cx.focus_handle(),
             document_epoch: 0,
             syntax_job: None,
             syntax_requested: None,
@@ -398,6 +397,7 @@ impl Editor {
 
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
         if let Some(job) = &self.syntax_job {
             match job.try_recv() {
                 Ok((path, epoch, revision, syntax)) => {
@@ -718,7 +718,7 @@ impl Editor {
 
     /// Types `new` at every cursor, over what each has selected.
     fn insert(&mut self, new: &str, cx: &mut Context<Self>) {
-        if let Some(prompt) = &mut self.ai_prompt {
+        if let Some(prompt) = self.workspace_input_mut() {
             prompt.replace(None, new, None, false);
             return cx.notify();
         }
@@ -868,38 +868,41 @@ impl Editor {
         true
     }
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.backspace(); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.backspace(); return cx.notify(); }
         self.edit_all(|ed, s| (if s.is_empty() { ed.before(s.head)..s.head } else { s.range() }, String::new()), cx);
     }
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.delete(); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.delete(); return cx.notify(); }
         self.edit_all(|ed, s| (if s.is_empty() { s.head..ed.after(s.head) } else { s.range() }, String::new()), cx);
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_submit(cx) { return; }
         if let Some(prompt) = self.ai_prompt.take() {
             if !prompt.text.trim().is_empty() { self.start_ai(Some(prompt.text), cx); }
             return cx.notify();
         }
         self.insert(if self.crlf { "\r\n" } else { "\n" }, cx);
     }
+    fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) { self.insert("\n",cx); }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.as_ref().is_some_and(|w| w.typing) { return; }
         if self.accept_suggestion(cx) { return; }
         self.insert("    ", cx);
     }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.move_cursor(false, false); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, false); return cx.notify(); }
         self.move_all(false, |ed, s| if s.is_empty() { ed.before(s.head) } else { s.range().start }, cx);
     }
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.move_cursor(true, false); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(true, false); return cx.notify(); }
         self.move_all(false, |ed, s| if s.is_empty() { ed.after(s.head) } else { s.range().end }, cx);
     }
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.move_cursor(false, true); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, true); return cx.notify(); }
         self.move_all(true, |ed, s| ed.before(s.head), cx);
     }
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.move_cursor(true, true); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(true, true); return cx.notify(); }
         self.move_all(true, |ed, s| ed.after(s.head), cx);
     }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
@@ -1002,6 +1005,7 @@ impl Editor {
     }
 
     fn one_cursor(&mut self, _: &OneCursor, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.as_mut().is_some_and(|w| {let was=w.typing;w.typing=false;was}) { return cx.notify(); }
         if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() {
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
             self.note = "AI 제안을 취소했어요".into(); return cx.notify();
@@ -1015,7 +1019,7 @@ impl Editor {
         cx.notify();
     }
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.selection = 0..p.text.encode_utf16().count(); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.selection = 0..p.text.encode_utf16().count(); return cx.notify(); }
         self.invalidate_ai();
         self.more.clear();
         self.anchor = 0;
@@ -1023,13 +1027,13 @@ impl Editor {
         cx.notify();
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &self.ai_prompt { cx.write_to_clipboard(ClipboardItem::new_string(p.read(p.selection.clone()))); return; }
+        if let Some(p) = self.workspace_input() { cx.write_to_clipboard(ClipboardItem::new_string(p.read(p.selection.clone()))); return; }
         if let Some(t) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(t));
         }
     }
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { cx.write_to_clipboard(ClipboardItem::new_string(p.read(p.selection.clone()))); p.replace(None, "", None, false); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { cx.write_to_clipboard(ClipboardItem::new_string(p.read(p.selection.clone()))); p.replace(None, "", None, false); return cx.notify(); }
         if let Some(t) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(t));
             self.insert("", cx);
@@ -1142,6 +1146,7 @@ impl Editor {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w)=self.workspace.as_mut(){w.typing=false;}
         self.ai_prompt = None;
         self.selecting = true;
         self.goal_col = None;
@@ -1186,29 +1191,29 @@ impl Editor {
 
 impl EntityInputHandler for Editor {
     fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        if let Some(p) = &self.ai_prompt { *actual = Some(range.clone()); return Some(p.read(range)); }
+        if let Some(p) = self.workspace_input() { *actual = Some(range.clone()); return Some(p.read(range)); }
         let r = self.from_utf16(&range);
         actual.replace(self.to_utf16(&r));
         Some(self.text().slice(r).to_string())
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        if let Some(p) = &self.ai_prompt { return Some(UTF16Selection { range: p.selection.clone(), reversed: false }); }
+        if let Some(p) = self.workspace_input() { return Some(UTF16Selection { range: p.selection.clone(), reversed: false }); }
         Some(UTF16Selection { range: self.to_utf16(&self.selection()), reversed: self.head < self.anchor })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        if let Some(p) = &self.ai_prompt { return p.marked.clone(); }
+        if let Some(p) = self.workspace_input() { return p.marked.clone(); }
         self.marked.as_ref().map(|r| self.to_utf16(r))
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.marked = None; return; }
+        if let Some(p) = self.workspace_input_mut() { p.marked = None; return; }
         self.marked = None;
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.replace(range, new, None, false); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.replace(range, new, None, false); return cx.notify(); }
         // Plain typing goes to every cursor; what an input method is still composing goes to one.
         if range.is_none() && self.marked.is_none() {
             return self.insert(new, cx);
@@ -1218,7 +1223,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.ai_prompt { p.replace(range, new, selected, true); return cx.notify(); }
+        if let Some(p) = self.workspace_input_mut() { p.replace(range, new, selected, true); return cx.notify(); }
         let r = range.map(|r| self.from_utf16(&r)).or(self.marked.clone()).unwrap_or(self.selection());
         let start = r.start;
         self.edit(r, new, cx);
@@ -1236,6 +1241,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if self.workspace.as_ref().is_some_and(|w| w.typing) { return self.native_input_bounds; }
         let bounds = self.bounds?;
         let (line, col) = self.position(self.from_utf16(&range).start);
         let (_, shaped) = self.shown.iter().find(|(l, _)| *l == line)?;
@@ -1390,6 +1396,8 @@ impl Element for Lines {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.render_workspace(cx);
+        let rail = self.render_rail(cx);
         let (line, col) = self.position(self.head);
         let here = self.problems.iter().find(|d| (d.line as usize..=d.end_line as usize).contains(&line)).map(|d| d.message.lines().next().unwrap_or_default().to_string());
         let breadcrumb = self.path.as_ref().map(|path| {
@@ -1488,7 +1496,7 @@ impl Render for Editor {
                         .child(div().w(px(14.)).flex_none().text_size(px(10.)).child(match row.change { Some(Change::Modified) => "M", Some(Change::Added) => "A", Some(Change::Conflict) => "!", None => "" }))
                 })))
         });
-        div().size_full().on_action(cx.listener(Self::quit)).font(font("Segoe UI")).flex().flex_row().bg(rgb(0x16181d)).text_color(rgb(0xd7dae0)).children(side).child(
+        div().size_full().on_action(cx.listener(Self::quit)).font(font("Segoe UI")).flex().flex_row().bg(rgb(0x16181d)).text_color(rgb(0xd7dae0)).child(rail).children(side).child(
         div()
             .h_full()
             .flex()
@@ -1530,7 +1538,7 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::inline_edit))
                     .on_action(cx.listener(Self::file_history))
                     .on_action(cx.listener(Self::delete))
-                    .on_action(cx.listener(Self::enter))
+                    .on_action(cx.listener(Self::enter)).on_action(cx.listener(Self::newline))
                     .on_action(cx.listener(Self::tab))
                     .on_action(cx.listener(Self::left))
                     .on_action(cx.listener(Self::right))
@@ -1592,7 +1600,7 @@ impl Render for Editor {
                 .child(div().flex_none().child(position))
                 .child(if self.crlf { "CRLF" } else { "LF" })
                 .child("UTF-8")),
-        )
+        ).children(panel)
     }
 }
 
@@ -1603,13 +1611,32 @@ impl Focusable for Editor {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--mcp-chart") { std::process::exit(pado_index::chart::server_main()); }
+    if matches!(std::env::args().nth(1).as_deref(),Some("--verify-native"|"--verify-agent")) {
+        let with_agent=std::env::args().nth(1).as_deref()==Some("--verify-agent");
+        let root=std::env::args_os().nth(2).map(PathBuf::from).expect("검증할 폴더를 지정해 주세요");
+        let result=workspace::verify(root,with_agent);
+        match result{Ok(value)=>println!("{value}"),Err(error)=>{eprintln!("{error}");std::process::exit(1);}}
+        return;
+    }
     START.set(Instant::now()).ok();
     let file = std::env::args_os().nth(1).map(PathBuf::from);
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
+            KeyBinding::new("backspace", Backspace, Some("NativePrompt")),
+            KeyBinding::new("delete", Delete, Some("NativePrompt")),
+            KeyBinding::new("enter", Enter, Some("NativePrompt")),
+            KeyBinding::new("shift-enter", Newline, Some("NativePrompt")),
+            KeyBinding::new("left", Left, Some("NativePrompt")),
+            KeyBinding::new("right", Right, Some("NativePrompt")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("NativePrompt")),
+            KeyBinding::new("ctrl-c", Copy, Some("NativePrompt")),
+            KeyBinding::new("ctrl-v", Paste, Some("NativePrompt")),
+            KeyBinding::new("escape", OneCursor, Some("NativePrompt")),
             KeyBinding::new("backspace", Backspace, Some("Editor")),
             KeyBinding::new("delete", Delete, Some("Editor")),
             KeyBinding::new("enter", Enter, Some("Editor")),
+            KeyBinding::new("shift-enter", Newline, Some("Editor")),
             KeyBinding::new("tab", Tab, Some("Editor")),
             KeyBinding::new("left", Left, Some("Editor")),
             KeyBinding::new("right", Right, Some("Editor")),
@@ -1666,8 +1693,9 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
         let options = WindowOptions {
+            window_min_size: Some(size(px(1000.),px(600.))),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Pado 네이티브 시험 5".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("Pado".into()), ..Default::default() }),
             ..Default::default()
         };
         let window = cx
@@ -1683,6 +1711,7 @@ fn main() {
                         }
                         None => {}
                     }
+                    match workspace::Workspace::new(editor.tree.as_ref().map(|t| t.root().to_path_buf())) { Ok(w) => {theme::load(&w.host.data);editor.workspace = Some(w)}, Err(e) => editor.note = e.into() }
                     editor
                 })
             })

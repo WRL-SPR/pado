@@ -121,15 +121,7 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
     Ok(match agent {
         "claude" => {
             let mode = one_of(&o.mode, &["default", "acceptEdits", "plan"], "방식")?.unwrap_or("default".into());
-            let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-mode", &mode, "--permission-prompt-tool", "stdio"]
-                .map(String::from)
-                .to_vec();
-            if let Some(r) = resume {
-                args.extend(["--resume".into(), r]);
-            }
-            if let Some(m) = one_of(&o.model, &["opus", "sonnet", "haiku"], "모델")? {
-                args.extend(["--model".into(), m]);
-            }
+            let mut args = pado_core::agent::cli_args("claude", Some(&mode), resume.as_deref(), o.model.as_deref(), None)?;
             // MCP servers registered in Pado come on top of the user's own Claude Code settings.
             let (mcp, env) = claude_mcp_args(app, o)?;
             args.extend(mcp);
@@ -143,18 +135,10 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
         }
         "codex" => {
             let mode = one_of(&o.mode, &["workspace-write", "read-only"], "방식")?.unwrap_or("workspace-write".into());
-            let mut args = vec!["exec".to_string()];
-            if let Some(r) = resume {
-                args.extend(["resume".into(), r]);
-            }
             // The sandbox holds (read-only, or writes only in the folder; checked on Windows too), and
             // "never" means a blocked command is never re-run outside it.
-            args.extend(["--json", "--skip-git-repo-check", "-c"].map(String::from));
-            args.push(format!("sandbox_mode={mode}"));
-            args.extend(["-c".into(), "approval_policy=never".into()]);
-            if let Some(e) = one_of(&o.effort, &["low", "medium", "high"], "생각 깊이")? {
-                args.extend(["-c".into(), format!("model_reasoning_effort='{e}'")]);
-            }
+            let mut args = pado_core::agent::cli_args("codex", Some(&mode), resume.as_deref(), o.model.as_deref(), o.effort.as_deref())?;
+            args.pop(); // The prompt stays last, after this shell's MCP options.
             let (mcp, env) = codex_mcp_args(app, o);
             args.extend(mcp);
             args.push("-".into());

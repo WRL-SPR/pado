@@ -69,6 +69,47 @@ pub struct Launch {
     pub mcp: Option<serde_json::Value>,
 }
 
+/// The same vendor CLI protocol and sandbox choices in both Pado shells.
+pub fn cli_args(kind: &str, mode: Option<&str>, resume: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>,String> {
+    let value = |value: Option<&str>, label: &str| -> Result<Option<String>,String> {
+        match value.filter(|v|!v.is_empty()) {
+            Some(v) if v.len()>200 || v.starts_with('-') || !v.chars().all(|c|c.is_ascii_alphanumeric()||"._:/@[]-".contains(c)) => Err(format!("잘못된 {label}")),
+            other => Ok(other.map(str::to_string)),
+        }
+    };
+    let resume = value(resume,"대화 id")?;
+    match kind {
+        "claude" => {
+            let mode = mode.unwrap_or("plan");
+            if !["default","acceptEdits","plan"].contains(&mode) { return Err("잘못된 Claude 실행 방식".into()); }
+            let mut args: Vec<String> = ["-p","--output-format","stream-json","--input-format","stream-json","--verbose","--permission-mode",mode,"--permission-prompt-tool","stdio"].map(String::from).to_vec();
+            if let Some(id)=resume { args.extend(["--resume".into(),id]); }
+            if let Some(model)=model.filter(|v|!v.is_empty()) {
+                if !["opus","sonnet","haiku"].contains(&model) { return Err("잘못된 Claude 모델".into()); }
+                args.extend(["--model".into(),model.into()]);
+            }
+            Ok(args)
+        }
+        "codex" => {
+            let mode=mode.unwrap_or("read-only");
+            if !["workspace-write","read-only"].contains(&mode) { return Err("잘못된 Codex 샌드박스".into()); }
+            let mut args=vec!["exec".into()];
+            if let Some(id)=resume {args.extend(["resume".into(),id]);}
+            args.extend(["--json","--skip-git-repo-check","-c"].map(String::from));
+            args.push(format!("sandbox_mode={mode}"));
+            args.extend(["-c".into(),"approval_policy=never".into()]);
+            if let Some(e)=effort.filter(|v|!v.is_empty()) {
+                if !["low","medium","high"].contains(&e) { return Err("잘못된 생각 깊이".into()); }
+                args.extend(["-c".into(),format!("model_reasoning_effort='{e}'")]);
+            }
+            if let Some(model)=value(model,"모델")? { args.extend(["--model".into(),model]); }
+            args.push("-".into());
+            Ok(args)
+        }
+        _ => Err("지원하지 않는 CLI 프로토콜이에요".into()),
+    }
+}
+
 /// Starts the agent process under `id` and reports its lines and its end to the host.
 pub fn start(host: Arc<dyn Host>, state: &AgentState, id: String, l: Launch) -> Result<(), String> {
     let exe = l.program;
@@ -205,6 +246,18 @@ fn kill_tree(child: &mut Child) {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn shells_use_the_same_sandbox_and_permission_protocol() {
+        let codex=cli_args("codex",None,None,None,None).unwrap();
+        assert!(codex.contains(&"sandbox_mode=read-only".into()));
+        assert_eq!(codex.last().unwrap(),"-");
+        let claude=cli_args("claude",None,Some("old-session"),Some("sonnet"),None).unwrap();
+        assert!(claude.windows(2).any(|p|p==["--permission-prompt-tool","stdio"]));
+        assert!(claude.contains(&"plan".into()));
+        assert!(cli_args("codex",Some("danger-full-access"),None,None,None).is_err());
+        assert!(cli_args("codex",None,Some("--evil"),None,None).is_err());
+    }
 
     #[test]
     fn remote_servers_only_for_agents_that_take_them() {

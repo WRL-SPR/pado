@@ -89,10 +89,12 @@ Cursor나 Zed와 자동완성으로 겨루지 않아요. 대신 이런 데 집�
 git clone <이 저장소 주소>
 cd pado
 npm install
-npm run tauri dev
+npm run dev
 ```
 
-Windows의 경로 길이 제한 때문에 cargo 빌드 폴더를 짧은 경로로 옮기면 편해요. `src-tauri/.cargo/config.toml`에 넣어요(저장소에는 넣지 않아요).
+기본 개발 화면은 Rust 네이티브예요. `npm run test:native`로 검사하고 `npm run build`로 빌드해요. 기존 Tauri 화면은 `npm run dev:legacy`로 열어요. 기능 이식 범위와 미검증 항목은 [네이티브 검증표](docs/native-editor.md)에 있어요.
+
+네이티브 실행 스크립트는 Windows에서 MSVC와 짧은 빌드 경로를 선택해요. 기존 Tauri 빌드는 경로 길이 제한을 피하려면 `src-tauri/.cargo/config.toml`에 다음을 넣어요(저장소에는 넣지 않아요).
 
 ```toml
 [build]
