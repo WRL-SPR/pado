@@ -3849,6 +3849,7 @@ dependencies = [
  "pado-lsp",
  "reqwest",
  "ropey",
+ "serde",
  "serde_json",
 ]
 

@@ -258,6 +258,8 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         let board = w.board.items.clone();
+        // What to look at first about each item that waits or is stuck.
+        let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
         let error = w.error.clone();
         let input = w.input.as_ref().map(|p| p.text.clone());
         let root = w.root.clone();
@@ -382,16 +384,31 @@ impl Editor {
                     .children(board.into_iter().enumerate().map(|(i, item)| {
                         let id = item.id.clone();
                         let id2 = id.clone();
+                        let id3 = id.clone();
+                        let (look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
+                        let has_work = !item.session.is_empty() && item.status != "todo";
                         let waiting = item.status == "review";
                         let todo = item.status == "todo";
                         let (word, color) = status_word(&item.status);
                         ui::card()
                             .when(waiting, |v| v.border_color(c(p.warn_line)))
                             .child(div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w(px(0.)).child(item.title)).child(ui::pill(word, color)))
-                            .when(!item.reason.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(item.reason)))
-                            .when(todo || waiting, |v| {
+                            .when(!item.result.is_empty(), |v| v.child(div().text_size(px(12.5)).text_color(c(p.fg2)).child(item.result)))
+                            .when(!item.reason.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(if waiting { p.warn } else { p.fg3 })).child(item.reason)))
+                            // The report: where to look first, then what was checked.
+                            .when(!look.is_empty(), |v| v.child(div().flex().flex_col().gap(px(3.)).pt(px(2.))
+                                .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg3)).child("먼저 볼 곳"))
+                                .children(look.into_iter().map(|line| div().flex().items_start().gap(px(7.)).text_size(px(12.)).line_height(px(18.)).child(ui::dot(p.warn).mt(px(6.))).child(div().flex_1().min_w(px(0.)).child(line))))))
+                            .when(!rest.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg4)).child(rest.join(" · "))))
+                            .when(todo || waiting || has_work, |v| {
                                 v.child(
                                     div().flex().gap(px(6.)).pt(px(2.))
+                                        .when(has_work, |v| v.child(ui::secondary(("native-see", i), "변경 보기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.review_item(&id3);
+                                            }
+                                            cx.notify();
+                                        }))))
                                         .when(todo, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             if let Some(w) = this.workspace.as_mut() {
                                                 if let Err(e) = w.assign(&id) {

@@ -111,6 +111,9 @@ struct Editor {
     sidebar: bool,
     /// The box that opens a file by a few letters of its name, while it is up.
     finder: Option<finder::Finder>,
+    /// When each open file was last written on disk, as Pado last read or saved it: a file that
+    /// has changed since (an agent, a terminal) is read again. Only open files are in here.
+    on_disk: HashMap<PathBuf, std::time::SystemTime>,
     finder_focus: FocusHandle,
     finder_bounds: Option<Bounds<Pixels>>,
     /// How wide the tree and the work panel are; the user drags the gap beside them.
@@ -202,6 +205,7 @@ impl Editor {
             tree: None,
             sidebar: true,
             finder: None,
+            on_disk: HashMap::new(),
             finder_focus: cx.focus_handle(),
             finder_bounds: None,
             side_width: 250.,
@@ -362,6 +366,54 @@ impl Editor {
         }
     }
 
+    /// Remembers when `path` was last written, as of now.
+    fn stamp(&mut self, path: &std::path::Path) {
+        match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(time) => { self.on_disk.insert(path.to_path_buf(), time); }
+            Err(_) => { self.on_disk.remove(path); }
+        }
+        // Closed files are forgotten, so this never holds more than the tabs.
+        let open: Vec<PathBuf> = self.tabs.paths().to_vec();
+        self.on_disk.retain(|p, _| p == path || open.contains(p));
+    }
+    /// The file being shown was written by something else since Pado read it: an agent's edit
+    /// must not sit unseen behind old text. Unchanged text is read again where the cursor is;
+    /// text with unsaved edits is left alone and the user is told.
+    fn follow_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else { return };
+        let Ok(now) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return };
+        if self.on_disk.get(&path).is_none_or(|seen| *seen == now) {
+            return;
+        }
+        self.on_disk.insert(path.clone(), now);
+        if self.buffer.dirty() {
+            self.note = "이 파일이 밖에서 바뀌었어요. 지금 저장하면 그 변경을 덮어써요".into();
+            return cx.notify();
+        }
+        let Ok(text) = std::fs::File::open(&path).and_then(|f| Rope::from_reader(BufReader::new(f))) else { return };
+        if text == *self.text() {
+            return;
+        }
+        let (line, col) = self.position(self.head);
+        self.invalidate_ai();
+        self.syntax = if text.len_bytes() <= ASYNC_SYNTAX_BYTES { Syntax::new(&path.to_string_lossy(), &text) } else { None };
+        self.syntax_requested = None;
+        self.buffer = Buffer::from_rope(text);
+        self.document_epoch = self.document_epoch.wrapping_add(1);
+        self.git_requested = None;
+        self.git_info = None;
+        self.more.clear();
+        self.marked = None;
+        // The cursor stays on its line as far as the new text has one.
+        let line = line.min(self.text().len_lines().saturating_sub(1));
+        self.head = self.offset(line, col.min(self.line_len(line)));
+        self.anchor = self.head;
+        self.scroll = self.scroll.min(self.text().len_lines().saturating_sub(1) as f32);
+        self.problems.clear();
+        self.unsent = true;
+        self.note = "밖에서 바뀐 내용을 다시 읽었어요".into();
+        cx.notify();
+    }
     /// Reads a file from disk into the fields; false when it couldn't be read.
     fn read_in(&mut self, path: PathBuf) -> bool {
         match std::fs::File::open(&path).and_then(|f| Rope::from_reader(BufReader::new(f))) {
@@ -371,6 +423,7 @@ impl Editor {
                 self.buffer = Buffer::from_rope(text);
                 self.note = format!("{}줄{}", self.text().len_lines(), if self.syntax.is_some() { "" } else { " · 색 없음" }).into();
                 self.serve(&path);
+                self.stamp(&path);
                 self.path = Some(path);
                 self.problems.clear();
                 self.asked = (None, None, None);
@@ -477,9 +530,13 @@ impl Editor {
             match receive.try_recv() {
                 Ok(changes) => {
                     if let Some(tree) = &mut self.tree {
+                        // A file made or removed outside the window (by an agent, a terminal) shows
+                        // up with the same look that asks git: the open folders are read again.
+                        tree.refresh();
                         tree.set_changes(changes);
                     }
                     self.changes = None;
+                    self.follow_disk(cx);
                     cx.notify();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.changes = None,
@@ -1159,6 +1216,9 @@ impl Editor {
         let done = std::fs::File::create(&tmp).and_then(|f| self.buffer.text().write_to(BufWriter::new(f))).and_then(|_| std::fs::rename(&tmp, path));
         match done {
             Ok(()) => {
+                let path = path.clone();
+                self.stamp(&path);
+                let path = &path;
                 self.buffer.saved();
                 if self.armed.as_ref() == Some(path) {
                     self.armed = None;

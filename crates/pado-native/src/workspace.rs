@@ -76,6 +76,74 @@ fn now() -> u64 {
 fn text_item(text: &str, kind: &str) -> Value {
     json!({"kind":kind,"id":format!("n-{}",now()),"text":text})
 }
+/// What the board says of an item once its worker's turn has ended, by the same rules the old
+/// shell applies (`pado-board`): the worker's closing line, the files it changed, whether it kept
+/// to its range, and whether any test reaches what it changed.
+///
+/// `files` are the folder's changes since the turn began and `untested` those among them no test
+/// takes from or names. The tests themselves, the cross review and the danger check don't run in
+/// this window yet, so nothing closes on its own here: the item waits for the user, and its report
+/// names the checks that did not run.
+pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_board::Flow, answer: &str, files: &[String], untested: &[String], now: u64) -> pado_board::Item {
+    use pado_board::{Stage, Status, rules::{self, Reply, Tests, Verdict}};
+    let mut out = item.clone();
+    for file in rules::own_changes(item, board, files) {
+        if !out.changed.iter().any(|c| c == file) && out.changed.len() < 500 {
+            out.changed.push(file.to_string());
+        }
+    }
+    out.updated = now;
+    out.ran = vec![];
+    out.signals = vec![];
+    let reply = rules::parse_reply(answer);
+    let wait = |out: &mut pado_board::Item, at: Stage, result: String, reason: String, checked: String| {
+        out.status = Status::Review;
+        out.stopped = Some(at);
+        out.result = result.chars().take(600).collect();
+        out.reason = reason;
+        out.checked = checked;
+        out.waiting = now;
+    };
+    let verdict = match &reply {
+        // The process has ended, so there is no more to wait for: a person reads what it said.
+        None => {
+            let said = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+            wait(&mut out, Stage::Result, said, "에이전트가 `결과:` 줄 없이 멈췄어요. 대화를 보고 이어서 시키거나 직접 확인해 주세요.".into(), "결과 줄 없음".into());
+            return out;
+        }
+        Some(Reply::Blocked(_)) => rules::judge(&out, reply.as_ref(), &Tests::None, &[], flow, &[]),
+        Some(Reply::Done(_)) => {
+            let judged = rules::judge(&out, reply.as_ref(), &Tests::None, &[], flow, &[]);
+            let seen = out.clone();
+            let outside = pado_board::review::outside(&seen);
+            let bare: Vec<&str> = untested.iter().map(String::as_str).filter(|f| seen.changed.iter().any(|c| c == f)).collect();
+            if !bare.is_empty() {
+                let shown = if bare.len() > 5 { format!("{} 외 {}개", bare[..5].join(", "), bare.len() - 5) } else { bare.join(", ") };
+                out.signals.push(format!("주의: 바뀐 코드를 다루는 테스트를 찾지 못했어요: {shown}"));
+            }
+            rules::hold_untested(rules::hold_outside(judged, &outside), &seen, &bare)
+        }
+    };
+    match verdict {
+        Verdict::Keep => {}
+        Verdict::Blocked { reason, at } => {
+            out.status = Status::Blocked;
+            out.reason = reason;
+            out.stopped = Some(at);
+        }
+        // Sending work back needs the worker still there; here its turn is over.
+        Verdict::Bounce { checked, at, .. } => wait(&mut out, at, String::new(), format!("돌려보낼 일이 생겼어요: {checked}. 이 창은 아직 스스로 돌려보내지 못해요."), checked),
+        Verdict::Review { result, reason, checked, at } => wait(&mut out, at, result, reason, checked),
+        Verdict::Done { result, checked } => wait(&mut out, Stage::Danger, result, "위험 신호 검사가 이 창에서는 아직 돌지 않아요. 변경을 직접 확인해 주세요.".into(), checked),
+    }
+    out
+}
+
+/// One board type as the other: the two crates keep the same fields under the same names.
+fn recast<A: serde::Serialize, B: serde::de::DeserializeOwned>(value: &A) -> Result<B, String> {
+    serde_json::from_value(serde_json::to_value(value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
 fn append(task: &mut Value, item: Value) {
     if let Some(items) = task["state"]["items"].as_array_mut() {
         items.push(item);
@@ -454,7 +522,11 @@ impl Workspace {
         let f: pado_board::Flow = serde_json::from_value(serde_json::to_value(&self.flow).unwrap())
             .map_err(|e| e.to_string())?;
         let item = b.item(id).ok_or("할 일이 없어요")?;
-        if item.tests||self.board.commit||self.flow.cross_review!="off"||!item.profile.is_empty(){return Err("설정된 테스트·교차 검토·커밋·프로필을 생략할 수 없어요. 이 작업은 호환 모드에서 실행해 주세요".into());}
+        // What this window can't do yet is not skipped quietly: the item says which part stops it.
+        let missing: Vec<&str> = [(item.tests, "테스트 통과 조건"), (self.board.commit, "끝나면 커밋"), (!self.flow.cross_review.is_empty(), "교차 검토"), (!item.profile.is_empty(), "세션 프로필")].into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
+        if !missing.is_empty() {
+            return Err(format!("이 폴더나 이 일에 켜진 {}은(는) 이 창에서 아직 돌지 않아요. 건너뛰지 않으려고 넘기지 않았어요. 호환 화면에서 실행하거나 그 설정을 꺼 주세요.", missing.join(", ")));
+        }
         if !pado_board::rules::is_ready(item, &b) {
             return Err("선행 작업이나 결정을 먼저 완료해 주세요".into());
         }
@@ -471,12 +543,31 @@ impl Workspace {
             return Err("검토 줄이 찼어요. 먼저 결과를 확인해 주세요".into());
         }
         let prompt = pado_board::rules::brief(item, &b, &Default::default(), &f);
+        let title: String = item.title.chars().take(28).collect();
         self.selected = None;
         self.send(prompt)?;
+        // The work is known by what it is for, not by the first words of Pado's own brief.
+        if let Some(task) = self.selected.clone().and_then(|id| self.tasks.iter_mut().find(|t| t["id"] == id.as_str())) {
+            task["title"] = json!(title);
+        }
         let item = self.board.items.iter_mut().find(|i| i.id == id).unwrap();
         item.session = self.selected.clone().unwrap();
         item.status = "doing".into();
         self.save_board()
+    }
+    /// What to look at first about an item's work, and under it what was checked.
+    pub fn report(&self, id: &str) -> (Vec<String>, Vec<String>) {
+        let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return Default::default() };
+        let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return Default::default() };
+        let report = pado_board::review::report(&item, &flow, self.board.commit);
+        // Why it waits is already on the card as its reason.
+        (report.look.into_iter().filter(|(kind, _)| *kind != pado_board::review::Look::Why).map(|(_, text)| text).collect(), report.rest)
+    }
+    /// Goes to the work an item was done in and reads what it changed.
+    pub fn review_item(&mut self, id: &str) {
+        let Some(session) = self.board.items.iter().find(|i| i.id == id).map(|i| i.session.clone()).filter(|s| !s.is_empty()) else { return };
+        self.selected = Some(session);
+        self.request_review();
     }
     pub fn approve(&mut self, id: &str) -> Result<(), String> {
         let item = self
@@ -544,6 +635,30 @@ impl Workspace {
             if event == "native-review" {
                 if p["id"].as_str() == self.selected.as_deref() {
                     self.review = p["text"].as_str().unwrap_or("").into();
+                }
+                continue;
+            }
+            if event == "native-settled" {
+                let (Some(id), Some(root)) = (p["task"].as_str(), self.root.as_ref()) else { continue };
+                if p["root"].as_str() != Some(&*root.to_string_lossy()) {
+                    continue;
+                }
+                let list = |key: &str| p[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
+                let (files, untested) = (list("changed"), list("untested"));
+                let answer = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str().map(String::from))).unwrap_or_default();
+                if let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) {
+                    for item in board.items.iter().filter(|i| i.session == id && i.status == pado_board::Status::Doing) {
+                        let mut settled = settle(item, &board, &flow, &answer, &files, &untested, now());
+                        if let Some(error) = p["error"].as_str() {
+                            settled.signals.insert(0, format!("주의: 바뀐 파일을 읽지 못했어요 ({})", error.chars().take(120).collect::<String>()));
+                        }
+                        if let (Ok(settled), Some(slot)) = (recast::<_, board::Item>(&settled), self.board.items.iter_mut().find(|i| i.id == item.id)) {
+                            *slot = settled;
+                        }
+                    }
+                }
+                if let Err(error) = self.save_board() {
+                    self.error = error;
                 }
                 continue;
             }
@@ -617,7 +732,7 @@ impl Workspace {
                 self.busy.remove(&id);
                 self.runs.remove(run);
                 self.cancelled.remove(run);
-                self.snapshots.remove(run);
+                let snapshot = self.snapshots.remove(run).or_else(|| task["state"]["nativeSnapshot"].as_str().map(String::from));
                 self.permissions.retain(|p| p["run"] != run);
                 if self.pending.as_ref().is_some_and(|p| p["run"] == run) {
                     self.pending = self.permissions.pop_front();
@@ -638,25 +753,41 @@ impl Workspace {
                         ),
                     );
                 }
+                let mut waiting = false;
                 for item in self
                     .board
                     .items
                     .iter_mut()
                     .filter(|i| i.session == id && i.status == "doing")
                 {
-                    item.status = if failed { "blocked" } else { "review" }.into();
-                    item.reason="테스트·위험 신호 자동 검사는 아직 이관 중이에요. 사용자가 변경과 검사를 직접 확인해야 해요".into();
-                    item.result = task["state"]["items"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .rev()
-                        .filter(|i| i["kind"] == "text")
-                        .find_map(|i| i["text"].as_str())
-                        .unwrap_or("")
-                        .chars()
-                        .take(300)
-                        .collect();
+                    if failed {
+                        item.status = "blocked".into();
+                        item.stopped = "work".into();
+                        item.reason = "에이전트가 오류로 멈췄어요. 대화에서 무슨 일인지 확인해 주세요.".into();
+                    } else {
+                        // What it changed is read off the folder first; the item is judged when that arrives.
+                        item.reason = "바뀐 파일을 확인하는 중이에요…".into();
+                        waiting = true;
+                    }
+                }
+                if waiting {
+                    if let Some(root) = self.root.clone() {
+                        let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
+                        std::thread::spawn(move || {
+                            let root_text = root.to_string_lossy().to_string();
+                            let changed = match snapshot {
+                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &root_text, &snapshot).map(|c| c.into_iter().map(|c| c.path).take(500).collect::<Vec<_>>()),
+                                None => Err("이 작업에는 시작할 때의 기록이 없어요".into()),
+                            };
+                            let (changed, error) = match changed {
+                                Ok(files) => (files, None),
+                                Err(error) => (vec![], Some(error)),
+                            };
+                            let look: Vec<String> = changed.iter().take(60).cloned().collect();
+                            let untested = index.with_index(&root, |i| i.untested(&look).unwrap_or_default().into_iter().map(String::from).collect::<Vec<_>>()).unwrap_or_default();
+                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "error": error}));
+                        });
+                    }
                 }
                 let snapshot = task.clone();
                 if let Some(root) = self.root.as_ref() {
@@ -773,6 +904,45 @@ mod tests {
         }
         assert_eq!(t["state"]["items"].as_array().unwrap().len(), 200);
         assert_eq!(t["state"]["items"][0]["text"], "50");
+    }
+    #[test]
+    fn a_finished_turn_is_judged_by_the_boards_rules_and_never_closes_itself() {
+        use pado_board::{Board, Flow, Item, Stage, Status};
+        let item = |files: &[&str]| Item { id: "a".into(), title: "저장 고치기".into(), manual: "직접 확인".into(), session: "s1".into(), status: Status::Doing, files: files.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+        let board = |item: &Item| Board { items: vec![item.clone()], ..Default::default() };
+        let flow = Flow::default();
+        let files = vec!["src/store.ts".to_string(), "src/reset.ts".to_string()];
+        // Said it is done, stayed in its range: waits for the look its item asked for.
+        let it = item(&["src"]);
+        let done = settle(&it, &board(&it), &flow, "고쳤어요.\n결과: load가 빈 목록을 돌려주던 것을 고침", &files, &[], 7);
+        assert_eq!((done.status, done.stopped, done.waiting), (Status::Review, Some(Stage::Manual), 7));
+        assert!(done.result.contains("고침") && done.reason.contains("직접 확인") && done.changed == files);
+        // The checks this window can't run are not shown as run.
+        assert!(done.ran.is_empty());
+        let report = pado_board::review::report(&done, &flow, false);
+        assert!(report.look.iter().any(|(_, text)| text.contains("돌지 않은 검사")));
+        // Went outside its range: the report names the file.
+        let it = item(&["src/store.ts"]);
+        let out = settle(&it, &board(&it), &flow, "결과: 고침", &files, &["src/reset.ts".into()], 7);
+        assert!(pado_board::review::report(&out, &flow, false).look.iter().any(|(_, text)| text.contains("범위 밖") && text.contains("src/reset.ts")));
+        assert!(out.signals.iter().any(|s| s.contains("테스트를 찾지 못했어요") && s.contains("src/reset.ts")));
+        // Stopped without its closing line: a person reads what it said.
+        let it = item(&[]);
+        let quiet = settle(&it, &board(&it), &flow, "어느 쪽으로 할까요?", &files, &[], 7);
+        assert_eq!((quiet.status, quiet.stopped), (Status::Review, Some(Stage::Result)));
+        assert!(quiet.reason.contains("결과:") && quiet.result.contains("어느 쪽"));
+        // Said it is blocked.
+        let stuck = settle(&it, &board(&it), &flow, "막힘: 권한이 없어요", &[], &[], 7);
+        assert_eq!(stuck.status, Status::Blocked);
+        assert!(stuck.reason.contains("권한"));
+        // An item nobody asked to look at would close by the rules; here it still waits, and says why.
+        let it = Item { manual: String::new(), ..item(&[]) };
+        let free = settle(&it, &board(&it), &flow, "결과: 고침", &files, &[], 7);
+        assert_eq!(free.status, Status::Review);
+        assert!(free.reason.contains("위험 신호 검사"));
+        // Both crates read the item the same way.
+        let core: pado_core::board::Item = recast(&done).unwrap();
+        assert_eq!((core.status.as_str(), core.stopped.as_str(), core.changed.len()), ("review", "manual", 2));
     }
     #[test]
     fn protocol_text_does_not_execute_tool_requests() {
