@@ -1,7 +1,7 @@
 // 해도, the chart: Pado's own index of the open folder (crates/pado-index), which every agent gets
 // as an MCP server while this is on, so it can ask for a route, a definition or the places a name
 // is used instead of grepping. Nothing is installed or downloaded and nothing is kept on disk;
-// the server is Pado itself started with --mcp-chart (src-tauri/src/plan.rs).
+// the server is a thin --mcp-chart client of the app's shared index (src-tauri/src/plan.rs).
 import { tools } from "../lib/ipc";
 import { setSetting, setting } from "../editor/settings";
 
@@ -32,8 +32,7 @@ let running: Promise<void> | null = null;
 let again: string | null = null;
 
 /**
- * Reads how much the chart of a folder holds, for the status bar. The agents' servers read the
- * folder themselves; this only tells the user the chart is there. Calls during a run are folded
+ * Reads how much the shared chart of a folder holds, for the status bar. Calls during a run are folded
  * into one more run after it.
  */
 export function indexFolder(root: string): Promise<void> {

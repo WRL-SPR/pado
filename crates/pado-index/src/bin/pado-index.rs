@@ -74,6 +74,31 @@ fn main() {
         std::process::exit(2);
     };
     let started = Instant::now();
+    if mode == "chart-bench" {
+        let goal = args.get(2).map(String::as_str).unwrap_or("Index");
+        let mut chart = pado_index::chart::Chart::open(Path::new(root));
+        let built = started.elapsed().as_secs_f64() * 1000.0;
+        let stats = chart.index().stats();
+        let before = Instant::now(); chart.index().map();
+        let map_first = before.elapsed().as_secs_f64() * 1000.0;
+        let before = Instant::now(); chart.index().map();
+        let map_cached = before.elapsed().as_secs_f64() * 1000.0;
+        let mut times = vec![];
+        for _ in 0..30 {
+            let before = Instant::now();
+            chart.call("chart_route", &json!({"goal":goal})).unwrap();
+            times.push(before.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let before = Instant::now(); chart.refresh();
+        let repair = before.elapsed().as_secs_f64() * 1000.0;
+        let before = Instant::now(); chart.call("chart_calls", &json!({"name":goal})).unwrap();
+        let calls_first = before.elapsed().as_secs_f64() * 1000.0;
+        let before = Instant::now(); chart.call("chart_calls", &json!({"name":goal})).unwrap();
+        let calls_cached = before.elapsed().as_secs_f64() * 1000.0;
+        println!("{}", json!({"files":stats.files,"symbols":stats.symbols,"source_bytes":stats.bytes,"build_ms":built,"map_first_ms":map_first,"map_cached_ms":map_cached,"route_median_ms":times[15],"route_p90_ms":times[27],"repair_ms":repair,"calls_first_ms":calls_first,"calls_cached_ms":calls_cached}));
+        return;
+    }
     let mut index = Index::build(Path::new(root));
     let built = started.elapsed();
     let stats = index.stats();

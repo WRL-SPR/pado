@@ -140,10 +140,54 @@ impl Index {
     /// What `file` imports from other files of the project: (file, symbol in it or None for the
     /// whole module, the name as defined).
     pub(crate) fn taken(&self, file: &File) -> Vec<(u32, Option<u32>, String)> {
+        let links = self.links.get_or_init(|| {
+            let mut links = vec![vec![]; self.files.len()];
+            for (id, file) in self.all() { links[id as usize] = self.resolve_taken(file); }
+            links
+        });
+        self.by_path.get(&file.path).map(|id| links[*id as usize].clone()).unwrap_or_default()
+    }
+
+    /// Reverse module-path table: imports do not scan every file in a large project.
+    fn source_ids(&self, source: &imports::Source) -> Vec<u32> {
+        let table = self.sources.get_or_init(|| {
+            let mut table: std::collections::HashMap<String,Vec<u32>> = std::collections::HashMap::new();
+            for (id,file) in self.all() {
+                let bare = file.path.rsplit_once('.').map_or(file.path.as_str(),|(p,_)|p);
+                let mut add = |prefix: &str, value: &str| { table.entry(format!("{prefix}:{value}")).or_default().push(id); };
+                add("path",bare);
+                if let Some(parent) = bare.strip_suffix("/index") { add("path",parent); }
+                for (prefix,alias) in [("suffix",bare.strip_suffix("/__init__").unwrap_or(bare)),("module",bare.strip_suffix("/mod").unwrap_or(bare))] {
+                    for value in [bare,alias] {
+                        add(prefix,value);
+                        for (i,_) in value.match_indices('/') { add(prefix,&value[i+1..]); }
+                    }
+                }
+                if let Some((dir,_)) = file.path.rsplit_once('/') { add("dir",dir); }
+                if matches!(bare.rsplit('/').next(),Some("lib"|"main")) { add("crate",""); }
+            }
+            for ids in table.values_mut() { ids.sort_unstable(); ids.dedup(); }
+            table
+        });
+        let lookup = |prefix: &str,value: &str| table.get(&format!("{prefix}:{value}")).cloned().unwrap_or_default();
+        match source {
+            imports::Source::Path(p) => lookup("path",p),
+            imports::Source::Suffix(p) => lookup("suffix",p),
+            imports::Source::Module(p) => lookup("module",p),
+            imports::Source::Crate => lookup("crate",""),
+            imports::Source::Package(p) => {
+                let mut out = lookup("dir",p);
+                for (i,_) in p.match_indices('/') { out.extend(lookup("dir",&p[i+1..])); }
+                out.sort_unstable();out.dedup();out
+            }
+        }
+    }
+
+    fn resolve_taken(&self, file: &File) -> Vec<(u32, Option<u32>, String)> {
         let Some(lang) = Lang::of(&file.path) else { return vec![] };
         let mut out = vec![];
         for imp in imports::of(&file.path, &file.text) {
-            let sources: Vec<(u32, &File)> = self.all().filter(|(_, g)| g.path != file.path && imp.from.is(&g.path)).collect();
+            let sources: Vec<(u32, &File)> = self.source_ids(&imp.from).into_iter().filter_map(|id| self.files[id as usize].as_ref().map(|g|(id,g))).filter(|(_,g)|g.path != file.path).collect();
             if imp.name == "*" {
                 out.extend(sources.iter().map(|(id, _)| (*id, None, "*".to_string())));
                 continue;
@@ -338,6 +382,18 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_module_lookup_matches_the_previous_path_rules() {
+        let files = ["src/a.rs","src/a/mod.rs","src/lib.rs","src/ui/index.ts","pkg/a.py","pkg/a/__init__.py","internal/store/value.go","src/main.rs"];
+        let mut i = Index::default();
+        for path in files { i.update(path,"// code\n"); }
+        for source in [imports::Source::Path("src/ui".into()),imports::Source::Suffix("a".into()),imports::Source::Module("a".into()),imports::Source::Crate,imports::Source::Package("example.com/app/internal/store".into())] {
+            let mut expected: Vec<_> = i.all().filter(|(_,f)|source.is(&f.path)).map(|(id,_)|id).collect();
+            expected.sort_unstable();
+            assert_eq!(i.source_ids(&source),expected,"{source:?}");
+        }
+    }
 
     fn index(files: &[(&str, &str)]) -> Index {
         let mut index = Index::default();

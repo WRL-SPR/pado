@@ -79,6 +79,20 @@ type Output = { success: boolean; output: string };
  * The programs Pado runs for its own features, one command each; see src-tauri/src/tools.rs.
  * There is no way to run an arbitrary program from the page.
  */
+export interface ChartView {
+  files?: { path: string; lines: number; names: string[]; takes: string[]; users: number }[];
+  route?: { path: string; takes: string[]; why: string[] }[];
+  total?: number;
+  symbols?: number;
+  bytes?: number;
+  nodes?: ChartNode[];
+  edges?: { from: string; to: string; line: number; strategy: string }[];
+  unresolved?: number;
+  limited?: boolean;
+}
+export interface ChartNode { id: string; path: string; label: string; line: number; kind: string; signature?: string; degree: number }
+export interface ChartQuery { goal: string; path: string; mode: "calls" | "structure" | "route"; direction: "incoming" | "outgoing" | "both"; depth: number }
+
 export const tools = {
   /** Opens an https page in the user's own browser. */
   openLink: (url: string) => invoke<void>("open_link", { url }),
@@ -88,6 +102,7 @@ export const tools = {
   gitClone: (url: string, parent: string) => invoke<string>("git_clone", { url, parent }),
   /** How much the chart (해도) of a folder holds: Pado's own index, nothing to install. */
   chartStats: (root: string) => invoke<{ files: number; symbols: number }>("chart_stats", { root }),
+  chartView: (root: string, query: ChartQuery) => invoke<ChartView>("chart_view", { root, ...query }),
   /** An agent CLI's `--version` output (first line), by agent id; null when not installed. */
   cliVersion: (id: string) => invoke<string | null>("cli_version", { id }),
   /** GitHub's MCP server: installed, and where its token would come from (a saved one, else the GitHub CLI's). */

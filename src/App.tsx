@@ -24,6 +24,7 @@ import { PadoMark } from "./components/PadoMark";
 import { QuickOpen, forgetFiles } from "./components/QuickOpen";
 import { Splitter, usePersistentSize } from "./components/Splitter";
 import { StatusBar } from "./components/StatusBar";
+import { ChartPanel } from "./components/ChartPanel";
 import { Terminal } from "./components/Terminal";
 import { TitleBar, type PanelState } from "./components/TitleBar";
 import { ensureLanguage, setWorkspace } from "./lsp/manager";
@@ -96,6 +97,7 @@ export default function App() {
   const [bottomTab, setBottomTab] = useState<"terminal" | "log">("terminal");
   const [panels, setPanels] = useState<PanelState>(loadPanels);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [chartOpen, setChartOpen] = useState(false);
   const [treeKey, setTreeKey] = useState(0);
   const [cursor, setCursor] = useState<CursorPosition | null>(null);
   const [sidebarWidth, setSidebarWidth] = usePersistentSize("pado.sidebar", 260, 180, 520);
@@ -678,9 +680,11 @@ export default function App() {
         languageId={activeFile?.ref.object.textEditorModel?.getLanguageId() ?? null}
         cursor={activeFile ? cursor : null}
         agents={runningLabels}
+        onChart={root ? () => setChartOpen(v => !v) : undefined}
       />
 
       {quickOpen && root && <QuickOpen root={root} onOpen={openFile} onClose={() => setQuickOpen(false)} />}
+      {chartOpen && root && <ChartPanel root={root} activePath={activeFile?.path.slice(root.length).replace(/^[\\/]+/, "").replace(/\\/g, "/")} onOpen={openFile} onClose={() => setChartOpen(false)} />}
       {setupOpen && <Onboarding onOpenFolder={openFolderAt} onDone={() => setSetupOpen(false)} />}
     </div>
   );

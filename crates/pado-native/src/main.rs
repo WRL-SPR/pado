@@ -1,0 +1,1702 @@
+//! Pado native shell, trial 5 (several cursors, whole-line moves, a tree that shows git's changes): one gpui window with the folder's tree down the side and a tab
+//! for each open file; it colours the code, edits it with undo, and asks the file's language
+//! server where names are defined and what is wrong. It exists to measure memory and start time against the Tauri app, not to be kept
+//! as is. The text, its undo and its colours are `pado-editor`'s and the talk with the server is
+//! `pado-lsp`'s; this file only draws them and passes on the keys.
+//!
+//! Written from gpui's own examples and documentation (Apache-2.0). Zed's `editor` crate (GPL) was
+//! not read.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ai;
+mod git_info;
+
+use std::io::{BufReader, BufWriter};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use gpui::{
+    App, Application, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, TitlebarOptions, UTF16Selection,
+    Window, WindowBounds, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
+};
+use pado_editor::buffer::Done;
+use pado_editor::cursors::{self, Outcome};
+use pado_editor::{Buffer, Change, Kind, Sel, Syntax, Tabs, Tree};
+use std::collections::HashMap;
+use pado_lsp::{Client, Diagnostic, Event, Launch, Place};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+use ropey::Rope;
+
+actions!(
+    editor,
+    [
+        Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
+        SelectHome, SelectEnd, SelectAll, Enter, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory,
+    ]
+);
+
+static START: OnceLock<Instant> = OnceLock::new();
+const PLAIN: u32 = 0xd7dae0;
+
+/// The colour of each kind of code (Pado Ink, after One Dark).
+fn colour(kind: Kind) -> u32 {
+    match kind {
+        Kind::Keyword => 0xc678dd,
+        Kind::String => 0x98c379,
+        Kind::Comment => 0x6b7280,
+        Kind::Number | Kind::Constant | Kind::Attribute => 0xd19a66,
+        Kind::Function => 0x61afef,
+        Kind::Type => 0xe5c07b,
+        Kind::Property => 0xe06c75,
+        Kind::Operator => 0x56b6c2,
+        Kind::Punctuation => 0xabb2bf,
+    }
+}
+const GUTTER: f32 = 64.;
+const ASYNC_SYNTAX_BYTES: usize = 128 * 1024;
+
+/// An open file that isn't the one being shown: its text, its undo, and where the cursor was.
+struct Doc {
+    more: Vec<Sel>,
+    buffer: Buffer,
+    syntax: Option<Syntax>,
+    crlf: bool,
+    problems: Vec<Diagnostic>,
+    anchor: usize,
+    head: usize,
+    scroll: f32,
+}
+
+/// The folder a file belongs to: the nearest one above it that is a project.
+fn project_root(path: &std::path::Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .find(|d| [".git", "Cargo.toml", "package.json", "pyproject.toml"].iter().any(|m| d.join(m).exists()))
+        .or(path.parent())
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+struct Editor {
+    document_epoch: u64,
+    syntax_job: Option<Receiver<(PathBuf, u64, u64, Option<Syntax>)>>,
+    syntax_requested: Option<(PathBuf, u64, u64)>,
+    git_info: Option<git_info::Info>,
+    git_job: Option<(u64, Receiver<git_info::Info>)>,
+    git_requested: Option<(PathBuf, u64, usize)>,
+    history_open: bool,
+    history_patch: Option<String>,
+    patch_job: Option<(PathBuf, Receiver<Result<String, String>>)>,
+    suggestion: Option<ai::Suggestion>,
+    ai_job: Option<Receiver<Result<ai::Suggestion, String>>>,
+    ai_epoch: u64,
+    ai_changed: Instant,
+    ai_requested: Option<ai::Stamp>,
+    ai_prompt: Option<ai::Prompt>,
+    focus: FocusHandle,
+    /// The open files as tabs; the active one's text is in the fields below, the others' in `parked`.
+    tabs: Tabs,
+    tab_scroll: gpui::ScrollHandle,
+    parked: HashMap<PathBuf, Doc>,
+    /// The folder down the side; None when a lone file was opened from nowhere.
+    tree: Option<Tree>,
+    sidebar: bool,
+    /// The unsaved tab the user was just warned about closing.
+    armed: Option<PathBuf>,
+    /// The cursors besides the main one (`anchor`, `head`).
+    more: Vec<Sel>,
+    /// Git's answer on its way, and how long since it was last asked.
+    changes: Option<Receiver<HashMap<String, Change>>>,
+    since_git: u32,
+    buffer: Buffer,
+    /// The file's syntax, for its colours; None for a language Pado has no grammar for.
+    syntax: Option<Syntax>,
+    path: Option<PathBuf>,
+    crlf: bool,
+    /// The file's language server, once it has started; and the one still starting.
+    server: Option<(Launch, Client)>,
+    starting: Option<(Launch, Receiver<Result<Client, String>>)>,
+    /// The text changed since the server was last told.
+    unsent: bool,
+    /// What the server finds wrong with this file.
+    problems: Vec<Diagnostic>,
+    /// Questions out to the server: (definition, references, description).
+    asked: (Option<u64>, Option<u64>, Option<u64>),
+    /// Where the cursor was before each jump, to go back to.
+    trail: Vec<(PathBuf, usize)>,
+    /// The selection, in chars: `anchor` stays, `head` is the cursor.
+    anchor: usize,
+    head: usize,
+    /// Text an input method is still composing, in chars.
+    marked: Option<Range<usize>>,
+    /// The first line shown.
+    scroll: f32,
+    goal_col: Option<usize>,
+    selecting: bool,
+    note: SharedString,
+    // From the last paint, for the mouse and the input method.
+    bounds: Option<Bounds<Pixels>>,
+    line_height: Pixels,
+    rows: usize,
+    shown: Vec<(usize, ShapedLine)>,
+    reported: bool,
+}
+
+impl Editor {
+    fn new(cx: &mut Context<Self>) -> Self {
+        // The server answers when it answers; the window looks in on it a few times a second.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                if this.update(cx, |editor, cx| editor.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Editor {
+            document_epoch: 0,
+            syntax_job: None,
+            syntax_requested: None,
+            git_info: None,
+            git_job: None,
+            git_requested: None,
+            history_open: false,
+            history_patch: None,
+            patch_job: None,
+            suggestion: None,
+            ai_job: None,
+            ai_epoch: 0,
+            ai_changed: Instant::now(),
+            ai_requested: None,
+            ai_prompt: None,
+            focus: cx.focus_handle(),
+            tabs: Tabs::default(),
+            tab_scroll: gpui::ScrollHandle::new(),
+            parked: HashMap::new(),
+            tree: None,
+            sidebar: true,
+            armed: None,
+            more: vec![],
+            changes: None,
+            since_git: u32::MAX / 2,
+            buffer: Buffer::default(),
+            syntax: None,
+            path: None,
+            crlf: cfg!(windows),
+            server: None,
+            starting: None,
+            unsent: false,
+            problems: vec![],
+            asked: (None, None, None),
+            trail: vec![],
+            anchor: 0,
+            head: 0,
+            marked: None,
+            scroll: 0.,
+            goal_col: None,
+            selecting: false,
+            note: "Ctrl+O 열기 · Ctrl+S 저장".into(),
+            bounds: None,
+            line_height: px(20.),
+            rows: 1,
+            shown: vec![],
+            reported: false,
+        }
+    }
+
+    /// What is being shown, put aside so another file can take its place.
+    fn park(&mut self) -> Doc {
+        Doc {
+            more: std::mem::take(&mut self.more),
+            buffer: std::mem::take(&mut self.buffer),
+            syntax: self.syntax.take(),
+            crlf: self.crlf,
+            problems: std::mem::take(&mut self.problems),
+            anchor: self.anchor,
+            head: self.head,
+            scroll: self.scroll,
+        }
+    }
+
+    fn resume(&mut self, doc: Doc) {
+        self.more = doc.more;
+        self.buffer = doc.buffer;
+        self.syntax = doc.syntax;
+        self.crlf = doc.crlf;
+        self.problems = doc.problems;
+        (self.anchor, self.head, self.scroll) = (doc.anchor, doc.head, doc.scroll);
+        (self.marked, self.goal_col, self.unsent, self.asked) = (None, None, false, (None, None, None));
+    }
+
+    /// Shows a file: the tab it already has, with its text and cursor as they were left, or a new
+    /// tab read from disk. A file that can't be read leaves everything as it was.
+    fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path)) {
+            return;
+        }
+        self.invalidate_ai();
+        self.ai_prompt = None;
+        self.document_epoch = self.document_epoch.wrapping_add(1);
+        self.git_requested = None;
+        self.syntax_requested = None;
+        self.git_info = None;
+        self.history_patch = None;
+        let tab = self.tabs.position(&path).map(|i| self.tabs.paths()[i].clone());
+        let old = self.path.clone();
+        let put_aside = old.as_ref().map(|_| self.park());
+        let shown = match tab.as_ref().and_then(|t| self.parked.remove(t).map(|doc| (t.clone(), doc))) {
+            Some((target, doc)) => {
+                self.resume(doc);
+                self.serve(&target);
+                self.path = Some(target);
+                // What was said about the file before is not about this one.
+                self.note = format!("{}줄", self.text().len_lines()).into();
+                true
+            }
+            None => self.read_in(path),
+        };
+        match (shown, put_aside) {
+            (true, aside) => {
+                if let (Some(old), Some(doc)) = (old, aside) {
+                    self.parked.insert(old, doc);
+                }
+                if let Some(now) = self.path.clone() {
+                    self.tabs.open(&now);
+                    if let Some(index) = self.tabs.active_index() {
+                        self.tab_scroll.scroll_to_item(index);
+                    }
+                    if let Some(tree) = &mut self.tree {
+                        tree.reveal(&now);
+                    }
+                }
+            }
+            (false, Some(doc)) => self.resume(doc),
+            (false, None) => {}
+        }
+        cx.notify();
+    }
+
+    fn tab_click(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.paths().get(index).cloned() {
+            self.load(path, cx);
+        }
+    }
+
+    /// Unsaved changes require an explicit choice, never a repeated close click.
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.tabs.paths().get(index).cloned() else { return };
+        let active = self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path));
+        let dirty = if active { self.buffer.dirty() } else { self.parked.get(&path).is_some_and(|d| d.buffer.dirty()) };
+        if dirty {
+            self.note = format!("{}에 저장하지 않은 변경이 있어요. Ctrl+S로 저장할 수 있어요.", file_name(&path)).into();
+            self.armed = Some(path);
+            return cx.notify();
+        }
+        self.finish_close(index, cx);
+    }
+
+    fn finish_close(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.tabs.paths().get(index).cloned() else { return };
+        let active = self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path));
+        self.armed = None;
+        self.tabs.close(index);
+        self.parked.remove(&path);
+        if active {
+            if let Some((_, client)) = &mut self.server {
+                client.close(&path);
+            }
+            drop(self.park());
+            self.path = None;
+            (self.anchor, self.head, self.scroll, self.marked) = (0, 0, 0., None);
+            self.note = "".into();
+            if let Some(next) = self.tabs.active().map(PathBuf::from) {
+                self.load(next, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn tree_click(&mut self, path: PathBuf, folder: bool, cx: &mut Context<Self>) {
+        if folder {
+            if let Some(tree) = &mut self.tree {
+                tree.toggle(&path);
+            }
+            cx.notify();
+        } else {
+            self.load(path, cx);
+        }
+    }
+
+    /// Reads a file from disk into the fields; false when it couldn't be read.
+    fn read_in(&mut self, path: PathBuf) -> bool {
+        match std::fs::File::open(&path).and_then(|f| Rope::from_reader(BufReader::new(f))) {
+            Ok(text) => {
+                self.crlf = text.lines().next().is_some_and(|l| l.len_chars() >= 2 && l.char(l.len_chars() - 2) == '\r');
+                self.syntax = if text.len_bytes() <= ASYNC_SYNTAX_BYTES { Syntax::new(&path.to_string_lossy(), &text) } else { None };
+                self.buffer = Buffer::from_rope(text);
+                self.note = format!("{}줄{}", self.text().len_lines(), if self.syntax.is_some() { "" } else { " · 색 없음" }).into();
+                self.serve(&path);
+                self.path = Some(path);
+                self.problems.clear();
+                self.asked = (None, None, None);
+                (self.anchor, self.head, self.scroll, self.marked) = (0, 0, 0., None);
+                self.more.clear();
+                true
+            }
+            Err(e) => {
+                self.note = format!("{}을(를) 열지 못했어요: {e}", file_name(&path)).into();
+                false
+            }
+        }
+    }
+
+    /// Makes sure the language server for `path` is running and knows the file; the one for
+    /// another language is let go. Starting takes a moment, so it happens off the window's thread.
+    fn serve(&mut self, path: &std::path::Path) {
+        // Large files keep editing responsive instead of flooding a server's stdin on the UI thread.
+        if self.text().len_bytes() > 1024*1024 {
+            self.server = None;
+            self.starting = None;
+            return;
+        }
+        let servers = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("dev.pado.app").join("servers");
+        let launch = pado_lsp::launch_for(&path.to_string_lossy(), &servers);
+        if let (Some((_, client)), Some(old)) = (&mut self.server, &self.path) {
+            client.close(old);
+        }
+        let Some(launch) = launch else {
+            self.server = None;
+            self.starting = None;
+            return;
+        };
+        let text = self.buffer.text().to_string();
+        if let Some((running, client)) = &mut self.server {
+            if running.program == launch.program && running.args == launch.args {
+                client.open(path, &text);
+                return;
+            }
+        }
+        self.server = None;
+        // The folder the server looks at: the one in the tree, or the project the file is in.
+        let root = self.tree.as_ref().map(|t| t.root().to_path_buf()).filter(|r| path.starts_with(r)).unwrap_or_else(|| project_root(path));
+        let (send, receive) = std::sync::mpsc::channel();
+        let starting = launch.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(Client::start(&starting, &root, Duration::from_secs(30)));
+        });
+        self.starting = Some((launch, receive));
+    }
+
+    /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.syntax_job {
+            match job.try_recv() {
+                Ok((path, epoch, revision, syntax)) => {
+                    self.syntax_job = None;
+                    if self.path.as_ref() == Some(&path) && self.document_epoch == epoch && self.buffer.revision() == revision { self.syntax = syntax; cx.notify(); }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.syntax_job = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES && self.syntax.is_none() && self.syntax_job.is_none() && self.ai_changed.elapsed()>=Duration::from_millis(350)
+            && let Some(path) = &self.path {
+            let stamp = (path.clone(),self.document_epoch,self.buffer.revision());
+            if self.syntax_requested.as_ref()!=Some(&stamp) {
+                let (path,epoch,revision)=stamp.clone();
+                let text=self.text().clone();
+                let (send,receive)=std::sync::mpsc::channel();
+                std::thread::spawn(move || {let syntax=Syntax::new(&path.to_string_lossy(),&text);let _=send.send((path,epoch,revision,syntax));});
+                self.syntax_job=Some(receive);
+                self.syntax_requested=Some(stamp);
+            }
+        }
+        self.tick_git(cx);
+        if let Some(job) = &self.ai_job {
+            match job.try_recv() {
+                Ok(result) => {
+                    self.ai_job = None;
+                    match result {
+                        Ok(s) if self.ai_stamp().as_ref() == Some(&s.stamp) => {
+                            if s.editing || !s.replacement.is_empty() { self.suggestion = Some(s); }
+                            self.note = "AI 제안 · Tab 수락 · Esc 거절".into();
+                        }
+                        Ok(_) => {}
+                        Err(message) => self.note = message.into(),
+                    }
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.ai_job = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if ai::configured(false) && self.ai_prompt.is_none() && self.ai_job.is_none() && self.marked.is_none() && self.more.is_empty() && self.selection().is_empty()
+            && self.ai_changed.elapsed() >= Duration::from_millis(350) && self.ai_stamp().is_some() && self.ai_requested != self.ai_stamp() {
+            self.start_ai(None, cx);
+        }
+        if let Some(receive) = &self.changes {
+            match receive.try_recv() {
+                Ok(changes) => {
+                    if let Some(tree) = &mut self.tree {
+                        tree.set_changes(changes);
+                    }
+                    self.changes = None;
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.changes = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.since_git = self.since_git.saturating_add(1);
+        // About every three seconds, and never two at once.
+        if self.since_git > 25 && self.changes.is_none() {
+            if let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) {
+                self.since_git = 0;
+                let (send, receive) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(pado_editor::workspace::git_changes(&root));
+                });
+                self.changes = Some(receive);
+            }
+        }
+        if let Some((launch, receive)) = &self.starting {
+            match receive.try_recv() {
+                Ok(Ok(mut client)) => {
+                    if let Some(path) = &self.path {
+                        client.open(path, &self.buffer.text().to_string());
+                    }
+                    self.server = Some((launch.clone(), client));
+                    self.starting = None;
+                    self.unsent = false;
+                    self.note = "언어 서버 연결됨".into();
+                    cx.notify();
+                }
+                Ok(Err(why)) => {
+                    self.note = why.into();
+                    self.starting = None;
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.starting = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let Some((_, client)) = &mut self.server else { return };
+        if self.unsent {
+            if let Some(path) = &self.path {
+                client.change(path, &self.buffer.text().to_string());
+            }
+            self.unsent = false;
+        }
+        let mut go: Option<Place> = None;
+        for event in client.poll() {
+            match event {
+                Event::Diagnostics { path, items } if self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path)) => self.problems = items,
+                Event::Definition { id, places } if self.asked.0 == Some(id) => {
+                    self.asked.0 = None;
+                    match places.into_iter().next() {
+                        Some(place) => go = Some(place),
+                        None => self.note = "정의를 찾지 못했어요".into(),
+                    }
+                }
+                Event::References { id, places } if self.asked.1 == Some(id) => {
+                    self.asked.1 = None;
+                    let list: Vec<String> = places.iter().take(4).map(|p| format!("{}:{}", p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p.line + 1)).collect();
+                    self.note = format!("쓰는 곳 {}곳: {}{}", places.len(), list.join(", "), if places.len() > 4 { " …" } else { "" }).into();
+                }
+                Event::Hover { id, text } if self.asked.2 == Some(id) => {
+                    self.asked.2 = None;
+                    let line = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).unwrap_or("설명이 없어요");
+                    self.note = line.chars().take(160).collect::<String>().into();
+                }
+                Event::Failed { message, .. } => self.note = format!("언어 서버: {message}").into(),
+                Event::Exited => self.note = "언어 서버가 끝났어요".into(),
+                _ => continue,
+            }
+            cx.notify();
+        }
+        if let Some(place) = go {
+            self.jump(place, cx);
+        }
+    }
+
+    /// Goes to a place the server named, in this file or another, remembering where it came from.
+    fn jump(&mut self, place: Place, cx: &mut Context<Self>) {
+        if let Some(path) = &self.path {
+            self.trail.push((path.clone(), self.head));
+            if self.trail.len() > 50 {
+                self.trail.remove(0);
+            }
+        }
+        if !self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &place.path)) {
+            self.load(place.path.clone(), cx);
+        }
+        let line = (place.line as usize).min(self.text().len_lines().saturating_sub(1));
+        let col = pado_lsp::char_col(&self.line_text(line), place.col);
+        self.goal_col = None;
+        self.move_to(self.offset(line, col), false, cx);
+        // Not at the very edge of the window.
+        self.scroll = (line as f32 - (self.rows as f32 / 3.).floor()).max(0.);
+        self.note = format!("{}:{}", place.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), line + 1).into();
+        cx.notify();
+    }
+
+    /// The cursor as the server counts it: line, and column in UTF-16 units.
+    fn cursor_for_server(&self) -> (u32, u32) {
+        let (line, col) = self.position(self.head);
+        (line as u32, pado_lsp::utf16_col(&self.line_text(line), col))
+    }
+
+    fn text(&self) -> &Rope {
+        self.buffer.text()
+    }
+
+    fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    /// The line's length in chars, without its line break.
+    fn line_len(&self, line: usize) -> usize {
+        let l = self.text().line(line);
+        let mut n = l.len_chars();
+        while n > 0 && matches!(l.char(n - 1), '\n' | '\r') {
+            n -= 1;
+        }
+        n
+    }
+
+    /// The line as drawn: no line break, and a tab as one space so byte positions stay the same.
+    fn line_text(&self, line: usize) -> String {
+        self.text().line(line).chars().take(self.line_len(line)).map(|c| if c == '\t' { ' ' } else { c }).collect()
+    }
+
+    fn position(&self, offset: usize) -> (usize, usize) {
+        let line = self.text().char_to_line(offset);
+        (line, (offset - self.text().line_to_char(line)).min(self.line_len(line)))
+    }
+
+    fn offset(&self, line: usize, col: usize) -> usize {
+        self.text().line_to_char(line) + col.min(self.line_len(line))
+    }
+
+    /// One step left or right; a "\r\n" counts as one.
+    fn before(&self, offset: usize) -> usize {
+        let o = offset.saturating_sub(1);
+        if o > 0 && self.text().char(o) == '\n' && self.text().char(o - 1) == '\r' { o - 1 } else { o }
+    }
+
+    fn after(&self, offset: usize) -> usize {
+        let len = self.text().len_chars();
+        if offset + 1 < len && self.text().char(offset) == '\r' && self.text().char(offset + 1) == '\n' { offset + 2 } else { (offset + 1).min(len) }
+    }
+
+    /// Every cursor, the main one last.
+    fn sels(&self) -> Vec<Sel> {
+        let mut all = self.more.clone();
+        all.push(Sel { anchor: self.anchor, head: self.head });
+        all
+    }
+
+    /// Takes these as the cursors; the one whose head is nearest `main` is the main one.
+    fn set_sels(&mut self, sels: Vec<Sel>, main: usize) {
+        self.invalidate_ai();
+        let mut sels = cursors::normalize(sels);
+        let Some(at) = sels.iter().enumerate().min_by_key(|(_, s)| s.head.abs_diff(main)).map(|(i, _)| i) else { return };
+        let primary = sels.remove(at);
+        (self.anchor, self.head) = (primary.anchor, primary.head);
+        self.more = sels;
+    }
+
+    /// Moves every cursor to where `to` says; with `select` the anchors stay.
+    fn move_all(&mut self, select: bool, to: impl Fn(&Self, &Sel) -> usize, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() { return; }
+        let len = self.text().len_chars();
+        let moved: Vec<Sel> = self.sels().iter().map(|s| { let head = to(self, s).min(len); Sel { anchor: if select { s.anchor } else { head }, head } }).collect();
+        let main = moved.last().map_or(0, |s| s.head);
+        self.set_sels(moved, main);
+        self.goal_col = None;
+        self.reveal();
+        cx.notify();
+    }
+
+    /// Changes the text at every cursor: `what` says which chars each one replaces, and with what.
+    fn edit_all(&mut self, what: impl Fn(&Self, &Sel) -> (Range<usize>, String), cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() { return; }
+        let sels = cursors::normalize(self.sels());
+        let main = sels.iter().position(|s| s.head == self.head).unwrap_or(sels.len().saturating_sub(1));
+        let edits: Vec<(Range<usize>, String)> = sels.iter().map(|s| what(self, s)).collect();
+        let done = self.buffer.edit_many(&edits);
+        self.settle(done, main, cx);
+    }
+
+    /// The text changed: the syntax tree is told where, and a cursor goes to the end of each place.
+    fn settle(&mut self, done: Done, main: usize, cx: &mut Context<Self>) {
+        self.invalidate_ai();
+        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES { self.syntax = None; }
+        if let Some(syntax) = &mut self.syntax {
+            syntax.edited_many(&done.edits, self.buffer.text());
+        }
+        self.unsent = true;
+        if let Some(at) = done.cursors.get(main.min(done.cursors.len().saturating_sub(1))).copied() {
+            self.set_sels(done.cursors.iter().map(|c| Sel::caret(*c)).collect(), at);
+        }
+        self.marked = None;
+        self.goal_col = None;
+        self.reveal();
+        cx.notify();
+    }
+
+    /// Does something to whole lines (move, copy, delete) at every cursor.
+    fn lines(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() { return; }
+        let Some((edits, sels)) = outcome else { return };
+        let done = self.buffer.edit_many(&edits);
+        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES { self.syntax = None; }
+        if let Some(syntax) = &mut self.syntax {
+            syntax.edited_many(&done.edits, self.buffer.text());
+        }
+        self.unsent = true;
+        let main = sels.last().map_or(0, |s| s.head);
+        self.set_sels(sels, main);
+        (self.marked, self.goal_col) = (None, None);
+        self.reveal();
+        cx.notify();
+    }
+
+    fn move_to(&mut self, offset: usize, select: bool, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() { return; }
+        self.invalidate_ai();
+        self.more.clear();
+        self.head = offset.min(self.text().len_chars());
+        if !select {
+            self.anchor = self.head;
+        }
+        self.reveal();
+        cx.notify();
+    }
+
+    fn vertical(&mut self, by: isize, select: bool, cx: &mut Context<Self>) {
+        // Several cursors each keep their own column as far as the line reaches.
+        if !self.more.is_empty() {
+            let last = self.text().len_lines().saturating_sub(1) as isize;
+            return self.move_all(select, |ed, s| { let (line, col) = ed.position(s.head); ed.offset((line as isize + by).clamp(0, last) as usize, col) }, cx);
+        }
+        let (line, col) = self.position(self.head);
+        let col = *self.goal_col.get_or_insert(col);
+        let last = self.text().len_lines().saturating_sub(1) as isize;
+        let target = (line as isize + by).clamp(0, last) as usize;
+        self.move_to(self.offset(target, col), select, cx);
+        self.goal_col = Some(col);
+    }
+
+    /// Scrolls so the cursor's line is shown.
+    fn reveal(&mut self) {
+        let line = self.text().char_to_line(self.head) as f32;
+        let rows = self.rows.max(1) as f32;
+        if line < self.scroll {
+            self.scroll = line;
+        } else if line >= self.scroll + rows {
+            self.scroll = line - rows + 1.;
+        }
+    }
+
+    /// Replaces one stretch of text; the other cursors are let go (what an input method writes
+    /// goes to one place).
+    fn edit(&mut self, range: Range<usize>, new: &str, cx: &mut Context<Self>) {
+        self.more.clear();
+        let done = self.buffer.edit_many(&[(range, new.to_string())]);
+        self.settle(done, 0, cx);
+    }
+
+    /// Types `new` at every cursor, over what each has selected.
+    fn insert(&mut self, new: &str, cx: &mut Context<Self>) {
+        if let Some(prompt) = &mut self.ai_prompt {
+            prompt.replace(None, new, None, false);
+            return cx.notify();
+        }
+        self.edit_all(|_, s| (s.range(), new.to_string()), cx);
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let r = self.selection();
+        (!r.is_empty()).then(|| self.text().slice(r).to_string())
+    }
+
+    fn to_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        self.text().char_to_utf16_cu(r.start)..self.text().char_to_utf16_cu(r.end)
+    }
+
+    fn from_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        let max = self.text().len_utf16_cu();
+        self.text().utf16_cu_to_char(r.start.min(max))..self.text().utf16_cu_to_char(r.end.min(max))
+    }
+
+    fn offset_at(&self, p: Point<Pixels>) -> usize {
+        let Some(bounds) = self.bounds else { return 0 };
+        let row = ((p.y - bounds.top()) / self.line_height).floor().max(0.);
+        let line = ((self.scroll.floor() + row) as usize).min(self.text().len_lines().saturating_sub(1));
+        let Some((_, shaped)) = self.shown.iter().find(|(l, _)| *l == line) else { return self.offset(line, usize::MAX) };
+        let byte = shaped.closest_index_for_x(p.x - bounds.left() - px(GUTTER));
+        let col = self.line_text(line).char_indices().take_while(|(i, _)| *i < byte).count();
+        self.offset(line, col)
+    }
+
+    // Actions.
+    fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let dirty = self.tabs.paths().iter().find(|p| {
+            if self.path.as_ref()==Some(*p) { self.buffer.dirty() } else { self.parked.get(*p).is_some_and(|d| d.buffer.dirty()) }
+        }).cloned();
+        if let Some(path) = dirty {
+            self.armed = Some(path);
+            self.note = "저장하지 않은 파일이 있어요. 저장하거나 변경을 버린 뒤 종료해 주세요".into();
+            cx.notify();
+            false
+        } else { true }
+    }
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.can_close(cx) { window.remove_window(); }
+    }
+    fn tick_git(&mut self, cx: &mut Context<Self>) {
+        if let Some((epoch, job)) = &self.git_job {
+            match job.try_recv() {
+                Ok(info) => {
+                    let epoch = *epoch;
+                    self.git_job = None;
+                    if self.document_epoch == epoch && self.path.as_ref() == Some(&info.path) && self.buffer.revision() == info.epoch && self.position(self.head).0 == info.line { self.git_info = Some(info); }
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.git_job = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.git_job.is_none() && self.ai_changed.elapsed() >= Duration::from_millis(350) && self.text().len_bytes() <= 1024*1024
+            && let Some(path) = &self.path {
+            let stamp = (path.clone(), self.buffer.revision(), self.position(self.head).0);
+            if self.git_requested.as_ref() != Some(&stamp) {
+                let (path, epoch, line) = stamp.clone();
+                let text = self.text().to_string();
+                let (send, receive) = std::sync::mpsc::channel();
+                std::thread::spawn(move || { let _ = send.send(git_info::inspect(path, epoch, line, text)); });
+                self.git_job = Some((self.document_epoch, receive));
+                self.git_requested = Some(stamp);
+            }
+        }
+        if let Some((path, job)) = &self.patch_job {
+            match job.try_recv() {
+                Ok(result) => {
+                    if self.path.as_ref() == Some(path) { self.history_patch = Some(result.unwrap_or_else(|e| e)); }
+                    self.patch_job = None;
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.patch_job = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+    fn file_history(&mut self, _: &FileHistory, _: &mut Window, cx: &mut Context<Self>) {
+        self.history_open = !self.history_open;
+        self.history_patch = None;
+        self.git_requested = None;
+        cx.notify();
+    }
+    fn show_commit(&mut self, sha: String, cx: &mut Context<Self>) {
+        if self.patch_job.is_some() { return; }
+        let Some(path) = self.path.clone() else { return };
+        let file = path.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = send.send(git_info::patch(&file, &sha)); });
+        self.history_patch = Some("변경 내용을 읽고 있어요…".into());
+        self.patch_job = Some((path, receive));
+        cx.notify();
+    }
+    fn invalidate_ai(&mut self) {
+        self.ai_epoch = self.ai_epoch.wrapping_add(1);
+        self.ai_changed = Instant::now();
+        self.suggestion = None;
+    }
+    fn ai_stamp(&self) -> Option<ai::Stamp> {
+        Some(ai::Stamp { path: self.path.clone()?, revision: self.ai_epoch, range: self.selection() })
+    }
+    fn start_ai(&mut self, instruction: Option<String>, cx: &mut Context<Self>) {
+        if self.ai_job.is_some() { self.note = "이전 AI 요청을 마무리하고 있어요".into(); return cx.notify(); }
+        let Some(stamp) = self.ai_stamp() else { return };
+        if !self.more.is_empty() || self.marked.is_some() { return; }
+        if !ai::configured(instruction.is_some()) {
+            self.note = "AI 제공자를 먼저 설정해 주세요 · docs/native-editor.md".into(); return cx.notify();
+        }
+        let text = self.text();
+        let range = stamp.range.clone();
+        if range.len() > 16_000 { self.note = "AI 편집은 16,000자 이내로 선택해 주세요".into(); return cx.notify(); }
+        let prefix = text.slice(range.start.saturating_sub(6000)..range.start).to_string();
+        let selected = text.slice(range.clone()).to_string();
+        let suffix = text.slice(range.end..(range.end+2000).min(text.len_chars())).to_string();
+        self.ai_requested = Some(stamp.clone());
+        self.suggestion = None;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction)); });
+        self.ai_job = Some(receive);
+        self.note = "AI 제안 요청 중… 계속 편집할 수 있어요".into();
+        cx.notify();
+    }
+    fn request_completion(&mut self, _: &RequestCompletion, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_none() && self.selection().is_empty() { self.start_ai(None, cx); }
+    }
+    fn inline_edit(&mut self, _: &InlineEdit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path.is_none() { return; }
+        if !ai::configured(true) { self.note = "인라인 편집 제공자(PADO_EDIT_URL)를 먼저 설정해 주세요".into(); return cx.notify(); }
+        self.invalidate_ai();
+        self.ai_prompt = Some(ai::Prompt::default());
+        cx.notify();
+    }
+    fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.suggestion.take() else { return false };
+        if self.ai_stamp().as_ref() != Some(&s.stamp) { return false; }
+        self.buffer.break_undo_group();
+        let replacement = if self.crlf { s.replacement.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.replacement };
+        self.edit(s.stamp.range, &replacement, cx);
+        self.buffer.break_undo_group();
+        self.note = "AI 제안을 적용했어요 · Ctrl+Z로 되돌리기".into();
+        true
+    }
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.backspace(); return cx.notify(); }
+        self.edit_all(|ed, s| (if s.is_empty() { ed.before(s.head)..s.head } else { s.range() }, String::new()), cx);
+    }
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.delete(); return cx.notify(); }
+        self.edit_all(|ed, s| (if s.is_empty() { s.head..ed.after(s.head) } else { s.range() }, String::new()), cx);
+    }
+    fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.ai_prompt.take() {
+            if !prompt.text.trim().is_empty() { self.start_ai(Some(prompt.text), cx); }
+            return cx.notify();
+        }
+        self.insert(if self.crlf { "\r\n" } else { "\n" }, cx);
+    }
+    fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.accept_suggestion(cx) { return; }
+        self.insert("    ", cx);
+    }
+    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.move_cursor(false, false); return cx.notify(); }
+        self.move_all(false, |ed, s| if s.is_empty() { ed.before(s.head) } else { s.range().start }, cx);
+    }
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.move_cursor(true, false); return cx.notify(); }
+        self.move_all(false, |ed, s| if s.is_empty() { ed.after(s.head) } else { s.range().end }, cx);
+    }
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.move_cursor(false, true); return cx.notify(); }
+        self.move_all(true, |ed, s| ed.before(s.head), cx);
+    }
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.move_cursor(true, true); return cx.notify(); }
+        self.move_all(true, |ed, s| ed.after(s.head), cx);
+    }
+    fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-1, false, cx);
+    }
+    fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(1, false, cx);
+    }
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-1, true, cx);
+    }
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(1, true, cx);
+    }
+    fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(-(self.rows.max(2) as isize - 1), false, cx);
+    }
+    fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.vertical(self.rows.max(2) as isize - 1, false, cx);
+    }
+    fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(false, |ed, s| ed.offset(ed.position(s.head).0, 0), cx);
+    }
+    fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(false, |ed, s| ed.offset(ed.position(s.head).0, usize::MAX), cx);
+    }
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(true, |ed, s| ed.offset(ed.position(s.head).0, 0), cx);
+    }
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(true, |ed, s| ed.offset(ed.position(s.head).0, usize::MAX), cx);
+    }
+    fn move_line_up(&mut self, _: &MoveLineUp, _: &mut Window, cx: &mut Context<Self>) {
+        let outcome = cursors::move_lines(self.text(), &self.sels(), true);
+        self.lines(outcome, cx);
+    }
+    fn move_line_down(&mut self, _: &MoveLineDown, _: &mut Window, cx: &mut Context<Self>) {
+        let outcome = cursors::move_lines(self.text(), &self.sels(), false);
+        self.lines(outcome, cx);
+    }
+    fn copy_line_down(&mut self, _: &CopyLineDown, _: &mut Window, cx: &mut Context<Self>) {
+        let outcome = cursors::duplicate_lines(self.text(), &self.sels());
+        self.lines(Some(outcome), cx);
+    }
+    fn delete_line(&mut self, _: &DeleteLine, _: &mut Window, cx: &mut Context<Self>) {
+        let outcome = cursors::delete_lines(self.text(), &self.sels());
+        self.lines(Some(outcome), cx);
+    }
+    fn cursor_above(&mut self, _: &CursorAbove, _: &mut Window, cx: &mut Context<Self>) {
+        self.more_cursors(cursors::add_on_next_line(self.text(), &self.sels(), false), false, cx);
+    }
+    fn cursor_below(&mut self, _: &CursorBelow, _: &mut Window, cx: &mut Context<Self>) {
+        self.more_cursors(cursors::add_on_next_line(self.text(), &self.sels(), true), true, cx);
+    }
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        let before = self.sels();
+        let Some(now) = cursors::add_next_occurrence(self.text(), &before) else { return };
+        // The newest one is the main cursor, so the window follows it.
+        let main = now.iter().find(|s| !before.contains(s)).map_or(self.head, |s| s.head);
+        self.set_sels(now, main);
+        self.note = if self.more.is_empty() { "".into() } else { format!("커서 {}개 · Esc로 하나만", self.more.len() + 1).into() };
+        self.reveal();
+        cx.notify();
+    }
+    fn more_cursors(&mut self, sels: Option<Vec<Sel>>, down: bool, cx: &mut Context<Self>) {
+        let Some(sels) = sels else { return };
+        let main = if down { sels.iter().map(|s| s.head).max() } else { sels.iter().map(|s| s.head).min() }.unwrap_or(self.head);
+        self.set_sels(sels, main);
+        self.note = format!("커서 {}개 · Esc로 하나만", self.more.len() + 1).into();
+        self.reveal();
+        cx.notify();
+    }
+    /// For checking the window without a person at it: runs the steps named in PADO_TEST_STEPS
+    /// (comma-separated; `type:text` types) through the same handlers the keys call.
+    fn run_steps(&mut self, steps: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for step in steps.split(',').map(str::trim) {
+            match step {
+                "below" => self.cursor_below(&CursorBelow, window, cx),
+                "above" => self.cursor_above(&CursorAbove, window, cx),
+                "next" => self.select_next(&SelectNext, window, cx),
+                "one" => self.one_cursor(&OneCursor, window, cx),
+                "line-up" => self.move_line_up(&MoveLineUp, window, cx),
+                "line-down" => self.move_line_down(&MoveLineDown, window, cx),
+                "line-copy" => self.copy_line_down(&CopyLineDown, window, cx),
+                "line-delete" => self.delete_line(&DeleteLine, window, cx),
+                "down" => self.down(&Down, window, cx),
+                "end" => self.end(&End, window, cx),
+                "backspace" => self.backspace(&Backspace, window, cx),
+                "undo" => self.undo(&Undo, window, cx),
+                "redo" => self.redo(&Redo, window, cx),
+                "next-tab" => self.next_tab(&NextTab, window, cx),
+                "close-tab" => self.close_active(&CloseTab, window, cx),
+                text => {
+                    if let Some(text) = text.strip_prefix("type:") {
+                        self.insert(text, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn one_cursor(&mut self, _: &OneCursor, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() {
+            self.invalidate_ai(); self.ai_requested = self.ai_stamp();
+            self.note = "AI 제안을 취소했어요".into(); return cx.notify();
+        }
+        if !self.more.is_empty() {
+            self.more.clear();
+            self.note = "".into();
+        } else {
+            self.anchor = self.head;
+        }
+        cx.notify();
+    }
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.selection = 0..p.text.encode_utf16().count(); return cx.notify(); }
+        self.invalidate_ai();
+        self.more.clear();
+        self.anchor = 0;
+        self.head = self.text().len_chars();
+        cx.notify();
+    }
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.ai_prompt { cx.write_to_clipboard(ClipboardItem::new_string(p.read(p.selection.clone()))); return; }
+        if let Some(t) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(t));
+        }
+    }
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { cx.write_to_clipboard(ClipboardItem::new_string(p.read(p.selection.clone()))); p.replace(None, "", None, false); return cx.notify(); }
+        if let Some(t) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(t));
+            self.insert("", cx);
+        }
+    }
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            self.insert(&t, cx);
+        }
+    }
+    fn go_to_definition(&mut self, _: &GoToDefinition, _: &mut Window, cx: &mut Context<Self>) {
+        self.ask(0, cx);
+    }
+    fn find_references(&mut self, _: &FindReferences, _: &mut Window, cx: &mut Context<Self>) {
+        self.ask(1, cx);
+    }
+    fn describe(&mut self, _: &Describe, _: &mut Window, cx: &mut Context<Self>) {
+        self.ask(2, cx);
+    }
+    /// Asks the server about the name under the cursor: 0 where it is defined, 1 where it is used, 2 what it is.
+    fn ask(&mut self, what: u8, cx: &mut Context<Self>) {
+        let (line, col) = self.cursor_for_server();
+        let (Some((_, client)), Some(path)) = (&mut self.server, self.path.clone()) else {
+            self.note = if self.starting.is_some() { "언어 서버가 아직 시작하는 중이에요".into() } else { "이 파일의 언어 서버가 없어요".into() };
+            return cx.notify();
+        };
+        // The server must have the text as it is now before it is asked about it.
+        if self.unsent {
+            client.change(&path, &self.buffer.text().to_string());
+            self.unsent = false;
+        }
+        match what {
+            0 => self.asked.0 = Some(client.definition(&path, line, col)),
+            1 => self.asked.1 = Some(client.references(&path, line, col)),
+            _ => self.asked.2 = Some(client.hover(&path, line, col)),
+        }
+    }
+    fn go_back(&mut self, _: &GoBack, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, offset)) = self.trail.pop() else { return };
+        if !self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path)) {
+            self.load(path, cx);
+        }
+        self.move_to(offset, false, cx);
+    }
+    fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.step(1).map(PathBuf::from) {
+            self.load(path, cx);
+        }
+    }
+    fn prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.step(-1).map(PathBuf::from) {
+            self.load(path, cx);
+        }
+    }
+    fn close_active(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.active_index() {
+            self.close_tab(index, cx);
+        }
+    }
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar = !self.sidebar;
+        cx.notify();
+    }
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() { return; }
+        if let Some(done) = self.buffer.undo() {
+            self.settle(done, usize::MAX, cx);
+        }
+    }
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() { return; }
+        if let Some(done) = self.buffer.redo() {
+            self.settle(done, usize::MAX, cx);
+        }
+    }
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = &self.path else {
+            self.note = "열린 파일이 없어요".into();
+            return cx.notify();
+        };
+        // Written whole and then moved into place, so a crash mid-write can't leave half a file.
+        let tmp = path.with_extension("pado-tmp");
+        let done = std::fs::File::create(&tmp).and_then(|f| self.buffer.text().write_to(BufWriter::new(f))).and_then(|_| std::fs::rename(&tmp, path));
+        match done {
+            Ok(()) => {
+                self.buffer.saved();
+                if self.armed.as_ref() == Some(path) {
+                    self.armed = None;
+                }
+                // A new file shows in the tree once it is on disk.
+                if let Some(tree) = &mut self.tree {
+                    tree.refresh();
+                }
+                self.note = "저장했어요".into();
+            }
+            Err(e) => self.note = format!("저장하지 못했어요: {e}").into(),
+        }
+        cx.notify();
+    }
+    fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.load(path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.ai_prompt = None;
+        self.selecting = true;
+        self.goal_col = None;
+        // Alt and a click leaves the cursors there are and adds one.
+        if e.modifiers.alt {
+            let at = self.offset_at(e.position);
+            let mut all = self.sels();
+            all.push(Sel::caret(at));
+            self.set_sels(all, at);
+            self.selecting = false;
+            self.note = format!("커서 {}개 · Esc로 하나만", self.more.len() + 1).into();
+            return cx.notify();
+        }
+        self.move_to(self.offset_at(e.position), e.modifiers.shift, cx);
+    }
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selecting = false;
+    }
+    fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.move_to(self.offset_at(e.position), true, cx);
+        }
+    }
+    fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let lines = e.delta.pixel_delta(self.line_height).y / self.line_height;
+        let last = self.text().len_lines().saturating_sub(1) as f32;
+        self.scroll = (self.scroll - lines).clamp(0., last);
+        cx.notify();
+    }
+
+    fn tab_wheel(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = e.delta.pixel_delta(px(36.));
+        // Keep trackpad horizontal gestures; map an ordinary wheel to the same axis.
+        let by = if delta.x.abs() > delta.y.abs() { delta.x } else { delta.y };
+        let offset = self.tab_scroll.offset().x + by;
+        self.tab_scroll.set_offset(point(offset.clamp(-self.tab_scroll.max_offset().width, px(0.)), px(0.)));
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+impl EntityInputHandler for Editor {
+    fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        if let Some(p) = &self.ai_prompt { *actual = Some(range.clone()); return Some(p.read(range)); }
+        let r = self.from_utf16(&range);
+        actual.replace(self.to_utf16(&r));
+        Some(self.text().slice(r).to_string())
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        if let Some(p) = &self.ai_prompt { return Some(UTF16Selection { range: p.selection.clone(), reversed: false }); }
+        Some(UTF16Selection { range: self.to_utf16(&self.selection()), reversed: self.head < self.anchor })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if let Some(p) = &self.ai_prompt { return p.marked.clone(); }
+        self.marked.as_ref().map(|r| self.to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.marked = None; return; }
+        self.marked = None;
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.replace(range, new, None, false); return cx.notify(); }
+        // Plain typing goes to every cursor; what an input method is still composing goes to one.
+        if range.is_none() && self.marked.is_none() {
+            return self.insert(new, cx);
+        }
+        let r = range.map(|r| self.from_utf16(&r)).or(self.marked.clone()).unwrap_or(self.selection());
+        self.edit(r, new, cx);
+    }
+
+    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.ai_prompt { p.replace(range, new, selected, true); return cx.notify(); }
+        let r = range.map(|r| self.from_utf16(&r)).or(self.marked.clone()).unwrap_or(self.selection());
+        let start = r.start;
+        self.edit(r, new, cx);
+        let chars = new.chars().count();
+        self.marked = (chars > 0).then(|| start..start + chars);
+        if let Some(sel) = selected {
+            // Given in UTF-16 units inside the new text.
+            let at = |units: usize| {
+                let mut seen = 0;
+                new.chars().take_while(|c| { let before = seen; seen += c.len_utf16(); before < units }).count()
+            };
+            self.anchor = start + at(sel.start);
+            self.head = start + at(sel.end);
+        }
+    }
+
+    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let bounds = self.bounds?;
+        let (line, col) = self.position(self.from_utf16(&range).start);
+        let (_, shaped) = self.shown.iter().find(|(l, _)| *l == line)?;
+        let byte = self.line_text(line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
+        let origin = point(bounds.left() + px(GUTTER) + shaped.x_for_index(byte), bounds.top() + self.line_height * (line as f32 - self.scroll.floor()));
+        Some(Bounds::new(origin, size(px(2.), self.line_height)))
+    }
+
+    fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.text().char_to_utf16_cu(self.offset_at(p)))
+    }
+}
+
+/// Draws the lines that fit, each shaped on its own; nothing off screen is touched.
+struct Lines {
+    editor: Entity<Editor>,
+}
+
+impl IntoElement for Lines {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Lines {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.flex_grow = 1.;
+        style.flex_basis = px(0.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let height = window.line_height();
+        let rows = ((bounds.size.height / height).floor() as usize).max(1);
+
+        let ed = self.editor.read(cx);
+        let focus = ed.focus.clone();
+        let first = ed.scroll.floor() as usize;
+        let last = (first + rows).min(ed.text().len_lines());
+        let all = ed.sels();
+        let marked = ed.marked.clone();
+        // (line, text, where the line starts in chars)
+        let lines: Vec<(usize, String, usize)> = (first..last).map(|l| (l, ed.line_text(l), ed.text().line_to_char(l))).collect();
+        // Colours for the lines on screen only.
+        // Errors are drawn last, so a warning on the same code doesn't hide one.
+        let mut problems = ed.problems.clone();
+        problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
+        let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
+        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing).map(|s| (s.stamp.range.start, s.replacement.clone()));
+
+        window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        let focused = focus.is_focused(window);
+        let run = |len: usize, color: u32| TextRun { len, font: style.font(), color: rgb(color).into(), background_color: None, underline: None, strikethrough: None };
+        let mut shown = Vec::with_capacity(lines.len());
+        for (row, (line, text, start)) in lines.into_iter().enumerate() {
+            let y = bounds.top() + height * row as f32;
+            let x = bounds.left() + px(GUTTER);
+            let chars = text.chars().count();
+            let byte_of = |col: usize| text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
+            let number: SharedString = format!("{:>5}", line + 1).into();
+            let shaped_number = window.text_system().shape_line(number.clone(), font_size, &[run(number.len(), 0x5c6370)], None);
+            // Coloured stretches with plain text between them; a span never ends inside a char.
+            let mut runs = vec![];
+            let mut at = 0;
+            for span in colours.next().unwrap_or_default() {
+                let (start, end) = (span.start.min(text.len()), span.end.min(text.len()));
+                if start < at || start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                    continue;
+                }
+                if start > at {
+                    runs.push(run(start - at, PLAIN));
+                }
+                runs.push(run(end - start, colour(span.kind)));
+                at = end;
+            }
+            if at < text.len() || runs.is_empty() {
+                runs.push(run(text.len() - at, PLAIN));
+            }
+            let shaped = window.text_system().shape_line(text.clone().into(), font_size, &runs, None);
+
+            // The part of the selection on this line; a selected line break shows as a little extra.
+            for selection in all.iter().map(Sel::range).filter(|r| !r.is_empty()) {
+                let (from, to) = (selection.start.max(start), selection.end.min(start + chars + 1));
+                if from < to {
+                    let x0 = shaped.x_for_index(byte_of(from - start));
+                    let x1 = shaped.x_for_index(byte_of((to - start).min(chars))) + if to - start > chars { px(6.) } else { px(0.) };
+                    window.paint_quad(fill(Bounds::from_corners(point(x + x0, y), point(x + x1, y + height)), rgba(0x3b82f655)));
+                }
+            }
+            if let Some(m) = marked.as_ref().filter(|m| m.start >= start && m.start <= start + chars) {
+                let x0 = shaped.x_for_index(byte_of(m.start - start));
+                let x1 = shaped.x_for_index(byte_of((m.end - start).min(chars)));
+                window.paint_quad(fill(Bounds::from_corners(point(x + x0, y + height - px(2.)), point(x + x1, y + height - px(1.))), rgb(0xd7dae0)));
+            }
+            for problem in problems.iter().filter(|d| (d.line as usize..=d.end_line as usize).contains(&line)) {
+                let from_col = if problem.line as usize == line { pado_lsp::char_col(&text, problem.col) } else { 0 };
+                let to_col = if problem.end_line as usize == line { pado_lsp::char_col(&text, problem.end_col) } else { chars };
+                let x0 = shaped.x_for_index(byte_of(from_col));
+                // Something with no width (a missing bracket) still gets a mark.
+                let x1 = shaped.x_for_index(byte_of(to_col.max(from_col))).max(x0 + px(6.));
+                let colour = if problem.severity <= 1 { 0xe06c75 } else { 0xd19a66 };
+                window.paint_quad(fill(Bounds::from_corners(point(x + x0, y + height - px(3.)), point(x + x1, y + height - px(1.))), rgb(colour)));
+            }
+            let _ = shaped_number.paint(point(bounds.left() + px(8.), y), height, window, cx);
+            let _ = shaped.paint(point(x, y), height, window, cx);
+            if let Some((_, text)) = ghost.as_ref().filter(|(at, _)| *at == start + chars) {
+                let ghost = window.text_system().shape_line(text.clone().into(), font_size, &[run(text.len(), 0x788496)], None);
+                let _ = ghost.paint(point(x + shaped.x_for_index(shaped.len()), y), height, window, cx);
+            }
+            // A cursor sits at a line's end only when it really is on this line.
+            for head in all.iter().map(|s| s.head).filter(|h| focused && *h >= start && *h <= start + chars) {
+                if self.editor.read(cx).position(head).0 == line {
+                    let at = shaped.x_for_index(byte_of(head - start));
+                    window.paint_quad(fill(Bounds::new(point(x + at, y), size(px(2.), height)), rgb(0x7aa2f7)));
+                }
+            }
+            shown.push((line, shaped));
+        }
+
+        self.editor.update(cx, |ed, _| {
+            ed.shown = shown;
+            ed.bounds = Some(bounds);
+            ed.line_height = height;
+            ed.rows = rows;
+            if !ed.reported {
+                ed.reported = true;
+                if let (Some(out), Some(start)) = (std::env::var_os("PADO_BENCH_OUT"), START.get()) {
+                    let _ = std::fs::write(out, format!("{}", start.elapsed().as_millis()));
+                }
+            }
+        });
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (line, col) = self.position(self.head);
+        let here = self.problems.iter().find(|d| (d.line as usize..=d.end_line as usize).contains(&line)).map(|d| d.message.lines().next().unwrap_or_default().to_string());
+        let breadcrumb = self.path.as_ref().map(|path| {
+            self.tree.as_ref().and_then(|t| path.strip_prefix(t.root()).ok()).unwrap_or(path).to_string_lossy().replace('\\', "/").split('/').collect::<Vec<_>>().join("  /  ")
+        }).unwrap_or_else(|| "작업할 파일을 열어 주세요".into());
+        let status = if self.note.is_empty() { here.as_deref().unwrap_or("준비됨") } else { &self.note };
+        let position = format!("줄 {}, 칸 {}", line + 1, col + 1);
+        let selection_count = self.more.len() + 1;
+        let closing = self.armed.clone();
+        let ai_prompt = self.ai_prompt.as_ref().map(|p| p.text.clone());
+        let preview = self.suggestion.as_ref().map(|s| (s.editing, self.text().slice(s.stamp.range.clone()).to_string(), s.replacement.clone()));
+        let blame = self.git_info.as_ref().filter(|i| self.path.as_ref()==Some(&i.path) && i.epoch==self.buffer.revision() && i.line==line).and_then(|i| i.blame.as_ref()).map(|c| format!("{} · {}", c.author, c.summary));
+        let history = self.git_info.as_ref().map(|i| i.history.clone()).unwrap_or_default();
+        let history_patch = self.history_patch.clone();
+        let current = self.path.clone();
+        let is_current = |p: &std::path::Path| current.as_deref().is_some_and(|c| pado_lsp::same_file(c, p));
+        let tabs: Vec<(usize, String, bool, bool)> = self
+            .tabs
+            .paths()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut label = file_name(p);
+                if self.tabs.paths().iter().filter(|other| file_name(other).eq_ignore_ascii_case(&label)).count() > 1 {
+                    let parent = p.parent().unwrap_or(p);
+                    let parent = self.tree.as_ref().and_then(|t| parent.strip_prefix(t.root()).ok()).unwrap_or(parent);
+                    label = format!("{label} — {}", parent.display());
+                }
+                (i, label, is_current(p), if is_current(p) { self.buffer.dirty() } else { self.parked.get(p).is_some_and(|d| d.buffer.dirty()) })
+            })
+            .collect();
+        // GPUI clips overflow without drawing a scrollbar; the wheel handler moves the tabs.
+        let tab_row = div().id("editor-tabs").h(px(38.)).flex_none().min_w(px(0.)).flex().flex_row().overflow_x_scroll().track_scroll(&self.tab_scroll).on_scroll_wheel(cx.listener(Self::tab_wheel)).bg(rgb(0x13161b)).text_size(px(12.)).children(tabs.into_iter().map(|(i, name, active, dirty)| {
+            div()
+                .id(("editor-tab", i))
+                .h_full()
+                .flex_none()
+                .min_w(px(120.))
+                .px_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_t_2()
+                .border_color(rgb(if active { 0x61afef } else { 0x13161b }))
+                .bg(rgb(if active { 0x16181d } else { 0x13161b }))
+                .hover(move |style| style.bg(rgb(if active { 0x16181d } else { 0x20242c })))
+                .text_color(rgb(if active { PLAIN } else { 0x8b919c }))
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.tab_click(i, cx)))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| { this.close_tab(i, cx); cx.stop_propagation(); }))
+                .child(div().max_w(px(260.)).text_ellipsis().child(name))
+                .child(div().text_color(rgb(0xe5c07b)).child(if dirty { "●" } else { " " }))
+                .child(div().id(("close-tab", i)).w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded_sm().hover(|style| style.bg(rgb(0x434955)).text_color(rgb(0xffffff))).text_color(rgb(0x8b919c)).child("×").on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_tab(i, cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+        }));
+        let rows = if self.sidebar { self.tree.as_ref().map(|t| (file_name(t.root()), t.rows())) } else { None };
+        let side = rows.map(|(root, rows)| {
+            div()
+                .id("tree")
+                .w(px(250.))
+                .h_full()
+                .flex_none()
+                .flex().flex_col()
+                .border_r_1().border_color(rgb(0x292e38))
+                .bg(rgb(0x191c22))
+                .text_size(px(12.))
+                .child(div().h(px(38.)).flex_none().px_3().flex().items_center().justify_between().text_color(rgb(0xd7dae0)).child(root).child(div().text_size(px(10.)).text_color(rgb(0x8b919c)).child("프로젝트")))
+                .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().py_1().children(rows.into_iter().map(|row| {
+                    let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
+                    let mark = if row.folder { if row.open { "▾ " } else { "▸ " } } else { "   " };
+                    div().id(SharedString::from(format!("tree-row:{}", row.path.display())))
+                        .h(px(26.))
+                        .pl(px(10. + 14. * row.depth as f32))
+                        .pr_2()
+                        .flex()
+                        .items_center()
+                        .border_l_2().border_color(rgb(if shown { 0x61afef } else { 0x191c22 }))
+                        .bg(rgb(if shown { 0x243247 } else { 0x191c22 }))
+                        .hover(move |style| style.bg(rgb(if shown { 0x243247 } else { 0x222730 })))
+                        .text_color(rgb(match row.change {
+                            Some(Change::Modified) => 0x61afef,
+                            Some(Change::Added) => 0x98c379,
+                            Some(Change::Conflict) => 0xe06c75,
+                            None if shown => PLAIN,
+                            None => 0xabb2bf,
+                        }))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.tree_click(path.clone(), folder, cx)))
+                        .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{mark}{}", row.name)))
+                        .child(div().w(px(14.)).flex_none().text_size(px(10.)).child(match row.change { Some(Change::Modified) => "M", Some(Change::Added) => "A", Some(Change::Conflict) => "!", None => "" }))
+                })))
+        });
+        div().size_full().on_action(cx.listener(Self::quit)).font(font("Segoe UI")).flex().flex_row().bg(rgb(0x16181d)).text_color(rgb(0xd7dae0)).children(side).child(
+        div()
+            .h_full()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .when(!self.tabs.paths().is_empty(), |view| view.child(tab_row))
+            .when_some(closing, |view, path| view.child(
+                div().h(px(38.)).flex_none().px_3().flex().items_center().gap_3().bg(rgb(0x302a21)).text_size(px(12.)).text_color(rgb(0xe8cc97))
+                    .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{} · 저장하지 않은 변경", file_name(&path))))
+                    .child(div().id("cancel-close").px_3().py_1().rounded_sm().cursor(CursorStyle::PointingHand).hover(|s| s.bg(rgb(0x454035))).child("계속 편집").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
+                    .child(div().id("discard-close").px_3().py_1().rounded_sm().cursor(CursorStyle::PointingHand).hover(|s| s.bg(rgb(0x594037))).child("변경 버리고 닫기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
+            ))
+            .when(self.path.is_some(), |view| view.child(div().h(px(28.)).flex_none().px_4().flex().items_center().border_b_1().border_color(rgb(0x242933)).text_size(px(11.)).text_color(rgb(0x8b919c)).child(div().text_ellipsis().child(breadcrumb))))
+            .when(self.history_open, |view| view.child(div().h(px(200.)).flex_none().flex().flex_col().bg(rgb(0x1b222c)).px_4().py_2().gap_2().text_size(px(12.))
+                .child(div().flex().justify_between().child("파일 기록 · 최근 30개 · 커밋을 누르면 변경 내용").child(div().id("close-history").cursor(CursorStyle::PointingHand).child("닫기 ×").on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
+                .child(div().id("file-history").flex_1().min_h(px(0.)).overflow_y_scroll().font(font("Consolas"))
+                    .when_some(history_patch, |view, patch| view.child(patch))
+                    .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c)| div().id(("history-commit",i)).py_1().cursor(CursorStyle::PointingHand).hover(|s| s.bg(rgb(0x293647))).child(format!("{}  {} · {}",c.sha.chars().take(8).collect::<String>(),c.author,c.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c.sha.clone(),cx)))))))))
+            .when_some(ai_prompt, |view, text| view.child(div().px_4().py_3().flex_none().bg(rgb(0x202a39)).text_size(px(13.)).text_color(rgb(0xcbd8ed)).child(format!("AI 편집  ›  {}▏", text)).child(div().mt_2().text_size(px(11.)).text_color(rgb(0x8b919c)).child("선택 영역에 원하는 변경을 입력하세요 · Enter 요청 · Esc 취소"))))
+            .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px_4().py_2().bg(rgb(0x1c2630)).text_size(px(12.))
+                .child(div().text_color(rgb(0x8b919c)).child(if editing { "AI 편집 미리보기 · Tab 적용 · Esc 거절" } else { "AI 자동완성 · Tab 수락 · Esc 거절" }))
+                .when(editing && !before.is_empty(), |v| v.child(div().font(font("Consolas")).text_color(rgb(0xe6a0a0)).child(before)))
+                .child(div().font(font("Consolas")).text_color(rgb(0x98c9a2)).child(if after.is_empty() { "(선택 영역 삭제)".to_string() } else { after }))))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .key_context("Editor")
+                    .track_focus(&self.focus)
+                    .cursor(CursorStyle::IBeam)
+                    .font(font("Consolas"))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .on_action(cx.listener(Self::backspace))
+                    .on_action(cx.listener(Self::request_completion))
+                    .on_action(cx.listener(Self::inline_edit))
+                    .on_action(cx.listener(Self::file_history))
+                    .on_action(cx.listener(Self::delete))
+                    .on_action(cx.listener(Self::enter))
+                    .on_action(cx.listener(Self::tab))
+                    .on_action(cx.listener(Self::left))
+                    .on_action(cx.listener(Self::right))
+                    .on_action(cx.listener(Self::up))
+                    .on_action(cx.listener(Self::down))
+                    .on_action(cx.listener(Self::select_left))
+                    .on_action(cx.listener(Self::select_right))
+                    .on_action(cx.listener(Self::select_up))
+                    .on_action(cx.listener(Self::select_down))
+                    .on_action(cx.listener(Self::page_up))
+                    .on_action(cx.listener(Self::page_down))
+                    .on_action(cx.listener(Self::home))
+                    .on_action(cx.listener(Self::end))
+                    .on_action(cx.listener(Self::select_home))
+                    .on_action(cx.listener(Self::select_end))
+                    .on_action(cx.listener(Self::select_all))
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::cut))
+                    .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(Self::go_to_definition))
+                    .on_action(cx.listener(Self::find_references))
+                    .on_action(cx.listener(Self::describe))
+                    .on_action(cx.listener(Self::go_back))
+                    .on_action(cx.listener(Self::move_line_up))
+                    .on_action(cx.listener(Self::move_line_down))
+                    .on_action(cx.listener(Self::copy_line_down))
+                    .on_action(cx.listener(Self::delete_line))
+                    .on_action(cx.listener(Self::cursor_above))
+                    .on_action(cx.listener(Self::cursor_below))
+                    .on_action(cx.listener(Self::select_next))
+                    .on_action(cx.listener(Self::one_cursor))
+                    .on_action(cx.listener(Self::next_tab))
+                    .on_action(cx.listener(Self::prev_tab))
+                    .on_action(cx.listener(Self::close_active))
+                    .on_action(cx.listener(Self::toggle_sidebar))
+                    .on_action(cx.listener(Self::undo))
+                    .on_action(cx.listener(Self::redo))
+                    .on_action(cx.listener(Self::save))
+                    .on_action(cx.listener(Self::open))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_move(cx.listener(Self::mouse_move))
+                    .on_scroll_wheel(cx.listener(Self::wheel))
+                    .when(self.path.is_some(), |view| view.child(Lines { editor: cx.entity() }))
+                    .when(self.path.is_none(), |view| view.font(font("Segoe UI")).cursor(CursorStyle::Arrow).items_center().justify_center().gap_4()
+                        .child(div().text_size(px(32.)).text_color(rgb(0xd7dae0)).child("Pado"))
+                        .child(div().text_size(px(13.)).text_color(rgb(0x8b919c)).child("생각에서 코드까지, 가볍게."))
+                        .child(div().mt_4().text_size(px(12.)).text_color(rgb(0xabb2bf)).flex().flex_col().gap_3()
+                            .child("파일 열기                 Ctrl+O")
+                            .child("프로젝트 트리             Ctrl+B")
+                            .child("열린 파일 전환            Ctrl+Tab"))),
+            )
+            .child(div().h(px(28.)).flex_none().px_3().flex().items_center().gap_4().border_t_1().border_color(rgb(0x292e38)).bg(rgb(0x191c22)).text_size(px(11.)).text_color(rgb(0x9aa0aa))
+                .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(status.to_string()))
+                .when_some(blame, |view, text| view.child(div().max_w(px(300.)).text_ellipsis().text_color(rgb(0x8b919c)).child(text)))
+                .child(div().flex_none().text_color(rgb(if self.problems.is_empty() { 0x9aa0aa } else { 0xe5c07b })).child(format!("문제 {}", self.problems.len())))
+                .when(selection_count > 1, |view| view.child(format!("커서 {selection_count}")))
+                .child(div().flex_none().child(position))
+                .child(if self.crlf { "CRLF" } else { "LF" })
+                .child("UTF-8")),
+        )
+    }
+}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn main() {
+    START.set(Instant::now()).ok();
+    let file = std::env::args_os().nth(1).map(PathBuf::from);
+    Application::new().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("backspace", Backspace, Some("Editor")),
+            KeyBinding::new("delete", Delete, Some("Editor")),
+            KeyBinding::new("enter", Enter, Some("Editor")),
+            KeyBinding::new("tab", Tab, Some("Editor")),
+            KeyBinding::new("left", Left, Some("Editor")),
+            KeyBinding::new("right", Right, Some("Editor")),
+            KeyBinding::new("up", Up, Some("Editor")),
+            KeyBinding::new("down", Down, Some("Editor")),
+            KeyBinding::new("shift-left", SelectLeft, Some("Editor")),
+            KeyBinding::new("shift-right", SelectRight, Some("Editor")),
+            KeyBinding::new("shift-up", SelectUp, Some("Editor")),
+            KeyBinding::new("shift-down", SelectDown, Some("Editor")),
+            KeyBinding::new("pageup", PageUp, Some("Editor")),
+            KeyBinding::new("pagedown", PageDown, Some("Editor")),
+            KeyBinding::new("home", Home, Some("Editor")),
+            KeyBinding::new("end", End, Some("Editor")),
+            KeyBinding::new("shift-home", SelectHome, Some("Editor")),
+            KeyBinding::new("shift-end", SelectEnd, Some("Editor")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
+            KeyBinding::new("ctrl-c", Copy, Some("Editor")),
+            KeyBinding::new("ctrl-x", Cut, Some("Editor")),
+            KeyBinding::new("ctrl-v", Paste, Some("Editor")),
+            KeyBinding::new("f12", GoToDefinition, Some("Editor")),
+            KeyBinding::new("shift-f12", FindReferences, Some("Editor")),
+            KeyBinding::new("f1", Describe, Some("Editor")),
+            KeyBinding::new("alt-left", GoBack, Some("Editor")),
+            KeyBinding::new("alt-up", MoveLineUp, Some("Editor")),
+            KeyBinding::new("alt-down", MoveLineDown, Some("Editor")),
+            KeyBinding::new("shift-alt-down", CopyLineDown, Some("Editor")),
+            KeyBinding::new("ctrl-shift-k", DeleteLine, Some("Editor")),
+            KeyBinding::new("ctrl-alt-up", CursorAbove, Some("Editor")),
+            KeyBinding::new("ctrl-alt-down", CursorBelow, Some("Editor")),
+            KeyBinding::new("ctrl-d", SelectNext, Some("Editor")),
+            KeyBinding::new("escape", OneCursor, Some("Editor")),
+            KeyBinding::new("ctrl-tab", NextTab, Some("Editor")),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
+            KeyBinding::new("ctrl-pagedown", NextTab, Some("Editor")),
+            KeyBinding::new("ctrl-pageup", PrevTab, Some("Editor")),
+            KeyBinding::new("ctrl-w", CloseTab, Some("Editor")),
+            KeyBinding::new("ctrl-b", ToggleSidebar, Some("Editor")),
+            KeyBinding::new("ctrl-z", Undo, Some("Editor")),
+            KeyBinding::new("ctrl-y", Redo, Some("Editor")),
+            KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
+            KeyBinding::new("ctrl-s", Save, Some("Editor")),
+            KeyBinding::new("ctrl-o", Open, Some("Editor")),
+            KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
+            KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
+            KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Pado 네이티브 시험 5".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let window = cx
+            .open_window(options, |_, cx| {
+                cx.new(|cx| {
+                    let mut editor = Editor::new(cx);
+                    // A folder shows its tree; a file shows the tree of the project it is in.
+                    match file.clone() {
+                        Some(folder) if folder.is_dir() => editor.tree = Some(Tree::new(&folder)),
+                        Some(path) => {
+                            editor.tree = Some(Tree::new(&project_root(&path)));
+                            editor.load(path, cx);
+                        }
+                        None => {}
+                    }
+                    editor
+                })
+            })
+            .unwrap();
+        window
+            .update(cx, |editor, window, cx| {
+                let view = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |_, cx| view.update(cx, |editor, cx| editor.can_close(cx)).unwrap_or(true));
+                window.focus(&editor.focus);
+                cx.activate(true);
+                if let Ok(steps) = std::env::var("PADO_TEST_STEPS") {
+                    editor.run_steps(&steps, window, cx);
+                }
+            })
+            .unwrap();
+    });
+}

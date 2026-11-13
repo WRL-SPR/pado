@@ -143,6 +143,7 @@ pub fn run() {
             plan::board_plan_brief,
             plan::board_plan_parse,
             plan::chart_stats,
+            plan::chart_view,
             worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,

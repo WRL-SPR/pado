@@ -698,7 +698,7 @@ function McpPanel({ root }: { root: string | null }) {
       >
         <label className="field">
           <span>이름</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: codebase-memory" />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="예: project-tools" />
         </label>
         <label className="field">
           <span>실행 명령 (stdio) 또는 원격 주소 (https://…)</span>

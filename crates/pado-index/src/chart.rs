@@ -7,17 +7,17 @@
 //! - where a name is defined and where it is used;
 //! - what a file defines; what the project is made of.
 //!
-//! The chart is kept in the memory of the process that serves it (`pado --mcp-chart`, one per
-//! agent session) and nowhere on disk. Before each answer it looks at the folder again and
-//! rereads only the files whose time or size changed: building the index anew took 0.2 to 0.6
-//! seconds on projects of a few hundred files, a look that finds nothing changed a few
-//! milliseconds.
+//! The app owns the shared chart; agent processes only forward MCP requests. Filesystem events
+//! invalidate changed files. A periodic adaptive scan repairs lost events, without disk indexes.
 use crate::symbols::Lang;
 use crate::{CHUNK, File, Index, MAX_FILE, STRIDE, hash, identifiers, is_source, norm_path};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use notify::Watcher;
 
 /// A place a name is used.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +26,35 @@ pub struct Reference {
     /// From 0.
     pub line: u32,
     pub text: String,
+}
+
+/// Keep a tool answer small, without hiding the fact that more rows remain.
+fn page(lines: impl IntoIterator<Item = String>, offset: usize) -> String {
+    let mut lines = lines.into_iter().skip(offset).peekable();
+    let mut out = String::new();
+    let mut used = 0;
+    let mut rows = 0;
+    while let Some(line) = lines.peek() {
+        let mut short: String = line.chars().take(1000).collect();
+        if short.len() < line.len() {
+            short.push('…');
+        }
+        let size = short.chars().count() + 1;
+        if used + size > 7600 {
+            break;
+        }
+        out.push_str(&short);
+        out.push('\n');
+        used += size;
+        rows += 1;
+        lines.next();
+    }
+    if lines.peek().is_some() {
+        out.push_str(&format!("(더 있어요. 같은 요청에 offset: {}을 넣어 이어서 보세요.)", offset + rows));
+    } else if out.is_empty() {
+        out.push_str("이 offset 뒤에는 결과가 없어요.");
+    }
+    out.trim_end().to_string()
 }
 
 /// One file on a route.
@@ -223,7 +252,14 @@ pub struct Chart {
     index: Index,
     /// Each indexed file's time and size when it was last read.
     stamps: HashMap<String, (SystemTime, u64)>,
+    pending: Arc<Mutex<Pending>>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    scanned: Instant,
+    graph: Option<crate::calls::Graph>,
 }
+
+#[derive(Default)]
+struct Pending { paths: HashSet<PathBuf>, rescan: bool }
 
 impl Chart {
     fn walk(root: &Path) -> Vec<(String, (SystemTime, u64))> {
@@ -231,7 +267,7 @@ impl Chart {
         for entry in ignore::WalkBuilder::new(root).build().flatten() {
             let Some(rel) = entry.path().strip_prefix(root).ok().and_then(|p| p.to_str()) else { continue };
             let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_file() && is_source(rel) && meta.len() <= MAX_FILE {
+            if entry.file_type().is_some_and(|t| t.is_file()) && meta.is_file() && is_source(rel) && meta.len() <= MAX_FILE {
                 out.push((norm_path(rel), (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len())));
             }
         }
@@ -239,20 +275,77 @@ impl Chart {
     }
 
     pub fn open(root: &Path) -> Chart {
-        Chart { root: root.to_path_buf(), index: Index::build(root), stamps: Chart::walk(root).into_iter().collect() }
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let changes = pending.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let Ok(mut pending) = changes.lock() else { return };
+            match event {
+                Ok(e) if !matches!(e.kind, notify::EventKind::Access(_)) => {
+                    pending.rescan |= e.need_rescan();
+                    for path in e.paths {
+                        if pending.paths.len() >= 4096 { pending.rescan = true; break; }
+                        pending.paths.insert(path);
+                    }
+                }
+                Err(_) => pending.rescan = true,
+                _ => {}
+            }
+        }).ok().and_then(|mut watcher| watcher.watch(root, notify::RecursiveMode::Recursive).ok().map(|_| watcher));
+        Chart { root: root.to_path_buf(), index: Index::build(root), stamps: Chart::walk(root).into_iter().collect(), pending, _watcher: watcher, scanned: Instant::now(), graph: None }
+    }
+
+    /// CBM's adaptive interval: 5 seconds + 1 per 500 files, at most one minute.
+    /// Watch events are processed immediately on a query; this scan only repairs missed events.
+    pub fn sync(&mut self) {
+        let pending = self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or(Pending { rescan: true, ..Default::default() });
+        let interval = Duration::from_secs((5 + self.stamps.len() as u64 / 500).min(60));
+        if pending.rescan || self.scanned.elapsed() >= interval || pending.paths.iter().any(|p| {
+            p.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore" || n == "exclude") || p.is_dir()
+                || (!p.is_file() && self.stamps.keys().any(|rel| self.root.join(rel).starts_with(p) && self.root.join(rel) != *p))
+        }) {
+            self.refresh();
+            return;
+        }
+        for path in pending.paths {
+            let Ok(relative) = path.strip_prefix(&self.root) else { continue };
+            let Some(relative) = relative.to_str() else { continue };
+            let relative = norm_path(relative);
+            if !is_source(&relative) { continue; }
+            // Walk only the ancestors of a new path, preserving gitignore and symlink rules.
+            let target = path.clone();
+            let visible = path.canonicalize().is_ok_and(|p| p.starts_with(self.root.canonicalize().unwrap_or_else(|_| self.root.clone()))) && (self.stamps.contains_key(&relative) || ignore::WalkBuilder::new(&self.root)
+                .filter_entry(move |e| target.starts_with(e.path()))
+                .build().flatten().any(|e| e.path() == path && e.file_type().is_some_and(|t| t.is_file())));
+            let metadata = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= MAX_FILE);
+            if visible && let Some(meta) = metadata {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    self.index.update(&relative, &text);
+                    self.stamps.insert(relative, (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()));
+                } else {
+                    // Do not acknowledge an unreadable change; the repair scan must retry it.
+                    self.stamps.remove(&relative);
+                    self.index.remove(&relative);
+                }
+            } else {
+                self.index.remove(&relative);
+                self.stamps.remove(&relative);
+            }
+            self.graph = None;
+        }
     }
 
     /// Rereads what changed on disk since the last look; returns how many files that was.
     pub fn refresh(&mut self) -> usize {
         let now = Chart::walk(&self.root);
         let mut changed = 0;
+        let mut failed = HashSet::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for (path, stamp) in &now {
             seen.insert(path);
             if self.stamps.get(path) != Some(stamp) {
                 match std::fs::read_to_string(self.root.join(path)) {
                     Ok(text) => self.index.update(path, &text),
-                    Err(_) => self.index.remove(path),
+                    Err(_) => { self.index.remove(path); failed.insert(path.clone()); }
                 }
                 changed += 1;
             }
@@ -262,12 +355,30 @@ impl Chart {
             self.index.remove(path);
             changed += 1;
         }
-        self.stamps = now.into_iter().collect();
+        self.stamps = now.into_iter().filter(|(p,_)| !failed.contains(p)).collect();
+        self.scanned = Instant::now();
+        if changed > 0 { self.graph = None; }
         changed
     }
 
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    pub fn visual(&mut self, goal: &str, path: &str, mode: &str, direction: &str, depth: usize) -> Result<serde_json::Value,String> {
+        self.sync();
+        if mode == "calls" {
+            let graph = self.graph.get_or_insert_with(|| crate::calls::Graph::build(&self.index));
+            return Ok(graph.view(&self.index,goal,path,direction,depth.min(3)));
+        }
+        let stats = self.index.stats();
+        let mut files = self.index.map();
+        files.sort_by(|a,b| b.users.cmp(&a.users).then(a.path.cmp(&b.path)));
+        let total = files.len();
+        files.truncate(120);
+        let files: Vec<_> = files.iter().map(|f| serde_json::json!({"path":f.path,"lines":f.lines,"names":f.names.iter().take(6).collect::<Vec<_>>(),"takes":f.takes.iter().take(12).collect::<Vec<_>>(),"users":f.users})).collect();
+        let route: Vec<_> = self.index.route(goal,8).iter().map(|s| serde_json::json!({"path":s.path,"takes":s.takes,"why":s.why})).collect();
+        Ok(serde_json::json!({"files":files,"route":route,"total":total,"symbols":stats.symbols,"bytes":stats.bytes}))
     }
 
     fn file(&self, path: &str) -> Option<&File> {
@@ -277,8 +388,12 @@ impl Chart {
 
     /// Answers one tool call in words an agent reads.
     pub fn call(&mut self, name: &str, args: &serde_json::Value) -> Result<String, String> {
-        self.refresh();
+        self.sync();
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let offset = match args.get("offset") {
+            None => 0,
+            Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("offset은 0 이상의 정수여야 해요")?,
+        };
         match name {
             "chart_route" => {
                 let goal = s("goal");
@@ -293,7 +408,7 @@ impl Chart {
                     return Err("name이 비어 있어요".into());
                 }
                 let defs = self.index.definitions(&what);
-                let refs = self.index.references(&what, 40);
+                let refs = self.index.references(&what, usize::MAX);
                 if defs.is_empty() && refs.is_empty() {
                     return Ok(format!("'{what}'을(를) 정의하거나 쓰는 곳을 찾지 못했어요. 대소문자까지 같은 이름이어야 해요."));
                 }
@@ -303,10 +418,10 @@ impl Chart {
                     out.extend(defs.iter().map(|(path, sym)| format!("- {path}:{} {}{}", sym.line + 1, sym.signature, sym.parent.as_ref().map(|p| format!(" // in {p}")).unwrap_or_default())));
                 }
                 if !refs.is_empty() {
-                    out.push(format!("쓰는 곳 {}곳{}:", refs.len(), if refs.len() == 40 { " (더 있을 수 있어요)" } else { "" }));
+                    out.push(format!("쓰는 곳 {}곳 (이름이 같은 곳, 의미상 참조와 다를 수 있어요):", refs.len()));
                     out.extend(refs.iter().map(|r| format!("- {}:{} {}", r.path, r.line + 1, r.text)));
                 }
-                Ok(out.join("\n"))
+                Ok(page(out, offset))
             }
             "chart_outline" => {
                 let path = s("path");
@@ -316,7 +431,7 @@ impl Chart {
                 }
                 let mut out = vec![format!("{} ({}줄)", file.path, file.line_count())];
                 out.extend(file.symbols.iter().filter(|x| x.parent.as_deref() != Some("tests")).map(|x| format!("{}{}: {}", if x.parent.is_some() { "  " } else { "" }, x.line + 1, x.signature)));
-                Ok(out.join("\n"))
+                Ok(page(out, offset))
             }
             "chart_map" => {
                 let under = norm_path(&s("under")).trim_end_matches('/').to_lowercase();
@@ -346,6 +461,30 @@ impl Chart {
                 }
                 Ok(out.join("\n"))
             }
+            "chart_calls" | "chart_trace" => {
+                let graph = self.graph.get_or_insert_with(|| crate::calls::Graph::build(&self.index));
+                if name == "chart_calls" {
+                    let what = s("name");
+                    if what.is_empty() { return Err("name이 비어 있어요".into()); }
+                    let direction = s("direction");
+                    if !matches!(direction.as_str(), "" | "incoming" | "outgoing") { return Err("direction은 incoming 또는 outgoing이에요".into()); }
+                    let calls = graph.calls(&what, direction != "outgoing");
+                    let mut out = vec![format!("구문 기반 호출 후보 {}곳. 타입 해석으로 확인한 참조가 아니에요. 해석하지 못한 호출 {}곳.", calls.len(), graph.unresolved)];
+                    out.extend(calls.iter().map(|e| format!("- {}:{} {} → {} [{}]", e.path,e.line+1,e.from,e.to,e.strategy)));
+                    Ok(page(out,offset))
+                } else {
+                    let (from,to) = (s("from"),s("to"));
+                    if from.is_empty() || to.is_empty() { return Err("from과 to를 적어 주세요".into()); }
+                    if graph.matching(&from).len() != 1 || graph.matching(&to).len() != 1 {
+                        return Err("호출 그래프에서 이름이 없거나 여러 곳이에요. chart_calls로 확인한 path::name을 사용해 주세요".into());
+                    }
+                    let (path,limited) = graph.trace(&from,&to,12);
+                    let Some(path) = path else { return Ok(format!("기록된 호출 후보에서 경로를 찾지 못했어요.{} 동적 호출이나 해석하지 못한 호출이 없다는 뜻은 아니에요.",if limited { " 탐색 한도에 닿았어요." } else { "" })); };
+                    let mut out = vec!["구문 기반 최단 호출 후보 경로 (실제 실행이나 타입 해석으로 검증한 경로가 아니에요):".to_string()];
+                    out.extend(path.iter().map(|e| format!("- {}:{} {} → {} [{}]",e.path,e.line+1,e.from,e.to,e.strategy)));
+                    Ok(page(out,offset))
+                }
+            }
             _ => Err(format!("모르는 도구: {name}")),
         }
     }
@@ -355,12 +494,16 @@ fn tools() -> serde_json::Value {
     serde_json::json!([
         { "name": "chart_route", "description": "Before reading or searching the project for a task, ask for its route: the files the task is about, in the order to read them (what a file builds on comes first), with their declarations. Name the files, functions or types the task mentions in `goal`. Cheaper than grep and it already knows which file defines what.",
           "inputSchema": { "type": "object", "properties": { "goal": { "type": "string", "description": "the task in a sentence, with the names it mentions" } }, "required": ["goal"] } },
-        { "name": "chart_find", "description": "Where a function, type or constant is defined (with its signature) and every place it is used. Use instead of grep for a name; the name must match case.",
-          "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] } },
-        { "name": "chart_outline", "description": "What one file declares, with line numbers, without reading the file.",
-          "inputSchema": { "type": "object", "properties": { "path": { "type": "string", "description": "relative to the project folder" } }, "required": ["path"] } },
+        { "name": "chart_find", "description": "Where a function, type or constant is defined (with its signature), and textual uses of that exact name (not semantic reference resolution). Answers are bounded; repeat with the returned offset to continue. Results may change if files change between pages.",
+          "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "offset": { "type": "integer", "minimum": 0, "description": "row offset returned by the previous answer; omit for the first page" } }, "required": ["name"] } },
+        { "name": "chart_outline", "description": "What one file declares, with line numbers, without reading the file. Answers are bounded; repeat with the returned offset to continue. Long signatures are shortened; read the source for their full text.",
+          "inputSchema": { "type": "object", "properties": { "path": { "type": "string", "description": "relative to the project folder" }, "offset": { "type": "integer", "minimum": 0, "description": "row offset returned by the previous answer; omit for the first page" } }, "required": ["path"] } },
         { "name": "chart_map", "description": "The project's files with what each declares and which files it builds on. Give `under` to look at one folder.",
           "inputSchema": { "type": "object", "properties": { "under": { "type": "string", "description": "a folder, relative to the project folder" } } } },
+        { "name": "chart_calls", "description": "Syntactic call candidates, resolved by imports, same file or unique name. Not type-checked: unknown receivers and ambiguous targets are omitted. Use path::name (path::Type.method for methods) to disambiguate. Repeat with returned offset for more.",
+          "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "direction": { "type": "string", "enum": ["incoming","outgoing"] }, "offset": { "type": "integer", "minimum": 0 } }, "required": ["name"] } },
+        { "name": "chart_trace", "description": "Shortest directed path through syntactic call candidates. Not proof of runtime reachability. Bounded to 12 hops and 10000 visited nodes; use path::name if a name is ambiguous.",
+          "inputSchema": { "type": "object", "properties": { "from": { "type": "string" }, "to": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 } }, "required": ["from","to"] } },
     ])
 }
 
@@ -368,7 +511,9 @@ fn tools() -> serde_json::Value {
 /// The folder is read when the first question comes, so a session that never asks pays nothing.
 pub fn server_main() -> i32 {
     let root = std::env::var("PADO_CHART_ROOT").unwrap_or_default();
-    if root.is_empty() || !Path::new(&root).is_dir() {
+    let address = std::env::var("PADO_CHART_ADDRESS").unwrap_or_default();
+    let key = std::env::var("PADO_CHART_KEY").unwrap_or_default();
+    if address.is_empty() && (root.is_empty() || !Path::new(&root).is_dir()) {
         eprintln!("pado chart: PADO_CHART_ROOT is not a folder");
         return 2;
     }
@@ -385,8 +530,14 @@ pub fn server_main() -> i32 {
             }),
             "tools/list" => serde_json::json!({ "tools": tools() }),
             "tools/call" => {
-                let chart = chart.get_or_insert_with(|| Chart::open(Path::new(&root)));
-                let (text, error) = match chart.call(msg["params"]["name"].as_str().unwrap_or(""), &msg["params"]["arguments"]) {
+                let name = msg["params"]["name"].as_str().unwrap_or("");
+                let args = &msg["params"]["arguments"];
+                let answer = if address.is_empty() {
+                    chart.get_or_insert_with(|| Chart::open(Path::new(&root))).call(name,args)
+                } else {
+                    crate::service::forward(&address,&key,name,args)
+                };
+                let (text, error) = match answer {
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
                 };
@@ -424,6 +575,59 @@ mod tests {
 
     fn project() -> Index {
         index(&[("calc.py", CALC), ("app.py", APP), ("report.py", REPORT), ("sub/greet.py", OTHER)])
+    }
+
+    #[test]
+    fn watcher_updates_coalesced_files_without_scanning_on_every_request() {
+        let root = std::env::temp_dir().join(format!("pado-chart-watch-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.py"), "def before():\n    pass\n").unwrap();
+        let mut chart = Chart::open(&root);
+        assert!(chart._watcher.is_some());
+        chart.sync();
+        let scanned = chart.scanned;
+        for _ in 0..10 { chart.call("chart_find",&serde_json::json!({"name":"before"})).unwrap(); }
+        assert_eq!(chart.scanned,scanned);
+        std::fs::write(root.join("a.py"), "def after_():\n    pass\n").unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while chart.index.definitions("after_").is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10)); chart.sync();
+        }
+        assert_eq!(chart.index.definitions("after_").len(),1);
+        assert!(chart.index.definitions("before").is_empty());
+        assert_eq!(chart.scanned,scanned);
+        // Simulate event overflow: a full repair must recover a newly created file.
+        std::fs::write(root.join("fresh.py"), "def fresh(): pass\n").unwrap();
+        chart.pending.lock().unwrap().rescan = true;
+        chart.sync();
+        assert_eq!(chart.index.definitions("fresh").len(),1);
+        std::fs::write(root.join(".ignore"), "fresh.py\n").unwrap();
+        chart.pending.lock().unwrap().rescan = true;
+        chart.sync();
+        assert!(chart.index.definitions("fresh").is_empty());
+        drop(chart);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_answers_have_a_budget_and_can_be_read_without_losing_rows() {
+        let lines: Vec<String> = (0..180).map(|i| format!("{i}: {}", "한글".repeat(60))).collect();
+        let mut offset = 0;
+        let mut read = vec![];
+        loop {
+            let answer = page(lines.clone(), offset);
+            assert!(answer.chars().count() <= 8000);
+            let rows: Vec<_> = answer.lines().filter(|l| !l.starts_with("(더 있어요")).map(str::to_string).collect();
+            offset += rows.len();
+            read.extend(rows);
+            if !answer.contains("(더 있어요") {
+                break;
+            }
+            assert!(answer.contains(&format!("offset: {offset}")));
+        }
+        assert_eq!(read, lines);
+        assert!(page(["가".repeat(20000)], 0).ends_with('…'));
+        assert!(page(lines, usize::MAX).contains("결과가 없어요"));
     }
 
     #[test]
@@ -482,6 +686,11 @@ mod tests {
         assert!(chart.call("chart_outline", &arg("path", "sub/greet.py")).is_err());
         assert!(chart.call("chart_find", &arg("name", "nothing_like_this")).unwrap().contains("찾지 못했어요"));
         assert!(chart.call("chart_route", &arg("goal", "")).is_err() && chart.call("nope", &serde_json::json!({})).is_err());
+        assert!(chart.call("chart_outline", &serde_json::json!({ "path": "app.py", "offset": -1 })).is_err());
+        let rest = chart.call("chart_outline", &serde_json::json!({ "path": "app.py", "offset": 1 })).unwrap();
+        assert!(rest.starts_with("4: def total(items)"), "{rest}");
+        let rest = chart.call("chart_find", &serde_json::json!({ "name": "div", "offset": 1 })).unwrap();
+        assert!(rest.starts_with("- calc.py:5 def div(a, b)"), "{rest}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

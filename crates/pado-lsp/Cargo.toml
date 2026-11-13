@@ -1,0 +1,10 @@
+[package]
+name = "pado-lsp"
+version = "0.1.0"
+description = "Pado's language-server client without a window: starts a server, keeps it told of the text, and asks where things are defined and used"
+authors = ["The Pado authors"]
+license = "GPL-3.0-or-later"
+edition = "2024"
+
+[dependencies]
+serde_json = "1"

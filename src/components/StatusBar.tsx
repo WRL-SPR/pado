@@ -13,11 +13,12 @@ const LABEL: Record<ServerStatus["state"], string> = {
   error: "오류",
 };
 
-export function StatusBar({ folder, languageId, cursor, agents }: {
+export function StatusBar({ folder, languageId, cursor, agents, onChart }: {
   folder: string | null;
   languageId: string | null;
   cursor: CursorPosition | null;
   agents: string[];
+  onChart?: () => void;
 }) {
   const [statuses, setStatuses] = useState<Record<string, ServerStatus>>({});
   const codemap = useSyncExternalStore(onCodemapChange, codemapState);
@@ -49,13 +50,13 @@ export function StatusBar({ folder, languageId, cursor, agents }: {
         );
       })}
       {codemap.state !== "off" && (
-        <span
+        <button type="button" onClick={onChart} disabled={!onChart} aria-label="해도 열기"
           className={`status-server ${codemap.state === "ready" ? "ready" : codemap.state === "error" ? "error" : "starting"}`}
           title={codemap.state === "error" ? codemap.message : `해도: 에이전트가 길을 찾는 코드 지도예요${codemap.state === "ready" ? ` (선언 ${codemap.symbols.toLocaleString()}개)` : ""}`}
         >
           <span className="status-dot" aria-hidden="true" />
           해도 {codemap.state === "ready" ? `파일 ${codemap.files.toLocaleString()}개` : codemap.state === "indexing" ? "읽는 중" : "오류"}
-        </span>
+        </button>
       )}
       <div className="spacer" />
       {cursor && <span>줄 {cursor.line}, 열 {cursor.column}</span>}

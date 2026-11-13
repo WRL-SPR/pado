@@ -1,0 +1,13 @@
+[package]
+name = "pado-editor"
+version = "0.1.0"
+description = "Pado's editor without a window: the text, its edits and undo, and how its code is coloured"
+authors = ["The Pado authors"]
+license = "GPL-3.0-or-later"
+edition = "2024"
+
+[dependencies]
+ropey = "1"
+tree-sitter = "0.27.2"
+# The grammars live in one place, so the app carries each once.
+pado-index = { path = "../pado-index" }

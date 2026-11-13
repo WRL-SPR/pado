@@ -43,7 +43,29 @@ impl Lang {
         }
     }
 
-    fn grammar(self) -> tree_sitter::Language {
+    /// The rules that say how this language's code is coloured, as its grammar ships them
+    /// (tree-sitter's highlights query). None for a grammar that ships none.
+    pub fn highlights(self) -> Option<String> {
+        Some(match self {
+            Lang::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY.to_string(),
+            // TypeScript's rules add to JavaScript's, and JSX's to both.
+            Lang::TypeScript => format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY),
+            Lang::Tsx => format!("{}\n{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY),
+            Lang::Python => tree_sitter_python::HIGHLIGHTS_QUERY.to_string(),
+            Lang::Go => tree_sitter_go::HIGHLIGHTS_QUERY.to_string(),
+            Lang::Java => tree_sitter_java::HIGHLIGHTS_QUERY.to_string(),
+            Lang::CSharp => tree_sitter_c_sharp::HIGHLIGHTS_QUERY.to_string(),
+            Lang::C => tree_sitter_c::HIGHLIGHT_QUERY.to_string(),
+            Lang::Cpp => format!("{}\n{}", tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY),
+            Lang::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY.to_string(),
+            Lang::Php => tree_sitter_php::HIGHLIGHTS_QUERY.to_string(),
+            Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY.to_string(),
+            Lang::Kotlin => return None,
+        })
+    }
+
+    /// The grammar itself, for a caller that parses on its own (the editor keeps a tree per file).
+    pub fn grammar(self) -> tree_sitter::Language {
         match self {
             Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),

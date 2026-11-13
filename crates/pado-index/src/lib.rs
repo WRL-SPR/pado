@@ -9,11 +9,14 @@
 //! - what was just edited, the strongest hint of what comes next.
 //!
 //! Built once per folder in parallel, then kept current file by file as the user types. Nothing
-//! here knows a window, a model or a network; shells and the completion engine call it.
+//! here knows a window or model; shells and the completion engine call it. The service module
+//! provides authenticated loopback transport for the app's thin MCP clients.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 pub mod chart;
+pub mod service;
+pub mod calls;
 pub mod imports;
 pub mod symbols;
 pub mod work;
@@ -186,6 +189,9 @@ pub struct Index {
     postings: HashMap<u64, Vec<(u32, u32)>>,
     chunks: usize,
     recent: VecDeque<Edit>,
+    vacant: Vec<u32>,
+    links: std::sync::OnceLock<Vec<Vec<(u32, Option<u32>, String)>>>,
+    sources: std::sync::OnceLock<HashMap<String,Vec<u32>>>,
 }
 
 /// What an index holds, for showing the user and for tests.
@@ -265,11 +271,15 @@ impl Index {
     }
 
     fn insert(&mut self, Parsed(file): Parsed) {
+        self.links.take();
+        self.sources.take();
         let id = match self.by_path.get(&file.path) {
             Some(&id) => id,
             None => {
-                self.files.push(None);
-                let id = self.files.len() as u32 - 1;
+                let id = self.vacant.pop().unwrap_or_else(|| {
+                    self.files.push(None);
+                    self.files.len() as u32 - 1
+                });
                 self.by_path.insert(file.path.clone(), id);
                 id
             }
@@ -287,6 +297,8 @@ impl Index {
     }
 
     fn take_out(&mut self, id: u32) {
+        self.links.take();
+        self.sources.take();
         let Some(file) = self.files[id as usize].take() else { return };
         for s in &file.symbols {
             if let Some(list) = self.names.get_mut(&s.name) {
@@ -320,8 +332,9 @@ impl Index {
     }
 
     pub fn remove(&mut self, path: &str) {
-        if let Some(&id) = self.by_path.get(&norm_path(path)) {
+        if let Some(id) = self.by_path.remove(&norm_path(path)) {
             self.take_out(id);
+            self.vacant.push(id);
         }
     }
 
@@ -631,6 +644,22 @@ mod tests {
         // The place the text came from is left out.
         let own = i.similar(BOARD, Some(("src/board.rs", 4)), 3);
         assert!(own.iter().all(|s| s.path != "src/board.rs"), "{own:?}");
+    }
+
+    #[test]
+    fn removed_file_slots_and_dependency_caches_do_not_accumulate_or_go_stale() {
+        let mut index = Index::default();
+        index.update("calc.py","def add(): pass\n");
+        for i in 0..100 {
+            let path = format!("app{i}.py");
+            index.update(&path,"from calc import add\n\ndef total():\n    return add()\n");
+            assert!(index.map().iter().find(|f| f.path == path).unwrap().takes.contains(&"calc.py".to_string()));
+            index.remove(&path);
+            assert_eq!(index.map().len(),1);
+        }
+        assert_eq!(index.files.len(),2);
+        assert_eq!(index.by_path.len(),1);
+        assert_eq!(index.vacant.len(),1);
     }
 
     #[test]

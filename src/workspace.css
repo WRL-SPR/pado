@@ -8,6 +8,44 @@
 .tabs-new { align-self: center; margin-left: 4px; }
 .file-tab-body, .agent-tab-body, .bottom-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .file-tab-body[hidden], .agent-tab-body[hidden], .bottom-body[hidden], .bottom-panel[hidden] { display: none; }
+.chart-panel { position: fixed; bottom: 30px; right: 12px; width: min(520px, calc(100vw - 24px)); max-height: min(540px, calc(100vh - 70px)); display: flex; flex-direction: column; z-index: 40; background: var(--panel); color: var(--fg); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: 0 8px 30px #0003; }
+.chart-panel header, .chart-panel form { display: flex; align-items: center; gap: 8px; padding: 10px 12px; }
+.chart-panel form { border-bottom: 1px solid var(--line); padding-top: 0; }
+.chart-panel input { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--window); color: var(--fg); font: inherit; }
+.chart-panel button { padding: 4px 6px; border-radius: 5px; }
+.chart-panel-body { overflow: auto; padding: 0 12px 10px; font-size: 12px; }
+.chart-panel svg { width: 100%; display: block; }
+.chart-edge { stroke: var(--fg-3); stroke-width: 1.5; opacity: .8; color: var(--fg-3); }
+.chart-node { cursor: pointer; }
+.chart-node rect { fill: var(--window); stroke: var(--line-strong); }
+.chart-node:hover rect, .chart-node:focus rect { stroke: var(--accent); stroke-width: 2; }
+.chart-node text { fill: var(--fg); font-size: 11px; }
+.chart-node .chart-node-path { fill: var(--fg-3); font-size: 9px; }
+.chart-explorer { width: min(680px, calc(100vw - 24px)); height: min(680px, calc(100vh - 70px)); max-height: none; }
+.chart-explorer.expanded { inset: 40px 30px; width: auto; height: auto; }
+.chart-explorer nav, .chart-toolbar { display: flex; align-items: center; gap: 6px; padding: 4px 12px 8px; flex-wrap: wrap; }
+.chart-explorer button[aria-pressed="true"] { background: var(--raised); color: var(--accent); }
+.chart-toolbar select { max-width: 130px; background: var(--window); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; }
+.chart-canvas { position: relative; flex: 1; min-height: 160px; overflow: hidden; background: var(--window); border-block: 1px solid var(--line); }
+.chart-canvas svg { width: 100%; height: 100%; touch-action: none; user-select: none; cursor: grab; }
+.chart-canvas svg:active { cursor: grabbing; }
+.chart-explorer .chart-edge { fill: none; stroke-width: 1.3; }
+.chart-explorer .chart-edge.selected { stroke: var(--accent); opacity: 1; stroke-width: 2; }
+.chart-node.symbol circle { fill: var(--accent); stroke: var(--accent); }
+.chart-node.symbol .chart-halo { fill: color-mix(in srgb, var(--accent) 9%, transparent); stroke: color-mix(in srgb, var(--accent) 30%, transparent); }
+.chart-node.symbol.selected .chart-halo, .chart-node.symbol:hover .chart-halo { stroke: var(--accent); stroke-width: 2; }
+.chart-node.symbol text { font-size: 14px; paint-order: stroke; stroke: var(--window); stroke-width: 4; stroke-linejoin: round; }
+.chart-district { fill: var(--sunken); stroke: var(--line-strong); }
+.chart-district-label { fill: var(--fg-2); font-size: 11px; }
+.chart-building-side { fill: var(--raised); stroke: var(--line-strong); }
+.chart-building-top { stroke: var(--line-strong); }
+.chart-node.building.selected polygon, .chart-node.building:hover polygon, .chart-node.building:focus polygon { stroke: var(--accent); stroke-width: 2; }
+.chart-selection { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; font-size: 12px; max-height: 120px; overflow: auto; }
+.chart-selection code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chart-selection button { border: 1px solid var(--line); margin-right: 6px; }
+.chart-caption { padding: 6px 12px 10px; font-size: 11px; color: var(--fg-3); }
+.chart-message { margin: 4px 12px; font-size: 12px; }
+.chart-empty { position: absolute; inset: 40% 20px auto; text-align: center; pointer-events: none; font-size: 12px; }
 .agent-log {
   flex: 1;
   min-height: 0;
