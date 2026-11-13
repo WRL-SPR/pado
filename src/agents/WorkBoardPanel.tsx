@@ -279,6 +279,8 @@ function FlowPanel({ board, flow, commit }: { board: WorkBoard; flow: Flow; comm
   );
 }
 
+const noStore = () => () => {};
+
 function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith, now }: {
   item: BoardItem;
   /** The time the board was last drawn, for how long an item has waited. */
@@ -295,6 +297,11 @@ function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith, n
   const ready = isReady(item, state);
   const kind = item.status === "todo" ? (ready ? "ready" : "waiting") : item.status;
   const mine = sessions.find((s) => s.task.id === item.session);
+  // A worker that stopped to ask for leave, or whose turn ended without saying it was done, looks
+  // like one at work; with several running, nobody sees it wait.
+  const pace = useSyncExternalStore(mine?.task.session.subscribe ?? noStore, () => mine?.task.session.state.status);
+  const asking = pace === "waiting";
+  const stalled = pace === "idle";
   // Sessions that fit the item's profile and have nothing from the board yet; then profiles to start one from.
   const free = sessions.filter((s) => !board.jobOf(s.task.id) && (!item.profile || s.task.session.state.profile?.id === item.profile));
   const startable = profiles.filter((p) => !item.profile || p.id === item.profile);
@@ -362,6 +369,18 @@ function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith, n
         )}
       </div>
       {item.status !== "todo" && <StepLine item={item} flow={board.getState().flow} commit={state.commit} />}
+      {item.status === "doing" && asking && mine && (
+        <p className="notice info small" role="status">
+          맡은 세션이 내 허락을 기다리고 있어요. 허락하거나 거부해야 일이 이어져요.{" "}
+          <button type="button" className="link-button small" onClick={() => onOpenTask(mine.task.id)}>@{mine.n} 열기</button>
+        </p>
+      )}
+      {item.status === "doing" && stalled && mine && (
+        <p className="notice info small" role="status">
+          맡은 세션이 멈춰 있어요. 끝맺는 줄(결과나 막힘) 없이 차례가 끝났어요. 물어본 것이 있거나 하다 만 것일 수 있어요.{" "}
+          <button type="button" className="link-button small" onClick={() => onOpenTask(mine.task.id)}>@{mine.n} 열기</button>
+        </p>
+      )}
       {item.goal && <p className="work-goal small">{item.goal}</p>}
       <p className="small muted work-meta">
         {[

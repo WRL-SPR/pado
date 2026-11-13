@@ -204,6 +204,8 @@ export function brief(item: BoardItem, board: Board, bundle: Bundle, flow: Flow 
     "## 끝낼 때",
     `- 다 했으면 답의 마지막 줄을 \`결과: \`로 시작해 ${flow.result_limit}자 안으로 적어 주세요. 긴 내용은 파일이나 기억 메모에 두고 그 위치만 적어요.`,
     "- 진행할 수 없으면 마지막 줄을 `막힘: 이유`로 적어 주세요.",
+    // Workers that run the tests themselves stop to ask for leave, and nobody may be looking.
+    ...(item.tests ? ["- 테스트는 Pado가 돌려요. 직접 돌리지 않아도 돼요."] : []),
     `- 끝났는지는 Pado가 검사해서 정해요.${board.commit ? " 커밋은 Pado가 하니 직접 하지 마세요." : ""}`,
   ].join("\n");
 }
@@ -522,4 +524,28 @@ export function startTally(starts: StartRecord[], since: number): { with: StartT
     return { n: list.length, reads: mean((s) => s.reads), searches: mean((s) => s.searches), commands: mean((s) => s.commands), steps: mean((s) => s.reads + s.searches + s.commands) };
   };
   return { with: of(true), without: of(false) };
+}
+
+/**
+ * The files of a turn that are this item's doing. Sessions that share a folder see each other's
+ * changes: a turn's changed files are whatever differs from the folder as the turn began. A file
+ * outside this item's range and inside the range of an item another session is working on, or
+ * finished since this one was last touched, is that session's, not this one's.
+ */
+export function ownChanges(item: BoardItem, board: Board, files: string[]): string[] {
+  const within = (file: string, ranges: string[]) => ranges.map(norm).filter(Boolean).some((r) => r === norm(file) || norm(file).startsWith(r + "/"));
+  // The other may have closed first; it was at work alongside if it changed after this item was handed over.
+  const alongside = (o: BoardItem) => o.status === "doing" || o.status === "review" || (o.status === "done" && o.updated >= item.updated);
+  const others = board.items.filter((o) => o.id !== item.id && o.session && o.session !== item.session && alongside(o));
+  return files.filter((f) => within(f, item.files) || !others.some((o) => within(f, o.files)));
+}
+
+/**
+ * Work that would close on its own waits for the user instead when it changed files outside the
+ * range its item was given: the worker was told not to, so either the range was wrong or the
+ * worker went where it shouldn't.
+ */
+export function heldOutside(v: Verdict, out: string[]): Verdict {
+  if (v.kind !== "done" || !out.length) return v;
+  return { kind: "review", at: "danger", result: v.result, checked: v.checked, reason: `건드리기로 한 범위 밖의 파일을 바꿨어요: ${some(out, 5)}. 맡긴 범위가 맞는지 확인해 주세요.` };
 }

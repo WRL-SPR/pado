@@ -3,7 +3,7 @@
 // turn ends Pado reads the closing line, runs the checks and decides whether the item is done. The
 // rules themselves are in boardLogic.ts; this file ties them to the sessions and to disk.
 import { boardApi, checkpoint, gate, type PlanProblem } from "../lib/ipc";
-import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, isReady, judge, kept, nextFor, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
+import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, heldOutside, isReady, judge, kept, nextFor, outside, ownChanges, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
 import type { Item, TurnEnd } from "./session";
 import type { Task, TaskStore } from "./tasks";
 
@@ -333,7 +333,9 @@ export class WorkBoard {
     if (!items.some((i) => i.kind === "user" && i.text.includes(tag(it.id)))) return;
     const answer = items.slice(lastUser + 1).filter((i): i is Extract<Item, { kind: "text" }> => i.kind === "text").map((i) => i.text).join("\n");
     const reply = parseReply(answer);
-    const changed = [...new Set([...it.changed, ...turn.files.map((f) => relative(task.session.cwd, f))])].slice(0, 500);
+    // Of what the turn found changed, only what is this item's: another session in the same folder changes files too.
+    const mine = ownChanges(it, this.state.board, turn.files.map((f) => relative(task.session.cwd, f)));
+    const changed = [...new Set([...it.changed, ...mine])].slice(0, 500);
     if (!reply) {
       if (changed.length !== it.changed.length) await this.patch(it.id, { changed });
       return;
@@ -379,6 +381,8 @@ export class WorkBoard {
         v = { kind: "review", at: "danger", result: v.result, checked: v.checked, reason: "다른 일이 쓰고 있는 선언을 바꿨어요. 아래 '먼저 볼 곳'을 확인해 주세요." };
       }
     }
+    // Told to stay in its range, it didn't: a person looks before this closes.
+    v = heldOutside(v, outside({ files: it.files, changed }));
     // How much the worker had to find out for itself before its first edit: the packet's report card.
     if ((v.kind === "done" || v.kind === "review") && !this.counted.has(it.id)) {
       this.counted.add(it.id);

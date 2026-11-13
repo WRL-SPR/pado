@@ -1,7 +1,7 @@
 // node --test src/agents/boardLogic.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, explored, flagsOf, kept, nextFor, outside, overlaps, parseReply, queueFull, relative, report, reviewQueue, signalsOf, stages, startTally, tally, REVIEW_KEEP, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic.ts";
+import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, explored, flagsOf, heldOutside, kept, ownChanges, nextFor, outside, overlaps, parseReply, queueFull, relative, report, reviewQueue, signalsOf, stages, startTally, tally, REVIEW_KEEP, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic.ts";
 
 const BOUNCE_LIMIT = DEFAULT_FLOW.bounce_limit;
 const RESULT_LIMIT = DEFAULT_FLOW.result_limit;
@@ -249,4 +249,41 @@ test("looking around is averaged apart for work that came with a packet and work
     without: { n: 1, reads: 4, searches: 3, commands: 2, steps: 9 },
   });
   assert.deepEqual(startTally([], 0).with, { n: 0, reads: 0, searches: 0, commands: 0, steps: 0 });
+});
+
+test("files another session changed in the shared folder are not laid at this item's door", () => {
+  const b = board(
+    item("mine", { status: "doing", session: "s1", files: ["app.py"] }),
+    item("theirs", { status: "doing", session: "s2", files: ["sub"] }),
+    item("idle", { status: "todo", files: ["docs"] }),
+    item("same", { status: "doing", session: "s1", files: ["lib"] }),
+  );
+  // In its own range, in nobody's range, in an idle item's range, in its own session's other item: its own.
+  assert.deepEqual(ownChanges(b.items[0], b, ["app.py", "sub/greet.py", "README.md", "docs/a.md", "lib/x.py", "SUB\\other.py"]), ["app.py", "README.md", "docs/a.md", "lib/x.py"]);
+  // Named in both ranges: this item's as much as the other's.
+  const both = board(item("mine", { status: "doing", session: "s1", files: ["sub/greet.py"] }), item("theirs", { status: "review", session: "s2", files: ["sub"] }));
+  assert.deepEqual(ownChanges(both.items[0], both, ["sub/greet.py", "sub/x.py"]), ["sub/greet.py"]);
+  // The other session's item closed first: still its file, if it closed after this one was handed over.
+  const closed = (when: number) => board(item("mine", { status: "doing", session: "s1", files: ["app.py"], updated: 100 }), item("theirs", { status: "done", session: "s2", files: ["sub"], updated: when }));
+  assert.deepEqual(ownChanges(closed(150).items[0], closed(150), ["app.py", "sub/greet.py"]), ["app.py"]);
+  assert.deepEqual(ownChanges(closed(50).items[0], closed(50), ["app.py", "sub/greet.py"]), ["app.py", "sub/greet.py"]);
+  // With no range of its own, what lies in another session's range is still the other's.
+  const open = board(item("mine", { status: "doing", session: "s1" }), item("theirs", { status: "doing", session: "s2", files: ["sub"] }));
+  assert.deepEqual(ownChanges(open.items[0], open, ["app.py", "sub/greet.py"]), ["app.py"]);
+});
+
+test("work that left its range waits for the user instead of closing on its own", () => {
+  const done = { kind: "done", result: "했어요", checked: "테스트 없이" } as const;
+  assert.deepEqual(heldOutside(done, []), done);
+  const held = heldOutside(done, ["README.md"]);
+  assert.equal(held.kind, "review");
+  assert.ok(held.kind === "review" && held.reason.includes("README.md") && held.at === "danger" && held.result === "했어요");
+  // What already waits or was sent back is left as it is.
+  const back = { kind: "bounce", text: "x", checked: "y", at: "tests" } as const;
+  assert.deepEqual(heldOutside(back, ["README.md"]), back);
+  // The brief tells a worker whose item wants tests not to run them itself.
+  const b = board(item("a", { tests: true }), item("b", { tests: false }));
+  const bundle = { progress: [], commits: [], testCommand: null };
+  assert.match(brief(b.items[0], b, bundle), /테스트는 Pado가 돌려요/);
+  assert.doesNotMatch(brief(b.items[1], b, bundle), /테스트는 Pado가 돌려요/);
 });

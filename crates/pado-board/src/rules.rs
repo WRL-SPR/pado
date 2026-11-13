@@ -140,6 +140,10 @@ pub fn brief(item: &Item, board: &Board, bundle: &Bundle, flow: &Flow) -> String
     out.push("## 끝낼 때".into());
     out.push(format!("- 다 했으면 답의 마지막 줄을 `결과: `로 시작해 {}자 안으로 적어 주세요. 긴 내용은 파일이나 기억 메모에 두고 그 위치만 적어요.", flow.result_limit));
     out.push("- 진행할 수 없으면 마지막 줄을 `막힘: 이유`로 적어 주세요.".into());
+    // Workers that run the tests themselves stop to ask for leave, and nobody may be looking.
+    if item.tests {
+        out.push("- 테스트는 Pado가 돌려요. 직접 돌리지 않아도 돼요.".into());
+    }
     out.push(format!("- 끝났는지는 Pado가 검사해서 정해요.{}", if board.commit { " 커밋은 Pado가 하니 직접 하지 마세요." } else { "" }));
     out.join("\n")
 }
@@ -285,6 +289,31 @@ pub fn judge(item: &Item, reply: Option<&Reply>, tests: &Tests, danger: &[String
         return Verdict::Review { at: Stage::Manual, result, checked, reason: format!("직접 확인해 주세요: {}", item.manual) };
     }
     Verdict::Done { result, checked }
+}
+
+/// The files of a turn that are this item's doing. Sessions that share a folder see each other's
+/// changes: a turn's changed files are whatever differs from the folder as the turn began. A file
+/// outside this item's range and inside the range of an item another session is working on, or
+/// finished since this one was last touched, is that session's, not this one's.
+pub fn own_changes<'a>(item: &Item, board: &Board, files: &'a [String]) -> Vec<&'a str> {
+    let within = |file: &str, ranges: &[String]| ranges.iter().map(|r| norm(r)).filter(|r| !r.is_empty()).any(|r| norm(file) == r || norm(file).starts_with(&format!("{r}/")));
+    // The other may have closed first; it was at work alongside if it changed after this item was handed over.
+    let alongside = |o: &Item| matches!(o.status, Status::Doing | Status::Review) || (o.status == Status::Done && o.updated >= item.updated);
+    let others: Vec<&Item> = board.items.iter().filter(|o| o.id != item.id && !o.session.is_empty() && o.session != item.session && alongside(o)).collect();
+    files.iter().filter(|f| within(f, &item.files) || !others.iter().any(|o| within(f, &o.files))).map(String::as_str).collect()
+}
+
+/// Work that would close on its own waits for the user instead when it changed files outside the
+/// range its item was given: the worker was told not to, so either the range was wrong or the
+/// worker went where it shouldn't.
+pub fn hold_outside(v: Verdict, out: &[&str]) -> Verdict {
+    match v {
+        Verdict::Done { result, checked } if !out.is_empty() => {
+            let shown = if out.len() > 5 { format!("{} 외 {}개", out[..5].join(", "), out.len() - 5) } else { out.join(", ") };
+            Verdict::Review { result, checked, at: Stage::Danger, reason: format!("건드리기로 한 범위 밖의 파일을 바꿨어요: {shown}. 맡긴 범위가 맞는지 확인해 주세요.") }
+        }
+        v => v,
+    }
 }
 
 /// Where an item is at one step of the flow.
@@ -580,5 +609,37 @@ mod tests {
         assert_eq!(relative("C:\\work\\app\\", "c:/work/app/b.ts"), "b.ts");
         assert_eq!(relative("C:\\work\\app", "C:\\work\\application\\a.ts"), "C:/work/application/a.ts");
         assert_eq!(relative("C:\\작업\\앱", "C:\\작업\\앱\\가.ts"), "가.ts");
+    }
+
+    #[test]
+    fn files_another_session_changed_in_the_shared_folder_are_not_laid_at_this_items_door() {
+        let with = |id: &str, status: Status, session: &str, files: &[&str]| Item { status, session: session.into(), files: s(files), ..item(id) };
+        let b = board(vec![with("mine", Status::Doing, "s1", &["app.py"]), with("theirs", Status::Doing, "s2", &["sub"]), with("idle", Status::Todo, "", &["docs"]), with("same", Status::Doing, "s1", &["lib"])]);
+        let files = s(&["app.py", "sub/greet.py", "README.md", "docs/a.md", "lib/x.py", "SUB\\other.py"]);
+        assert_eq!(own_changes(&b.items[0], &b, &files), ["app.py", "README.md", "docs/a.md", "lib/x.py"]);
+        let both = board(vec![with("mine", Status::Doing, "s1", &["sub/greet.py"]), with("theirs", Status::Review, "s2", &["sub"])]);
+        assert_eq!(own_changes(&both.items[0], &both, &s(&["sub/greet.py", "sub/x.py"])), ["sub/greet.py"]);
+        // The other session's item closed first: still its file, if it closed after this one was handed over.
+        let closed = |when: u64| board(vec![Item { updated: 100, ..with("mine", Status::Doing, "s1", &["app.py"]) }, Item { updated: when, ..with("theirs", Status::Done, "s2", &["sub"]) }]);
+        assert_eq!(own_changes(&closed(150).items[0], &closed(150), &s(&["app.py", "sub/greet.py"])), ["app.py"]);
+        assert_eq!(own_changes(&closed(50).items[0], &closed(50), &s(&["app.py", "sub/greet.py"])), ["app.py", "sub/greet.py"]);
+        let open = board(vec![with("mine", Status::Doing, "s1", &[]), with("theirs", Status::Doing, "s2", &["sub"])]);
+        assert_eq!(own_changes(&open.items[0], &open, &s(&["app.py", "sub/greet.py"])), ["app.py"]);
+    }
+
+    #[test]
+    fn work_that_left_its_range_waits_for_the_user_instead_of_closing_on_its_own() {
+        let done = || Verdict::Done { result: "했어요".into(), checked: "테스트 없이".into() };
+        assert_eq!(kind(&hold_outside(done(), &[])), "done");
+        match hold_outside(done(), &["README.md"]) {
+            Verdict::Review { reason, at, result, .. } => assert!(reason.contains("README.md") && at == Stage::Danger && result == "했어요"),
+            other => panic!("{}", kind(&other)),
+        }
+        let back = Verdict::Bounce { text: "x".into(), checked: "y".into(), at: Stage::Tests };
+        assert_eq!(kind(&hold_outside(back, &["README.md"])), "bounce");
+        // The brief tells a worker whose item wants tests not to run them itself.
+        let b = board(vec![item("a"), Item { tests: false, ..item("b") }]);
+        assert!(brief(&b.items[0], &b, &Bundle::default(), &flow()).contains("테스트는 Pado가 돌려요"));
+        assert!(!brief(&b.items[1], &b, &Bundle::default(), &flow()).contains("테스트는 Pado가 돌려요"));
     }
 }
