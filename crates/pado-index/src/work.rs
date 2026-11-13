@@ -309,7 +309,7 @@ impl Index {
             // A Rust file's own tests say nothing a worker needs before it starts.
             for s in file.symbols.iter().filter(|s| s.parent.as_deref() != Some("tests")) {
                 let line = format!("{}{}", if s.parent.is_some() { "  " } else { "" }, s.signature);
-                if line.len() + 1 <= left {
+                if line.len() < left {
                     left -= line.len() + 1;
                     symbols.push(line);
                 } else {

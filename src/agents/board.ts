@@ -371,7 +371,8 @@ export class WorkBoard {
     // How much the worker had to find out for itself before its first edit: the packet's report card.
     if ((v.kind === "done" || v.kind === "review") && !this.counted.has(it.id)) {
       this.counted.add(it.id);
-      const from = items.findIndex((i) => i.kind === "user" && i.text.startsWith(tag(it.id)));
+      // The first message about the item is its brief; what Pado sent back later carries the tag too.
+      const from = items.findIndex((i) => i.kind === "user" && i.text.includes(tag(it.id)));
       const brief = items[from];
       const steps = items.slice(from + 1).flatMap((i) => (i.kind === "tool" ? [{ title: i.title, file: i.file && relative(task.session.cwd, i.file) }] : []));
       const start = { at: Date.now(), packet: brief?.kind === "user" && brief.text.includes("\n## 코드"), ...explored(steps, it.files) };
