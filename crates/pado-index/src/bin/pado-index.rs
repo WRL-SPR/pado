@@ -1,0 +1,126 @@
+//! Tries the index on a real folder: how long it takes to build, how fast it answers, and what it
+//! says for a cursor.
+//!
+//!   pado-index bench <folder>
+//!   pado-index context <folder> <file> <line from 1> [budget]
+//!   pado-index batch <requests.jsonl>
+//!
+//! `batch` answers many cursors in one run, for measurements. Each line of the file is one request:
+//! `{"root", "path", "text", "line" (from 0), "budget", "edits": [{"path", "line", "before", "after"}]}`.
+//! `text` is the file as the editor has it; `edits` are what the user just did, oldest first. One
+//! line of JSON comes back per request: its snippets. Requests for the same root share one index.
+use pado_index::{Edit, Index, Kind, Query};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Instant;
+
+fn batch(file: &str) {
+    let input = std::fs::read_to_string(file).unwrap_or_else(|e| {
+        eprintln!("{file}: {e}");
+        std::process::exit(2);
+    });
+    let mut built: Option<(String, Index)> = None;
+    for line in input.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(req) = serde_json::from_str::<Value>(line) else {
+            println!("[]");
+            continue;
+        };
+        let text_of = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+        let (root, path, text) = (text_of(&req, "root"), text_of(&req, "path"), text_of(&req, "text"));
+        if built.as_ref().is_none_or(|(r, _)| *r != root) {
+            built = Some((root.clone(), Index::build(Path::new(&root))));
+        }
+        let Some((_, index)) = built.as_mut() else { continue };
+        // The file as it is on disk, to put back once this cursor is answered.
+        let saved = std::fs::read_to_string(Path::new(&root).join(&path)).ok();
+        index.update(&path, &text);
+        index.forget_edits();
+        for e in req["edits"].as_array().into_iter().flatten() {
+            index.note_edit(Edit { path: text_of(e, "path"), line: e["line"].as_u64().unwrap_or(0) as u32, before: text_of(e, "before"), after: text_of(e, "after") });
+        }
+        let got = index.context(&Query { path: &path, text: &text, line: req["line"].as_u64().unwrap_or(0) as usize, budget: req["budget"].as_u64().unwrap_or(2000) as usize });
+        let out: Vec<Value> = got
+            .iter()
+            .map(|s| json!({ "kind": match s.kind { Kind::Definition => "definition", Kind::Similar => "similar", Kind::Recent => "recent" }, "path": s.path, "line": s.line, "text": s.text, "score": s.score }))
+            .collect();
+        println!("{}", Value::Array(out));
+        match saved {
+            Some(saved) => index.update(&path, &saved),
+            None => index.remove(&path),
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let (Some("batch"), Some(file)) = (args.first().map(String::as_str), args.get(1)) {
+        return batch(file);
+    }
+    let (Some(mode), Some(root)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: pado-index bench <folder> | context <folder> <file> <line> [budget] | batch <requests.jsonl>");
+        std::process::exit(2);
+    };
+    let started = Instant::now();
+    let mut index = Index::build(Path::new(root));
+    let built = started.elapsed();
+    let stats = index.stats();
+    match mode.as_str() {
+        "bench" => {
+            println!("built in {:.0} ms: {} files, {} symbols, {} chunks, {:.1} MB of source", built.as_secs_f64() * 1000.0, stats.files, stats.symbols, stats.chunks, stats.bytes as f64 / 1e6);
+            // Ask at a spread of cursors in the largest files, as typing would.
+            let mut files: Vec<(String, String)> = ignore::WalkBuilder::new(root)
+                .build()
+                .flatten()
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .filter_map(|e| Some((e.path().strip_prefix(root).ok()?.to_str().map(pado_index::norm_path)?, std::fs::read_to_string(e.path()).ok()?)))
+                .filter(|(p, t)| pado_index::Lang::of(p).is_some() && t.len() < 400_000)
+                .collect();
+            files.sort_by_key(|(_, t)| std::cmp::Reverse(t.len()));
+            files.truncate(40);
+            let mut times = vec![];
+            let mut found = [0usize; 3];
+            for (path, text) in &files {
+                let lines = text.lines().count();
+                for k in 1..10 {
+                    let t = Instant::now();
+                    let got = index.context(&Query { path, text, line: lines * k / 10, budget: 3000 });
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    for s in got {
+                        found[match s.kind { Kind::Definition => 0, Kind::Recent => 1, Kind::Similar => 2 }] += 1;
+                    }
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+            println!("context: {} queries, median {:.2} ms, p90 {:.2} ms, worst {:.2} ms", times.len(), at(0.5), at(0.9), at(1.0));
+            println!("per query: {:.1} definitions, {:.1} similar chunks", found[0] as f64 / times.len() as f64, found[2] as f64 / times.len() as f64);
+            // One file changing, as on every pause in typing.
+            let mut updates = vec![];
+            for (path, text) in files.iter().take(20) {
+                let t = Instant::now();
+                index.update(path, text);
+                updates.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            updates.sort_by(f64::total_cmp);
+            println!("update of one large file: median {:.2} ms, worst {:.2} ms", updates[updates.len() / 2], updates[updates.len() - 1]);
+            if args.iter().any(|a| a == "--hold") {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+            }
+        }
+        "context" => {
+            let (Some(file), Some(line)) = (args.get(2), args.get(3).and_then(|l| l.parse::<usize>().ok())) else {
+                eprintln!("context needs a file and a line");
+                std::process::exit(2);
+            };
+            let text = std::fs::read_to_string(Path::new(root).join(file)).unwrap_or_default();
+            let budget = args.get(4).and_then(|b| b.parse().ok()).unwrap_or(2000);
+            let t = Instant::now();
+            let got = index.context(&Query { path: file, text: &text, line: line.saturating_sub(1), budget });
+            println!("# {} snippets in {:.2} ms (index built in {:.0} ms)", got.len(), t.elapsed().as_secs_f64() * 1000.0, built.as_secs_f64() * 1000.0);
+            for s in got {
+                println!("--- {:?} {}:{} (score {:.2})\n{}", s.kind, s.path, s.line + 1, s.score, s.text);
+            }
+        }
+        _ => std::process::exit(2),
+    }
+}
