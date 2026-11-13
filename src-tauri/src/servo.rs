@@ -72,6 +72,8 @@ mod native {
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    const PREFS: &str = "{ \"fonts_default\": \"맑은 고딕\" }\n";
+
     struct Search { pid: u32, window: usize }
     unsafe extern "system" fn find(window: HWND, data: LPARAM) -> i32 {
         let search = unsafe { &mut *(data as *mut Search) };
@@ -103,10 +105,18 @@ mod native {
 
     pub fn start(binary: &Path, profile: PathBuf, cache_root: PathBuf, url: &str) -> Result<Worker, String> {
         std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+        // Servo 0.8 finds a Windows font only by the name the system shows it under, and its own
+        // last-resort list asks for "Malgun Gothic": on Korean Windows that font is "맑은 고딕",
+        // so Hangul came out as boxes on every page that doesn't name a Korean font itself. Naming
+        // it as the default fills in the Hangul and leaves a page's own Latin fonts alone; where
+        // the name isn't found the setting does nothing. The file goes away with the profile.
+        let prefs = profile.join("pado-prefs.json");
+        std::fs::write(&prefs, PREFS).map_err(|e| e.to_string())?;
         let mut child = std::process::Command::new(binary)
             // Use an opaque window; remove native decorations only after attaching it.
             .args(["--temporary-storage", "--window-size=1000x700"])
-            .arg(format!("--config-dir={}", profile.display())).arg(url)
+            .arg(format!("--config-dir={}", profile.display()))
+            .arg(format!("--prefs-file={}", prefs.display())).arg(url)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
             .creation_flags(0x08000000).spawn().map_err(|e| format!("Servo를 시작하지 못했어요: {e}"))?;
         let job = match job(&child) {

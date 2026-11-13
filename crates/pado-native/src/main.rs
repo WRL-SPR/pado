@@ -1594,12 +1594,13 @@ impl Render for Editor {
             )
             .child(div().h(px(28.)).flex_none().px_3().flex().items_center().gap_4().border_t_1().border_color(rgb(0x292e38)).bg(rgb(0x191c22)).text_size(px(11.)).text_color(rgb(0x9aa0aa))
                 .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(status.to_string()))
-                .when_some(blame, |view, text| view.child(div().max_w(px(300.)).text_ellipsis().text_color(rgb(0x8b919c)).child(text)))
+                // Who last changed the line gives way first when the window is narrow; where the cursor is never does.
+                .when_some(blame, |view, text| view.child(div().max_w(px(300.)).min_w(px(0.)).flex_shrink().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(0x8b919c)).child(text)))
                 .child(div().flex_none().text_color(rgb(if self.problems.is_empty() { 0x9aa0aa } else { 0xe5c07b })).child(format!("문제 {}", self.problems.len())))
                 .when(selection_count > 1, |view| view.child(format!("커서 {selection_count}")))
                 .child(div().flex_none().child(position))
-                .child(if self.crlf { "CRLF" } else { "LF" })
-                .child("UTF-8")),
+                .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
+                .child(div().flex_none().child("UTF-8"))),
         ).children(panel)
     }
 }

@@ -78,6 +78,14 @@ pub fn toggle(data: &Path) -> Result<(), String> {
     PAPER.store(paper, Ordering::Relaxed);
     Ok(())
 }
+/// A colour of the theme in use by its key, for what no literal in `remap` stands for.
+pub fn key(key: &str, fallback: u32) -> u32 {
+    color_from(source(PAPER.load(Ordering::Relaxed)), key, fallback)
+}
+/// Sets the theme by name; the same file the old shell keeps it in.
+pub fn set(data: &Path, paper: bool) -> Result<(), String> {
+    if PAPER.load(Ordering::Relaxed) == paper { Ok(()) } else { toggle(data) }
+}
 pub fn remap(value: u32) -> u32 {
     let theme = source(PAPER.load(Ordering::Relaxed));
     let key = match value {
