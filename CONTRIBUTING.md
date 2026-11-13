@@ -24,4 +24,4 @@ git commit -s -m "고친 내용"
 
 - 화면 글은 한국어로, 쉬운 말로 써요.
 - 새 의존성은 GPL-3.0과 함께 쓸 수 있는 라이선스(MIT, Apache-2.0, BSD 등)만 써요. 바꾼 뒤 `node scripts/third-party-notices.mjs`로 목록을 다시 만들어요.
-- 커밋 전에 `npx tsc --noEmit -p .`가 통과해야 해요. 규칙만 담은 파일의 시험은 `node --test src/agents/boardLogic.test.ts src/agents/scoring.test.ts`처럼 Node로 돌려요.
+- 커밋 전에 `npx tsc --noEmit -p .`가 통과해야 해요. 규칙만 담은 파일의 시험은 `node --test src/agents/boardLogic.test.ts src/agents/scoring.test.ts`처럼 Node로 돌려요. 같은 규칙의 Rust 쪽은 `crates/pado-board`에서 `cargo test`로 돌려요.
