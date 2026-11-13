@@ -12,7 +12,6 @@ use std::path::Path;
 use tauri::{AppHandle, State};
 
 use crate::fs::{check_place, Workspaces};
-use crate::worktree::git;
 
 /// Characters of code a worker's brief may hold: about 1,500 tokens, less than reading one file.
 const PACKET_BUDGET: usize = 6000;
@@ -108,24 +107,26 @@ fn problems_of(root: &str, board: &Board) -> Vec<Problem> {
     plan::check(board, &facts(&Index::build(Path::new(root)), board))
 }
 
-/// The declarations item `id` reshaped or removed that code outside its range takes, read from
-/// the files as they are now against the last commit.
+/// The declarations item `id` reshaped or removed that code outside its range takes. `before`
+/// holds each changed file as it was when the item's work began (path, text): the session's
+/// snapshot from then, not the last commit, or what an earlier item left uncommitted in the same
+/// file would be laid at this one's door. A file not in `before` was new, or its start isn't
+/// known; nothing is said about it.
 #[tauri::command]
-pub async fn board_breaches(app: AppHandle, state: State<'_, Workspaces>, cwd: String, board: Board, id: String) -> Result<Vec<Breach>, String> {
+pub async fn board_breaches(app: AppHandle, state: State<'_, Workspaces>, cwd: String, board: Board, id: String, before: Vec<(String, String)>) -> Result<Vec<Breach>, String> {
     check_place(&app, &state, &cwd)?;
-    blocking(move || breaches_of(&cwd, &board, &id)).await
+    blocking(move || breaches_of(&cwd, &board, &id, &before)).await
 }
 
-fn breaches_of(cwd: &str, board: &Board, id: &str) -> Vec<Breach> {
+fn breaches_of(cwd: &str, board: &Board, id: &str, before: &[(String, String)]) -> Vec<Breach> {
     let Some(item) = board.item(id) else { return vec![] };
     let index = Index::build(Path::new(cwd));
     let mut reshaped = vec![];
     // Only files inside the folder; the rest were named by absolute path and aren't the project's.
     for path in item.changed.iter().filter(|p| !p.starts_with('/') && p.as_bytes().get(1) != Some(&b':')).take(60) {
-        // A file that wasn't there before has nothing anyone could already be using.
-        let Some(before) = git(cwd, &["show", &format!("HEAD:{path}")], None).ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) else { continue };
+        let Some((_, before)) = before.iter().find(|(p, _)| p.replace('\\', "/").eq_ignore_ascii_case(path)) else { continue };
         let after = std::fs::read_to_string(Path::new(cwd).join(path)).unwrap_or_default();
-        for change in work::changed(path, &before, &after).into_iter().filter(|c| c.was.is_some()) {
+        for change in work::changed(path, before, &after).into_iter().filter(|c| c.was.is_some()) {
             let users = index.users_of(path, &change.name).into_iter().map(String::from).collect();
             reshaped.push(Reshaped { path: path.clone(), name: change.name, removed: change.now.is_none(), users });
         }
@@ -136,6 +137,7 @@ fn breaches_of(cwd: &str, board: &Board, id: &str) -> Vec<Breach> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worktree::git;
     use pado_board::Item;
     use pado_board::plan::Kind;
 
@@ -205,19 +207,28 @@ mod tests {
         let p = Project::new("breach", &[("src/store.ts", STORE), ("src/ui/panel.ts", PANEL), ("src/reset.ts", RESET)]);
         let mut board = Board { items: vec![item("store", &["src/store.ts"], &[]), item("ui", &["src/ui"], &[])], ..Default::default() };
         board.items[0].changed = vec!["src/store.ts".into(), "src/new.ts".into()];
+        // The store as it was when the item's work began.
+        let began = vec![("src/store.ts".to_string(), STORE.to_string())];
         // Nothing changed yet: nothing to say.
-        assert!(breaches_of(&p.cwd(), &board, "store").is_empty());
+        assert!(breaches_of(&p.cwd(), &board, "store", &began).is_empty());
         // The worker reshapes `load`, drops `save`, leaves the body of nothing else, and adds a file.
         p.write("src/store.ts", "export interface Item { id: string }\nexport function load(root: string, limit: number): Item[] {\n  return [];\n}\n");
         p.write("src/new.ts", "export function fresh() {}\n");
-        let found = breaches_of(&p.cwd(), &board, "store");
+        let found = breaches_of(&p.cwd(), &board, "store", &began);
         assert_eq!(found.len(), 2, "{found:?}");
         // The one another open item is built on comes first and stops the item for the user.
         assert!(found[0].conflict && found[0].text.contains("load") && found[0].text.contains("src/ui/panel.ts") && found[0].text.contains("'일 ui'"), "{found:?}");
         assert!(!found[1].conflict && found[1].text.contains("save") && found[1].text.contains("없앴어요") && found[1].text.contains("src/reset.ts"), "{found:?}");
         // A body that changed under the same signature is nobody else's business.
         p.write("src/store.ts", &STORE.replace("return [];", "return [{ id: root }];"));
-        assert!(breaches_of(&p.cwd(), &board, "store").is_empty());
-        assert!(breaches_of(&p.cwd(), &board, "gone").is_empty());
+        assert!(breaches_of(&p.cwd(), &board, "store", &began).is_empty());
+        assert!(breaches_of(&p.cwd(), &board, "gone", &began).is_empty());
+        // What an earlier item left in the file is not this one's doing: against the file as this
+        // item found it, with `load` already reshaped and uncommitted, a change to a message says nothing.
+        let left = "export interface Item { id: string }\nexport function load(root: string, limit: number): Item[] {\n  return [];\n}\nexport function save(root: string, items: Item[]): void {}\n";
+        p.write("src/store.ts", &left.replace("return [];", "return [{ id: root }];"));
+        assert!(breaches_of(&p.cwd(), &board, "store", &[("src/store.ts".to_string(), left.to_string())]).is_empty());
+        // And with no record of how the file began, nothing is claimed.
+        assert!(breaches_of(&p.cwd(), &board, "store", &[]).is_empty());
     }
 }

@@ -2,7 +2,7 @@
 // to do and hands items to sessions; a session gets one item with a starting bundle, and when its
 // turn ends Pado reads the closing line, runs the checks and decides whether the item is done. The
 // rules themselves are in boardLogic.ts; this file ties them to the sessions and to disk.
-import { boardApi, gate, type PlanProblem } from "../lib/ipc";
+import { boardApi, checkpoint, gate, type PlanProblem } from "../lib/ipc";
 import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, isReady, judge, kept, nextFor, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
 import type { Item, TurnEnd } from "./session";
 import type { Task, TaskStore } from "./tasks";
@@ -362,7 +362,18 @@ export class WorkBoard {
     // code. Said now, while the item is open, and looked at by a person when another item stands on it.
     if (v.kind === "done" || v.kind === "review") {
       const board = { ...this.state.board, items: this.state.board.items.map((i) => (i.id === it.id ? { ...i, changed } : i)) };
-      const found = await boardApi.breaches(task.session.cwd, board, it.id).catch(() => []);
+      // Against the folder as it was when the item's first message went out (that message's snapshot),
+      // not the last commit: what an earlier item left uncommitted is not this one's doing.
+      const began = items.find((i) => i.kind === "user" && i.text.includes(tag(it.id)));
+      const tree = began?.kind === "user" ? began.checkpoint : undefined;
+      const before: [string, string][] = [];
+      if (tree) {
+        for (const path of changed.filter((f) => !/^([a-zA-Z]:|\/)/.test(f)).slice(0, 60)) {
+          const text = await checkpoint.read(task.session.cwd, tree, path).catch(() => null);
+          if (typeof text === "string") before.push([path, text]);
+        }
+      }
+      const found = before.length ? await boardApi.breaches(task.session.cwd, board, it.id, before).catch(() => []) : [];
       signals = [...signalsOf(found.map((b) => ({ level: "warn", rule: "contract", text: b.text }))), ...signals].slice(0, 10);
       if (v.kind === "done" && found.some((b) => b.conflict)) {
         v = { kind: "review", at: "danger", result: v.result, checked: v.checked, reason: "다른 일이 쓰고 있는 선언을 바꿨어요. 아래 '먼저 볼 곳'을 확인해 주세요." };

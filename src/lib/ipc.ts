@@ -448,8 +448,8 @@ export const boardApi = {
   packet: (cwd: string, files: string[]) => invoke<string>("board_packet", { cwd, files }),
   /** What stands in the way of working on the open items side by side, from the code index. */
   plan: (root: string, board: Board) => invoke<PlanProblem[]>("board_plan", { root, board }),
-  /** Declarations an item reshaped that code outside its range takes. */
-  breaches: (cwd: string, board: Board, id: string) => invoke<{ text: string; conflict: boolean }[]>("board_breaches", { cwd, board, id }),
+  /** Declarations an item reshaped that code outside its range takes. `before`: each changed file as it was when the item's work began. */
+  breaches: (cwd: string, board: Board, id: string, before: [string, string][]) => invoke<{ text: string; conflict: boolean }[]>("board_breaches", { cwd, board, id, before }),
   /** What a session is asked to split a goal into items: the goal, the code map and the rules. */
   planBrief: (root: string, id: string, goal: string) => invoke<string>("board_plan_brief", { root, id, goal }),
   /** The plan in a session's answer; rejects with what is wrong with it. `after` holds numbers from 1. */
