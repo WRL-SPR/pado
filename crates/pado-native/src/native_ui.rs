@@ -90,7 +90,7 @@ impl Editor {
                             cx.notify();
                         }),
                     )
-                    .child(ui::dot(if running { p.accent } else { p.fg4 }))
+                    .child(if running { ui::wave(16., 11.).into_any_element() } else { ui::dot(p.fg4).into_any_element() })
                     .child(div().max_w(px(150.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
                     .child(
                         div()
@@ -374,7 +374,7 @@ impl Editor {
                     })))
                 })
                 // Something is happening even when nothing has been said yet.
-                .when(working, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::dot(p.accent)).child(format!("{agent}가 일하는 중이에요…"))))
+                .when(working, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::wave(40., 18.)).child(format!("{agent}가 일하는 중이에요…"))))
             })
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))

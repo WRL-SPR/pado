@@ -426,6 +426,8 @@ impl Editor {
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
         if self.finder.as_mut().is_some_and(|f| f.poll()) { cx.notify(); }
+        // The wave that shows an agent at work moves with this tick, and only while one works.
+        if self.workspace.as_ref().is_some_and(|w| !w.busy.is_empty()) { cx.notify(); }
         if let Some(job) = &self.syntax_job {
             match job.try_recv() {
                 Ok((path, epoch, revision, syntax)) => {
@@ -1022,6 +1024,16 @@ impl Editor {
                 "undo" => self.undo(&Undo, window, cx),
                 "redo" => self.redo(&Redo, window, cx),
                 "next-tab" => self.next_tab(&NextTab, window, cx),
+                // Shows what "at work" looks like without starting an agent: a made-up task, marked busy.
+                "show-working" => {
+                    if let Some(w) = self.workspace.as_mut() {
+                        w.tasks.insert(0, serde_json::json!({"id": "show-working", "title": "일하는 모습 보기", "state": {"items": [{"kind": "user", "text": "store.ts의 load를 고쳐 줘"}]}}));
+                        w.selected = Some("show-working".into());
+                        w.busy.insert("show-working".into(), String::new());
+                        w.open = true;
+                        w.view = workspace::View::Tasks;
+                    }
+                }
                 "close-tab" => self.close_active(&CloseTab, window, cx),
                 text => {
                     if let Some(text) = text.strip_prefix("type:") {
@@ -1800,7 +1812,7 @@ impl Render for Editor {
                 .when_some(agent, |view, (name, writable, busy)| view.child(div().id("status-agent").flex_none().h(px(22.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).text_color(c(p.fg2))
                     .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
                     .cursor(CursorStyle::PointingHand)
-                    .child(ui::dot(if busy { p.accent } else { p.fg4 }))
+                    .child(if busy { ui::wave(16., 11.).into_any_element() } else { ui::dot(p.fg4).into_any_element() })
                     .child(format!("{name} · {}{}", if writable { "수정 허용" } else { "읽기 전용" }, if busy { " · 일하는 중" } else { "" }))
                     .tooltip(ui::tip("에이전트에게 요청 (Ctrl+L)"))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx))))),

@@ -229,6 +229,55 @@ pub fn pill(label: impl Into<SharedString>, color: u32) -> Div {
 pub fn dot(color: u32) -> Div {
     div().w(px(6.)).h(px(6.)).flex_none().rounded(px(3.)).bg(c(color))
 }
+/// Where the wave is at `x` (0 to 1 across it) at time `t` (0 to 1, then round again): how far
+/// above its middle line, from -1 to 1. It rolls to the right and a turn of `t` brings it back
+/// to where it began, so the loop has no seam.
+pub fn wave_height(x: f32, t: f32) -> f32 {
+    ((x * 1.5 - t) * std::f32::consts::TAU).sin()
+}
+/// Pado at work: a wave rolling by with the seal riding on it. The mark's own two colours, so it
+/// reads as Pado doing something rather than as a spinner.
+///
+/// It is drawn from the clock, and the window's own tick redraws it about eight times a second
+/// while an agent works. Redrawing on every frame of the display, as an animation would, cost
+/// about a quarter of a processor core for a picture this small.
+pub fn wave(width: f32, height: f32) -> Div {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    const TURN: u128 = 1800;
+    let t = (START.get_or_init(std::time::Instant::now).elapsed().as_millis() % TURN) as f32 / TURN as f32;
+    let p = pal();
+    {
+        let el = div().w(px(width)).h(px(height)).flex_none();
+        el.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let seal = (height * 0.36).max(3.);
+                    let swell = height * 0.2;
+                    // The water sits low so the seal has room above it.
+                    let middle = height - swell - 1.5;
+                    let y_at = |x: f32| middle - swell * wave_height(x / width, t);
+                    let mut line = PathBuilder::stroke(px((height / 9.).clamp(1.2, 2.)));
+                    line.move_to(bounds.origin + point(px(0.), px(y_at(0.))));
+                    let mut x = 1.;
+                    while x <= width {
+                        line.line_to(bounds.origin + point(px(x), px(y_at(x))));
+                        x += 1.;
+                    }
+                    if let Ok(line) = line.build() {
+                        window.paint_path(line, c(p.accent));
+                    }
+                    let at = width * 0.5;
+                    let mut rider = fill(Bounds::new(bounds.origin + point(px(at - seal / 2.), px(y_at(at) - seal - 1.)), size(px(seal), px(seal))), c(SEAL));
+                    rider.corner_radii = Corners::all(px(seal / 5.));
+                    window.paint_quad(rider);
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
 /// A key, as on a keyboard.
 pub fn kbd(label: &'static str) -> Div {
     let p = pal();
@@ -268,5 +317,16 @@ mod tests {
         assert_eq!(file_kind("a.tar.gz").0, "•");
         assert_eq!(file_kind("Makefile").0, "•");
         assert_eq!(fonts().len(), 2);
+    }
+    #[core::prelude::v1::test]
+    fn the_wave_rolls_right_and_loops_without_a_seam() {
+        // A turn of time brings every point back to where it began.
+        for x in [0., 0.3, 1.] {
+            assert!((wave_height(x, 0.) - wave_height(x, 1.)).abs() < 1e-4);
+            assert!(wave_height(x, 0.4).abs() <= 1.);
+        }
+        // A crest is at x = 1/6 at the start; a little later it is further right.
+        assert!((wave_height(1. / 6., 0.) - 1.).abs() < 1e-4);
+        assert!((wave_height(1. / 6. + 0.1 / 1.5, 0.1) - 1.).abs() < 1e-4);
     }
 }
