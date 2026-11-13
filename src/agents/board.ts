@@ -276,7 +276,9 @@ export class WorkBoard {
       } else {
         task = await to.start(await this.briefFor(it, to.cwd), it.title);
       }
-      await this.patch(id, { status: "doing", session: task.id, reason: "", checked: "", result: "", changed: [], commit: "", bounces: 0, stopped: "", ran: [], signals: [], waiting: 0 });
+      // What an earlier try at this item changed stays its doing: taken back and handed over again,
+      // the next worker may find the work done and change nothing, and the report would say so.
+      await this.patch(id, { status: "doing", session: task.id, reason: "", checked: "", result: "", changed: it.changed, commit: "", bounces: 0, stopped: "", ran: [], signals: [], waiting: 0 });
       this.counted.delete(id);
       this.hook(task);
       this.log(`넘김: ${it.title} → ${task.title}`);
