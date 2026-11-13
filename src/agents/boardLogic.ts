@@ -37,14 +37,60 @@ export interface BoardItem {
   stopped: StageKey | "";
   /** The checking steps that really ran for it; one that was skipped isn't shown as passed. */
   ran: StageKey[];
+  /** What the turn's check found that a person should see, worst first: "위험: …", "주의: …". */
+  signals: string[];
+  /** When it began waiting for the user to look (ms); 0 when it isn't. */
+  waiting: number;
   updated: number;
 }
+
+/** One look the user took at an item that waited for them: what the week's numbers are made of. */
+export interface ReviewRecord {
+  /** When they decided (ms). */
+  at: number;
+  /** How long the item had waited, in seconds. */
+  waited: number;
+  /** How many times Pado had sent it back before it got to them. */
+  bounces: number;
+  /** What the report told them to look at, besides why it waited. */
+  flags: LookKind[];
+  /** They sent it back rather than approve it. */
+  sent_back: boolean;
+}
+
+/**
+ * What a worker did before its first edit: how much it had to find out for itself. The packet's
+ * report card: with the code read for it beforehand, a worker should look around less.
+ */
+export interface StartRecord {
+  /** When the item's work came back (ms). */
+  at: number;
+  /** Its brief came with code Pado had read beforehand. */
+  packet: boolean;
+  /** Files it read outside the range it was given. */
+  reads: number;
+  /** Files it read inside its range; those it has to. */
+  own: number;
+  /** Searches for files or text. */
+  searches: number;
+  /** Commands it ran; some agents read and search only this way. */
+  commands: number;
+}
+
+/** The most records the board keeps; older ones fall off. */
+export const REVIEW_KEEP = 200;
 
 export interface Board {
   v: 1;
   /** Commit each item's files when it is done. */
   commit: boolean;
   items: BoardItem[];
+  /** The user's last looks at waiting items, oldest first, at most REVIEW_KEEP. */
+  reviews: ReviewRecord[];
+  /** When the review queue's limit held new work back (ms), oldest first, at most REVIEW_KEEP. */
+  holds: number[];
+  /** What workers did before their first edit, oldest first, at most REVIEW_KEEP. */
+  starts: StartRecord[];
 }
 
 /**
@@ -64,13 +110,15 @@ export interface Flow {
   cross_review: "" | "claude" | "codex";
   /** When an item closes, its session gets the next ready one without being asked. */
   auto_next: boolean;
+  /** No new item is handed out while this many wait for the user to look; 0 for no limit. */
+  review_limit: number;
 }
 
-export const DEFAULT_FLOW: Flow = { bounce_limit: 2, result_limit: 300, danger_review: true, no_tests_review: true, cross_review: "", auto_next: false };
+export const DEFAULT_FLOW: Flow = { bounce_limit: 2, result_limit: 300, danger_review: true, no_tests_review: true, cross_review: "", auto_next: false, review_limit: 3 };
 
 export const emptyItem = (id: string): BoardItem => ({
   id, title: "", goal: "", output: "", tests: true, manual: "", after: [], profile: "", files: [], session: "",
-  status: "todo", result: "", changed: [], commit: "", checked: "", reason: "", decision: false, bounces: 0, stopped: "", ran: [], updated: 0,
+  status: "todo", result: "", changed: [], commit: "", checked: "", reason: "", decision: false, bounces: 0, stopped: "", ran: [], signals: [], waiting: 0, updated: 0,
 });
 
 /** Can start now: nothing it waits for is unfinished, and no decision is open. */
@@ -120,6 +168,8 @@ export interface Bundle {
   commits: string[];
   /** The confirmed test command, if there is one. */
   testCommand: string | null;
+  /** What Pado read of the code beforehand (src-tauri/src/plan.rs), ready to go into the brief; "" for none. */
+  code?: string;
 }
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
@@ -149,6 +199,7 @@ export function brief(item: BoardItem, board: Board, bundle: Bundle, flow: Flow 
     ...(item.files.length ? [`- 건드릴 범위: ${item.files.join(", ")} (이 밖의 파일은 바꾸지 마세요. 꼭 필요하면 바꾸지 말고 '막힘'으로 알려 주세요)`] : []),
     ...(done.length ? [`- 완료 조건: ${done.join(" / ")}`] : []),
     ...(before.length ? ["", "## 앞선 일의 결과 (참고)", ...before.map((b) => `- ${b.title}: ${b.result || "(결과 없음)"}`)] : []),
+    ...(bundle.code ? ["", bundle.code] : []),
     "",
     "## 끝낼 때",
     `- 다 했으면 답의 마지막 줄을 \`결과: \`로 시작해 ${flow.result_limit}자 안으로 적어 주세요. 긴 내용은 파일이나 기억 메모에 두고 그 위치만 적어요.`,
@@ -298,4 +349,177 @@ export function relative(cwd: string, path: string): string {
   const base = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
   const p = path.replace(/\\/g, "/");
   return p.toLowerCase().startsWith(base.toLowerCase() + "/") ? p.slice(base.length + 1) : p;
+}
+
+/** The items waiting for the user to look, the one that has waited longest first. */
+export function reviewQueue(board: Board): BoardItem[] {
+  const since = (i: BoardItem) => i.waiting || i.updated;
+  return board.items.filter((i) => i.status === "review").sort((a, b) => since(a) - since(b));
+}
+
+/**
+ * Whether as much waits for the user as the flow lets pile up. Work is made faster than it is
+ * looked at, so past this nothing new is handed out: more would only be looked at worse.
+ */
+export function queueFull(board: Board, flow: Flow): boolean {
+  return flow.review_limit > 0 && board.items.filter((i) => i.status === "review").length >= flow.review_limit;
+}
+
+/** What a turn's check found that a person should see, as the board keeps it: danger first, then warnings. */
+export function signalsOf(findings: { level: string; rule: string; text: string }[]): string[] {
+  // The tests have their own step, and what the reviewer insisted on is already the reason the item waits.
+  const said = (f: { level: string; rule: string }) => f.rule === "tests" || (f.level === "danger" && f.rule.startsWith("review-"));
+  const of = (level: string, word: string) => findings.filter((f) => f.level === level && !said(f)).map((f) => short(`${word}: ${f.text.replace(/\s+/g, " ").trim()}`, 200));
+  return [...of("danger", "위험"), ...of("warn", "주의")].slice(0, 10);
+}
+
+/** The changed files an item wasn't given: outside the paths it named, or outside the session's folder altogether. */
+export function outside(item: Pick<BoardItem, "files" | "changed">): string[] {
+  const allowed = item.files.map(norm).filter(Boolean);
+  return item.changed.filter((raw) => {
+    if (/^([a-zA-Z]:|\/)/.test(raw)) return true;
+    const p = norm(raw);
+    return allowed.length > 0 && !allowed.some((a) => a === p || p.startsWith(a + "/"));
+  });
+}
+
+export type LookKind = "why" | "signal" | "outside" | "unchecked" | "bounced" | "untouched";
+export interface Report {
+  /** Where a person should look, most pressing first. */
+  look: { kind: LookKind; text: string }[];
+  /** What was checked and held; nothing here asks for attention. */
+  rest: string[];
+}
+
+const some = (list: string[], n: number) => (list.length > n ? `${list.slice(0, n).join(", ")} 외 ${list.length - n}개` : list.join(", "));
+
+/**
+ * One page about an item's work for whoever reviews it: what to look at first, and under it what
+ * was checked. It decides nothing; a person still approves. Made only from what the board keeps.
+ */
+export function report(item: BoardItem, flow: Flow, commit: boolean): Report {
+  const look: Report["look"] = [];
+  if (item.reason) look.push({ kind: "why", text: item.reason });
+  for (const text of item.signals) look.push({ kind: "signal", text });
+  const out = outside(item);
+  if (out.length) look.push({ kind: "outside", text: `건드리기로 한 범위 밖의 파일 ${out.length}개: ${some(out, 5)}` });
+  // A check the flow has for this item that never ran did not pass. The step it waits at says so itself.
+  const checks = stageKeys(item, flow, commit).filter((k) => k === "tests" || k === "review" || k === "danger");
+  const missed = checks.filter((k) => !item.ran.includes(k) && k !== item.stopped);
+  if (missed.length) look.push({ kind: "unchecked", text: `돌지 않은 검사: ${missed.map((k) => STAGE_LABEL[k]).join(", ")}` });
+  if (item.bounces) look.push({ kind: "bounced", text: `${item.bounces}번 돌려보낸 뒤에 올라왔어요` });
+  if (!item.changed.length) look.push({ kind: "untouched", text: "바뀐 파일이 없어요" });
+  const passed = checks.filter((k) => item.ran.includes(k));
+  const rest = [
+    item.checked,
+    passed.length ? `돈 검사: ${passed.map((k) => STAGE_LABEL[k]).join(", ")}` : "",
+    item.changed.length ? `바뀐 파일 ${item.changed.length}개${item.files.length && !out.length ? " (모두 범위 안)" : ""}` : "",
+    item.commit ? `커밋 ${item.commit}` : "",
+  ].filter(Boolean);
+  return { look, rest };
+}
+
+/** What the report flags about an item, besides why it waits: kept with the user's decision. */
+export function flagsOf(item: BoardItem, flow: Flow, commit: boolean): LookKind[] {
+  return [...new Set(report(item, flow, commit).look.map((l) => l.kind).filter((k) => k !== "why"))];
+}
+
+/** `list` with `one` added, keeping only the newest REVIEW_KEEP. */
+export function kept<T>(list: T[], one: T): T[] {
+  return [...list, one].slice(-REVIEW_KEEP);
+}
+
+export interface Tally {
+  /** Looks the user took. */
+  reviews: number;
+  /** Seconds an item waited: the middle one, and the longest. */
+  waitMedian: number;
+  waitLongest: number;
+  sentBack: number;
+  /** Looks where the report flagged something, and how many of those were sent back. */
+  flagged: number;
+  flaggedSentBack: number;
+  /** Looks where it flagged nothing, and how many of those were sent back all the same. */
+  clean: number;
+  cleanSentBack: number;
+  /** Times Pado had sent those items back itself before the user saw them. */
+  bounces: number;
+  /** Times the queue's limit held new work back. */
+  holds: number;
+}
+
+/**
+ * The numbers the review work is judged by (ROADMAP.md, "일주일 써 보기"), over what happened since
+ * `since`. If the report is any use, flagged items are sent back more often than clean ones.
+ */
+export function tally(board: Pick<Board, "reviews" | "holds">, since: number): Tally {
+  const rs = board.reviews.filter((r) => r.at >= since);
+  const waits = rs.map((r) => r.waited).sort((a, b) => a - b);
+  const flagged = rs.filter((r) => r.flags.length);
+  const clean = rs.filter((r) => !r.flags.length);
+  const back = (list: ReviewRecord[]) => list.filter((r) => r.sent_back).length;
+  return {
+    reviews: rs.length,
+    waitMedian: waits.length ? waits[Math.floor((waits.length - 1) / 2)] : 0,
+    waitLongest: waits.length ? waits[waits.length - 1] : 0,
+    sentBack: back(rs),
+    flagged: flagged.length,
+    flaggedSentBack: back(flagged),
+    clean: clean.length,
+    cleanSentBack: back(clean),
+    bounces: rs.reduce((n, r) => n + r.bounces, 0),
+    holds: board.holds.filter((t) => t >= since).length,
+  };
+}
+
+/** A tool call as a session shows it: its title (session.ts, acp.ts) and the file it was about. */
+export interface Step {
+  title: string;
+  /** Relative to the session's folder when inside it. */
+  file?: string;
+}
+
+const EDITS = new Set(["파일 쓰기", "파일 수정", "파일 삭제", "파일 이동"]);
+const SEARCHES = new Set(["파일 찾기", "내용 검색"]);
+
+/**
+ * What a worker did before the first file it changed, from its tool calls in order. A worker that
+ * changed nothing is counted to the end. Each file counts once however often it was read.
+ */
+export function explored(steps: Step[], files: string[]): Pick<StartRecord, "reads" | "own" | "searches" | "commands"> {
+  const allowed = files.map(norm).filter(Boolean);
+  const inside = (file: string) => allowed.some((a) => a === norm(file) || norm(file).startsWith(a + "/"));
+  const seen = new Set<string>();
+  const out = { reads: 0, own: 0, searches: 0, commands: 0 };
+  for (const s of steps) {
+    if (EDITS.has(s.title)) break;
+    if (s.title === "파일 읽기" && s.file) {
+      if (seen.has(norm(s.file))) continue;
+      seen.add(norm(s.file));
+      if (inside(s.file)) out.own++;
+      else out.reads++;
+    } else if (SEARCHES.has(s.title)) out.searches++;
+    else if (s.title === "명령 실행") out.commands++;
+  }
+  return out;
+}
+
+export interface StartTally {
+  /** Items counted. */
+  n: number;
+  /** Per item, to one decimal: reads outside the range, searches and commands, and their sum. */
+  reads: number;
+  searches: number;
+  commands: number;
+  steps: number;
+}
+
+/** How much workers looked around before their first edit since `since`: with a packet, and without. */
+export function startTally(starts: StartRecord[], since: number): { with: StartTally; without: StartTally } {
+  const of = (packet: boolean): StartTally => {
+    const list = starts.filter((s) => s.at >= since && s.packet === packet);
+    const mean = (pick: (s: StartRecord) => number) => (list.length ? Math.round((list.reduce((n, s) => n + pick(s), 0) / list.length) * 10) / 10 : 0);
+    return { n: list.length, reads: mean((s) => s.reads), searches: mean((s) => s.searches), commands: mean((s) => s.commands), steps: mean((s) => s.reads + s.searches + s.commands) };
+  };
+  return { with: of(true), without: of(false) };
 }

@@ -8,6 +8,5 @@ edition = "2024"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
+# The planner answers in JSON (plan.rs).
 serde_json = "1"

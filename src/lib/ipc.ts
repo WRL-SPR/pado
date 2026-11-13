@@ -444,7 +444,24 @@ export const boardApi = {
   commits: (cwd: string) => invoke<string[]>("board_commits", { cwd }),
   /** Commits only these files (relative to `cwd`); the new commit's short id. */
   commit: (cwd: string, files: string[], message: string) => invoke<string>("board_commit", { cwd, files, message }),
+  /** The code an item's worker is handed before it starts: what its files define and take from outside. */
+  packet: (cwd: string, files: string[]) => invoke<string>("board_packet", { cwd, files }),
+  /** What stands in the way of working on the open items side by side, from the code index. */
+  plan: (root: string, board: Board) => invoke<PlanProblem[]>("board_plan", { root, board }),
+  /** Declarations an item reshaped that code outside its range takes. */
+  breaches: (cwd: string, board: Board, id: string) => invoke<{ text: string; conflict: boolean }[]>("board_breaches", { cwd, board, id }),
+  /** What a session is asked to split a goal into items: the goal, the code map and the rules. */
+  planBrief: (root: string, id: string, goal: string) => invoke<string>("board_plan_brief", { root, id, goal }),
+  /** The plan in a session's answer; rejects with what is wrong with it. `after` holds numbers from 1. */
+  planParse: (text: string) => invoke<{ title: string; goal: string; files: string[]; after: number[]; tests: boolean; output: string }[]>("board_plan_parse", { text }),
 };
+
+export interface PlanProblem {
+  kind: "overlap" | "order" | "norange" | "big" | "unread";
+  /** The ids of the items it is about. */
+  items: string[];
+  text: string;
+}
 
 /** Saved tasks of a folder, one JSON text each; see src-tauri/src/taskstore.rs. */
 export const savedTasks = {

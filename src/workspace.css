@@ -669,6 +669,18 @@
 .work-back input { flex: 1; min-width: 0; }
 .work-log ol { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
 .work-log summary, .work-flow summary { cursor: pointer; }
+.work-queue { margin: 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.work-queue.full { border-color: var(--warn); color: var(--fg-strong); }
+.work-waited { flex: none; white-space: nowrap; }
+.work-report { display: flex; flex-direction: column; gap: 4px; }
+.work-report p, .work-report ul { margin: 0; }
+.work-report-head { font-weight: 600; color: var(--fg-strong); }
+.work-look { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.work-look li { padding: 2px 8px; border-left: 2px solid var(--warn); overflow-wrap: anywhere; }
+.work-look li.signal, .work-look li.outside { border-left-color: var(--err); }
+.work-report details ul { padding-left: 18px; }
+.work-plan ul { margin: 4px 0 0; }
+.work-look li.overlap, .work-look li.order { border-left-color: var(--err); }
 .work-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 0; font-size: 11px; }
 .work-steps li { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--placeholder); white-space: nowrap; }
 .work-steps li + li { margin-left: 14px; position: relative; }

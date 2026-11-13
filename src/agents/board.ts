@@ -3,7 +3,7 @@
 // turn ends Pado reads the closing line, runs the checks and decides whether the item is done. The
 // rules themselves are in boardLogic.ts; this file ties them to the sessions and to disk.
 import { boardApi, gate } from "../lib/ipc";
-import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, nextFor, parseReply, relative, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
+import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, isReady, judge, kept, nextFor, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
 import type { Item, TurnEnd } from "./session";
 import type { Task, TaskStore } from "./tasks";
 
@@ -22,10 +22,12 @@ export interface BoardState {
 export type ItemDraft = Pick<BoardItem, "title" | "goal" | "output" | "tests" | "manual" | "after" | "profile" | "files" | "decision">;
 
 export class WorkBoard {
-  private state: BoardState = { board: { v: 1, commit: false, items: [] }, flow: DEFAULT_FLOW, progress: [], loaded: false, note: null };
+  private state: BoardState = { board: { v: 1, commit: false, items: [], reviews: [], holds: [], starts: [] }, flow: DEFAULT_FLOW, progress: [], loaded: false, note: null };
   private listeners = new Set<() => void>();
   /** Sessions being listened to, by task id. */
   private hooks = new Map<string, () => void>();
+  /** Items whose first look around was already counted, so being sent back doesn't count it twice. */
+  private counted = new Set<string>();
   /** Saves run one after another, so an older board never lands on a newer one. */
   private saving: Promise<unknown> = Promise.resolve();
 
@@ -154,7 +156,7 @@ export class WorkBoard {
   }
 
   /** What stands in the way of giving `id` to a session right now, or null. Overlap can be overridden. */
-  blocker(id: string, taskId?: string): { text: string; canForce: boolean } | null {
+  blocker(id: string, taskId?: string): { text: string; canForce: boolean; queue?: boolean } | null {
     const it = this.item(id);
     if (!it) return { text: "없는 일이에요.", canForce: false };
     if (it.decision) return { text: "먼저 정해야 할 것이 있어요. '결정했어요'를 누른 뒤 넘겨 주세요.", canForce: false };
@@ -163,13 +165,82 @@ export class WorkBoard {
     if (busyWith) return { text: `그 세션은 이미 '${busyWith.title}'을(를) 맡고 있어요. 한 세션에는 한 번에 하나만 넘겨요.`, canForce: false };
     const clash = clashes(it, this.state.board);
     if (clash.length) return { text: `진행 중인 '${clash[0].item.title}'와(과) 건드릴 파일이 겹쳐요: ${clash[0].paths.join(", ")}. 같이 돌리면 서로 덮어쓸 수 있어요.`, canForce: true };
+    const waiting = reviewQueue(this.state.board);
+    if (queueFull(this.state.board, this.state.flow)) return { text: `확인을 기다리는 일이 ${waiting.length}개예요 (흐름의 한도 ${this.state.flow.review_limit}개). '${waiting[0].title}'부터 확인한 뒤에 넘기면 쌓이지 않아요.`, canForce: true, queue: true };
     return null;
+  }
+
+  /** The queue's limit held new work back: counted, at most once a minute. */
+  noteHold() {
+    const { board } = this.state;
+    const now = Date.now();
+    if (now - (board.holds[board.holds.length - 1] ?? 0) < 60000) return;
+    void this.save({ ...this.state.board, holds: kept(board.holds, now) });
+  }
+
+  /** The user looked at a waiting item and decided: kept for the numbers the review work is judged by. */
+  private noteReview(it: BoardItem, sent_back: boolean) {
+    const now = Date.now();
+    const record = { at: now, waited: Math.max(0, Math.round((now - (it.waiting || it.updated)) / 1000)), bounces: it.bounces, flags: flagsOf(it, this.state.flow, this.state.board.commit), sent_back };
+    return this.save({ ...this.state.board, reviews: kept(this.state.board.reviews, record) });
+  }
+
+  /**
+   * Whether starting `id` now would have it build on declarations an item in progress may still
+   * reshape (the code index says; overlapping files are `blocker`'s). Null when nothing is known.
+   */
+  async planStop(id: string): Promise<{ text: string; canForce: boolean } | null> {
+    const problems = await boardApi.plan(this.root, this.state.board).catch(() => []);
+    const running = (other: string) => ["doing", "review"].includes(this.item(other)?.status ?? "");
+    const hit = problems.find((p) => p.kind === "order" && p.items.includes(id) && p.items.some((o) => o !== id && running(o)));
+    return hit ? { text: hit.text, canForce: true } : null;
+  }
+
+  /**
+   * Asks a session to split a goal into items. It only plans; when its turn ends Pado reads the
+   * plan, holds it to the rules and puts the items on the board, each waiting for the user to say
+   * go ("결정했어요"). Nothing starts on a model's word. Returns what went wrong, or null.
+   */
+  async planGoal(task: Task, goal: string): Promise<string | null> {
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+    const mark = `[Pado 계획 ${id}]`;
+    try {
+      const brief = await boardApi.planBrief(this.root, id, goal);
+      const off = task.session.onTurnEnd(async (turn) => {
+        const items = task.session.state.items;
+        if (!items.some((i) => i.kind === "user" && i.text.includes(mark))) return;
+        off();
+        if (turn.stopped) return this.say("info", "계획 세우기를 멈췄어요. 작업판은 그대로예요.");
+        const lastUser = items.map((i) => i.kind).lastIndexOf("user");
+        const answer = items.slice(lastUser + 1).filter((i): i is Extract<Item, { kind: "text" }> => i.kind === "text").map((i) => i.text).join("\n");
+        try {
+          const drafts = await boardApi.planParse(answer);
+          const ids = drafts.map((_, n) => `${Date.now().toString(36)}${n.toString(36)}${Math.random().toString(36).slice(2, 5)}`);
+          const made = drafts.map((d, n) => ({
+            ...emptyItem(ids[n]),
+            ...clean({ title: d.title, goal: d.goal, output: d.output, tests: d.tests, manual: "", after: d.after.map((k) => ids[k - 1]), profile: "", files: d.files, decision: true }),
+            updated: Date.now(),
+          }));
+          await this.save({ ...this.state.board, items: [...this.state.board.items, ...made] });
+          this.log(`계획: ${goal.trim().slice(0, 80)} → 할 일 ${made.length}개`);
+          this.say("info", `계획이 왔어요: 할 일 ${made.length}개를 작업판에 올렸어요. '계획 검사'를 보고 고친 뒤, 일마다 '결정했어요'를 눌러야 시작할 수 있어요.`);
+        } catch (e) {
+          this.say("error", `계획을 작업판에 올리지 못했어요. ${e}`);
+        }
+      });
+      task.session.sendOrQueue(brief);
+      this.log(`계획 요청: ${goal.trim().slice(0, 80)} → ${task.title}`);
+      return null;
+    } catch (e) {
+      return `계획을 요청하지 못했어요: ${e}`;
+    }
   }
 
   /** The message a session gets for an item: its starting bundle and the item itself. */
   private async briefFor(it: BoardItem, cwd: string) {
-    const [commits, info] = await Promise.all([boardApi.commits(cwd).catch(() => []), gate.testInfo(cwd).catch(() => null)]);
-    return brief(it, this.state.board, { progress: this.state.progress, commits, testCommand: info?.command ?? null }, this.state.flow);
+    // The code is read for the worker up front: every worker reading the project again is where parallel work spends its tokens.
+    const [commits, info, code] = await Promise.all([boardApi.commits(cwd).catch(() => []), gate.testInfo(cwd).catch(() => null), boardApi.packet(cwd, it.files).catch(() => "")]);
+    return brief(it, this.state.board, { progress: this.state.progress, commits, testCommand: info?.command ?? null, code }, this.state.flow);
   }
 
   /**
@@ -189,7 +260,8 @@ export class WorkBoard {
       } else {
         task = await to.start(await this.briefFor(it, to.cwd), it.title);
       }
-      await this.patch(id, { status: "doing", session: task.id, reason: "", checked: "", result: "", changed: [], commit: "", bounces: 0, stopped: "", ran: [] });
+      await this.patch(id, { status: "doing", session: task.id, reason: "", checked: "", result: "", changed: [], commit: "", bounces: 0, stopped: "", ran: [], signals: [], waiting: 0 });
+      this.counted.delete(id);
       this.hook(task);
       this.log(`넘김: ${it.title} → ${task.title}`);
       return null;
@@ -257,6 +329,7 @@ export class WorkBoard {
     const ran: BoardItem["ran"] = [...(tests.state === "pass" ? (["tests"] as const) : []), ...(check ? (["danger"] as const) : [])];
     const danger = (check?.findings ?? []).filter((f) => f.level === "danger" && f.rule !== "tests" && !f.rule.startsWith("review-")).map((f) => f.text);
     let v = judge(it, reply, tests, danger, flow);
+    let signals = signalsOf(check?.findings ?? []);
     // The cross review costs another agent's tokens, so it runs only on work that got past the tests.
     const reviewer = flow.cross_review;
     if (reviewer && check && (v.kind === "done" || (v.kind === "review" && v.at !== "tests")) && task.session.reviewers(check.id).includes(reviewer)) {
@@ -267,6 +340,26 @@ export class WorkBoard {
         : (after?.findings ?? []).filter((f) => f.rule === `review-${reviewer}` && f.level === "danger").map((f) => f.text);
       v = judge(it, reply, tests, danger, flow, insisted);
       if (after?.review?.state === "done") ran.push("review");
+      signals = signalsOf(after?.findings ?? []);
+    }
+    // Text that merges cleanly and breaks when run starts with a declaration reshaped under other
+    // code. Said now, while the item is open, and looked at by a person when another item stands on it.
+    if (v.kind === "done" || v.kind === "review") {
+      const board = { ...this.state.board, items: this.state.board.items.map((i) => (i.id === it.id ? { ...i, changed } : i)) };
+      const found = await boardApi.breaches(task.session.cwd, board, it.id).catch(() => []);
+      signals = [...signalsOf(found.map((b) => ({ level: "warn", rule: "contract", text: b.text }))), ...signals].slice(0, 10);
+      if (v.kind === "done" && found.some((b) => b.conflict)) {
+        v = { kind: "review", at: "danger", result: v.result, checked: v.checked, reason: "다른 일이 쓰고 있는 선언을 바꿨어요. 아래 '먼저 볼 곳'을 확인해 주세요." };
+      }
+    }
+    // How much the worker had to find out for itself before its first edit: the packet's report card.
+    if ((v.kind === "done" || v.kind === "review") && !this.counted.has(it.id)) {
+      this.counted.add(it.id);
+      const from = items.findIndex((i) => i.kind === "user" && i.text.startsWith(tag(it.id)));
+      const brief = items[from];
+      const steps = items.slice(from + 1).flatMap((i) => (i.kind === "tool" ? [{ title: i.title, file: i.file && relative(task.session.cwd, i.file) }] : []));
+      const start = { at: Date.now(), packet: brief?.kind === "user" && brief.text.includes("\n## 코드"), ...explored(steps, it.files) };
+      await this.save({ ...this.state.board, starts: kept(this.state.board.starts ?? [], start) });
     }
     switch (v.kind) {
       case "keep":
@@ -283,7 +376,7 @@ export class WorkBoard {
         task.session.sendOrQueue(v.text);
         return;
       case "review":
-        await this.patch(it.id, { status: "review", result: v.result, reason: v.reason, checked: v.checked, changed, stopped: v.at, ran });
+        await this.patch(it.id, { status: "review", result: v.result, reason: v.reason, checked: v.checked, changed, stopped: v.at, ran, signals, waiting: Date.now() });
         this.log(`확인 필요: ${it.title} — ${v.reason}`);
         this.say("info", `'${it.title}'을(를) 확인해 주세요. ${v.reason}`);
         return;
@@ -311,7 +404,10 @@ export class WorkBoard {
     }
   }
 
-  /** An item passed: one commit if the board asks for it, one line in the log, and it is closed. */
+  /**
+   * An item passed: one commit if the board asks for it, one line in the log, and it is closed.
+   * What the check found is for whoever reviews it; a closed item keeps only its one line.
+   */
   private async close(it: BoardItem, task: Task | undefined, result: string, checked: string) {
     let commit = "";
     let failed = "";
@@ -322,7 +418,7 @@ export class WorkBoard {
         commit = await boardApi.commit(task.session.cwd, files, `${it.title} (Pado 작업판)`).catch((e) => ((failed = String(e)), ""));
       }
     }
-    await this.patch(it.id, { status: "done", result, checked, reason: failed ? `커밋하지 못했어요: ${failed}` : "", changed: it.changed, commit, stopped: "", ran: it.ran });
+    await this.patch(it.id, { status: "done", result, checked, reason: failed ? `커밋하지 못했어요: ${failed}` : "", changed: it.changed, commit, stopped: "", ran: it.ran, signals: [], waiting: 0 });
     this.log(`끝남: ${it.title} — ${result}${commit ? ` (커밋 ${commit})` : ""}`);
     const freed = this.state.board.items.filter((i) => i.after.includes(it.id) && isReady(i, this.state.board)).map((i) => `'${i.title}'`);
     this.say(failed ? "error" : "info", `'${it.title}'이(가) 끝났어요.${freed.length ? ` 이제 ${freed.join(", ")}을(를) 시작할 수 있어요.` : ""}${failed ? ` 커밋은 하지 못했어요: ${failed}` : ""}`);
@@ -334,6 +430,16 @@ export class WorkBoard {
     if (!this.state.flow.auto_next || this.jobOf(task.id)) return;
     const next = nextFor(this.state.board, task.session.state.profile?.id);
     if (!next) return;
+    if (queueFull(this.state.board, this.state.flow)) {
+      this.noteHold();
+      this.say("info", `확인을 기다리는 일이 ${this.state.flow.review_limit}개라서 다음 일 '${next.title}'을(를) 자동으로 넘기지 않았어요. 확인한 뒤에 넘겨 주세요.`);
+      return;
+    }
+    const stop = await this.planStop(next.id);
+    if (stop) {
+      this.say("info", `다음 일 '${next.title}'을(를) 자동으로 넘기지 않았어요. ${stop.text}`);
+      return;
+    }
     const failed = await this.assign(next.id, { task });
     if (failed) this.say("error", `다음 일 '${next.title}'을(를) 넘기지 못했어요. ${failed}`);
   }
@@ -343,6 +449,7 @@ export class WorkBoard {
     const it = this.item(id);
     if (it?.status !== "review") return;
     const task = this.tasks.get(it.session);
+    await this.noteReview(it, false);
     await this.close(it, task, it.result, `${it.checked}, 사용자가 확인`);
     if (task) await this.handNext(task);
   }
@@ -356,7 +463,8 @@ export class WorkBoard {
       this.say("error", "이 일을 맡았던 세션이 없어요. '다시 열기'로 다른 세션에 넘겨 주세요.");
       return;
     }
-    await this.patch(id, { status: "doing", reason: "", bounces: 0, stopped: it.stopped || "manual" });
+    await this.noteReview(it, true);
+    await this.patch(id, { status: "doing", reason: "", bounces: 0, stopped: it.stopped || "manual", waiting: 0 });
     this.hook(task);
     this.log(`사용자가 돌려보냄: ${it.title}`);
     task.session.sendOrQueue(`${tag(it.id)} 사용자가 확인했는데 아직 끝나지 않았어요: ${why.trim()}\n고친 뒤 마지막 줄에 \`결과: \`를 다시 적어 주세요.`);
@@ -367,7 +475,7 @@ export class WorkBoard {
     const it = this.item(id);
     if (!it || it.status === "todo") return;
     const session = it.session;
-    void this.patch(id, { status: "todo", session: "", reason: "", checked: "", bounces: 0, stopped: "", ran: [] }).then(() => this.unhook(session));
+    void this.patch(id, { status: "todo", session: "", reason: "", checked: "", bounces: 0, stopped: "", ran: [], signals: [], waiting: 0 }).then(() => this.unhook(session));
     this.log(`다시 열음: ${it.title}`);
   }
 }

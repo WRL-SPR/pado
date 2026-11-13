@@ -23,6 +23,7 @@ mod blame;
 mod profiles;
 mod host;
 mod board;
+mod plan;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -131,6 +132,11 @@ pub fn run() {
             board::board_progress,
             board::board_commits,
             board::board_commit,
+            plan::board_packet,
+            plan::board_plan,
+            plan::board_breaches,
+            plan::board_plan_brief,
+            plan::board_plan_parse,
             worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,

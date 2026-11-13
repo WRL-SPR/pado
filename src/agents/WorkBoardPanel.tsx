@@ -1,10 +1,10 @@
 // The work board on the session board page (docs/multi-session-plan.md, step 2): the user writes
 // what there is to do, hands ready items to sessions, and confirms what Pado couldn't check itself.
-import { useState, useSyncExternalStore } from "react";
-import { ExternalLink, Pencil, Plus, Trash2 } from "lucide-react";
-import type { SessionProfile } from "../lib/ipc";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { ExternalLink, Pencil, Plus, Split, Trash2 } from "lucide-react";
+import { boardApi, type PlanProblem, type SessionProfile } from "../lib/ipc";
 import type { ItemDraft, WorkBoard } from "./board";
-import { STAGE_LABEL, isReady, stageKeys, stages, type BoardItem, type BoardStatus, type Flow } from "./boardLogic";
+import { STAGE_LABEL, isReady, queueFull, report, reviewQueue, stageKeys, stages, startTally, tally, type BoardItem, type BoardStatus, type Flow } from "./boardLogic";
 import type { Task } from "./tasks";
 
 const LABEL: Record<BoardStatus | "ready" | "waiting", string> = {
@@ -83,6 +83,121 @@ function ItemForm({ initial, others, profiles, onSave, onCancel }: {
   );
 }
 
+/** How long an item has waited since `since`, in words: "방금 올라옴", "12분째 기다림", "3시간 5분째 기다림". */
+function waited(since: number, now: number): string {
+  const min = Math.max(0, Math.floor((now - since) / 60000));
+  if (min < 1) return "방금 올라옴";
+  if (min < 60) return `${min}분째 기다림`;
+  if (min < 1440) return `${Math.floor(min / 60)}시간${min % 60 ? ` ${min % 60}분` : ""}째 기다림`;
+  return `${Math.floor(min / 1440)}일째 기다림`;
+}
+
+/**
+ * The one-page report of an item's work: where to look first, then what was checked, folded away.
+ * It only orders what Pado already found; approving is still the user's.
+ */
+function ReportCard({ item, flow, commit }: { item: BoardItem; flow: Flow; commit: boolean }) {
+  const r = report(item, flow, commit);
+  return (
+    <div className="work-report small">
+      {r.look.length ? (
+        <>
+          <p className="work-report-head">먼저 볼 곳</p>
+          <ul className="work-look">
+            {r.look.map((l, i) => <li key={i} className={l.kind}>{l.text}</li>)}
+          </ul>
+        </>
+      ) : (
+        <p className="muted">따로 볼 곳이 없어요.</p>
+      )}
+      {r.rest.length > 0 && (
+        <details className="muted">
+          <summary>검사한 것 {r.rest.length}줄</summary>
+          <ul>{r.rest.map((t, i) => <li key={i}>{t}</li>)}</ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+/** A length of time in words: "40초", "12분", "3시간 5분". */
+function span(seconds: number): string {
+  if (seconds < 60) return `${seconds}초`;
+  const min = Math.floor(seconds / 60);
+  return min < 60 ? `${min}분` : `${Math.floor(min / 60)}시간${min % 60 ? ` ${min % 60}분` : ""}`;
+}
+
+const WEEK = 7 * 24 * 3600 * 1000;
+
+/** The week's numbers: whether looking takes less time, and whether the report points at real trouble. */
+function ReviewTally({ board, now }: { board: Parameters<typeof tally>[0] & { starts?: Parameters<typeof startTally>[0] }; now: number }) {
+  const t = tally(board, now - WEEK);
+  const st = startTally(board.starts ?? [], now - WEEK);
+  const looked = (s: typeof st.with) => `일 ${s.n}개, 첫 수정 전에 평균 ${s.steps}걸음 (범위 밖 읽기 ${s.reads}, 찾기 ${s.searches}, 명령 ${s.commands})`;
+  if (!t.reviews && !t.holds && !st.with.n && !st.without.n) return null;
+  return (
+    <details className="work-log">
+      <summary className="small">검토 기록 (최근 7일: 확인 {t.reviews}번)</summary>
+      <ul className="small muted">
+        {t.reviews > 0 && <li>기다린 시간: 가운데값 {span(t.waitMedian)}, 가장 길게 {span(t.waitLongest)}</li>}
+        {t.reviews > 0 && <li>내가 돌려보낸 것 {t.sentBack}번 · 그 전에 Pado가 돌려보낸 것 {t.bounces}번</li>}
+        {t.flagged > 0 && <li>보고서가 볼 곳을 짚은 {t.flagged}번 가운데 {t.flaggedSentBack}번을 돌려보냈어요</li>}
+        {t.clean > 0 && <li>볼 곳이 없다던 {t.clean}번 가운데 {t.cleanSentBack}번을 돌려보냈어요</li>}
+        <li>검토 줄 한도에 닿아 새 일이 멈춘 것 {t.holds}번</li>
+        {st.with.n > 0 && <li>코드 묶음을 받은 {looked(st.with)}</li>}
+        {st.without.n > 0 && <li>코드 묶음 없이 넘긴 {looked(st.without)}</li>}
+      </ul>
+    </details>
+  );
+}
+
+/**
+ * A goal for a session to split into items. The session only plans; what comes back goes on the
+ * board waiting for the user, and the plan check under the header says what is wrong with it.
+ */
+function GoalForm({ board, sessions, onClose }: { board: WorkBoard; sessions: { n: number; task: Task }[]; onClose: () => void }) {
+  const [goal, setGoal] = useState("");
+  const [to, setTo] = useState(sessions[0]?.task.id ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const task = sessions.find((s) => s.task.id === to)?.task;
+  return (
+    <form
+      className="board-profile-form work-form"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!task) return;
+        setBusy(true);
+        const failed = await board.planGoal(task, goal);
+        setBusy(false);
+        if (failed) setError(failed);
+        else onClose();
+      }}
+    >
+      <label>
+        <span>목표</span>
+        <textarea autoFocus rows={3} maxLength={4000} value={goal} placeholder="예: 로그인 API에 재시도를 넣고 설정 화면에서 횟수를 바꿀 수 있게" onChange={(e) => setGoal(e.target.value)} />
+      </label>
+      {sessions.length ? (
+        <label>
+          <span>계획을 세울 세션</span>
+          <select value={to} onChange={(e) => setTo(e.target.value)}>
+            {sessions.map((s) => <option key={s.task.id} value={s.task.id}>@{s.n} {s.task.title}{s.task.session.busy ? " (지금 차례 뒤에)" : ""}</option>)}
+          </select>
+        </label>
+      ) : (
+        <p className="small muted">계획을 세울 세션이 없어요. 세션을 하나 시작해 주세요.</p>
+      )}
+      <p className="small muted">세션은 계획만 세워요. Pado가 코드 지도를 같이 보내고, 온 계획은 '결정했어요'를 누르기 전에는 시작되지 않아요. 한 번만 쓰니 생각을 잘하는 모델의 세션을 골라 주세요.</p>
+      {error && <p className="notice error small">{error}</p>}
+      <div className="agent-setup-actions">
+        <button type="button" className="secondary" onClick={onClose}>취소</button>
+        <button type="submit" className="primary" disabled={busy || !goal.trim() || !task}>계획 요청</button>
+      </div>
+    </form>
+  );
+}
+
 const STAGE_WORD = { done: "통과", now: "지금", fail: "여기서 멈춤", todo: "아직", skip: "하지 않음" } as const;
 
 /** Where an item stands in the flow: one chip per step, in order. */
@@ -116,7 +231,7 @@ function FlowPanel({ board, flow, commit }: { board: WorkBoard; flow: Flow; comm
     commit: commit ? "바뀐 파일만" : "꺼짐",
     done: flow.auto_next ? "다음 일 자동으로 넘김" : undefined,
   };
-  const num = (key: "bounce_limit" | "result_limit", min: number, max: number) => (
+  const num = (key: "bounce_limit" | "result_limit" | "review_limit", min: number, max: number) => (
     <input
       type="number"
       min={min}
@@ -124,7 +239,8 @@ function FlowPanel({ board, flow, commit }: { board: WorkBoard; flow: Flow; comm
       defaultValue={flow[key]}
       key={flow[key]}
       onBlur={(e) => {
-        const n = Math.min(max, Math.max(min, Math.round(Number(e.target.value)) || flow[key]));
+        const typed = e.target.value.trim() === "" ? NaN : Math.round(Number(e.target.value));
+        const n = Number.isFinite(typed) ? Math.min(max, Math.max(min, typed)) : flow[key];
         if (n !== flow[key]) void board.setFlow({ [key]: n });
         else e.target.value = String(n);
       }}
@@ -153,6 +269,7 @@ function FlowPanel({ board, flow, commit }: { board: WorkBoard; flow: Flow; comm
           </select>
           <span className="muted">테스트를 통과한 변경을 다른 회사 에이전트가 읽어요. 같은 회사 세션의 일은 건너뛰고, 토큰을 더 써요.</span>
         </label>
+        <label>검토 줄 한도 {num("review_limit", 0, 20)}<span className="muted">내 확인을 기다리는 일이 이만큼 쌓이면 새 일을 넘기지 않아요. 0이면 한도가 없어요.</span></label>
         <label><input type="checkbox" checked={flow.danger_review} onChange={(e) => void board.setFlow({ danger_review: e.target.checked })} /> 위험 신호가 나오면 내가 확인한 뒤에 끝내기</label>
         <label><input type="checkbox" checked={flow.no_tests_review} onChange={(e) => void board.setFlow({ no_tests_review: e.target.checked })} /> 테스트 명령이 없으면 내가 확인한 뒤에 끝내기</label>
         <label><input type="checkbox" checked={flow.auto_next} onChange={(e) => void board.setFlow({ auto_next: e.target.checked })} /> 일이 끝나면 그 세션에 다음 '바로 가능'한 일을 자동으로 넘기기</label>
@@ -162,8 +279,10 @@ function FlowPanel({ board, flow, commit }: { board: WorkBoard; flow: Flow; comm
   );
 }
 
-function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith }: {
+function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith, now }: {
   item: BoardItem;
+  /** The time the board was last drawn, for how long an item has waited. */
+  now: number;
   board: WorkBoard;
   /** Every session with its board number. */
   sessions: { n: number; task: Task }[];
@@ -194,11 +313,20 @@ function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith }:
     setError(null);
     const stop = board.blocker(item.id, type === "t" ? id : undefined);
     if (stop && !(forced && stop.canForce)) {
+      if (stop.queue) board.noteHold();
       setError(stop.text);
       setForce(stop.canForce);
       return;
     }
     setBusy(true);
+    // Not over an item in progress whose declarations this one builds on, unless the user says so.
+    const risky = forced ? null : await board.planStop(item.id);
+    if (risky) {
+      setBusy(false);
+      setError(risky.text);
+      setForce(true);
+      return;
+    }
     const failed = type === "t" && task
       ? await board.assign(item.id, { task }, forced)
       : profile
@@ -215,6 +343,7 @@ function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith }:
       <div className="work-item-head">
         <span className={`work-badge ${kind}`}>{LABEL[kind]}</span>
         <b className="board-title" title={item.title}>{item.title}</b>
+        {item.status === "review" && <span className="small muted work-waited">{waited(item.waiting || item.updated, now)}</span>}
         <span className="spacer" />
         {mine && (
           <button type="button" className="link-button small" title="맡은 세션의 작업 탭 열기" onClick={() => onOpenTask(mine.task.id)}>
@@ -247,7 +376,11 @@ function Row({ item, board, sessions, profiles, onOpenTask, onEdit, startWith }:
         ].filter(Boolean).join(" · ")}
       </p>
       {item.result && <p className="small work-result"><span className="muted">결과</span> {item.result}</p>}
-      {item.reason && <p className={`notice small ${item.status === "blocked" ? "error" : "info"}`}>{item.reason}</p>}
+      {item.status === "review" ? (
+        <ReportCard item={item} flow={board.getState().flow} commit={state.commit} />
+      ) : (
+        item.reason && <p className={`notice small ${item.status === "blocked" ? "error" : "info"}`}>{item.reason}</p>
+      )}
 
       {item.status === "todo" && item.decision && (
         <div className="work-actions">
@@ -311,10 +444,37 @@ export function WorkBoardPanel({ board, tasks, profiles, onOpenTask, startWith }
   const s = useSyncExternalStore(board.subscribe, board.getState);
   // null: no form; "": a new item; otherwise the id being edited.
   const [editing, setEditing] = useState<string | null>(null);
+  const [planning, setPlanning] = useState(false);
   const sessions = tasks.map((task, i) => ({ n: i + 1, task }));
   const items = s.board.items;
   const rank = (i: BoardItem) => ORDER.indexOf(i.status === "todo" ? (isReady(i, s.board) ? "ready" : "waiting") : i.status);
-  const sorted = [...items].sort((a, b) => rank(a) - rank(b) || a.updated - b.updated);
+  // Within a group the oldest comes first; for what waits for the user that is the longest wait.
+  const since = (i: BoardItem) => (i.status === "review" && i.waiting) || i.updated;
+  const sorted = [...items].sort((a, b) => rank(a) - rank(b) || since(a) - since(b));
+  // What the code index says about running the open items side by side; asked again when their
+  // ranges or order change, not on every keystroke elsewhere.
+  const planKey = JSON.stringify(items.filter((i) => i.status !== "done" && i.status !== "blocked").map((i) => [i.id, i.status, i.files, i.after]));
+  const [problems, setProblems] = useState<PlanProblem[]>([]);
+  useEffect(() => {
+    let live = true;
+    const timer = setTimeout(() => {
+      boardApi.plan(board.folder, board.getState().board).then((p) => live && setProblems(p), () => live && setProblems([]));
+    }, 400);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [planKey, board]);
+  const queue = reviewQueue(s.board);
+  const full = queueFull(s.board, s.flow);
+  // Waiting times move on while nothing else on the board changes.
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!queue.length) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, [queue.length]);
   const count = (st: BoardStatus) => items.filter((i) => i.status === st).length;
   const current = editing ? items.find((i) => i.id === editing) : undefined;
 
@@ -331,6 +491,7 @@ export function WorkBoardPanel({ board, tasks, profiles, onOpenTask, startWith }
         <label className="small" title="일 하나가 끝나면 그 일에서 바뀐 파일만 그 세션의 폴더에 커밋해요">
           <input type="checkbox" checked={s.board.commit} onChange={(e) => board.setCommit(e.target.checked)} /> 끝난 일마다 커밋
         </label>
+        {editing === null && !planning && <button type="button" className="secondary small" disabled={!s.loaded} title="목표 하나를 세션에게 맡겨 할 일로 쪼개요" onClick={() => setPlanning(true)}><Split size={13} aria-hidden="true" /> 목표 쪼개기</button>}
         {editing === null && <button type="button" className="secondary small" disabled={!s.loaded} onClick={() => setEditing("")}><Plus size={13} aria-hidden="true" /> 할 일 적기</button>}
       </div>
       {s.note && (
@@ -338,7 +499,23 @@ export function WorkBoardPanel({ board, tasks, profiles, onOpenTask, startWith }
           {s.note.text} <button type="button" className="link-button small" onClick={() => board.clearNote()}>닫기</button>
         </p>
       )}
+      {queue.length > 0 && (
+        <p className={`work-queue small ${full ? "full" : ""}`} role="status">
+          <b>검토 줄</b> 내 확인을 기다리는 일 {queue.length}개
+          {s.flow.review_limit > 0 && ` / 한도 ${s.flow.review_limit}개`} · 가장 오래된 것 '{queue[0].title}' ({waited(queue[0].waiting || queue[0].updated, now)})
+          {full && " · 한도에 닿아서 새 일을 넘기지 않아요. 아래에서 오래 기다린 것부터 확인해 주세요."}
+        </p>
+      )}
+      {problems.length > 0 && (
+        <details className="work-plan small" open={problems.some((p) => p.kind === "overlap" || p.kind === "order")}>
+          <summary>계획 검사: 같이 돌리기 전에 볼 것 {problems.length}개</summary>
+          <ul className="work-look">
+            {problems.map((p, i) => <li key={i} className={p.kind}>{p.text}</li>)}
+          </ul>
+        </details>
+      )}
       <FlowPanel board={board} flow={s.flow} commit={s.board.commit} />
+      {planning && <GoalForm board={board} sessions={sessions} onClose={() => setPlanning(false)} />}
       {editing !== null && (
         <ItemForm
           key={editing || "new"}
@@ -356,10 +533,11 @@ export function WorkBoardPanel({ board, tasks, profiles, onOpenTask, startWith }
       {sorted.length > 0 && (
         <ul className="work-list">
           {sorted.map((i) => (
-            <Row key={i.id} item={i} board={board} sessions={sessions} profiles={profiles} onOpenTask={onOpenTask} onEdit={() => setEditing(i.id)} startWith={startWith} />
+            <Row key={i.id} item={i} board={board} sessions={sessions} profiles={profiles} onOpenTask={onOpenTask} onEdit={() => setEditing(i.id)} startWith={startWith} now={now} />
           ))}
         </ul>
       )}
+      <ReviewTally board={s.board} now={now} />
       {s.progress.length > 0 && (
         <details className="work-log">
           <summary className="small">진행 기록 (최근 {s.progress.length}줄)</summary>

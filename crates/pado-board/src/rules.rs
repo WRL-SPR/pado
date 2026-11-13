@@ -23,7 +23,7 @@ pub fn would_cycle(board: &Board, id: &str, after: &[String]) -> bool {
     after.iter().any(|a| walk(a, id, after, board, &mut seen))
 }
 
-fn norm(p: &str) -> String {
+pub(crate) fn norm(p: &str) -> String {
     let p = p.trim().replace('\\', "/");
     p.strip_prefix("./").unwrap_or(&p).trim_end_matches('/').to_lowercase()
 }
@@ -70,9 +70,11 @@ pub struct Bundle<'a> {
     pub commits: &'a [String],
     /// The confirmed test command, if there is one.
     pub test_command: Option<&'a str>,
+    /// What was read of the code beforehand ([`crate::plan::packet_text`]); empty for none.
+    pub code: &'a str,
 }
 
-fn short(s: &str, n: usize) -> String {
+pub(crate) fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n { s.chars().take(n - 1).chain(['…']).collect() } else { s.to_string() }
 }
 
@@ -129,6 +131,10 @@ pub fn brief(item: &Item, board: &Board, bundle: &Bundle, flow: &Flow) -> String
         out.push(String::new());
         out.push("## 앞선 일의 결과 (참고)".into());
         out.extend(before.iter().map(|b| format!("- {}: {}", b.title, if b.result.is_empty() { "(결과 없음)" } else { &b.result })));
+    }
+    if !bundle.code.is_empty() {
+        out.push(String::new());
+        out.push(bundle.code.to_string());
     }
     out.push(String::new());
     out.push("## 끝낼 때".into());
@@ -509,8 +515,10 @@ mod tests {
             Item { title: "화면".into(), goal: "목록 화면".into(), after: s(&["a"]), files: s(&["src/ui"]), output: "바뀐 파일".into(), ..item("c") },
         ]);
         let (progress, commits) = (s(&["2026-11-13 09:05Z 끝남: API"]), s(&["abc1234 init"]));
-        let text = brief(&b.items[2], &b, &Bundle { progress: &progress, commits: &commits, test_command: Some("npm test") }, &flow());
+        let text = brief(&b.items[2], &b, &Bundle { progress: &progress, commits: &commits, test_command: Some("npm test"), code: "## 코드\n- src/api.ts:3 function users()" }, &flow());
         assert!(text.starts_with(&format!("{} 화면", tag("c"))));
+        // The code Pado read beforehand comes with the item, before how to answer.
+        assert!(text.find("- src/api.ts:3 function users()").is_some_and(|at| at < text.find("## 끝낼 때").unwrap()));
         assert!(text.contains("API: GET /users 추가") && text.contains("건드릴 범위: src/ui") && text.contains("npm test"));
         assert!(!text.contains("비밀 일") && !text.contains("다른 세션의 일") && !text.contains("커밋은 Pado가"));
         assert!(brief(&b.items[2], &Board { commit: true, ..b.clone() }, &Bundle::default(), &flow()).contains("커밋은 Pado가"));

@@ -9,6 +9,8 @@
 //! a change to both.
 use serde::{Deserialize, Serialize};
 
+pub mod plan;
+pub mod review;
 pub mod rules;
 pub mod scoring;
 
@@ -120,8 +122,49 @@ pub struct Item {
     pub stopped: Option<Stage>,
     /// The checking steps that really ran for it; one that was skipped isn't shown as passed.
     pub ran: Vec<Stage>,
+    /// What the turn's check found that a person should see, worst first: "위험: …", "주의: …".
+    pub signals: Vec<String>,
+    /// When it began waiting for the user to look (ms since 1970); 0 when it isn't.
+    pub waiting: u64,
     pub updated: u64,
 }
+
+/// One look the user took at an item that waited for them: what the week's numbers are made of.
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Review {
+    /// When they decided (ms since 1970).
+    pub at: u64,
+    /// How long the item had waited, in seconds.
+    pub waited: u64,
+    /// How many times it had been sent back to its worker before it got to them.
+    pub bounces: u32,
+    /// What the report told them to look at, besides why it waited.
+    pub flags: Vec<review::Look>,
+    /// They sent it back rather than approve it.
+    pub sent_back: bool,
+}
+
+/// What a worker did before its first edit: how much it had to find out for itself.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Start {
+    /// When the item's work came back (ms since 1970).
+    pub at: u64,
+    /// Its brief came with code read beforehand.
+    pub packet: bool,
+    /// Files it read outside the range it was given.
+    pub reads: u32,
+    /// Files it read inside its range; those it has to.
+    pub own: u32,
+    /// Searches for files or text.
+    pub searches: u32,
+    /// Commands it ran; some agents read and search only this way.
+    pub commands: u32,
+}
+
+/// The most looks and holds a board keeps; older ones fall off.
+pub const REVIEW_KEEP: usize = 200;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
@@ -130,11 +173,17 @@ pub struct Board {
     /// Commit each item's files when it is done (one item, one commit).
     pub commit: bool,
     pub items: Vec<Item>,
+    /// The user's last looks at waiting items, oldest first, at most [`REVIEW_KEEP`].
+    pub reviews: Vec<Review>,
+    /// When the review queue's limit held new work back (ms since 1970), oldest first, at most [`REVIEW_KEEP`].
+    pub holds: Vec<u64>,
+    /// What workers did before their first edit, oldest first, at most [`REVIEW_KEEP`].
+    pub starts: Vec<Start>,
 }
 
 impl Default for Board {
     fn default() -> Self {
-        Board { v: 1, commit: false, items: vec![] }
+        Board { v: 1, commit: false, items: vec![], reviews: vec![], holds: vec![], starts: vec![] }
     }
 }
 
@@ -191,11 +240,13 @@ pub struct Flow {
     pub cross_review: Option<Reviewer>,
     /// When an item closes, its session gets the next ready one without being asked.
     pub auto_next: bool,
+    /// No new item is handed out while this many wait for the user to look; 0 for no limit.
+    pub review_limit: u32,
 }
 
 impl Default for Flow {
     fn default() -> Self {
-        Flow { bounce_limit: 2, result_limit: 300, danger_review: true, no_tests_review: true, cross_review: None, auto_next: false }
+        Flow { bounce_limit: 2, result_limit: 300, danger_review: true, no_tests_review: true, cross_review: None, auto_next: false, review_limit: 3 }
     }
 }
 
@@ -206,6 +257,9 @@ impl Flow {
         }
         if !(100..=RESULT_LIMIT as u32).contains(&self.result_limit) {
             return Err(format!("결과 길이는 100자에서 {RESULT_LIMIT}자 사이로 정해 주세요"));
+        }
+        if self.review_limit > 20 {
+            return Err("검토 줄 한도는 20개까지 정할 수 있어요".into());
         }
         Ok(())
     }
@@ -241,11 +295,15 @@ mod tests {
         .unwrap();
         assert_eq!((board.items[0].status, board.items[0].stopped, &board.items[0].ran[..]), (Status::Review, Some(Stage::Tests), &[Stage::Danger][..]));
         assert_eq!(board.items[1].stopped, None);
+        // A board from before looks were kept has none; one that has them reads their flags by name.
+        assert!(board.reviews.is_empty() && board.holds.is_empty());
+        let kept: Board = serde_json::from_str(r#"{"reviews":[{"at":5,"waited":60,"flags":["signal","outside"],"sent_back":true}],"holds":[7]}"#).unwrap();
+        assert_eq!((&kept.reviews[0].flags[..], kept.reviews[0].sent_back, &kept.holds[..]), (&[review::Look::Signal, review::Look::Outside][..], true, &[7][..]));
         // And writes them back the same way.
         let text = serde_json::to_string(&board.items[1]).unwrap();
         assert!(text.contains(r#""stopped":"""#) && text.contains(r#""status":"todo""#), "{text}");
         let flow: Flow = serde_json::from_str(r#"{"bounce_limit":3,"cross_review":"codex"}"#).unwrap();
-        assert_eq!((flow.bounce_limit, flow.cross_review, flow.danger_review), (3, Some(Reviewer::Codex), true));
+        assert_eq!((flow.bounce_limit, flow.cross_review, flow.danger_review, flow.review_limit), (3, Some(Reviewer::Codex), true, 3));
         assert!(serde_json::to_string(&Flow::default()).unwrap().contains(r#""cross_review":"""#));
         assert!(serde_json::from_str::<Flow>(r#"{"cross_review":"cmd.exe"}"#).is_err());
     }
@@ -260,5 +318,8 @@ mod tests {
         assert_eq!(Flow { cross_review: Some(Reviewer::Codex), ..d.clone() }.loosened(&d).len(), 1);
         assert!(Flow { bounce_limit: 6, ..d.clone() }.check().is_err());
         assert!(Flow { result_limit: 5000, ..d.clone() }.check().is_err());
+        assert!(Flow { review_limit: 21, ..d.clone() }.check().is_err());
+        // How much may wait for the user is theirs to pace; no check is lost by changing it.
+        assert!(d.loosened(&Flow { review_limit: 0, ..d.clone() }).is_empty());
     }
 }

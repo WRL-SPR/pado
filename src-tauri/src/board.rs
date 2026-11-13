@@ -1,7 +1,8 @@
 //! The work board (docs/multi-session-plan.md, step 2): the open folder's shared list of things to
 //! do, with what must be done first, who has each one, and a short result. Sessions don't talk to
 //! each other; they get one item and leave a result here. Kept as JSON in Pado's data folder (R6),
-//! with a progress log beside it that only grows, one line per event (R7). Pado, not the agent,
+//! with a progress log beside it, one line per event (R7), whose oldest lines are dropped once it
+//! is long so the folder stops growing. Pado, not the agent,
 //! decides when an item is done (R5); that logic is on the page (src/agents/board.ts), and this
 //! file only stores what it is given after checking its shape.
 use serde::{Deserialize, Serialize};
@@ -60,8 +61,40 @@ pub struct Item {
     /// The checking steps that really ran for it ("tests", "review", "danger"); a step that was
     /// skipped, or stood in for by the user, isn't shown as passed.
     pub ran: Vec<String>,
+    /// What the turn's check found that a person should see, worst first.
+    pub signals: Vec<String>,
+    /// When it began waiting for the user to look (ms since 1970); 0 when it isn't.
+    pub waiting: u64,
     pub updated: u64,
 }
+
+/// One look the user took at an item that waited for them (src/agents/boardLogic.ts counts them).
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Review {
+    pub at: u64,
+    /// How long the item had waited, in seconds.
+    pub waited: u64,
+    pub bounces: u32,
+    /// What the report flagged about it.
+    pub flags: Vec<String>,
+    pub sent_back: bool,
+}
+
+/// What a worker did before its first edit (src/agents/boardLogic.ts counts and averages them).
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Start {
+    pub at: u64,
+    pub packet: bool,
+    pub reads: u32,
+    pub own: u32,
+    pub searches: u32,
+    pub commands: u32,
+}
+
+/// The most looks and holds a board keeps; the page drops older ones before it saves.
+const REVIEW_KEEP: usize = 200;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
@@ -70,17 +103,26 @@ pub struct Board {
     /// Commit each item's files when it is done (one item, one commit).
     pub commit: bool,
     pub items: Vec<Item>,
+    /// The user's last looks at waiting items, oldest first.
+    pub reviews: Vec<Review>,
+    /// When the review queue's limit held new work back (ms since 1970), oldest first.
+    pub holds: Vec<u64>,
+    /// What workers did before their first edit, oldest first.
+    pub starts: Vec<Start>,
 }
 
 impl Default for Board {
     fn default() -> Self {
-        Board { v: 1, commit: false, items: vec![] }
+        Board { v: 1, commit: false, items: vec![], reviews: vec![], holds: vec![], starts: vec![] }
     }
 }
 
 fn check(b: &Board) -> Result<(), String> {
     if b.items.len() > MAX_ITEMS {
         return Err(format!("할 일은 {MAX_ITEMS}개까지 둘 수 있어요"));
+    }
+    if b.reviews.len() > REVIEW_KEEP || b.holds.len() > REVIEW_KEEP || b.starts.len() > REVIEW_KEEP || b.reviews.iter().any(|r| r.flags.len() > 8 || r.flags.iter().any(|f| f.len() > 20)) {
+        return Err("검토 기록이 너무 많아요".into());
     }
     let mut ids = HashSet::new();
     for i in &b.items {
@@ -105,7 +147,7 @@ fn check(b: &Board) -> Result<(), String> {
         if i.goal.chars().count() > 2000 || i.output.chars().count() > 300 || i.manual.chars().count() > 300 || i.reason.chars().count() > 600 || i.checked.chars().count() > 300 {
             return Err(format!("'{}'에 너무 긴 칸이 있어요. 긴 자료는 파일이나 기억 메모를 가리켜 주세요", i.title));
         }
-        if i.files.len() > 50 || i.changed.len() > 500 || i.after.len() > 50 || i.ran.len() > 10 {
+        if i.files.len() > 50 || i.changed.len() > 500 || i.after.len() > 50 || i.ran.len() > 10 || i.signals.len() > 10 || i.signals.iter().any(|s| s.chars().count() > 200) {
             return Err(format!("'{}'에 항목이 너무 많아요", i.title));
         }
     }
@@ -171,11 +213,13 @@ pub struct Flow {
     pub cross_review: String,
     /// When an item closes, its session gets the next ready one without being asked.
     pub auto_next: bool,
+    /// No new item is handed out while this many wait for the user to look; 0 for no limit.
+    pub review_limit: u32,
 }
 
 impl Default for Flow {
     fn default() -> Self {
-        Flow { bounce_limit: 2, result_limit: 300, danger_review: true, no_tests_review: true, cross_review: String::new(), auto_next: false }
+        Flow { bounce_limit: 2, result_limit: 300, danger_review: true, no_tests_review: true, cross_review: String::new(), auto_next: false, review_limit: 3 }
     }
 }
 
@@ -188,6 +232,9 @@ fn check_flow(f: &Flow) -> Result<(), String> {
     }
     if !["", "claude", "codex"].contains(&f.cross_review.as_str()) {
         return Err(format!("알 수 없는 검토자: {}", f.cross_review));
+    }
+    if f.review_limit > 20 {
+        return Err("검토 줄 한도는 20개까지 정할 수 있어요".into());
     }
     Ok(())
 }
@@ -302,7 +349,18 @@ fn stamp(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}Z", rest / 3600, rest % 3600 / 60)
 }
 
-/// Adds a line to the progress log and returns its end. The log is only ever added to.
+/// The log is cut back to its newest `LOG_KEEP` lines once it passes `LOG_MAX`: the page shows
+/// the last 30 and a worker gets 5, so older ones only take up disk.
+const LOG_MAX: usize = 1000;
+const LOG_KEEP: usize = 500;
+
+/// The log with its oldest lines dropped, when it has grown past `max` lines.
+fn trimmed(text: &str, max: usize, keep: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    (lines.len() > max).then(|| lines[lines.len() - keep..].iter().map(|l| format!("{l}\n")).collect())
+}
+
+/// Adds a line to the progress log and returns its end. Lines are only added; old ones fall off the front.
 #[tauri::command]
 pub fn board_progress(app: AppHandle, state: State<Workspaces>, root: String, line: String) -> Result<Vec<String>, String> {
     check_place(&app, &state, &root)?;
@@ -313,6 +371,14 @@ pub fn board_progress(app: AppHandle, state: State<Workspaces>, root: String, li
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| e.to_string())?;
     writeln!(f, "{}", log_line(now, &line)).map_err(|e| e.to_string())?;
+    drop(f);
+    // Written whole and moved into place, like the board; a failure here only leaves the log long.
+    if let Some(short) = std::fs::read_to_string(&path).ok().and_then(|t| trimmed(&t, LOG_MAX, LOG_KEEP)) {
+        let tmp = dir.join("progress.log.tmp");
+        if std::fs::write(&tmp, short).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
     Ok(tail(&path, 30))
 }
 
@@ -430,9 +496,18 @@ mod tests {
         assert!(check_flow(&Flow { bounce_limit: 6, ..d.clone() }).is_err());
         assert!(check_flow(&Flow { result_limit: 5000, ..d.clone() }).is_err());
         assert!(check_flow(&Flow { cross_review: "cmd.exe".into(), ..d.clone() }).is_err());
+        assert!(check_flow(&Flow { review_limit: 21, ..d.clone() }).is_err());
         // A file from before a rule existed keeps the careful default for it.
         let old: Flow = serde_json::from_str(r#"{"bounce_limit":1}"#).unwrap();
         assert!(old.danger_review && old.no_tests_review && !old.auto_next);
+    }
+
+    #[test]
+    fn a_long_log_loses_its_oldest_lines() {
+        let text: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+        assert_eq!(trimmed(&text, 12, 5), None);
+        assert_eq!(trimmed(&text, 10, 5).as_deref(), Some("line 8\nline 9\nline 10\nline 11\nline 12\n"));
+        assert_eq!(trimmed("", 10, 5), None);
     }
 
     #[test]

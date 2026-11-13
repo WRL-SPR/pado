@@ -1,0 +1,127 @@
+//! What the code index says about the work board's items (ROADMAP.md, "제대로 된 병렬"): the code
+//! a worker is handed before it starts, whether the open items can run side by side, and what an
+//! item's changes did to declarations other code takes. The rules are in the `pado-board` crate
+//! and the reading of code in `pado-index`; this file only brings the two together for the page.
+//!
+//! The index is built for each question and dropped again. It takes tens of milliseconds for a
+//! project this size and is asked a few times an hour, so nothing is kept in memory for it.
+use pado_board::plan::{self, Breach, Facts, Problem, Reshaped, Uses};
+use pado_board::{Board, Status};
+use pado_index::{Index, Lang, work};
+use std::path::Path;
+use tauri::{AppHandle, State};
+
+use crate::fs::{check_place, Workspaces};
+use crate::worktree::git;
+
+/// Characters of code a worker's brief may hold: about 1,500 tokens, less than reading one file.
+const PACKET_BUDGET: usize = 6000;
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())
+}
+
+/// The part of a worker's brief about the code its item may touch; empty when the item names no
+/// files or the index reads none of them.
+#[tauri::command]
+pub async fn board_packet(app: AppHandle, state: State<'_, Workspaces>, cwd: String, files: Vec<String>) -> Result<String, String> {
+    check_place(&app, &state, &cwd)?;
+    if files.is_empty() {
+        return Ok(String::new());
+    }
+    blocking(move || {
+        let packet = Index::build(Path::new(&cwd)).packet(&files, PACKET_BUDGET);
+        let needs: Vec<String> = packet.needs.iter().map(|n| format!("{}:{} {}", n.path, n.line + 1, n.signature)).collect();
+        let outlines: Vec<plan::Outline> = packet.outlines.into_iter().map(|o| (o.path, o.lines, o.symbols)).collect();
+        plan::packet_text(&needs, &outlines, packet.left_out, &packet.unread)
+    })
+    .await
+}
+
+/// Characters of code map a planning request may hold: about 3,000 tokens for the whole project.
+const MAP_BUDGET: usize = 12000;
+
+/// What a session is asked to split `goal` into items: the goal, the project's code map and the
+/// rules for splitting. `id` goes into the tag its answer is found by.
+#[tauri::command]
+pub async fn board_plan_brief(app: AppHandle, state: State<'_, Workspaces>, root: String, id: String, goal: String) -> Result<String, String> {
+    check_place(&app, &state, &root)?;
+    if goal.trim().is_empty() || goal.chars().count() > 4000 {
+        return Err("목표를 4,000자 안으로 적어 주세요".into());
+    }
+    if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("잘못된 계획 id예요".into());
+    }
+    blocking(move || {
+        let files: Vec<plan::MapFile> = Index::build(Path::new(&root)).map().into_iter().map(|f| (f.path, f.lines, f.names, f.takes, f.users)).collect();
+        plan::plan_brief(&id, &goal, &plan::map_text(&files, MAP_BUDGET))
+    })
+    .await
+}
+
+/// The plan in a session's answer, held to the board's limits; an error says what is wrong with it.
+#[tauri::command]
+pub fn board_plan_parse(text: String) -> Result<Vec<plan::Draft>, String> {
+    plan::parse_plan(&text)
+}
+
+fn facts(index: &Index, board: &Board) -> Facts {
+    let open: Vec<_> = board.items.iter().filter(|i| matches!(i.status, Status::Todo | Status::Doing | Status::Review) && !i.files.is_empty()).collect();
+    let mut facts = Facts::default();
+    for a in &open {
+        let inside = index.files_in(&a.files);
+        facts.sizes.push((a.id.clone(), inside.len()));
+        let unread: Vec<String> = inside.iter().filter(|p| Lang::of(p).is_none()).map(|p| p.to_string()).collect();
+        if !unread.is_empty() {
+            facts.unread.push((a.id.clone(), unread));
+        }
+        for b in open.iter().filter(|b| b.id != a.id) {
+            let found = index.uses(&a.files, &b.files);
+            if found.is_empty() {
+                continue;
+            }
+            let mut uses = Uses { from: a.id.clone(), on: b.id.clone(), ..Default::default() };
+            for u in found {
+                if !uses.names.contains(&u.name) {
+                    uses.names.push(u.name);
+                }
+                if !uses.files.contains(&u.from) {
+                    uses.files.push(u.from);
+                }
+            }
+            facts.uses.push(uses);
+        }
+    }
+    facts
+}
+
+/// What stands in the way of working on the board's open items side by side.
+#[tauri::command]
+pub async fn board_plan(app: AppHandle, state: State<'_, Workspaces>, root: String, board: Board) -> Result<Vec<Problem>, String> {
+    check_place(&app, &state, &root)?;
+    blocking(move || plan::check(&board, &facts(&Index::build(Path::new(&root)), &board))).await
+}
+
+/// The declarations item `id` reshaped or removed that code outside its range takes, read from
+/// the files as they are now against the last commit.
+#[tauri::command]
+pub async fn board_breaches(app: AppHandle, state: State<'_, Workspaces>, cwd: String, board: Board, id: String) -> Result<Vec<Breach>, String> {
+    check_place(&app, &state, &cwd)?;
+    blocking(move || {
+        let Some(item) = board.item(&id) else { return vec![] };
+        let index = Index::build(Path::new(&cwd));
+        let mut reshaped = vec![];
+        // Only files inside the folder; the rest were named by absolute path and aren't the project's.
+        for path in item.changed.iter().filter(|p| !p.starts_with('/') && p.as_bytes().get(1) != Some(&b':')).take(60) {
+            // A file that wasn't there before has nothing anyone could already be using.
+            let Some(before) = git(&cwd, &["show", &format!("HEAD:{path}")], None).ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) else { continue };
+            let after = std::fs::read_to_string(Path::new(&cwd).join(path)).unwrap_or_default();
+            for change in work::changed(path, &before, &after).into_iter().filter(|c| c.was.is_some()) {
+                let users = index.users_of(path, &change.name).into_iter().map(String::from).collect();
+                reshaped.push(Reshaped { path: path.clone(), name: change.name, removed: change.now.is_none(), users });
+            }
+        }
+        plan::breaches(item, &board, &reshaped)
+    })
+    .await
+}

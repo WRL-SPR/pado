@@ -1,14 +1,14 @@
 // node --test src/agents/boardLogic.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, nextFor, overlaps, parseReply, relative, stages, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic.ts";
+import { DEFAULT_FLOW, brief, clashes, emptyItem, isReady, judge, explored, flagsOf, kept, nextFor, outside, overlaps, parseReply, queueFull, relative, report, reviewQueue, signalsOf, stages, startTally, tally, REVIEW_KEEP, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic.ts";
 
 const BOUNCE_LIMIT = DEFAULT_FLOW.bounce_limit;
 const RESULT_LIMIT = DEFAULT_FLOW.result_limit;
 const flow = (patch: Partial<Flow>): Flow => ({ ...DEFAULT_FLOW, ...patch });
 
 const item = (id: string, patch: Partial<BoardItem> = {}): BoardItem => ({ ...emptyItem(id), title: `일 ${id}`, ...patch });
-const board = (...items: BoardItem[]): Board => ({ v: 1, commit: false, items });
+const board = (...items: BoardItem[]): Board => ({ v: 1, commit: false, items, reviews: [], holds: [], starts: [] });
 const pass: Tests = { state: "pass", command: "npm test", seconds: 3 };
 
 test("an item is ready only when everything before it is done and nothing waits on the user", () => {
@@ -77,8 +77,10 @@ test("a worker gets its own item and one line per earlier result, not the board"
     item("b", { status: "todo", title: "비밀 일", goal: "다른 세션의 일" }),
     item("c", { title: "화면", goal: "목록 화면", after: ["a"], files: ["src/ui"], output: "바뀐 파일" }),
   );
-  const text = brief(b.items[2], b, { progress: ["2026-11-13 09:05Z 끝남: API"], commits: ["abc1234 init"], testCommand: "npm test" });
+  const text = brief(b.items[2], b, { progress: ["2026-11-13 09:05Z 끝남: API"], commits: ["abc1234 init"], testCommand: "npm test", code: "## 코드\n- src/api.ts:3 function users()" });
   assert.ok(text.startsWith(`${tag("c")} 화면`));
+  // The code Pado read beforehand comes with the item, before how to answer.
+  assert.ok(text.indexOf("- src/api.ts:3 function users()") > 0 && text.indexOf("- src/api.ts:3 function users()") < text.indexOf("## 끝낼 때"));
   assert.match(text, /API: GET \/users 추가/);
   assert.match(text, /건드릴 범위: src\/ui/);
   assert.match(text, /npm test/);
@@ -141,4 +143,110 @@ test("the next item for a session fits its profile and clashes with nothing", ()
   assert.equal(nextFor(b, undefined)?.id, "e");
   assert.equal(nextFor(b, "reviewer")?.id, "c");
   assert.equal(nextFor(board(item("a", { decision: true })), undefined), undefined);
+});
+
+test("the review queue is longest wait first, and full at the flow's limit", () => {
+  const b = board(
+    item("a", { status: "review", waiting: 300 }),
+    item("b", { status: "review", waiting: 100 }),
+    item("c", { status: "doing" }),
+    // One kept before waiting was recorded: when it last changed stands in.
+    item("d", { status: "review", updated: 200 }),
+  );
+  assert.deepEqual(reviewQueue(b).map((i) => i.id), ["b", "d", "a"]);
+  assert.equal(queueFull(b, DEFAULT_FLOW), true);
+  assert.equal(queueFull(b, flow({ review_limit: 4 })), false);
+  assert.equal(queueFull(b, flow({ review_limit: 0 })), false);
+  assert.equal(queueFull(board(), DEFAULT_FLOW), false);
+});
+
+test("signals kept for the reviewer are danger first, without what is said elsewhere", () => {
+  const got = signalsOf([
+    { level: "warn", rule: "big", text: "한 파일에서  400줄이\n바뀜" },
+    { level: "info", rule: "impact", text: "3곳에서 불러요" },
+    { level: "danger", rule: "tests", text: "테스트 실패" },
+    { level: "danger", rule: "review-codex", text: "검토자가 꼭 보라고 한 것" },
+    { level: "warn", rule: "review-codex", text: "이름이 헷갈려요" },
+    { level: "danger", rule: "secret", text: "키로 보이는 값" },
+  ]);
+  assert.deepEqual(got, ["위험: 키로 보이는 값", "주의: 한 파일에서 400줄이 바뀜", "주의: 이름이 헷갈려요"]);
+  assert.equal(signalsOf(Array.from({ length: 30 }, () => ({ level: "warn", rule: "x", text: "가".repeat(500) }))).every((t) => t.length <= 200), true);
+  assert.equal(signalsOf(Array.from({ length: 30 }, () => ({ level: "warn", rule: "x", text: "가" }))).length, 10);
+});
+
+test("files outside what an item was given are found", () => {
+  assert.deepEqual(outside({ files: ["src/auth", "docs/login.md"], changed: ["src/auth/a.ts", "SRC\\Auth\\b.ts", "docs/login.md", "src/authz.ts", "package.json"] }), ["src/authz.ts", "package.json"]);
+  // No range was named, so nothing inside the folder is outside it; a path out of the folder always is.
+  assert.deepEqual(outside({ files: [], changed: ["a.ts", "C:/other/b.ts", "/etc/hosts"] }), ["C:/other/b.ts", "/etc/hosts"]);
+});
+
+test("the report puts what to look at first and decides nothing", () => {
+  const kinds = (patch: Partial<BoardItem>, f: Flow = DEFAULT_FLOW) => report(item("a", { status: "review", ...patch }), f, false).look.map((l) => l.kind).join(" ");
+  // Clean work: every check the flow has ran, and it stayed in its range.
+  const clean = report(item("a", { status: "review", stopped: "manual", manual: "화면", reason: "직접 확인해 주세요: 화면", files: ["src"], changed: ["src/a.ts"], ran: ["tests", "danger"], checked: "테스트 통과 (npm test, 3초)" }), DEFAULT_FLOW, false);
+  assert.deepEqual(clean.look, [{ kind: "why", text: "직접 확인해 주세요: 화면" }]);
+  assert.deepEqual(clean.rest, ["테스트 통과 (npm test, 3초)", "돈 검사: 테스트, 위험 신호", "바뀐 파일 1개 (모두 범위 안)"]);
+  // Everything at once, in the order a person should read it.
+  const bad = report(item("a", { status: "review", stopped: "danger", reason: "검사에서 위험 신호가 나왔어요", signals: ["위험: 키로 보이는 값"], files: ["src"], changed: ["src/a.ts", "package.json"], ran: ["tests", "danger"], bounces: 2 }), flow({ cross_review: "codex" }), false);
+  assert.deepEqual(bad.look.map((l) => l.kind), ["why", "signal", "outside", "unchecked", "bounced"]);
+  assert.equal(bad.look[2].text, "건드리기로 한 범위 밖의 파일 1개: package.json");
+  assert.equal(bad.look[3].text, "돌지 않은 검사: 교차 검토");
+  // Waiting at the tests because there is no command: the reason says so, the list doesn't repeat it.
+  assert.equal(kinds({ stopped: "tests", reason: "확인한 테스트 명령이 없어요", changed: ["a.ts"], ran: ["danger"] }), "why");
+  // Closed with nothing changed and nothing run.
+  assert.equal(kinds({ status: "done", tests: false }), "unchecked untouched");
+  assert.equal(kinds({ status: "done", tests: false }, flow({ danger_review: false })), "untouched");
+});
+
+test("a look is kept with what the report flagged, and only the newest are kept", () => {
+  const it = item("a", { status: "review", reason: "직접 확인해 주세요", signals: ["위험: 키", "주의: 큼"], files: ["src"], changed: ["src/a.ts", "x.ts"], ran: ["tests", "danger"] });
+  assert.deepEqual(flagsOf(it, DEFAULT_FLOW, false), ["signal", "outside"]);
+  assert.deepEqual(flagsOf(item("b", { status: "review", reason: "직접 확인해 주세요", changed: ["a.ts"], ran: ["tests", "danger"] }), DEFAULT_FLOW, false), []);
+  let list: number[] = [];
+  for (let n = 0; n < REVIEW_KEEP + 5; n++) list = kept(list, n);
+  assert.equal(list.length, REVIEW_KEEP);
+  assert.deepEqual([list[0], list[list.length - 1]], [5, REVIEW_KEEP + 4]);
+});
+
+test("the tally counts the looks since a time, flagged apart from clean", () => {
+  const r = (at: number, waited: number, flags: string[], sent_back: boolean, bounces = 0) => ({ at, waited, bounces, flags: flags as never[], sent_back });
+  const b = {
+    reviews: [r(50, 9999, ["signal"], true), r(100, 600, ["signal"], true, 2), r(200, 60, [], false), r(300, 7200, ["outside", "bounced"], false, 1), r(400, 120, [], true)],
+    holds: [10, 150, 250],
+  };
+  assert.deepEqual(tally(b, 100), {
+    reviews: 4, waitMedian: 120, waitLongest: 7200, sentBack: 2, flagged: 2, flaggedSentBack: 1, clean: 2, cleanSentBack: 1, bounces: 3, holds: 2,
+  });
+  assert.deepEqual(tally({ reviews: [], holds: [] }, 0), { reviews: 0, waitMedian: 0, waitLongest: 0, sentBack: 0, flagged: 0, flaggedSentBack: 0, clean: 0, cleanSentBack: 0, bounces: 0, holds: 0 });
+});
+
+test("what a worker did before its first edit is counted from its tool calls", () => {
+  const steps = [
+    { title: "파일 읽기", file: "src/ui/panel.ts" },
+    { title: "내용 검색" },
+    { title: "파일 읽기", file: "src/store.ts" },
+    { title: "파일 읽기", file: "SRC\\store.ts" },
+    { title: "명령 실행" },
+    { title: "파일 찾기" },
+    { title: "생각" },
+    { title: "파일 수정", file: "src/ui/panel.ts" },
+    { title: "파일 읽기", file: "src/other.ts" },
+    { title: "명령 실행" },
+  ];
+  // Its own file once, one file outside read twice, and nothing after the edit.
+  assert.deepEqual(explored(steps, ["src/ui"]), { reads: 1, own: 1, searches: 2, commands: 1 });
+  // No range was given: every read is a look around.
+  assert.deepEqual(explored(steps, []), { reads: 2, own: 0, searches: 2, commands: 1 });
+  // It changed nothing: counted to the end.
+  assert.deepEqual(explored([{ title: "명령 실행" }, { title: "파일 읽기", file: "a.ts" }], ["a.ts"]), { reads: 0, own: 1, searches: 0, commands: 1 });
+});
+
+test("looking around is averaged apart for work that came with a packet and work that didn't", () => {
+  const s = (at: number, packet: boolean, reads: number, searches: number, commands: number) => ({ at, packet, reads, own: 1, searches, commands });
+  const starts = [s(50, true, 9, 9, 9), s(100, true, 1, 0, 0), s(200, true, 0, 1, 1), s(300, false, 4, 3, 2), s(400, true, 2, 0, 0)];
+  assert.deepEqual(startTally(starts, 100), {
+    with: { n: 3, reads: 1, searches: 0.3, commands: 0.3, steps: 1.7 },
+    without: { n: 1, reads: 4, searches: 3, commands: 2, steps: 9 },
+  });
+  assert.deepEqual(startTally([], 0).with, { n: 0, reads: 0, searches: 0, commands: 0, steps: 0 });
 });

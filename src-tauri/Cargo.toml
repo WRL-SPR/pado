@@ -28,6 +28,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 keyring = { version = "3", features = ["windows-native"] }
 pado-core = { path = "../crates/pado-core" }
+# The work board's planning rules and the code index they ask (src/plan.rs).
+pado-board = { path = "../crates/pado-board" }
+pado-index = { path = "../crates/pado-index" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
