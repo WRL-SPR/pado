@@ -2,7 +2,7 @@
 // to do and hands items to sessions; a session gets one item with a starting bundle, and when its
 // turn ends Pado reads the closing line, runs the checks and decides whether the item is done. The
 // rules themselves are in boardLogic.ts; this file ties them to the sessions and to disk.
-import { boardApi, gate } from "../lib/ipc";
+import { boardApi, gate, type PlanProblem } from "../lib/ipc";
 import { DEFAULT_FLOW, brief, clashes, emptyItem, explored, flagsOf, isReady, judge, kept, nextFor, parseReply, queueFull, relative, reviewQueue, signalsOf, tag, wouldCycle, type Board, type BoardItem, type Flow, type Tests } from "./boardLogic";
 import type { Item, TurnEnd } from "./session";
 import type { Task, TaskStore } from "./tasks";
@@ -128,6 +128,22 @@ export class WorkBoard {
     // Items that waited for it stop waiting, rather than wait forever.
     void this.save({ ...this.state.board, items: this.state.board.items.filter((i) => i.id !== id).map((i) => (i.after.includes(id) ? { ...i, after: i.after.filter((a) => a !== id) } : i)) });
     this.log(`지움: ${it.title}`);
+  }
+
+  /**
+   * Makes the contract item a plan problem offers and has both of its items wait for it: the
+   * shared declarations get their shape first, then the two build on it apart.
+   */
+  addContract(problem: PlanProblem): string | null {
+    const c = problem.contract;
+    if (!c) return "이 문제에는 먼저 정할 선언이 없어요.";
+    if (problem.items.some((id) => this.item(id)?.status !== "todo")) return "이미 시작한 일은 기다리게 할 수 없어요.";
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+    const made = { ...emptyItem(id), ...clean({ title: c.title, goal: c.goal, output: "정한 선언의 목록", tests: true, manual: "", after: [], profile: "", files: c.files, decision: false }), updated: Date.now() };
+    const items = this.state.board.items.map((i) => (problem.items.includes(i.id) ? { ...i, after: [...new Set([...i.after, id])], updated: Date.now() } : i));
+    void this.save({ ...this.state.board, items: [made, ...items] });
+    this.log(`적음: ${c.title}`);
+    return null;
   }
 
   /** Changes the flow's rules. Pado asks in its own dialog before one that checks less; declined, nothing changes. */

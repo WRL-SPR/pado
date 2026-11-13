@@ -26,16 +26,17 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 #[tauri::command]
 pub async fn board_packet(app: AppHandle, state: State<'_, Workspaces>, cwd: String, files: Vec<String>) -> Result<String, String> {
     check_place(&app, &state, &cwd)?;
+    blocking(move || packet_of(&cwd, &files)).await
+}
+
+fn packet_of(cwd: &str, files: &[String]) -> String {
     if files.is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
-    blocking(move || {
-        let packet = Index::build(Path::new(&cwd)).packet(&files, PACKET_BUDGET);
-        let needs: Vec<String> = packet.needs.iter().map(|n| format!("{}:{} {}", n.path, n.line + 1, n.signature)).collect();
-        let outlines: Vec<plan::Outline> = packet.outlines.into_iter().map(|o| (o.path, o.lines, o.symbols)).collect();
-        plan::packet_text(&needs, &outlines, packet.left_out, &packet.unread)
-    })
-    .await
+    let packet = Index::build(Path::new(cwd)).packet(files, PACKET_BUDGET);
+    let needs: Vec<String> = packet.needs.iter().map(|n| format!("{}:{} {}", n.path, n.line + 1, n.signature)).collect();
+    let outlines: Vec<plan::Outline> = packet.outlines.into_iter().map(|o| (o.path, o.lines, o.symbols)).collect();
+    plan::packet_text(&needs, &outlines, packet.left_out, &packet.unread)
 }
 
 /// Characters of code map a planning request may hold: about 3,000 tokens for the whole project.
@@ -52,11 +53,12 @@ pub async fn board_plan_brief(app: AppHandle, state: State<'_, Workspaces>, root
     if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("잘못된 계획 id예요".into());
     }
-    blocking(move || {
-        let files: Vec<plan::MapFile> = Index::build(Path::new(&root)).map().into_iter().map(|f| (f.path, f.lines, f.names, f.takes, f.users)).collect();
-        plan::plan_brief(&id, &goal, &plan::map_text(&files, MAP_BUDGET))
-    })
-    .await
+    blocking(move || plan_brief_of(&root, &id, &goal)).await
+}
+
+fn plan_brief_of(root: &str, id: &str, goal: &str) -> String {
+    let files: Vec<plan::MapFile> = Index::build(Path::new(root)).map().into_iter().map(|f| (f.path, f.lines, f.names, f.takes, f.users)).collect();
+    plan::plan_brief(id, goal, &plan::map_text(&files, MAP_BUDGET))
 }
 
 /// The plan in a session's answer, held to the board's limits; an error says what is wrong with it.
@@ -99,7 +101,11 @@ fn facts(index: &Index, board: &Board) -> Facts {
 #[tauri::command]
 pub async fn board_plan(app: AppHandle, state: State<'_, Workspaces>, root: String, board: Board) -> Result<Vec<Problem>, String> {
     check_place(&app, &state, &root)?;
-    blocking(move || plan::check(&board, &facts(&Index::build(Path::new(&root)), &board))).await
+    blocking(move || problems_of(&root, &board)).await
+}
+
+fn problems_of(root: &str, board: &Board) -> Vec<Problem> {
+    plan::check(board, &facts(&Index::build(Path::new(root)), board))
 }
 
 /// The declarations item `id` reshaped or removed that code outside its range takes, read from
@@ -107,21 +113,111 @@ pub async fn board_plan(app: AppHandle, state: State<'_, Workspaces>, root: Stri
 #[tauri::command]
 pub async fn board_breaches(app: AppHandle, state: State<'_, Workspaces>, cwd: String, board: Board, id: String) -> Result<Vec<Breach>, String> {
     check_place(&app, &state, &cwd)?;
-    blocking(move || {
-        let Some(item) = board.item(&id) else { return vec![] };
-        let index = Index::build(Path::new(&cwd));
-        let mut reshaped = vec![];
-        // Only files inside the folder; the rest were named by absolute path and aren't the project's.
-        for path in item.changed.iter().filter(|p| !p.starts_with('/') && p.as_bytes().get(1) != Some(&b':')).take(60) {
-            // A file that wasn't there before has nothing anyone could already be using.
-            let Some(before) = git(&cwd, &["show", &format!("HEAD:{path}")], None).ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) else { continue };
-            let after = std::fs::read_to_string(Path::new(&cwd).join(path)).unwrap_or_default();
-            for change in work::changed(path, &before, &after).into_iter().filter(|c| c.was.is_some()) {
-                let users = index.users_of(path, &change.name).into_iter().map(String::from).collect();
-                reshaped.push(Reshaped { path: path.clone(), name: change.name, removed: change.now.is_none(), users });
-            }
+    blocking(move || breaches_of(&cwd, &board, &id)).await
+}
+
+fn breaches_of(cwd: &str, board: &Board, id: &str) -> Vec<Breach> {
+    let Some(item) = board.item(id) else { return vec![] };
+    let index = Index::build(Path::new(cwd));
+    let mut reshaped = vec![];
+    // Only files inside the folder; the rest were named by absolute path and aren't the project's.
+    for path in item.changed.iter().filter(|p| !p.starts_with('/') && p.as_bytes().get(1) != Some(&b':')).take(60) {
+        // A file that wasn't there before has nothing anyone could already be using.
+        let Some(before) = git(cwd, &["show", &format!("HEAD:{path}")], None).ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) else { continue };
+        let after = std::fs::read_to_string(Path::new(cwd).join(path)).unwrap_or_default();
+        for change in work::changed(path, &before, &after).into_iter().filter(|c| c.was.is_some()) {
+            let users = index.users_of(path, &change.name).into_iter().map(String::from).collect();
+            reshaped.push(Reshaped { path: path.clone(), name: change.name, removed: change.now.is_none(), users });
         }
-        plan::breaches(item, &board, &reshaped)
-    })
-    .await
+    }
+    plan::breaches(item, board, &reshaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pado_board::Item;
+    use pado_board::plan::Kind;
+
+    /// A small project in a folder of its own, committed, and removed again when dropped.
+    struct Project(std::path::PathBuf);
+
+    impl Project {
+        fn new(name: &str, files: &[(&str, &str)]) -> Project {
+            let dir = std::env::temp_dir().join(format!("pado-plan-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let project = Project(dir);
+            for (path, text) in files {
+                project.write(path, text);
+            }
+            for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]] {
+                let out = git(&project.cwd(), args, None).unwrap();
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            project
+        }
+        fn cwd(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+        fn write(&self, path: &str, text: &str) {
+            let file = self.0.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const STORE: &str = "export interface Item { id: string }\nexport function load(root: string): Item[] {\n  return [];\n}\nexport function save(root: string, items: Item[]): void {}\n";
+    const PANEL: &str = "import { load, type Item } from \"../store\";\n\nexport function Panel(root: string): Item[] {\n  return load(root);\n}\n";
+    const RESET: &str = "import { save } from \"./store\";\nexport function reset(root: string) {\n  save(root, []);\n}\n";
+
+    fn item(id: &str, files: &[&str], after: &[&str]) -> Item {
+        Item { id: id.into(), title: format!("일 {id}"), files: files.iter().map(|s| s.to_string()).collect(), after: after.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_real_folder_gives_a_packet_a_plan_check_and_a_planning_brief() {
+        let p = Project::new("plan", &[("src/store.ts", STORE), ("src/ui/panel.ts", PANEL), ("src/reset.ts", RESET), ("notes.lua", "x = 1\n")]);
+        // The packet for the panel: what it takes from the store, then what it defines itself.
+        let packet = packet_of(&p.cwd(), &["src/ui".to_string()]);
+        assert!(packet.starts_with("## 코드"), "{packet}");
+        assert!(packet.contains("- src/store.ts:2 function load(root: string): Item[]") && packet.contains("- src/ui/panel.ts (5줄)") && packet.contains("  - function Panel(root: string): Item[]"), "{packet}");
+        assert_eq!(packet_of(&p.cwd(), &[]), "");
+        // The plan: the panel builds on the store, and nothing says which goes first.
+        let board = Board { items: vec![item("store", &["src/store.ts"], &[]), item("ui", &["src/ui"], &[]), item("misc", &["notes.lua"], &[])], ..Default::default() };
+        let found = problems_of(&p.cwd(), &board);
+        assert_eq!(found.iter().map(|x| (x.kind, x.items.join("+"))).collect::<Vec<_>>(), [(Kind::Order, "ui+store".to_string()), (Kind::Unread, "misc".to_string())]);
+        assert_eq!(found[0].contract.as_ref().unwrap().files, ["src/store.ts"]);
+        let ordered = Board { items: vec![item("store", &["src/store.ts"], &[]), item("ui", &["src/ui"], &["store"])], ..Default::default() };
+        assert!(problems_of(&p.cwd(), &ordered).is_empty());
+        // The planning brief carries the map of this folder.
+        let brief = plan_brief_of(&p.cwd(), "p1", "저장에 재시도 넣기");
+        assert!(brief.contains("- src/store.ts (5줄): Item, load, save") && brief.contains("- src/ui/panel.ts (5줄): Panel ← src/store.ts"), "{brief}");
+    }
+
+    #[test]
+    fn a_declaration_reshaped_since_the_last_commit_is_found_with_who_stands_on_it() {
+        let p = Project::new("breach", &[("src/store.ts", STORE), ("src/ui/panel.ts", PANEL), ("src/reset.ts", RESET)]);
+        let mut board = Board { items: vec![item("store", &["src/store.ts"], &[]), item("ui", &["src/ui"], &[])], ..Default::default() };
+        board.items[0].changed = vec!["src/store.ts".into(), "src/new.ts".into()];
+        // Nothing changed yet: nothing to say.
+        assert!(breaches_of(&p.cwd(), &board, "store").is_empty());
+        // The worker reshapes `load`, drops `save`, leaves the body of nothing else, and adds a file.
+        p.write("src/store.ts", "export interface Item { id: string }\nexport function load(root: string, limit: number): Item[] {\n  return [];\n}\n");
+        p.write("src/new.ts", "export function fresh() {}\n");
+        let found = breaches_of(&p.cwd(), &board, "store");
+        assert_eq!(found.len(), 2, "{found:?}");
+        // The one another open item is built on comes first and stops the item for the user.
+        assert!(found[0].conflict && found[0].text.contains("load") && found[0].text.contains("src/ui/panel.ts") && found[0].text.contains("'일 ui'"), "{found:?}");
+        assert!(!found[1].conflict && found[1].text.contains("save") && found[1].text.contains("없앴어요") && found[1].text.contains("src/reset.ts"), "{found:?}");
+        // A body that changed under the same signature is nobody else's business.
+        p.write("src/store.ts", &STORE.replace("return [];", "return [{ id: root }];"));
+        assert!(breaches_of(&p.cwd(), &board, "store").is_empty());
+        assert!(breaches_of(&p.cwd(), &board, "gone").is_empty());
+    }
 }

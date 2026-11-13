@@ -510,7 +510,17 @@ export function WorkBoardPanel({ board, tasks, profiles, onOpenTask, startWith }
         <details className="work-plan small" open={problems.some((p) => p.kind === "overlap" || p.kind === "order")}>
           <summary>계획 검사: 같이 돌리기 전에 볼 것 {problems.length}개</summary>
           <ul className="work-look">
-            {problems.map((p, i) => <li key={i} className={p.kind}>{p.text}</li>)}
+            {problems.map((p, i) => (
+              <li key={i} className={p.kind}>
+                {p.text}
+                {p.contract && (
+                  <>
+                    {" "}
+                    <button type="button" className="link-button small" title={p.contract.goal} onClick={() => board.addContract(p)}>선언을 먼저 정하는 일 만들기</button>
+                  </>
+                )}
+              </li>
+            ))}
           </ul>
         </details>
       )}

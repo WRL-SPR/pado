@@ -165,6 +165,11 @@ impl Index {
                     found = same;
                 }
             }
+            if found.is_empty() {
+                // The file is there and the name isn't (any more): still a tie to that file. A
+                // declaration that was just removed is found by who was using it this way.
+                out.extend(sources.iter().map(|(id, _)| (*id, None, imp.name.clone())));
+            }
             out.extend(found.into_iter().map(|(f, s)| (f, Some(s), imp.name.clone())));
         }
         // Where files reach each other without naming one (a Go package, a Java package, a C#
@@ -255,11 +260,13 @@ impl Index {
         let mut wanted: HashMap<(u32, u32), usize> = HashMap::new();
         for file in &inside {
             let mut seen = vec![];
-            for (g, s, _) in self.taken(file) {
+            for (g, s, name) in self.taken(file) {
                 let Some(other) = self.files[g as usize].as_ref().filter(|o| !within(&o.path, ranges)) else { continue };
                 // A module brought in whole: what it offers at the top, as far as that is short.
                 let symbols: Vec<u32> = match s {
                     Some(s) => vec![s],
+                    // A name the file doesn't define has no declaration to show.
+                    None if name != "*" => vec![],
                     None => other.symbols.iter().enumerate().filter(|(_, x)| x.parent.is_none()).map(|(i, _)| i as u32).take(12).collect(),
                 };
                 for s in symbols {
@@ -367,6 +374,12 @@ mod tests {
         assert!(i.uses(&s(&["src"]), &s(&["src"])).is_empty());
         assert_eq!(i.users_of("src/store.ts", "save"), ["src/reset.ts"]);
         assert_eq!(i.users_of("src/format.ts", "date"), ["src/ui/panel.ts"]);
+        // A name its file no longer defines still has the files that import it: how a removed
+        // declaration is traced to what it breaks.
+        let mut gone = project();
+        gone.update("src/store.ts", "export interface Item { id: string }\n");
+        assert_eq!(gone.users_of("src/store.ts", "save"), ["src/reset.ts"]);
+        assert!(gone.packet(&s(&["src/reset.ts"]), 4000).needs.is_empty());
         assert_eq!(i.files_in(&s(&["src/ui", "tools"])), ["src/ui/panel.ts", "tools/gen.lua"]);
     }
 

@@ -55,6 +55,33 @@ pub struct Problem {
     /// The ids of the items it is about.
     pub items: Vec<String>,
     pub text: String,
+    /// For an order problem: the item that would settle it if both waited for it.
+    pub contract: Option<Contract>,
+}
+
+/// A small item that fixes the shape of shared declarations before the items that share them
+/// start. It owns the files those declarations are in; the others then build on a shape that
+/// no longer moves under them.
+#[derive(Clone, Serialize, Debug, PartialEq, Eq)]
+pub struct Contract {
+    pub title: String,
+    pub goal: String,
+    pub files: Vec<String>,
+}
+
+fn contract(names: &[&str], files: &[String], from: &Item, on: &Item) -> Contract {
+    let places: Vec<&str> = files.iter().map(String::as_str).collect();
+    Contract {
+        title: cut(&format!("선언 먼저 정하기: {}", some(names, 3)), 120),
+        goal: format!(
+            "'{}'와(과) '{}'이(가) 함께 쓰는 선언의 모양만 먼저 정해 주세요: {} ({}). 두 일에 필요한 인자, 반환, 칸을 정해 선언을 고치고, 몸통은 지금 동작을 유지하거나 비워 둬요. 이 일이 끝나면 두 일이 이 모양에 맞춰 따로 일해요.",
+            from.title,
+            on.title,
+            some(names, 8),
+            some(&places, 4)
+        ),
+        files: files.to_vec(),
+    }
 }
 
 /// Whether `a` waits, directly or not, for `b`.
@@ -98,6 +125,7 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
                     kind: Kind::Overlap,
                     items: vec![a.id.clone(), b.id.clone()],
                     text: format!("'{}'와(과) '{}'이(가) 같은 파일을 건드려요: {}. 어느 쪽이 먼저인지 정하거나 범위를 나눠 주세요.", a.title, b.title, some(&paths, 4)),
+                    contract: None,
                 });
             }
         }
@@ -124,6 +152,9 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
                 on.title,
                 some(&names, 5)
             ),
+            // Only where the declarations' files are known, and for work that hasn't begun: an item
+            // in progress can't be made to wait.
+            contract: (!u.files.is_empty() && from.status == Status::Todo && on.status == Status::Todo).then(|| contract(&names, &u.files, from, on)),
         });
     }
     let todo: Vec<&&Item> = open.iter().filter(|i| i.status == Status::Todo).collect();
@@ -133,10 +164,11 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
                 kind: Kind::NoRange,
                 items: vec![item.id.clone()],
                 text: format!("'{}'에 건드릴 파일이 적혀 있지 않아서, 다른 일과 겹치는지 알 수 없어요.", item.title),
+                contract: None,
             });
         }
         if let Some((_, n)) = facts.sizes.iter().find(|(id, n)| *id == item.id && *n > BIG) {
-            out.push(Problem { kind: Kind::Big, items: vec![item.id.clone()], text: format!("'{}'의 범위가 넓어요(파일 {n}개). 더 쪼개면 작업자가 덜 읽고 시작해요.", item.title) });
+            out.push(Problem { kind: Kind::Big, items: vec![item.id.clone()], text: format!("'{}'의 범위가 넓어요(파일 {n}개). 더 쪼개면 작업자가 덜 읽고 시작해요.", item.title), contract: None });
         }
         if let Some((_, files)) = facts.unread.iter().find(|(id, files)| *id == item.id && !files.is_empty()) {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -144,6 +176,7 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
                 kind: Kind::Unread,
                 items: vec![item.id.clone()],
                 text: format!("'{}'의 범위에 Pado가 선언을 읽지 못하는 파일이 있어요: {}. 이 파일들이 다른 일과 얽히는지는 계산하지 못했어요.", item.title, some(&files, 4)),
+                contract: None,
             });
         }
     }
@@ -469,6 +502,18 @@ mod tests {
         // So does a contract: an item both wait for that owns the file the declarations are in.
         let contract = board(vec![item("shape", &["src/store.ts"], &[]), item("store", &["src/store.ts"], &["shape"]), item("ui", &["src/ui"], &["shape"])]);
         assert!(check(&contract, &facts).is_empty());
+        // The problem itself says what that item would be; making it and having both wait settles it.
+        let c = found[0].contract.clone().unwrap();
+        assert!(c.title.starts_with("선언 먼저 정하기: load, Item") && c.goal.contains("'일 ui'") && c.goal.contains("src/store.ts"), "{c:?}");
+        assert_eq!(c.files, ["src/store.ts"]);
+        let mut made = b.clone();
+        made.items.push(Item { id: "c".into(), title: c.title, goal: c.goal, files: c.files, ..Default::default() });
+        made.items.iter_mut().filter(|i| i.id != "c").for_each(|i| i.after.push("c".into()));
+        assert!(check(&made, &facts).is_empty());
+        // An item already in progress can't be made to wait, so none is offered.
+        let mut started = b.clone();
+        started.items[0].status = Status::Doing;
+        assert_eq!(check(&started, &facts)[0].contract, None);
         // One that owns something else doesn't.
         let other = board(vec![item("shape", &["docs"], &[]), item("store", &["src/store.ts"], &["shape"]), item("ui", &["src/ui"], &["shape"])]);
         assert_eq!(kinds(&other, &facts), [(Kind::Order, "ui+store".to_string())]);

@@ -461,6 +461,8 @@ export interface PlanProblem {
   /** The ids of the items it is about. */
   items: string[];
   text: string;
+  /** For an order problem between items not yet begun: the item that settles it when both wait for it. */
+  contract: { title: string; goal: string; files: string[] } | null;
 }
 
 /** Saved tasks of a folder, one JSON text each; see src-tauri/src/taskstore.rs. */
