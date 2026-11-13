@@ -156,6 +156,7 @@ impl Editor {
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     w.input = None;
+                                    w.ranging = None;
                                     w.typing = false;
                                     w.open = !(w.open && w.view == view);
                                     w.view = view;
@@ -177,6 +178,7 @@ impl Editor {
                 cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.input = None;
+                        w.ranging = None;
                         w.typing = false;
                         // Like the other rail buttons: a second press puts the panel away.
                         w.open = !(w.open && w.view == View::Settings);
@@ -220,7 +222,10 @@ impl Editor {
             return false;
         };
         let result = match w.view {
-            View::Board => w.add_board(input.text.clone()),
+            View::Board => match w.ranging.clone() {
+                Some(id) => w.set_range(&id, &input.text).map(|()| w.ranging = None),
+                None => w.add_board(input.text.clone()),
+            },
             View::Chart => {
                 w.query_chart(input.text.clone());
                 Ok(())
@@ -232,6 +237,8 @@ impl Editor {
             w.input = Some(input);
         } else {
             w.typing = false;
+            // What went wrong before has been put right.
+            w.error.clear();
         }
         cx.notify();
         true
@@ -258,6 +265,8 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         let board = w.board.items.clone();
+        let ranging = w.ranging.clone().filter(|_| w.view == View::Board);
+        let ranging_title = ranging.as_ref().and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| i.title.chars().take(24).collect::<String>());
         // What to look at first about each item that waits or is stuck.
         let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
         let error = w.error.clone();
@@ -385,6 +394,10 @@ impl Editor {
                         let id = item.id.clone();
                         let id2 = id.clone();
                         let id3 = id.clone();
+                        let id4 = id.clone();
+                        let range = if item.files.is_empty() { None } else { Some(item.files.join(", ")) };
+                        let range_text = range.clone().unwrap_or_default();
+                        let being_ranged = ranging.as_deref() == Some(item.id.as_str());
                         let (look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
                         let has_work = !item.session.is_empty() && item.status != "todo";
                         let waiting = item.status == "review";
@@ -393,6 +406,9 @@ impl Editor {
                         ui::card()
                             .when(waiting, |v| v.border_color(c(p.warn_line)))
                             .child(div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w(px(0.)).child(item.title)).child(ui::pill(word, color)))
+                            .when(being_ranged, |v| v.border_color(c(p.fg4)))
+                            // What it may touch: said before it goes out, and held to afterwards.
+                            .when_some(range, |v, range| v.child(div().flex().items_start().gap(px(6.)).font(font(ui::MONO)).text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(ui::icon("folder", 13., p.fg4).mt(px(2.))).child(div().flex_1().min_w(px(0.)).child(range))))
                             .when(!item.result.is_empty(), |v| v.child(div().text_size(px(12.5)).text_color(c(p.fg2)).child(item.result)))
                             .when(!item.reason.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(if waiting { p.warn } else { p.fg3 })).child(item.reason)))
                             // The report: where to look first, then what was checked.
@@ -407,6 +423,17 @@ impl Editor {
                                             if let Some(w) = this.workspace.as_mut() {
                                                 w.review_item(&id3);
                                             }
+                                            cx.notify();
+                                        }))))
+                                        .when(todo, |v| v.child(ui::secondary(("native-range", i), if range_text.is_empty() { "범위 적기" } else { "범위 바꾸기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.ranging = Some(id4.clone());
+                                                let mut prompt = ai::Prompt::default();
+                                                prompt.replace(None, &range_text, None, false);
+                                                w.input = Some(prompt);
+                                                w.typing = true;
+                                            }
+                                            window.focus(&this.native_input_focus);
                                             cx.notify();
                                         }))))
                                         .when(todo, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -557,6 +584,10 @@ impl Editor {
                 .on_action(cx.listener(|this, _: &crate::OneCursor, window, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.typing = false;
+                        // Leaving the box while writing a range gives the range up.
+                        if w.ranging.take().is_some() {
+                            w.input = None;
+                        }
                     }
                     window.focus(&this.focus);
                     cx.notify();
@@ -591,7 +622,8 @@ impl Editor {
                 .when(
                     matches!(view, View::Tasks | View::Board | View::Chart),
                     |panel| {
-                        panel.child(
+                        panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("'{title}'의 범위"))))
+                        .child(
                             div()
                                 .id("native-prompt")
                                 .mx(px(10.))
@@ -627,6 +659,7 @@ impl Editor {
                                 .child(div().min_h(px(40.)).px(px(12.)).pt(px(10.)).pb(px(4.)).line_height(px(20.)).text_color(c(if input.is_some() { p.fg } else { p.fg4 })).child(match &input {
                                     Some(text) => format!("{}{}", text, if editing { "▏" } else { "" }),
                                     None => match view {
+                                        View::Board if ranging.is_some() => "건드릴 파일·폴더 (예: src/store.ts, src/ui)".to_string(),
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
@@ -636,6 +669,7 @@ impl Editor {
                                     div().flex().items_center().gap(px(8.)).pl(px(12.)).pr(px(6.)).pb(px(6.))
                                         // What the keys do here.
                                         .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match view {
+                                            View::Board if ranging.is_some() => "Enter 범위 정하기 · 비우고 Enter 범위 없음 · Esc 그만두기",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",

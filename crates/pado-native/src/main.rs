@@ -1102,7 +1102,7 @@ impl Editor {
     }
 
     fn one_cursor(&mut self, _: &OneCursor, _: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.as_mut().is_some_and(|w| {let was=w.typing;w.typing=false;was}) { return cx.notify(); }
+        if self.workspace.as_mut().is_some_and(|w| {let was=w.typing;w.typing=false;if w.ranging.take().is_some(){w.input=None;}was}) { return cx.notify(); }
         if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() {
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
             self.note = "AI 제안을 취소했어요".into(); return cx.notify();

@@ -3813,6 +3813,7 @@ dependencies = [
  "getrandom 0.4.3",
  "ignore",
  "notify",
+ "pado-board",
  "serde_json",
  "tree-sitter",
  "tree-sitter-c",

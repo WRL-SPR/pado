@@ -4,9 +4,9 @@
 //! and the reading of code in `pado-index`; this file only brings the two together for the page.
 //!
 //! The app's shared service owns one watched index per folder, also used by agent MCP clients.
-use pado_board::plan::{self, Breach, Facts, Problem, Reshaped, Uses};
-use pado_board::{Board, Status};
-use pado_index::{Index, Lang, work};
+use pado_board::plan::{self, Breach, Problem};
+use pado_board::Board;
+use pado_index::Index;
 use std::path::Path;
 use tauri::{AppHandle, State};
 
@@ -21,9 +21,6 @@ fn with_index<T>(root: &str, f: impl FnOnce(&Index) -> T) -> Result<T, String> {
     shared()?.with_index(Path::new(root), f)
 }
 
-/// Characters of code a worker's brief may hold: about 1,500 tokens, less than reading one file.
-const PACKET_BUDGET: usize = 6000;
-
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())
 }
@@ -37,23 +34,8 @@ pub async fn board_packet(app: AppHandle, state: State<'_, Workspaces>, cwd: Str
 }
 
 fn packet_of(cwd: &str, files: &[String], goal: &str) -> Result<String,String> {
-    with_index(cwd, |index| {
-    if files.is_empty() {
-        // No range was given: the route for the goal's words stands in, so the worker still
-        // starts from the right files rather than from a search.
-        return pado_index::chart::route_text(index, goal, 6)
-            .map(|route| format!("## 해도 (Pado가 미리 그려 둔 항로예요. 이 파일들부터 보면 찾아다니지 않아도 돼요)\n{route}"))
-            .unwrap_or_default();
-    }
-    let packet = index.packet(files, PACKET_BUDGET);
-    let needs: Vec<String> = packet.needs.iter().map(|n| format!("{}:{} {}", n.path, n.line + 1, n.signature)).collect();
-    let outlines: Vec<plan::Outline> = packet.outlines.into_iter().map(|o| (o.path, o.lines, o.symbols)).collect();
-    plan::packet_text(&needs, &outlines, packet.left_out, &packet.unread)
-    })
+    with_index(cwd, |index| pado_index::board::packet(index, files, goal))
 }
-
-/// Characters of code map a planning request may hold: about 3,000 tokens for the whole project.
-const MAP_BUDGET: usize = 12000;
 
 /// What a session is asked to split `goal` into items: the goal, the project's code map and the
 /// rules for splitting. `id` goes into the tag its answer is found by.
@@ -70,10 +52,7 @@ pub async fn board_plan_brief(app: AppHandle, state: State<'_, Workspaces>, root
 }
 
 fn plan_brief_of(root: &str, id: &str, goal: &str) -> Result<String,String> {
-    with_index(root, |index| {
-    let files: Vec<plan::MapFile> = index.map().into_iter().map(|f| (f.path, f.lines, f.names, f.takes, f.users)).collect();
-    plan::plan_brief(id, goal, &plan::map_text(&files, MAP_BUDGET))
-    })
+    with_index(root, |index| pado_index::board::plan_brief(index, id, goal))
 }
 
 /// The plan in a session's answer, held to the board's limits; an error says what is wrong with it.
@@ -123,36 +102,6 @@ pub async fn chart_stats(app: AppHandle, state: State<'_, Workspaces>, root: Str
     .await?
 }
 
-fn facts(index: &Index, board: &Board) -> Facts {
-    let open: Vec<_> = board.items.iter().filter(|i| matches!(i.status, Status::Todo | Status::Doing | Status::Review) && !i.files.is_empty()).collect();
-    let mut facts = Facts::default();
-    for a in &open {
-        let inside = index.files_in(&a.files);
-        facts.sizes.push((a.id.clone(), inside.len()));
-        let unread: Vec<String> = inside.iter().filter(|p| Lang::of(p).is_none()).map(|p| p.to_string()).collect();
-        if !unread.is_empty() {
-            facts.unread.push((a.id.clone(), unread));
-        }
-        for b in open.iter().filter(|b| b.id != a.id) {
-            let found = index.uses(&a.files, &b.files);
-            if found.is_empty() {
-                continue;
-            }
-            let mut uses = Uses { from: a.id.clone(), on: b.id.clone(), ..Default::default() };
-            for u in found {
-                if !uses.names.contains(&u.name) {
-                    uses.names.push(u.name);
-                }
-                if !uses.files.contains(&u.from) {
-                    uses.files.push(u.from);
-                }
-            }
-            facts.uses.push(uses);
-        }
-    }
-    facts
-}
-
 /// What stands in the way of working on the board's open items side by side.
 #[tauri::command]
 pub async fn board_plan(app: AppHandle, state: State<'_, Workspaces>, root: String, board: Board) -> Result<Vec<Problem>, String> {
@@ -161,7 +110,7 @@ pub async fn board_plan(app: AppHandle, state: State<'_, Workspaces>, root: Stri
 }
 
 fn problems_of(root: &str, board: &Board) -> Result<Vec<Problem>,String> {
-    with_index(root, |index| plan::check(board, &facts(index, board)))
+    with_index(root, |index| plan::check(board, &pado_index::board::facts(index, board)))
 }
 
 /// The declarations item `id` reshaped or removed that code outside its range takes. `before`
@@ -176,20 +125,7 @@ pub async fn board_breaches(app: AppHandle, state: State<'_, Workspaces>, cwd: S
 }
 
 fn breaches_of(cwd: &str, board: &Board, id: &str, before: &[(String, String)]) -> Result<Vec<Breach>,String> {
-    with_index(cwd, |index| {
-    let Some(item) = board.item(id) else { return vec![] };
-    let mut reshaped = vec![];
-    // Only files inside the folder; the rest were named by absolute path and aren't the project's.
-    for path in item.changed.iter().filter(|p| !p.starts_with('/') && p.as_bytes().get(1) != Some(&b':')).take(60) {
-        let Some((_, before)) = before.iter().find(|(p, _)| p.replace('\\', "/").eq_ignore_ascii_case(path)) else { continue };
-        let after = std::fs::read_to_string(Path::new(cwd).join(path)).unwrap_or_default();
-        for change in work::changed(path, before, &after).into_iter().filter(|c| c.was.is_some()) {
-            let users = index.users_of(path, &change.name).into_iter().map(String::from).collect();
-            reshaped.push(Reshaped { path: path.clone(), name: change.name, removed: change.now.is_none(), users });
-        }
-    }
-    plan::breaches(item, board, &reshaped)
-    })
+    with_index(cwd, |index| pado_index::board::breaches(index, Path::new(cwd), board, id, before))
 }
 
 /// The changed files of a turn that no test reaches; empty when every one is reached, or when

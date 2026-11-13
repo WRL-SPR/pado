@@ -43,6 +43,8 @@ pub struct Workspace {
     pub root: Option<PathBuf>,
     pub input: Option<crate::ai::Prompt>,
     pub typing: bool,
+    /// The board item whose range is being written in the box, by id.
+    pub ranging: Option<String>,
     pub agent: String,
     pub writable: bool,
     pub tasks: Vec<Value>,
@@ -139,6 +141,33 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
     out
 }
 
+/// The files and folders an item may touch, from what the user wrote: separated by commas or
+/// line breaks, relative to the folder. A path that leaves the folder, or names a drive, is
+/// refused rather than dropped, so a typo doesn't quietly widen or lose the range.
+pub fn parse_range(text: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for raw in text.split([',', '\n']) {
+        let path = raw.trim().replace('\\', "/");
+        let path = path.trim_start_matches("./").trim_end_matches('/').to_string();
+        if path.is_empty() {
+            continue;
+        }
+        if path.starts_with('/') || path.contains(':') || path.split('/').any(|part| part == "..") {
+            return Err(format!("'{}'은(는) 범위로 쓸 수 없어요. 폴더 안의 경로를 적어 주세요 (예: src/store.ts, src/ui)", raw.trim()));
+        }
+        if path.chars().count() > 200 {
+            return Err("경로가 너무 길어요".into());
+        }
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            out.push(path);
+        }
+    }
+    if out.len() > 20 {
+        return Err("범위는 20개까지 적을 수 있어요. 폴더로 묶어 주세요".into());
+    }
+    Ok(out)
+}
+
 /// One board type as the other: the two crates keep the same fields under the same names.
 fn recast<A: serde::Serialize, B: serde::de::DeserializeOwned>(value: &A) -> Result<B, String> {
     serde_json::from_value(serde_json::to_value(value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
@@ -194,6 +223,7 @@ impl Workspace {
             state: agent::AgentState::default(),
             index: Arc::new(pado_index::service::Service::start()?),
             runs: HashMap::new(),
+            ranging: None,
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -515,6 +545,22 @@ impl Workspace {
         });
         self.save_board()
     }
+    /// Sets what an item may touch. Only before it is handed out: the worker was told its range
+    /// then, and changing it afterwards would judge the work by a rule it was never given.
+    pub fn set_range(&mut self, id: &str, text: &str) -> Result<(), String> {
+        let files = parse_range(text)?;
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        // A range that names nothing in the folder would let every change count as outside it.
+        if let Some(missing) = files.iter().find(|f| !root.join(f).exists()) {
+            return Err(format!("'{missing}'이(가) 폴더에 없어요. 새로 만들 파일이면 그 파일이 들어갈 폴더를 적어 주세요"));
+        }
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        if item.status != "todo" {
+            return Err("넘기기 전의 일만 범위를 바꿀 수 있어요".into());
+        }
+        item.files = files;
+        self.save_board()
+    }
     pub fn assign(&mut self, id: &str) -> Result<(), String> {
         let b: pado_board::Board =
             serde_json::from_value(serde_json::to_value(&self.board).unwrap())
@@ -542,7 +588,12 @@ impl Workspace {
         {
             return Err("검토 줄이 찼어요. 먼저 결과를 확인해 주세요".into());
         }
-        let prompt = pado_board::rules::brief(item, &b, &Default::default(), &f);
+        // What Pado read of the code beforehand goes with the item, so the worker starts from the
+        // right files instead of searching for them: its range's outlines, or with no range the
+        // route for the goal's words. Without it the brief still goes out.
+        let goal = format!("{} {}", item.title, item.goal);
+        let code = self.root.as_ref().and_then(|root| self.index.with_index(root, |index| pado_index::board::packet(index, &item.files, &goal)).ok()).unwrap_or_default();
+        let prompt = pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code: &code, ..Default::default() }, &f);
         let title: String = item.title.chars().take(28).collect();
         self.selected = None;
         self.send(prompt)?;
@@ -645,10 +696,23 @@ impl Workspace {
                 }
                 let list = |key: &str| p[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
                 let (files, untested) = (list("changed"), list("untested"));
+                let breaches: Vec<(String, String, bool)> = p["breaches"].as_array().into_iter().flatten().filter_map(|b| Some((b["item"].as_str()?.to_string(), b["text"].as_str()?.to_string(), b["conflict"] == true))).collect();
                 let answer = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str().map(String::from))).unwrap_or_default();
                 if let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) {
                     for item in board.items.iter().filter(|i| i.session == id && i.status == pado_board::Status::Doing) {
                         let mut settled = settle(item, &board, &flow, &answer, &files, &untested, now());
+                        // A declaration other code takes was reshaped: said while the item is still open.
+                        let mine: Vec<&(String, String, bool)> = breaches.iter().filter(|b| b.0 == item.id).collect();
+                        if settled.status == pado_board::Status::Review {
+                            for (i, (_, text, _)) in mine.iter().enumerate().take(5) {
+                                settled.signals.insert(i, format!("주의: {}", text.chars().take(190).collect::<String>()));
+                            }
+                            if mine.iter().any(|b| b.2) {
+                                settled.reason = "다른 일이 쓰고 있는 선언을 바꿨어요. 아래 '먼저 볼 곳'을 확인해 주세요.".into();
+                                settled.stopped = Some(pado_board::Stage::Danger);
+                            }
+                            settled.signals.truncate(10);
+                        }
                         if let Some(error) = p["error"].as_str() {
                             settled.signals.insert(0, format!("주의: 바뀐 파일을 읽지 못했어요 ({})", error.chars().take(120).collect::<String>()));
                         }
@@ -773,19 +837,36 @@ impl Workspace {
                 if waiting {
                     if let Some(root) = self.root.clone() {
                         let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
+                        let board = recast::<_, pado_board::Board>(&self.board).ok();
                         std::thread::spawn(move || {
                             let root_text = root.to_string_lossy().to_string();
+                            let snapshot_for_read = snapshot.clone();
                             let changed = match snapshot {
                                 Some(snapshot) => pado_core::checkpoint::diff(&*host, &root_text, &snapshot).map(|c| c.into_iter().map(|c| c.path).take(500).collect::<Vec<_>>()),
                                 None => Err("이 작업에는 시작할 때의 기록이 없어요".into()),
                             };
+                            let before_tree = snapshot_for_read.clone();
                             let (changed, error) = match changed {
                                 Ok(files) => (files, None),
                                 Err(error) => (vec![], Some(error)),
                             };
+                            // Each changed file as it was when the work began, to see what was reshaped.
+                            let mut breaches = vec![];
+                            if let (Some(mut board), Some(tree)) = (board, before_tree) {
+                                let before: Vec<(String, String)> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).filter_map(|path| pado_core::checkpoint::read(&*host, &root_text, &tree, path).ok().flatten().map(|text| (path.clone(), text))).collect();
+                                let ids: Vec<String> = board.items.iter().filter(|i| i.session == task_id && i.status == pado_board::Status::Doing).map(|i| i.id.clone()).collect();
+                                for id in ids {
+                                    let own: Vec<String> = board.item(&id).map(|item| pado_board::rules::own_changes(item, &board, &changed).into_iter().map(String::from).collect()).unwrap_or_default();
+                                    if let Some(item) = board.items.iter_mut().find(|i| i.id == id) {
+                                        item.changed = own;
+                                    }
+                                    let found = index.with_index(&root, |index| pado_index::board::breaches(index, &root, &board, &id, &before)).unwrap_or_default();
+                                    breaches.extend(found.into_iter().map(|b| json!({"item": id, "text": b.text, "conflict": b.conflict})));
+                                }
+                            }
                             let look: Vec<String> = changed.iter().take(60).cloned().collect();
                             let untested = index.with_index(&root, |i| i.untested(&look).unwrap_or_default().into_iter().map(String::from).collect::<Vec<_>>()).unwrap_or_default();
-                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "error": error}));
+                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "breaches": breaches, "error": error}));
                         });
                     }
                 }
@@ -943,6 +1024,15 @@ mod tests {
         // Both crates read the item the same way.
         let core: pado_core::board::Item = recast(&done).unwrap();
         assert_eq!((core.status.as_str(), core.stopped.as_str(), core.changed.len()), ("review", "manual", 2));
+    }
+    #[test]
+    fn a_range_is_paths_inside_the_folder_and_nothing_else() {
+        assert_eq!(parse_range(" src/store.ts, .\\src\\ui\\ ,\n docs/ , SRC/store.ts").unwrap(), ["src/store.ts", "src/ui", "docs"]);
+        assert_eq!(parse_range("  ").unwrap(), Vec::<String>::new());
+        for bad in ["../other", "src/../../x", "/etc/passwd", "C:\\Windows", "a, b/../.."] {
+            assert!(parse_range(bad).is_err(), "{bad}");
+        }
+        assert!(parse_range(&(0..21).map(|i| format!("f{i}")).collect::<Vec<_>>().join(",")).is_err());
     }
     #[test]
     fn protocol_text_does_not_execute_tool_requests() {

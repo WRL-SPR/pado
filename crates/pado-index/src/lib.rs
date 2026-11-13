@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+pub mod board;
 pub mod chart;
 pub mod service;
 pub mod calls;

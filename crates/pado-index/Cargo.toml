@@ -7,6 +7,8 @@ license = "GPL-3.0-or-later"
 edition = "2024"
 
 [dependencies]
+# The work board's rules, which board.rs answers with what the code says.
+pado-board = { path = "../pado-board" }
 ignore = "0.4.34"
 # JSON for MCP, shared local transport and the command-line batch tool.
 serde_json = "1"
