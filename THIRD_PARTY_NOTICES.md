@@ -108,9 +108,9 @@ Licenses: MIT (85), OFL-1.1 (3), MIT OR Apache-2.0 (2), ISC (2), Apache-2.0 OR M
 | vscode-ws-jsonrpc@4.0.3 | MIT |
 | vscode@37.6.1 | MIT |
 
-## Rust crates (504)
+## Rust crates (505)
 
-Licenses: MIT OR Apache-2.0 (214), MIT (134), Apache-2.0 OR MIT (49), Zlib OR Apache-2.0 OR MIT (18), Unicode-3.0 (18), MIT/Apache-2.0 (14), Unlicense OR MIT (11), MPL-2.0 (5), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (5), Apache-2.0/MIT (4), ISC (3), GPL-3.0-or-later (3), BSD-3-Clause (2), Zlib (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), MIT OR Apache-2.0 OR Zlib (2), Unlicense/MIT (2), Apache-2.0 (2), 0BSD OR MIT OR Apache-2.0 (1), BSD-3-Clause AND MIT (1), BSD-3-Clause/MIT (1), Apache-2.0 AND MIT (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), Apache-2.0 / MIT (1), CC0-1.0 (1), BSD-2-Clause OR Apache-2.0 (1), Apache-2.0 WITH LLVM-exception (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1)
+Licenses: MIT OR Apache-2.0 (214), MIT (135), Apache-2.0 OR MIT (49), Zlib OR Apache-2.0 OR MIT (18), Unicode-3.0 (18), MIT/Apache-2.0 (14), Unlicense OR MIT (11), MPL-2.0 (5), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (5), Apache-2.0/MIT (4), ISC (3), GPL-3.0-or-later (3), BSD-3-Clause (2), Zlib (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), MIT OR Apache-2.0 OR Zlib (2), Unlicense/MIT (2), Apache-2.0 (2), 0BSD OR MIT OR Apache-2.0 (1), BSD-3-Clause AND MIT (1), BSD-3-Clause/MIT (1), Apache-2.0 AND MIT (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), Apache-2.0 / MIT (1), CC0-1.0 (1), BSD-2-Clause OR Apache-2.0 (1), Apache-2.0 WITH LLVM-exception (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1)
 
 | Crate | License |
 |---|---|
@@ -512,6 +512,7 @@ Licenses: MIT OR Apache-2.0 (214), MIT (134), Apache-2.0 OR MIT (49), Zlib OR Ap
 | tree-sitter-cpp@0.23.4 | MIT |
 | tree-sitter-go@0.25.0 | MIT |
 | tree-sitter-java@0.23.5 | MIT |
+| tree-sitter-javascript@0.25.0 | MIT |
 | tree-sitter-kotlin-ng@1.1.0 | MIT |
 | tree-sitter-language@0.1.9 | MIT |
 | tree-sitter-php@0.25.1 | MIT |
