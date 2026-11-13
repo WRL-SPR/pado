@@ -39,6 +39,7 @@ pub async fn space_close(app: AppHandle, workspaces: State<'_, Workspaces>, id: 
         crate::pty::kill(&app.state::<crate::pty::PtyState>(), t);
     }
     crate::browser::close(&app, &id);
+    crate::servo::close(&app, &id);
     crate::lite::close(&app, &id);
     crate::login::close(&app, &id);
     if !remove_copy {

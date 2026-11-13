@@ -7,6 +7,8 @@ import { ArrowLeft, ArrowRight, Code2, Download, Globe, KeyRound, Lock, Maximize
 import { browser, login, type BrowserTabs } from "../lib/ipc";
 import type { AgentSession } from "./session";
 import { AgentAvatar } from "./TaskView";
+import { ServoPane } from "./ServoPane";
+import { invoke } from "@tauri-apps/api/core";
 
 const OVERLAYS = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
 
@@ -91,13 +93,22 @@ function LendLogin({ space, url, onError }: { space: string; url: string; onErro
   );
 }
 
-export function BrowserPane({ session, busy, full, onToggleFull, onClose }: {
+export function BrowserPane(props: Omit<Parameters<typeof ChromiumBrowserPane>[0], "onServo">) {
+  const [servo, setServo] = useState(false);
+  const [experiment, setExperiment] = useState(false);
+  useEffect(() => { let alive = true; void invoke<{ available: boolean }>("servo_info").then((info) => { if (alive) setExperiment(info.available); }).catch(() => {}); return () => { alive = false; }; }, []);
+  return servo ? <ServoPane {...props} onBack={() => setServo(false)} />
+    : <ChromiumBrowserPane {...props} onServo={experiment ? () => setServo(true) : undefined} />;
+}
+
+function ChromiumBrowserPane({ session, busy, full, onToggleFull, onClose, onServo }: {
   session: AgentSession;
   busy: boolean;
   /** Shown across the whole task view (the conversation is hidden). */
   full: boolean;
   onToggleFull: () => void;
   onClose: () => void;
+  onServo?: () => void;
 }) {
   const space = session.space!.id;
   const host = useRef<HTMLDivElement>(null);
@@ -167,6 +178,7 @@ export function BrowserPane({ session, busy, full, onToggleFull, onClose }: {
   return (
     <div className={"browser-pane" + (full ? " full" : "")}>
       <div className="browser-tabs" role="tablist" aria-label="브라우저 탭">
+        {onServo && <button type="button" className="link-button" onClick={onServo} title="로컬 개발 페이지를 Servo 렌더러로 여는 실험">Servo 시험</button>}
         {state.tabs.map((t) => (
           <div key={t.id} className={"browser-tab" + (t.id === state.active ? " active" : "")} role="tab" aria-selected={t.id === state.active}>
             <button type="button" className="browser-tab-title" title={t.url} onClick={() => void browser.selectTab(space, t.id).catch(fail)}>

@@ -1,5 +1,6 @@
 mod agent;
 mod browser;
+mod servo;
 mod appstate;
 mod checkpoint;
 mod extensions;
@@ -44,6 +45,7 @@ pub fn run() {
         .manage(fs::Workspaces::default())
         .manage(space::Spaces::default())
         .manage(browser::Browsers::default())
+        .manage(servo::Servos::default())
         .manage(lite::Lites::default())
         .manage(login::Logins::default())
         .manage(gate::Gate::default())
@@ -111,6 +113,10 @@ pub fn run() {
             checkpoint::checkpoint_read,
             checkpoint::checkpoint_restore,
             browser::browser_show,
+            servo::servo_info,
+            servo::servo_show,
+            servo::servo_hide,
+            servo::servo_stop,
             browser::browser_hide,
             browser::browser_navigate,
             browser::browser_go,
