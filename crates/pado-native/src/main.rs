@@ -10,6 +10,7 @@ mod git_info;
 mod workspace;
 mod native_ui;
 mod theme;
+mod ui;
 
 use std::io::{BufReader, BufWriter};
 use std::ops::Range;
@@ -21,7 +22,7 @@ use gpui::{
     App, Application, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, TitlebarOptions, UTF16Selection,
-    Window, WindowBounds, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, size,
+    Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
 use pado_editor::buffer::Done;
 use pado_editor::cursors::{self, Outcome};
@@ -1373,7 +1374,7 @@ impl Element for Lines {
             for head in all.iter().map(|s| s.head).filter(|h| focused && *h >= start && *h <= start + chars) {
                 if self.editor.read(cx).position(head).0 == line {
                     let at = shaped.x_for_index(byte_of(head - start));
-                    window.paint_quad(fill(Bounds::new(point(x + at, y), size(px(2.), height)), rgb(0x7aa2f7)));
+                    window.paint_quad(fill(Bounds::new(point(x + at, y), size(px(2.), height)), gpui::rgb(theme::SEAL)));
                 }
             }
             shown.push((line, shaped));
@@ -1395,14 +1396,14 @@ impl Element for Lines {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.render_workspace(cx);
         let rail = self.render_rail(cx);
         let (line, col) = self.position(self.head);
         let here = self.problems.iter().find(|d| (d.line as usize..=d.end_line as usize).contains(&line)).map(|d| d.message.lines().next().unwrap_or_default().to_string());
         let breadcrumb = self.path.as_ref().map(|path| {
-            self.tree.as_ref().and_then(|t| path.strip_prefix(t.root()).ok()).unwrap_or(path).to_string_lossy().replace('\\', "/").split('/').collect::<Vec<_>>().join("  /  ")
-        }).unwrap_or_else(|| "작업할 파일을 열어 주세요".into());
+            self.tree.as_ref().and_then(|t| path.strip_prefix(t.root()).ok()).unwrap_or(path).to_string_lossy().replace('\\', "/").split('/').map(String::from).collect::<Vec<_>>()
+        }).unwrap_or_default();
         let status = if self.note.is_empty() { here.as_deref().unwrap_or("준비됨") } else { &self.note };
         let position = format!("줄 {}, 칸 {}", line + 1, col + 1);
         let selection_count = self.more.len() + 1;
@@ -1429,98 +1430,142 @@ impl Render for Editor {
                 (i, label, is_current(p), if is_current(p) { self.buffer.dirty() } else { self.parked.get(p).is_some_and(|d| d.buffer.dirty()) })
             })
             .collect();
+        let p = ui::pal();
+        let c = ui::c;
+        let kinds: Vec<String> = self.tabs.paths().iter().map(|path| file_name(path)).collect();
         // GPUI clips overflow without drawing a scrollbar; the wheel handler moves the tabs.
-        let tab_row = div().id("editor-tabs").h(px(38.)).flex_none().min_w(px(0.)).flex().flex_row().overflow_x_scroll().track_scroll(&self.tab_scroll).on_scroll_wheel(cx.listener(Self::tab_wheel)).bg(rgb(0x13161b)).text_size(px(12.)).children(tabs.into_iter().map(|(i, name, active, dirty)| {
+        let tab_row = div().id("editor-tabs").h(px(38.)).flex_none().min_w(px(0.)).flex().flex_row().items_end().gap(px(2.)).px(px(8.)).border_b_1().border_color(c(p.line)).overflow_x_scroll().track_scroll(&self.tab_scroll).on_scroll_wheel(cx.listener(Self::tab_wheel)).text_size(px(12.5)).children(tabs.into_iter().map(|(i, name, active, dirty)| {
             div()
                 .id(("editor-tab", i))
-                .h_full()
+                .h(px(32.))
                 .flex_none()
-                .min_w(px(120.))
-                .px_3()
+                .relative()
+                .pl(px(10.))
+                .pr(px(5.))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .border_t_2()
-                .border_color(rgb(if active { 0x61afef } else { 0x13161b }))
-                .bg(rgb(if active { 0x16181d } else { 0x13161b }))
-                .hover(move |style| style.bg(rgb(if active { 0x16181d } else { 0x20242c })))
-                .text_color(rgb(if active { PLAIN } else { 0x8b919c }))
+                .gap(px(6.))
+                .rounded_t(px(8.))
+                .when(active, |v| v.bg(c(p.raised)))
+                .text_color(c(if active { p.fg } else { p.fg3 }))
+                .hover(move |style| style.text_color(c(if active { p.fg } else { p.fg2 })))
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.tab_click(i, cx)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| { this.close_tab(i, cx); cx.stop_propagation(); }))
-                .child(div().max_w(px(260.)).text_ellipsis().child(name))
-                .child(div().text_color(rgb(0xe5c07b)).child(if dirty { "●" } else { " " }))
-                .child(div().id(("close-tab", i)).w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded_sm().hover(|style| style.bg(rgb(0x434955)).text_color(rgb(0xffffff))).text_color(rgb(0x8b919c)).child("×").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.close_tab(i, cx);
-                        cx.stop_propagation();
-                    }),
-                ))
+                .child(ui::file_icon(&kinds[i]))
+                .child(div().max_w(px(260.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(name))
+                // An unsaved file shows a dot where its close button is; pressing it still closes.
+                .child(div().id(("close-tab", i)).group("icon-button").w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).hover(move |style| style.bg(c(p.hover)))
+                    .child(if dirty { div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(c(p.fg2)).into_any_element() } else { ui::icon("x", 13., p.fg3).group_hover("icon-button", move |style| style.text_color(c(p.fg))).into_any_element() })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_tab(i, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                // The open tab is underlined in the accent.
+                .when(active, |v| v.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(c(p.accent))))
         }));
         let rows = if self.sidebar { self.tree.as_ref().map(|t| (file_name(t.root()), t.rows())) } else { None };
         let side = rows.map(|(root, rows)| {
-            div()
+            ui::panel()
                 .id("tree")
                 .w(px(250.))
                 .h_full()
                 .flex_none()
-                .flex().flex_col()
-                .border_r_1().border_color(rgb(0x292e38))
-                .bg(rgb(0x191c22))
-                .text_size(px(12.))
-                .child(div().h(px(38.)).flex_none().px_3().flex().items_center().justify_between().text_color(rgb(0xd7dae0)).child(root).child(div().text_size(px(10.)).text_color(rgb(0x8b919c)).child("프로젝트")))
-                .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().py_1().children(rows.into_iter().map(|row| {
+                .text_size(px(12.5))
+                .child(ui::panel_header().child(ui::panel_title(root)))
+                .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
-                    let mark = if row.folder { if row.open { "▾ " } else { "▸ " } } else { "   " };
+                    // What git says of the file colours its name and puts a letter at the end.
+                    let change = match row.change { Some(Change::Modified) => Some(("M", p.warn)), Some(Change::Added) => Some(("A", p.ok)), Some(Change::Conflict) => Some(("!", p.err)), None => None };
                     div().id(SharedString::from(format!("tree-row:{}", row.path.display())))
                         .h(px(26.))
-                        .pl(px(10. + 14. * row.depth as f32))
-                        .pr_2()
+                        .pl(px(2. + 12. * row.depth as f32))
+                        .pr(px(8.))
                         .flex()
                         .items_center()
-                        .border_l_2().border_color(rgb(if shown { 0x61afef } else { 0x191c22 }))
-                        .bg(rgb(if shown { 0x243247 } else { 0x191c22 }))
-                        .hover(move |style| style.bg(rgb(if shown { 0x243247 } else { 0x222730 })))
-                        .text_color(rgb(match row.change {
-                            Some(Change::Modified) => 0x61afef,
-                            Some(Change::Added) => 0x98c379,
-                            Some(Change::Conflict) => 0xe06c75,
-                            None if shown => PLAIN,
-                            None => 0xabb2bf,
-                        }))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .when(shown, |v| v.bg(c(p.raised)))
+                        .hover(move |style| style.bg(c(if shown { p.raised } else { p.hover })))
+                        .text_color(c(change.map(|(_, color)| color).unwrap_or(if shown { p.fg } else { p.fg2 })))
                         .cursor(CursorStyle::PointingHand)
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.tree_click(path.clone(), folder, cx)))
-                        .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{mark}{}", row.name)))
-                        .child(div().w(px(14.)).flex_none().text_size(px(10.)).child(match row.change { Some(Change::Modified) => "M", Some(Change::Added) => "A", Some(Change::Conflict) => "!", None => "" }))
+                        .child(div().w(px(14.)).flex_none().flex().justify_center().when(row.folder, |v| v.child(ui::icon(if row.open { "chevron-down" } else { "chevron-right" }, 14., p.fg3))))
+                        .child(if row.folder { div().w(px(18.)).flex_none().flex().justify_center().child(ui::icon(if row.open { "folder-open" } else { "folder" }, 14., p.fg3)) } else { ui::file_icon(&row.name) })
+                        .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(row.name.clone()))
+                        .when_some(change, |v, (letter, color)| v.child(div().flex_none().font(font(ui::MONO)).text_size(px(10.)).text_color(c(color)).child(letter)))
                 })))
         });
-        div().size_full().on_action(cx.listener(Self::quit)).font(font("Segoe UI")).flex().flex_row().bg(rgb(0x16181d)).text_color(rgb(0xd7dae0)).child(rail).children(side).child(
-        div()
+        // The window has no system title bar: this row is one, with the mark, the folder, the
+        // panel switches and the window's own buttons.
+        let project = self.tree.as_ref().map(|t| file_name(t.root()));
+        let panel_open = self.workspace.as_ref().is_some_and(|w| w.open);
+        let control = |id: &'static str, name: &'static str, size: f32, area: WindowControlArea| {
+            let close = area == WindowControlArea::Close;
+            div().id(id).group("window-control").w(px(46.)).h_full().flex().items_center().justify_center().window_control_area(area)
+                .hover(move |style| style.bg(c(if close { 0xc42b1c } else { p.hover })))
+                .child(ui::icon(name, size, p.fg2).group_hover("window-control", move |style| style.text_color(c(if close { 0xffffff } else { p.fg }))))
+        };
+        let titlebar = div().h(px(42.)).flex_none().flex().items_center()
+            .child(div().h_full().pl(px(14.)).pr(px(10.)).flex().items_center().gap(px(8.)).window_control_area(WindowControlArea::Drag)
+                .child(ui::brand_mark(20.))
+                .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c(p.accent)).child("Pado")))
+            .child(div().id("project-button").h(px(28.)).flex_none().flex().items_center().gap(px(6.)).px(px(10.)).rounded(px(7.)).text_color(c(p.fg2))
+                .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
+                .cursor(CursorStyle::PointingHand)
+                .child(ui::icon("folder-open", 14., p.fg3))
+                .child(project.unwrap_or_else(|| "폴더 열기".into()))
+                .tooltip(ui::tip("폴더 열기"))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(div().flex().gap(px(2.)).pr(px(8.))
+                .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
+                .child(ui::icon_button("toggle-panel", "panel-right", 16., panel_open).tooltip(ui::tip("작업 패널 보기/숨기기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        w.open = !w.open;
+                        w.typing = false;
+                    }
+                    cx.notify();
+                }))))
+            .child(control("window-min", "minus", 15., WindowControlArea::Min))
+            .child(control("window-max", if window.is_maximized() { "copy" } else { "square" }, 12., WindowControlArea::Max))
+            .child(control("window-close", "x", 16., WindowControlArea::Close));
+        let shortcut = |what: &'static str, keys: &[&'static str]| div().flex().items_center().gap(px(18.)).child(div().w(px(120.)).flex().justify_end().child(what)).child(div().w(px(120.)).flex().gap(px(4.)).children(keys.iter().map(|k| ui::kbd(k))));
+        div().size_full().on_action(cx.listener(Self::quit)).font(font(ui::UI)).text_size(px(13.)).flex().flex_col().bg(c(p.window)).text_color(c(p.fg)).child(titlebar).child(
+        div().flex_1().min_h(px(0.)).flex().flex_row().pr(px(ui::GAP)).child(rail).child(
+        div().flex_1().min_w(px(0.)).h_full().flex().flex_row().gap(px(ui::GAP)).children(side).child(
+        ui::panel()
             .h_full()
-            .flex()
-            .flex_col()
             .flex_1()
-            .min_w(px(0.))
             .when(!self.tabs.paths().is_empty(), |view| view.child(tab_row))
             .when_some(closing, |view, path| view.child(
-                div().h(px(38.)).flex_none().px_3().flex().items_center().gap_3().bg(rgb(0x302a21)).text_size(px(12.)).text_color(rgb(0xe8cc97))
-                    .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{} · 저장하지 않은 변경", file_name(&path))))
-                    .child(div().id("cancel-close").px_3().py_1().rounded_sm().cursor(CursorStyle::PointingHand).hover(|s| s.bg(rgb(0x454035))).child("계속 편집").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
-                    .child(div().id("discard-close").px_3().py_1().rounded_sm().cursor(CursorStyle::PointingHand).hover(|s| s.bg(rgb(0x594037))).child("변경 버리고 닫기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
+                div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().gap(px(8.)).bg(c(p.warn_bg)).border_b_1().border_color(c(p.warn_line)).text_size(px(12.5)).text_color(c(p.warn))
+                    .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{} · 저장하지 않은 변경이 있어요", file_name(&path))))
+                    .child(ui::secondary("cancel-close", "계속 편집").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
+                    .child(ui::secondary("discard-close", "변경 버리고 닫기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
             ))
-            .when(self.path.is_some(), |view| view.child(div().h(px(28.)).flex_none().px_4().flex().items_center().border_b_1().border_color(rgb(0x242933)).text_size(px(11.)).text_color(rgb(0x8b919c)).child(div().text_ellipsis().child(breadcrumb))))
-            .when(self.history_open, |view| view.child(div().h(px(200.)).flex_none().flex().flex_col().bg(rgb(0x1b222c)).px_4().py_2().gap_2().text_size(px(12.))
-                .child(div().flex().justify_between().child("파일 기록 · 최근 30개 · 커밋을 누르면 변경 내용").child(div().id("close-history").cursor(CursorStyle::PointingHand).child("닫기 ×").on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
-                .child(div().id("file-history").flex_1().min_h(px(0.)).overflow_y_scroll().font(font("Consolas"))
+            .when(self.path.is_some(), |view| {
+                let last = breadcrumb.len().saturating_sub(1);
+                view.child(div().h(px(28.)).flex_none().px(px(16.)).flex().items_center().gap(px(7.)).bg(c(p.raised)).text_size(px(12.)).text_color(c(p.fg3)).overflow_hidden().whitespace_nowrap()
+                    .children(breadcrumb.into_iter().enumerate().flat_map(|(i, part)| {
+                        let part = div().flex_none().when(i == last, |v| v.text_color(c(p.fg2))).child(part);
+                        if i == 0 { vec![part] } else { vec![div().flex_none().text_color(c(p.fg4)).child("›"), part] }
+                    })))
+            })
+            .when(self.history_open, |view| view.child(div().h(px(200.)).flex_none().flex().flex_col().bg(c(p.sunken)).border_b_1().border_color(c(p.line)).px(px(16.)).py(px(8.)).gap(px(6.)).text_size(px(12.))
+                .child(div().flex().items_center().justify_between().text_color(c(p.fg3)).child("파일 기록 · 최근 30개 · 커밋을 누르면 변경 내용이 보여요").child(ui::icon_button("close-history", "x", 14., false).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
+                .child(div().id("file-history").flex_1().min_h(px(0.)).overflow_y_scroll().font(font(ui::MONO)).text_color(c(p.fg2))
                     .when_some(history_patch, |view, patch| view.child(patch))
-                    .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c)| div().id(("history-commit",i)).py_1().cursor(CursorStyle::PointingHand).hover(|s| s.bg(rgb(0x293647))).child(format!("{}  {} · {}",c.sha.chars().take(8).collect::<String>(),c.author,c.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c.sha.clone(),cx)))))))))
-            .when_some(ai_prompt, |view, text| view.child(div().px_4().py_3().flex_none().bg(rgb(0x202a39)).text_size(px(13.)).text_color(rgb(0xcbd8ed)).child(format!("AI 편집  ›  {}▏", text)).child(div().mt_2().text_size(px(11.)).text_color(rgb(0x8b919c)).child("선택 영역에 원하는 변경을 입력하세요 · Enter 요청 · Esc 취소"))))
-            .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px_4().py_2().bg(rgb(0x1c2630)).text_size(px(12.))
-                .child(div().text_color(rgb(0x8b919c)).child(if editing { "AI 편집 미리보기 · Tab 적용 · Esc 거절" } else { "AI 자동완성 · Tab 수락 · Esc 거절" }))
-                .when(editing && !before.is_empty(), |v| v.child(div().font(font("Consolas")).text_color(rgb(0xe6a0a0)).child(before)))
-                .child(div().font(font("Consolas")).text_color(rgb(0x98c9a2)).child(if after.is_empty() { "(선택 영역 삭제)".to_string() } else { after }))))
+                    .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c2)| div().id(("history-commit",i)).px(px(6.)).py(px(3.)).rounded(px(5.)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).child(format!("{}  {} · {}",c2.sha.chars().take(8).collect::<String>(),c2.author,c2.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c2.sha.clone(),cx)))))))))
+            .when_some(ai_prompt, |view, text| view.child(div().px(px(16.)).py(px(10.)).flex_none().bg(c(p.raised)).border_b_1().border_color(c(p.line)).child(div().flex().items_center().gap(px(8.)).child(ui::icon("sparkles", 14., p.fg3)).child(format!("{}▏", text))).child(div().mt(px(6.)).text_size(px(11.5)).text_color(c(p.fg3)).child("선택 영역에 원하는 변경을 적어요 · Enter 요청 · Esc 취소"))))
+            .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px(px(16.)).py(px(8.)).bg(c(p.sunken)).border_b_1().border_color(c(p.line)).text_size(px(12.))
+                .child(div().text_color(c(p.fg3)).child(if editing { "AI 편집 미리보기 · Tab 적용 · Esc 거절" } else { "AI 자동완성 · Tab 수락 · Esc 거절" }))
+                .when(editing && !before.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_color(c(p.err)).child(before)))
+                .child(div().font(font(ui::MONO)).text_color(c(p.ok)).child(if after.is_empty() { "(선택 영역 삭제)".to_string() } else { after }))))
             .child(
                 div()
                     .flex()
@@ -1530,7 +1575,7 @@ impl Render for Editor {
                     .key_context("Editor")
                     .track_focus(&self.focus)
                     .cursor(CursorStyle::IBeam)
-                    .font(font("Consolas"))
+                    .font(font(ui::MONO))
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .on_action(cx.listener(Self::backspace))
@@ -1584,24 +1629,27 @@ impl Render for Editor {
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_scroll_wheel(cx.listener(Self::wheel))
                     .when(self.path.is_some(), |view| view.child(Lines { editor: cx.entity() }))
-                    .when(self.path.is_none(), |view| view.font(font("Segoe UI")).cursor(CursorStyle::Arrow).items_center().justify_center().gap_4()
-                        .child(div().text_size(px(32.)).text_color(rgb(0xd7dae0)).child("Pado"))
-                        .child(div().text_size(px(13.)).text_color(rgb(0x8b919c)).child("생각에서 코드까지, 가볍게."))
-                        .child(div().mt_4().text_size(px(12.)).text_color(rgb(0xabb2bf)).flex().flex_col().gap_3()
-                            .child("파일 열기                 Ctrl+O")
-                            .child("프로젝트 트리             Ctrl+B")
-                            .child("열린 파일 전환            Ctrl+Tab"))),
-            )
-            .child(div().h(px(28.)).flex_none().px_3().flex().items_center().gap_4().border_t_1().border_color(rgb(0x292e38)).bg(rgb(0x191c22)).text_size(px(11.)).text_color(rgb(0x9aa0aa))
-                .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(status.to_string()))
+                    .when(self.path.is_none(), |view| view.font(font(ui::UI)).cursor(CursorStyle::Arrow).items_center().justify_center().gap(px(18.))
+                        // The mark, faint: the seal too.
+                        .child(ui::mark(72., p.line_strong, theme::blend(theme::SEAL, p.panel, 0.35)))
+                        .child(div().text_size(px(14.)).text_color(c(p.fg2)).child("생각에서 코드까지, 가볍게."))
+                        .child(div().flex().flex_col().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3))
+                            .child(shortcut("파일 열기", &["Ctrl", "O"]))
+                            .child(shortcut("탐색기 보기/숨기기", &["Ctrl", "B"]))
+                            .child(shortcut("열린 파일 전환", &["Ctrl", "Tab"]))
+                            .child(shortcut("저장", &["Ctrl", "S"])))),
+            ),
+        ).children(panel))).child(
+            div().h(px(28.)).flex_none().px(px(14.)).flex().items_center().gap(px(16.)).text_size(px(12.)).text_color(c(p.fg3))
+                .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(ui::dot(if here.is_some() { p.warn } else { p.ok })).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(status.to_string())))
                 // Who last changed the line gives way first when the window is narrow; where the cursor is never does.
-                .when_some(blame, |view, text| view.child(div().max_w(px(300.)).min_w(px(0.)).flex_shrink().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(0x8b919c)).child(text)))
-                .child(div().flex_none().text_color(rgb(if self.problems.is_empty() { 0x9aa0aa } else { 0xe5c07b })).child(format!("문제 {}", self.problems.len())))
-                .when(selection_count > 1, |view| view.child(format!("커서 {selection_count}")))
+                .when_some(blame, |view, text| view.child(div().max_w(px(300.)).min_w(px(0.)).flex_shrink().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c(p.fg4)).child(text)))
+                .child(div().flex_none().text_color(c(if self.problems.is_empty() { p.fg3 } else { p.warn })).child(format!("문제 {}", self.problems.len())))
+                .when(selection_count > 1, |view| view.child(div().flex_none().child(format!("커서 {selection_count}"))))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
-                .child(div().flex_none().child("UTF-8"))),
-        ).children(panel)
+                .child(div().flex_none().child("UTF-8")),
+        )
     }
 }
 
@@ -1622,7 +1670,9 @@ fn main() {
     }
     START.set(Instant::now()).ok();
     let file = std::env::args_os().nth(1).map(PathBuf::from);
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {
+        // Without the fonts the screens fall back to the system's; nothing else depends on them.
+        let _ = cx.text_system().add_fonts(ui::fonts());
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, Some("NativePrompt")),
             KeyBinding::new("delete", Delete, Some("NativePrompt")),
@@ -1696,7 +1746,8 @@ fn main() {
         let options = WindowOptions {
             window_min_size: Some(size(px(1000.),px(600.))),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Pado".into()), ..Default::default() }),
+            // The app draws its own title row (as the old shell did), so the system one is left out.
+            titlebar: Some(TitlebarOptions { title: Some("Pado".into()), appears_transparent: true, ..Default::default() }),
             ..Default::default()
         };
         let window = cx

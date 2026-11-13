@@ -78,13 +78,129 @@ pub fn toggle(data: &Path) -> Result<(), String> {
     PAPER.store(paper, Ordering::Relaxed);
     Ok(())
 }
-/// A colour of the theme in use by its key, for what no literal in `remap` stands for.
-pub fn key(key: &str, fallback: u32) -> u32 {
-    color_from(source(PAPER.load(Ordering::Relaxed)), key, fallback)
-}
 /// Sets the theme by name; the same file the old shell keeps it in.
 pub fn set(data: &Path, paper: bool) -> Result<(), String> {
     if PAPER.load(Ordering::Relaxed) == paper { Ok(()) } else { toggle(data) }
+}
+/// The seal: Pado's cursor and the square of its mark, the same in every theme.
+pub const SEAL: u32 = 0xe04a2f;
+
+/// The colours every screen is drawn with: ink and ivory. These are the old shell's CSS variables
+/// (`src/App.css`), worked out from the colour theme the way `src/editor/appTheme.ts` does, so the
+/// two shells look the same and a theme colours the whole window.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    /// Behind the panels.
+    pub window: u32,
+    pub panel: u32,
+    pub raised: u32,
+    pub hover: u32,
+    pub sunken: u32,
+    pub line: u32,
+    pub line_strong: u32,
+    pub fg: u32,
+    pub fg2: u32,
+    pub fg3: u32,
+    pub fg4: u32,
+    pub ok: u32,
+    pub warn: u32,
+    pub err: u32,
+    pub warn_bg: u32,
+    pub warn_line: u32,
+    pub err_bg: u32,
+    pub err_line: u32,
+    /// Primary buttons, the active tab and the mark: ivory on dark themes, ink on light ones.
+    pub accent: u32,
+    pub accent_fg: u32,
+    pub accent_hover: u32,
+}
+
+type Rgb = [f32; 3];
+fn split(v: u32) -> Rgb {
+    [(v >> 16 & 255) as f32, (v >> 8 & 255) as f32, (v & 255) as f32]
+}
+fn join(c: Rgb) -> u32 {
+    (c[0].round() as u32) << 16 | (c[1].round() as u32) << 8 | c[2].round() as u32
+}
+/// `t` of `a` over `b`.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    [0, 1, 2].map(|i| a[i] * t + b[i] * (1. - t))
+}
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let lum = |c: Rgb| {
+        let f = |v: f32| { let v = v / 255.; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+/// A dimmer text colour: `share` of the text over the background, made stronger until it keeps
+/// `min` contrast, so a light theme doesn't wash out.
+fn dim(fg: Rgb, bg: Rgb, share: f32, min: f32) -> Rgb {
+    let mut t = share;
+    while t < 1. && contrast(mix(fg, bg, t), bg) < min {
+        t = (t + 0.02).min(1.);
+    }
+    mix(fg, bg, t)
+}
+/// The first of `keys` the theme sets, with its opacity.
+fn raw(theme: &Value, keys: &[&str]) -> Option<(Rgb, f32)> {
+    keys.iter().find_map(|k| {
+        let text = theme["colors"][*k].as_str()?.trim_start_matches('#');
+        let v = u32::from_str_radix(text, 16).ok()?;
+        match text.len() {
+            6 => Some((split(v), 1.)),
+            8 => Some((split(v >> 8), (v & 255) as f32 / 255.)),
+            _ => None,
+        }
+    })
+}
+fn build(theme: &Value) -> Palette {
+    let light = theme["type"] == "light";
+    let panel = raw(theme, &["editor.background"]).map(|c| c.0).unwrap_or(split(if light { 0xffffff } else { 0x161616 }));
+    // A colour of the theme made solid over the panel, or what is mixed in its place.
+    let pick = |fallback: Rgb, keys: &[&str]| raw(theme, keys).map(|(c, a)| mix(c, panel, a)).unwrap_or(fallback);
+    let fg = pick(split(if light { 0x1a1a1a } else { 0xededed }), &["foreground", "editor.foreground"]);
+    let window = pick(mix([0.; 3], panel, if light { 0.04 } else { 0.45 }), &["titleBar.activeBackground", "sideBar.background", "activityBar.background"]);
+    let warn = pick(split(if light { 0xa16e00 } else { 0xd8b94a }), &["editorWarning.foreground", "terminal.ansiYellow"]);
+    let err = pick(split(if light { 0xc42b1c } else { 0xe0705a }), &["editorError.foreground", "terminal.ansiRed"]);
+    let accent = split(if light { 0x1a1a1a } else { 0xf4f0e6 });
+    Palette {
+        window: join(window),
+        panel: join(panel),
+        raised: join(pick(mix(fg, panel, 0.05), &["editorWidget.background", "dropdown.background", "quickInput.background"])),
+        hover: join(pick(mix(fg, panel, 0.07), &["list.hoverBackground"])),
+        sunken: join(mix(panel, window, 0.55)),
+        line: join(pick(mix(fg, panel, 0.09), &["editorGroup.border", "panel.border", "sideBar.border"])),
+        line_strong: join(pick(mix(fg, panel, 0.16), &["editorWidget.border", "widget.border", "input.border", "dropdown.border"])),
+        fg: join(fg),
+        fg2: join(dim(fg, panel, 0.72, 6.)),
+        fg3: join(dim(fg, panel, 0.52, 4.5)),
+        fg4: join(dim(fg, panel, 0.34, 3.)),
+        ok: join(pick(split(if light { 0x2e7d32 } else { 0x8fbf7f }), &["terminal.ansiGreen", "gitDecoration.addedResourceForeground"])),
+        warn: join(warn),
+        err: join(err),
+        warn_bg: join(mix(warn, panel, 0.12)),
+        warn_line: join(mix(warn, panel, 0.38)),
+        err_bg: join(mix(err, panel, 0.12)),
+        err_line: join(mix(err, panel, 0.38)),
+        accent: join(accent),
+        accent_fg: if light { join(panel) } else { 0x1a1a1a },
+        accent_hover: join(mix(accent, fg, 0.88)),
+    }
+}
+/// `t` of colour `a` over colour `b`.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    join(mix(split(a), split(b), t))
+}
+/// A colour picked to read on ink, darkened so it reads on paper too.
+pub fn deepen(color: u32) -> u32 {
+    blend(color, 0x000000, 0.66)
+}
+/// The palette of the theme in use.
+pub fn palette() -> Palette {
+    static BOTH: OnceLock<[Palette; 2]> = OnceLock::new();
+    BOTH.get_or_init(|| [build(source(false)), build(source(true))])[PAPER.load(Ordering::Relaxed) as usize]
 }
 pub fn remap(value: u32) -> u32 {
     let theme = source(PAPER.load(Ordering::Relaxed));
@@ -141,5 +257,18 @@ mod tests {
         assert_eq!(color_from(source(true), "editor.background", 0), 0xfbf9f4);
         assert!(source(false)["tokenColors"].as_array().unwrap().len() > 10);
         assert!(hex("#00000000").is_none());
+    }
+    #[test]
+    fn the_palette_is_the_old_shells_ink_and_ivory() {
+        // The values `src/App.css` starts from, which are Pado Ink's.
+        let ink = build(source(false));
+        assert_eq!((ink.window, ink.panel, ink.fg, ink.accent, ink.accent_fg), (0x0c0c0c, 0x161616, 0xededed, 0xf4f0e6, 0x1a1a1a));
+        assert_eq!((ink.line, ink.line_strong), (0x262626, 0x333333));
+        // Paper turns the accent to ink, and every dimmer text still reads on its panel.
+        let paper = build(source(true));
+        assert_eq!((paper.panel, paper.accent, paper.accent_fg), (0xfbf9f4, 0x1a1a1a, 0xfbf9f4));
+        for p in [ink, paper] {
+            assert!(contrast(split(p.fg2), split(p.panel)) >= 6. && contrast(split(p.fg3), split(p.panel)) >= 4.5 && contrast(split(p.fg4), split(p.panel)) >= 3.);
+        }
     }
 }
