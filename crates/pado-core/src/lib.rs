@@ -19,6 +19,7 @@ pub mod profiles;
 pub mod pty;
 pub mod space;
 pub mod taskstore;
+pub mod testrun;
 pub mod url;
 pub mod worktree;
 

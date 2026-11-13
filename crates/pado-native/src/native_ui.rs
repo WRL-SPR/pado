@@ -208,6 +208,53 @@ impl Editor {
             .and_then(|w| w.input.as_mut())
             .or(self.ai_prompt.as_mut())
     }
+    /// A test command typed in the settings: nothing is kept until the user says yes in the
+    /// system's own dialog, with the command and the folder in front of them. It is a program
+    /// Pado will run after an agent's work, so no click inside the window can stand in for that.
+    pub fn settings_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(w) = self.workspace.as_mut() else { return false };
+        if w.view != View::Settings || !w.typing {
+            return false;
+        }
+        let Some(input) = w.input.as_ref() else { return false };
+        if input.marked.is_some() {
+            return true;
+        }
+        let command = match pado_core::testrun::checked(&input.text) {
+            Ok(command) => command,
+            Err(error) => {
+                w.error = error;
+                cx.notify();
+                return true;
+            }
+        };
+        let Some(root) = w.root.clone() else {
+            w.error = "폴더를 먼저 열어 주세요".into();
+            cx.notify();
+            return true;
+        };
+        let detail = format!("{command}\n\n폴더: {}\n\n테스트 통과가 조건인 일을 에이전트가 마치면 Pado가 이 명령을 실행해요. 직접 고른 명령이 아니라면 취소하세요.", root.display());
+        let answer = window.prompt(PromptLevel::Warning, "이 프로젝트의 테스트를 이 명령으로 실행할까요?", Some(&detail), &["실행하기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        match w.set_test_command(Some(&command)) {
+                            Ok(()) => {
+                                w.input = None;
+                                w.typing = false;
+                                w.error.clear();
+                            }
+                            Err(error) => w.error = error,
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        true
+    }
     pub fn workspace_submit(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(w) = self.workspace.as_mut() else {
             return false;
@@ -266,6 +313,7 @@ impl Editor {
             .collect::<Vec<_>>();
         let board = w.board.items.clone();
         let ranging = w.ranging.clone().filter(|_| w.view == View::Board);
+        let tests = w.tests.clone();
         let ranging_title = ranging.as_ref().and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| i.title.chars().take(24).collect::<String>());
         // What to look at first about each item that waits or is stuck.
         let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
@@ -398,6 +446,8 @@ impl Editor {
                         let range = if item.files.is_empty() { None } else { Some(item.files.join(", ")) };
                         let range_text = range.clone().unwrap_or_default();
                         let being_ranged = ranging.as_deref() == Some(item.id.as_str());
+                        let id5 = id.clone();
+                        let needs_tests = item.tests;
                         let (look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
                         let has_work = !item.session.is_empty() && item.status != "todo";
                         let waiting = item.status == "review";
@@ -418,7 +468,7 @@ impl Editor {
                             .when(!rest.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg4)).child(rest.join(" · "))))
                             .when(todo || waiting || has_work, |v| {
                                 v.child(
-                                    div().flex().gap(px(6.)).pt(px(2.))
+                                    div().flex().flex_wrap().gap(px(6.)).pt(px(2.))
                                         .when(has_work, |v| v.child(ui::secondary(("native-see", i), "변경 보기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             if let Some(w) = this.workspace.as_mut() {
                                                 w.review_item(&id3);
@@ -434,6 +484,14 @@ impl Editor {
                                                 w.typing = true;
                                             }
                                             window.focus(&this.native_input_focus);
+                                            cx.notify();
+                                        }))))
+                                        .when(todo, |v| v.child(ui::secondary(("native-tests", i), if needs_tests { "테스트 통과해야 끝" } else { "테스트 조건 없음" }).when(needs_tests, |v| v.border_color(c(p.fg4)).text_color(c(p.fg))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                if let Err(e) = w.toggle_tests(&id5) {
+                                                    w.error = e;
+                                                }
+                                            }
                                             cx.notify();
                                         }))))
                                         .when(todo, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -492,6 +550,36 @@ impl Editor {
                     )
                     .child(ui::section("줄 안 제안"))
                     .child(div().flex().items_start().gap(px(8.)).child(ui::dot(if ai::configured(false) { p.ok } else { p.fg4 }).mt(px(7.))).child(div().flex_1().min_w(px(0.)).child(if ai::configured(false) { "제공자가 정해져 있어요. 치다가 멈추면 제안이 떠요." } else { "꺼져 있어요. 지금은 환경 변수(PADO_FIM_URL)로 제공자를 정해요." })))
+                    .child(ui::section("테스트 명령"))
+                    .child(match (&tests.command, tests.off) {
+                        (Some(command), _) => div().flex().items_start().gap(px(8.)).child(ui::dot(p.ok).mt(px(7.))).child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).child(command.clone())),
+                        (None, true) => div().flex().items_start().gap(px(8.)).child(ui::dot(p.fg4).mt(px(7.))).child(div().flex_1().min_w(px(0.)).child("이 폴더에서는 테스트를 돌리지 않기로 했어요.")),
+                        (None, false) => div().flex().items_start().gap(px(8.)).child(ui::dot(p.warn).mt(px(7.))).child(div().flex_1().min_w(px(0.)).child("정해지지 않았어요. 테스트 통과가 조건인 일은 Pado가 검사하지 못하고 확인을 기다려요.")),
+                    })
+                    .child(ui::muted("테스트 통과가 조건인 일을 에이전트가 마치면 이 명령을 실행해요. 실패하면 일을 돌려보내요.").text_size(px(12.)))
+                    .child(div().flex().flex_wrap().gap(px(6.))
+                        .child(ui::secondary("native-test-write", if tests.command.is_some() { "명령 바꾸기" } else { "명령 적기" }).on_mouse_down(MouseButton::Left, cx.listener({
+                            // What is there now, or what the folder's files suggest, to start from.
+                            let start = tests.command.clone().or(tests.suggestion.clone()).unwrap_or_default();
+                            move |this, _, window, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    let mut prompt = ai::Prompt::default();
+                                    prompt.replace(None, &start, None, false);
+                                    w.input = Some(prompt);
+                                    w.typing = true;
+                                }
+                                window.focus(&this.native_input_focus);
+                                cx.notify();
+                            }
+                        })))
+                        .when(!tests.off, |v| v.child(ui::secondary("native-test-off", "테스트 돌리지 않기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = w.set_test_command(None) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        })))))
                     .child(ui::section("그 밖의 설정"))
                     .child(ui::muted("스킬, MCP, 확장, 터미널 설정은 아직 호환 화면에 있어요."))
             })
@@ -539,8 +627,10 @@ impl Editor {
                         cx.notify();
                     }
                 }))
-                .on_action(cx.listener(|this, _: &crate::Enter, _, cx| {
-                    this.workspace_submit(cx);
+                .on_action(cx.listener(|this, _: &crate::Enter, window, cx| {
+                    if !this.settings_submit(window, cx) {
+                        this.workspace_submit(cx);
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Newline, _, cx| {
                     if let Some(p) = this.workspace_input_mut() {
@@ -584,8 +674,8 @@ impl Editor {
                 .on_action(cx.listener(|this, _: &crate::OneCursor, window, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.typing = false;
-                        // Leaving the box while writing a range gives the range up.
-                        if w.ranging.take().is_some() {
+                        // Leaving the box while writing a range, or a test command, gives it up.
+                        if w.ranging.take().is_some() || w.view == View::Settings {
                             w.input = None;
                         }
                     }
@@ -620,7 +710,7 @@ impl Editor {
                 )
                 .child(body)
                 .when(
-                    matches!(view, View::Tasks | View::Board | View::Chart),
+                    matches!(view, View::Tasks | View::Board | View::Chart) || (view == View::Settings && editing),
                     |panel| {
                         panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("'{title}'의 범위"))))
                         .child(
@@ -662,6 +752,7 @@ impl Editor {
                                         View::Board if ranging.is_some() => "건드릴 파일·폴더 (예: src/store.ts, src/ui)".to_string(),
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
+                                        View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
                                     },
                                 }))
@@ -672,6 +763,7 @@ impl Editor {
                                             View::Board if ranging.is_some() => "Enter 범위 정하기 · 비우고 Enter 범위 없음 · Esc 그만두기",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
+                                            View::Settings => "Enter 확인 창 열기 · Esc 그만두기",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",
                                         }))
                                         .child(
@@ -686,16 +778,18 @@ impl Editor {
                                                 .rounded(px(8.))
                                                 .bg(c(if has_text { p.accent } else { p.raised }))
                                                 .cursor(CursorStyle::PointingHand)
-                                                .child(ui::icon(match view { View::Chart => "search", View::Board => "plus", _ => "arrow-up" }, 16., if has_text { p.accent_fg } else { p.fg3 }))
+                                                .child(ui::icon(match view { View::Chart => "search", View::Board => "plus", View::Settings => "check", _ => "arrow-up" }, 16., if has_text { p.accent_fg } else { p.fg3 }))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
+                                                    cx.listener(|this, _, window, cx| {
                                                         if let Some(w) = this.workspace.as_mut() {
                                                             if w.input.is_some() {
                                                                 w.typing = true;
                                                             }
                                                         }
-                                                        this.workspace_submit(cx);
+                                                        if !this.settings_submit(window, cx) {
+                                                            this.workspace_submit(cx);
+                                                        }
                                                         cx.stop_propagation();
                                                     }),
                                                 ),

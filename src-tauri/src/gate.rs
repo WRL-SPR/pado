@@ -397,55 +397,8 @@ pub fn gate_report(app: AppHandle, kind: String, subject: String, place: String,
 
 // ------------------------------------------------------------------------------- Tests
 
-/// The project a folder belongs to: its repository (shared by the task copies made from it), or
-/// the folder itself outside git.
-pub fn project_key(cwd: &str) -> String {
-    let out = crate::lsp::hidden_command("git").args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).current_dir(cwd).output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_lowercase(),
-        _ => cwd.to_lowercase(),
-    }
-}
-
-fn tests_file(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("test-commands.json"))
-}
-
-/// project → the confirmed test command, or "" when the user chose not to run tests.
-fn test_commands(app: &AppHandle) -> HashMap<String, String> {
-    tests_file(app).ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
-/// The usual test command for the project in `dir`, from the files at its top.
-fn suggest_tests(dir: &std::path::Path) -> Option<String> {
-    let has = |n: &str| dir.join(n).exists();
-    if let Ok(pkg) = std::fs::read_to_string(dir.join("package.json")) {
-        let test = serde_json::from_str::<serde_json::Value>(&pkg).ok().and_then(|p| p["scripts"]["test"].as_str().map(String::from));
-        if test.is_some_and(|t| !t.contains("no test specified")) {
-            return Some("npm test".into());
-        }
-    }
-    if has("Cargo.toml") {
-        return Some("cargo test".into());
-    }
-    if has("go.mod") {
-        return Some("go test ./...".into());
-    }
-    if has("pytest.ini") || has("pyproject.toml") || has("setup.cfg") || has("tox.ini") || has("tests") && has("requirements.txt") {
-        return Some("python -m pytest -q".into());
-    }
-    let sln = std::fs::read_dir(dir).ok()?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "sln"));
-    sln.then(|| "dotnet test".into())
-}
-
-#[derive(Serialize)]
-pub struct TestInfo {
-    /// The confirmed command, if any.
-    command: Option<String>,
-    /// The user chose not to run tests in this project.
-    off: bool,
-    suggestion: Option<String>,
-}
+pub use pado_core::testrun::project_key;
+use pado_core::testrun::{Info as TestInfo, Run as TestRun};
 
 fn checked_place(app: &AppHandle, cwd: &str) -> Result<(), String> {
     let workspaces = app.state::<crate::fs::Workspaces>();
@@ -455,16 +408,7 @@ fn checked_place(app: &AppHandle, cwd: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn gate_test_info(app: AppHandle, cwd: String) -> Result<TestInfo, String> {
     checked_place(&app, &cwd)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let saved = test_commands(&app).get(&project_key(&cwd)).cloned();
-        TestInfo {
-            off: saved.as_deref() == Some(""),
-            command: saved.filter(|c| !c.is_empty()),
-            suggestion: suggest_tests(std::path::Path::new(&cwd)),
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || pado_core::testrun::info(&crate::host::TauriHost(app), &cwd)).await.map_err(|e| e.to_string())
 }
 
 /// Sets the project's test command after the user confirms it in a dialog the page can't draw or
@@ -474,9 +418,7 @@ pub async fn gate_test_set(app: AppHandle, cwd: String, command: Option<String>)
     checked_place(&app, &cwd)?;
     let command = command.map(|c| c.trim().to_string());
     if let Some(c) = &command {
-        if c.is_empty() || c.len() > 300 || c.contains(['\r', '\n']) {
-            return Err("테스트 명령은 한 줄로 적어 주세요".into());
-        }
+        pado_core::testrun::checked(c)?;
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         let text = format!(
             "에이전트가 코드를 바꿀 때마다 이 프로젝트에서 다음 명령으로 테스트를 실행할까요?\n\n{c}\n\n폴더: {cwd}\n\n직접 고른 명령이 아니라면 취소하세요."
@@ -497,23 +439,9 @@ pub async fn gate_test_set(app: AppHandle, cwd: String, command: Option<String>)
             return Ok(false);
         }
     }
-    let key = project_key(&cwd);
-    let mut all = test_commands(&app);
-    all.insert(key, command.unwrap_or_default());
-    let path = tests_file(&app)?;
-    std::fs::write(path, serde_json::to_string_pretty(&all).unwrap_or_default()).map_err(|e| e.to_string())?;
+    // The dialog above is the user's yes; the shared store does not ask again.
+    pado_core::testrun::store(&crate::host::TauriHost(app), &cwd, command.as_deref())?;
     Ok(true)
-}
-
-#[derive(Serialize)]
-pub struct TestRun {
-    command: String,
-    success: bool,
-    code: Option<i32>,
-    seconds: u64,
-    /// The end of the output, where results and failures are.
-    output: String,
-    timed_out: bool,
 }
 
 /// Runs the project's confirmed test command in `cwd` (the task's folder or copy), for up to ten
@@ -521,50 +449,7 @@ pub struct TestRun {
 #[tauri::command]
 pub async fn gate_test_run(app: AppHandle, cwd: String) -> Result<TestRun, String> {
     checked_place(&app, &cwd)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let command = test_commands(&app).get(&project_key(&cwd)).cloned().filter(|c| !c.is_empty()).ok_or("확인한 테스트 명령이 없어요")?;
-        let start = std::time::Instant::now();
-        let mut child = crate::lsp::hidden_command("cmd")
-            .args(["/d", "/s", "/c", &command])
-            .current_dir(&cwd)
-            .env("CI", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("실행하지 못했어요: {e}"))?;
-        let collect = |r: Option<Box<dyn std::io::Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut s = Vec::new();
-                if let Some(mut r) = r {
-                    let _ = r.read_to_end(&mut s);
-                }
-                String::from_utf8_lossy(&s).into_owned()
-            })
-        };
-        let out = collect(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
-        let err = collect(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>));
-        let limit = std::time::Duration::from_secs(600);
-        let mut timed_out = false;
-        let status = loop {
-            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-                break Some(s);
-            }
-            if start.elapsed() > limit {
-                timed_out = true;
-                let _ = crate::lsp::hidden_command("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).output();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        };
-        let text = format!("{}{}", out.join().unwrap_or_default(), err.join().unwrap_or_default());
-        let lines: Vec<&str> = text.lines().collect();
-        let output = lines[lines.len().saturating_sub(40)..].join("\n");
-        Ok(TestRun { command, success: status.is_some_and(|s| s.success()), code: status.and_then(|s| s.code()), seconds: start.elapsed().as_secs(), output, timed_out })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || pado_core::testrun::run(&crate::host::TauriHost(app), &cwd)).await.map_err(|e| e.to_string())?
 }
 
 // ------------------------------------------------------------------------------- Cross review
@@ -1185,20 +1070,6 @@ mod tests {
         assert_eq!(p.verdict(&f(Level::Warn)), Verdict::Ask);
         assert_eq!(p.verdict(&f(Level::Danger)), Verdict::Ask);
         assert_eq!(Policy { block_at: Some(Level::Danger), ..Policy::default() }.verdict(&f(Level::Danger)), Verdict::Block);
-    }
-
-    #[test]
-    fn suggests_test_commands() {
-        let dir = std::env::temp_dir().join(format!("pado-suggest-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(suggest_tests(&dir), None);
-        std::fs::write(dir.join("package.json"), r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#).unwrap();
-        assert_eq!(suggest_tests(&dir), None);
-        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
-        assert_eq!(suggest_tests(&dir).as_deref(), Some("cargo test"));
-        std::fs::write(dir.join("package.json"), r#"{"scripts":{"test":"vitest run"}}"#).unwrap();
-        assert_eq!(suggest_tests(&dir).as_deref(), Some("npm test"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs Node.js on PATH: `cargo test -- --ignored probe`.
