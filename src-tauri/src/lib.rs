@@ -21,6 +21,7 @@ mod tools;
 mod worktree;
 mod blame;
 mod profiles;
+mod host;
 mod board;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -124,13 +125,13 @@ pub fn run() {
             profiles::profiles_get,
             profiles::profiles_save,
             profiles::profiles_remove,
-            worktree::worktree_supported,
             board::board_load,
             board::board_save,
             board::board_flow_set,
             board::board_progress,
             board::board_commits,
             board::board_commit,
+            worktree::worktree_supported,
             worktree::worktree_create,
             worktree::worktree_apply,
             worktree::worktree_remove,

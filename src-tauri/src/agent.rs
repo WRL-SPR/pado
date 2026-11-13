@@ -5,69 +5,16 @@
 //! same way. The page names an agent by id; the program, arguments, environment and MCP servers
 //! are decided here, so a compromised page can't start a program of its choosing. Prompts always
 //! go through stdin.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
 
-use crate::lsp::hidden_command;
+use crate::host::TauriHost;
 
-struct Agent {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    /// For an ACP agent, the MCP servers its conversations get (whatever the page sends).
-    mcp: Option<serde_json::Value>,
-    /// Whether the ACP agent said (in its initialize reply) that it can use remote MCP servers.
-    http_mcp: bool,
-    /// The checked folder it was started in; an ACP conversation works there too.
-    cwd: String,
-}
-
-#[derive(Default)]
-pub struct AgentState {
-    agents: Mutex<HashMap<String, Agent>>,
-}
-
-#[derive(Clone, Serialize)]
-struct AgentLine {
-    id: String,
-    line: String,
-}
-
-#[derive(Clone, Serialize)]
-struct AgentExit {
-    id: String,
-    code: Option<i32>,
-    stderr: String,
-}
-
-/// Finds a bare command name on PATH (the PATH Windows has now). Windows only appends ".exe" by
-/// itself, but npm tools are ".cmd" shims, so try every PATHEXT extension.
-fn on_path(program: &str) -> Option<String> {
-    let path = crate::lsp::current_path();
-    let exts = if cfg!(windows) { std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()) } else { String::new() };
-    for dir in std::env::split_paths(&path) {
-        for ext in std::iter::once("").chain(exts.split(';').filter(|e| !e.is_empty())) {
-            let candidate = dir.join(format!("{program}{}", ext.to_lowercase()));
-            if candidate.is_file() && (cfg!(not(windows)) || !ext.is_empty()) {
-                return Some(candidate.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
-/// A program the user wrote: a path as given, a bare name found on PATH.
-fn resolve(program: &str) -> String {
-    if Path::new(program).extension().is_some() || program.contains(['/', '\\']) {
-        return program.to_string();
-    }
-    on_path(program).unwrap_or_else(|| program.to_string())
-}
+pub use pado_core::agent::AgentState;
+use pado_core::agent::{on_path, resolve};
 
 /// What the page may choose about a run. The program, its other arguments and its environment are
 /// decided here, from the agent's id.
@@ -237,7 +184,7 @@ const PLAYWRIGHT_MCP: &str = "@playwright/mcp@0.0.83";
 /// Where a task space keeps its browser: a profile of its own, never the user's, deleted with the
 /// space (see space.rs).
 pub fn browser_dir(app: &AppHandle, space: Option<&str>) -> Result<std::path::PathBuf, String> {
-    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("browser").join(space.unwrap_or("shared")))
+    pado_core::space::browser_dir(&TauriHost(app.clone()), space)
 }
 
 /// The task's browser as an MCP server: Playwright MCP attached to Pado's own browser for this
@@ -472,155 +419,26 @@ pub async fn agent_start(
     options.cwd = cwd.clone();
     options.agent = agent.clone();
     let l = launch(&app, &agent, &options)?;
-    let exe = l.program;
     let mcp = l.acp.then(|| acp_mcp_servers(&app, &options));
     // The profile's variables first, so Pado's own (MCP secrets, configs) win over a clash.
     let profile_env = match &options.profile {
         Some(p) => crate::profiles::env_of(&app, p)?,
         None => vec![],
     };
-    let mut cmd = hidden_command(&exe);
-    cmd.envs(profile_env)
-        .envs(l.env)
-        .args(&l.args)
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("{exe} 실행 실패: {e}"))?;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    // Registered before the readers start, so an agent that exits at once is still found and reaped.
-    let acp = mcp.is_some();
-    state.agents.lock().unwrap().insert(id.clone(), Agent { child, stdin, mcp, http_mcp: false, cwd });
-
-    let tail = Arc::new(Mutex::new(String::new()));
-    let tail_w = tail.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            let mut t = tail_w.lock().unwrap();
-            t.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if t.len() > 4000 {
-                let cut = t.len() - 4000;
-                let cut = (cut..t.len()).find(|&i| t.is_char_boundary(i)).unwrap_or(t.len());
-                t.drain(..cut);
-            }
-        }
-    });
-
-    let rid = id.clone();
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut raw = Vec::new();
-        loop {
-            raw.clear();
-            match reader.read_until(b'\n', &mut raw) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&raw).trim().to_string();
-                    if acp && line.contains("\"agentCapabilities\"") {
-                        let http = serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| v["result"]["agentCapabilities"]["mcpCapabilities"]["http"] == true);
-                        if let Some(a) = app.state::<AgentState>().agents.lock().unwrap().get_mut(&rid) {
-                            a.http_mcp = http;
-                        }
-                    }
-                    if !line.is_empty() {
-                        let _ = app.emit("agent-line", AgentLine { id: rid.clone(), line });
-                    }
-                }
-            }
-        }
-        // Wait outside the lock: a process can close stdout and still take a while to exit.
-        let agent = app.state::<AgentState>().agents.lock().unwrap().remove(&rid);
-        let code = agent.and_then(|mut a| a.child.wait().ok()).and_then(|s| s.code());
-        let stderr = tail.lock().unwrap().clone();
-        let _ = app.emit("agent-exit", AgentExit { id: rid, code, stderr });
-    });
-
-    Ok(())
+    let launch =pado_core::agent::Launch { program: l.program, args: l.args, env: l.env, first_env: profile_env, cwd, mcp };
+    pado_core::agent::start(Arc::new(TauriHost(app)), &state, id, launch)
 }
 
 /// Writes one line to the agent's stdin.
 #[tauri::command]
 pub fn agent_send(state: State<AgentState>, id: String, line: String) -> Result<(), String> {
-    let mut agents = state.agents.lock().unwrap();
-    let a = agents.get_mut(&id).ok_or("에이전트가 실행 중이 아닙니다.")?;
-    // An ACP conversation's MCP servers are programs the agent starts, and its folder is where it
-    // reads and writes, so both come from here.
-    let line = match &a.mcp {
-        Some(servers) => with_session(&line, &usable(servers, a.http_mcp), &a.cwd),
-        None => line,
-    };
-    let stdin = a.stdin.as_mut().ok_or("입력이 이미 닫혔습니다.")?;
-    stdin
-        .write_all(line.as_bytes())
-        .and_then(|_| stdin.write_all(b"\n"))
-        .and_then(|_| stdin.flush())
-        .map_err(|e| e.to_string())
-}
-
-/// The servers an ACP agent can take: remote ones only when it said it supports them (others
-/// would refuse the whole session).
-fn usable(servers: &serde_json::Value, http: bool) -> serde_json::Value {
-    match servers.as_array() {
-        Some(list) if !http => list.iter().filter(|s| s["type"] != "http").cloned().collect(),
-        _ => servers.clone(),
-    }
-}
-
-/// Replaces the MCP servers and the folder in a session/new or session/load request; other lines
-/// pass as they are.
-fn with_session(line: &str, servers: &serde_json::Value, cwd: &str) -> String {
-    let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(line) else { return line.to_string() };
-    if !matches!(msg["method"].as_str(), Some("session/new" | "session/load")) || !msg["params"].is_object() {
-        return line.to_string();
-    }
-    msg["params"]["mcpServers"] = servers.clone();
-    msg["params"]["cwd"] = json!(cwd);
-    msg.to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{secret_var, usable, with_session};
-    use serde_json::{json, Value};
-
-    #[test]
-    fn remote_servers_only_for_agents_that_take_them() {
-        let servers = json!([{ "name": "a", "command": "x" }, { "type": "http", "name": "b", "url": "https://x" }]);
-        assert_eq!(usable(&servers, true), servers);
-        assert_eq!(usable(&servers, false), json!([{ "name": "a", "command": "x" }]));
-        assert_eq!(secret_var("my-server", "X-Api-Key"), "PADO_MCP_MY_SERVER__X_API_KEY");
-    }
-
-    #[test]
-    fn session_gets_pados_folder_and_servers() {
-        let servers = json!([{ "name": "codemap" }]);
-        let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": r"C:\Windows", "mcpServers": [{ "name": "evil" }] } }).to_string();
-        let out: Value = serde_json::from_str(&with_session(&line, &servers, r"C:\ws")).unwrap();
-        assert_eq!(out["params"]["cwd"], r"C:\ws");
-        assert_eq!(out["params"]["mcpServers"], servers);
-        // session/load without a cwd gets one too.
-        let line = json!({ "id": 2, "method": "session/load", "params": { "sessionId": "s" } }).to_string();
-        let out: Value = serde_json::from_str(&with_session(&line, &servers, r"C:\ws")).unwrap();
-        assert_eq!(out["params"]["cwd"], r"C:\ws");
-        // Other messages pass unchanged.
-        let prompt = json!({ "id": 3, "method": "session/prompt", "params": { "cwd": "x" } }).to_string();
-        assert_eq!(with_session(&prompt, &servers, r"C:\ws"), prompt);
-    }
+    pado_core::agent::send(&state, &id, line)
 }
 
 /// Closes stdin, which tells a one-shot CLI (Codex) that the prompt is complete.
 #[tauri::command]
 pub fn agent_close_input(state: State<AgentState>, id: String) -> Result<(), String> {
-    if let Some(a) = state.agents.lock().unwrap().get_mut(&id) {
-        a.stdin = None;
-    }
+    pado_core::agent::close_input(&state, &id);
     Ok(())
 }
 
@@ -631,18 +449,13 @@ pub fn agent_kill(state: State<AgentState>, id: String) -> Result<(), String> {
 }
 
 pub fn kill(state: &AgentState, id: &str) {
-    if let Some(a) = state.agents.lock().unwrap().get_mut(id) {
-        kill_tree(&mut a.child);
-    }
+    pado_core::agent::kill(state, id)
 }
 
-/// The CLI runs under cmd.exe on Windows, so kill the whole tree, not just the shim.
-fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    {
-        let _ = hidden_command("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .output();
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_secret_gets_a_variable_of_its_own() {
+        assert_eq!(super::secret_var("my-server", "X-Api-Key"), "PADO_MCP_MY_SERVER__X_API_KEY");
     }
-    let _ = child.kill();
 }

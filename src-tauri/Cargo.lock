@@ -2418,6 +2418,7 @@ name = "pado"
 version = "0.1.0"
 dependencies = [
  "keyring",
+ "pado-core",
  "portable-pty",
  "serde",
  "serde_json",
@@ -2429,6 +2430,16 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pado-core"
+version = "0.1.0"
+dependencies = [
+ "keyring",
+ "portable-pty",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

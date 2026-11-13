@@ -1,0 +1,24 @@
+//! Pado's backend, apart from any window. The Tauri app and the native shell both sit on this
+//! crate, so nothing here may name Tauri, a webview or a UI toolkit. What the backend needs from
+//! the shell around it (where data lives, asking the user, telling the screen) comes through
+//! [`Host`].
+//!
+//! Moving in module by module (ROADMAP.md, "가벼움 목표와 네이티브 전환"); what is still in
+//! `src-tauri/src` has not moved yet.
+pub mod agent;
+pub mod appstate;
+pub mod checkpoint;
+pub mod folders;
+pub mod host;
+pub mod memory;
+pub mod migrate;
+pub mod places;
+pub mod proc;
+pub mod profiles;
+pub mod pty;
+pub mod space;
+pub mod taskstore;
+pub mod url;
+pub mod worktree;
+
+pub use host::{Confirm, DirHost, Host};

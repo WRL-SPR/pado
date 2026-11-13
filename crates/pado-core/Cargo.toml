@@ -1,0 +1,13 @@
+[package]
+name = "pado-core"
+version = "0.1.0"
+description = "Pado's backend without a window: what every Pado shell (Tauri now, native next) shares"
+authors = ["The Pado authors"]
+license = "GPL-3.0-or-later"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring = { version = "3", features = ["windows-native"] }
+portable-pty = "0.9"
