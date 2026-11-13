@@ -11,6 +11,7 @@ import { rememberedOptions } from "./prefs";
 import { phaseOf, type Task, type TaskStore } from "./tasks";
 import { PERMISSION_MODES } from "./ModeMenu";
 import { AgentAvatar } from "./TaskView";
+import { WorkBoardPanel } from "./WorkBoardPanel";
 
 const STATUS: Record<string, string> = { idle: "기다림", starting: "시작하는 중", running: "일하는 중", waiting: "허락 대기", error: "오류" };
 
@@ -47,7 +48,29 @@ function nowLine(s: AgentSession["state"]) {
   return "";
 }
 
-function Card({ n, task, chosen, onChoose, onOpen }: { n: number; task: Task; chosen: boolean; onChoose: () => void; onOpen: () => void }) {
+/**
+ * Starts a session the way a profile says, with `text` as its first request. Throws what the user
+ * should be told when it can't.
+ */
+export async function startSession(store: TaskStore, p: SessionProfile, agents: AgentInfo[], text: string, title?: string): Promise<Task> {
+  const agent = agents.find((a) => a.id === p.agent);
+  if (!agent || agent.status !== "ready") throw `${agent?.label ?? p.agent}을(를) 지금 쓸 수 없어요. 에이전트 연결 화면에서 확인해 주세요.`;
+  // The role first: a copy made before a failure here would be left behind.
+  const role = p.role ? { name: p.role, preamble: rolePreamble(p.role, (await library.read(p.role)).skill_md) } : undefined;
+  let cwd = store.root;
+  let copy: { path: string; base: string } | undefined;
+  if (p.place === "copy") {
+    const c = await worktree.create(store.root, `t-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`);
+    copy = { path: c.path, base: c.base };
+    cwd = c.cwd.replace(/\//g, "\\");
+  }
+  const session = createSession(agent, cwd, p.mode);
+  session.useProfile({ id: p.id, name: p.name }, p.options);
+  if (role) session.setRole(role);
+  return store.create(session, text, copy, { title });
+}
+
+function Card({ n, task, job, chosen, onChoose, onOpen }: { n: number; task: Task; job?: string; chosen: boolean; onChoose: () => void; onOpen: () => void }) {
   const s = useSyncExternalStore(task.session.subscribe, task.session.getState);
   const phase = phaseOf(s);
   const tokens = tokenText(s.tokens);
@@ -77,6 +100,7 @@ function Card({ n, task, chosen, onChoose, onOpen }: { n: number; task: Task; ch
         {s.model && <span className="muted">· {s.model}</span>}
         {task.worktree && task.worktree.state !== "removed" && <span className="muted">· 따로 작업</span>}
       </div>
+      {job && <p className="board-job small" title="작업판에서 맡은 일">맡은 일: {job}</p>}
       <p className="board-now small">{nowLine(s) || <span className="muted">아직 없음</span>}</p>
       <div className="board-foot small muted">
         <span>{tokens ?? (s.context ? `문맥 ${Math.round((s.context.used / s.context.size) * 100)}%` : "토큰 정보 없음")}</span>
@@ -217,6 +241,8 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
   const [roles, setRoles] = useState<Procedure[]>([]);
   const [canCopy, setCanCopy] = useState(false);
   const [starting, setStarting] = useState(false);
+  // The cards show the item each session has from the work board.
+  useSyncExternalStore(store.board.subscribe, store.board.getState);
   // Re-render when any session changes, for the totals.
   const [, bump] = useState(0);
   useEffect(() => {
@@ -275,27 +301,10 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
       setNote({ tone: "error", text: "시작할 프로필을 골라 주세요." });
       return;
     }
-    const agent = agents.find((a) => a.id === p.agent);
-    if (!agent || agent.status !== "ready") {
-      setNote({ tone: "error", text: `${agent?.label ?? p.agent}을(를) 지금 쓸 수 없어요. 에이전트 연결 화면에서 확인해 주세요.` });
-      return;
-    }
     setStarting(true);
     setNote(null);
     try {
-      // The role first: a copy made before a failure here would be left behind.
-      const role = p.role ? { name: p.role, preamble: rolePreamble(p.role, (await library.read(p.role)).skill_md) } : undefined;
-      let cwd = store.root;
-      let copy: { path: string; base: string } | undefined;
-      if (p.place === "copy") {
-        const c = await worktree.create(store.root, `t-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`);
-        copy = { path: c.path, base: c.base };
-        cwd = c.cwd.replace(/\//g, "\\");
-      }
-      const session = createSession(agent, cwd, p.mode);
-      session.useProfile({ id: p.id, name: p.name }, p.options);
-      if (role) session.setRole(role);
-      const task = store.create(session, text, copy);
+      const task = await startSession(store, p, agents, text);
       setDraft("");
       setChosen((c) => [...c, task.id]);
       setNote({ tone: "info", text: `'${p.name}' 프로필로 새 세션을 시작했어요.` });
@@ -369,6 +378,7 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
               key={t.id}
               n={i + 1}
               task={t}
+              job={store.board.jobOf(t.id)?.title}
               chosen={chosen.includes(t.id)}
               onChoose={() => setChosen((c) => (c.includes(t.id) ? c.filter((x) => x !== t.id) : [...c, t.id]))}
               onOpen={() => onOpenTask(t.id)}
@@ -378,6 +388,8 @@ export function SessionBoard({ store, onOpenTask }: { store: TaskStore; onOpenTa
       ) : (
         <p className="muted">아직 세션이 없어요. 프로필을 만들고 '새 세션'으로 시작하거나, 새 작업에서 시작하세요.</p>
       )}
+
+      <WorkBoardPanel board={store.board} tasks={ordered} profiles={list} onOpenTask={onOpenTask} startWith={(p, text, title) => startSession(store, p, agents, text, title)} />
 
       <section className="board-profiles" aria-label="세션 프로필">
         <div className="board-head">

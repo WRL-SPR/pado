@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { Board, Flow } from "../agents/boardLogic";
 
 export interface DirEntry {
   name: string;
@@ -430,6 +431,19 @@ export const worktree = {
   remove: (root: string, path: string, cwd?: string) => invoke<void>("worktree_remove", { root, path, cwd }),
   unapplied: (path: string) => invoke<string[]>("worktree_unapplied", { path }),
   leftovers: (root: string, owned: string[]) => invoke<{ path: string; base: string }[]>("worktree_leftovers", { root, owned }),
+};
+
+/** The folder's work board and its progress log; see src-tauri/src/board.rs. */
+export const boardApi = {
+  load: (root: string) => invoke<{ board: Board; flow: Flow; progress: string[] }>("board_load", { root }),
+  /** A flow that checks less shows a native confirmation first; null when declined. */
+  setFlow: (root: string, flow: Flow) => invoke<Flow | null>("board_flow_set", { root, flow }),
+  save: (root: string, board: Board) => invoke<void>("board_save", { root, board }),
+  /** Adds a line to the log; returns its end. */
+  progress: (root: string, line: string) => invoke<string[]>("board_progress", { root, line }),
+  commits: (cwd: string) => invoke<string[]>("board_commits", { cwd }),
+  /** Commits only these files (relative to `cwd`); the new commit's short id. */
+  commit: (cwd: string, files: string[], message: string) => invoke<string>("board_commit", { cwd, files, message }),
 };
 
 /** Saved tasks of a folder, one JSON text each; see src-tauri/src/taskstore.rs. */

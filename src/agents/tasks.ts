@@ -3,6 +3,7 @@
 import { savedTasks, space, worktree as wt } from "../lib/ipc";
 import { AcpSession, type AcpSpec } from "./acp";
 import { AgentSession, type AgentKind, type SessionState } from "./session";
+import { WorkBoard } from "./board";
 
 /** A task that works in its own copy of the repository instead of the open folder. */
 export interface TaskWorktree {
@@ -90,7 +91,11 @@ export class TaskStore {
   /** False until the saved tasks are read back; before that an empty list means "not yet", not "none". */
   loaded = false;
 
+  /** The folder's work board; it lives as long as the tasks do, so it sees turns end with its page closed. */
+  readonly board: WorkBoard;
+
   constructor(readonly root: string) {
+    this.board = new WorkBoard(this);
     this.load();
   }
 
@@ -209,15 +214,16 @@ export class TaskStore {
     session: AgentSession,
     prompt: string,
     worktree?: { path: string; base: string },
-    extra?: { delegated?: boolean; compare?: TaskCompare },
+    extra?: { delegated?: boolean; compare?: TaskCompare; title?: string },
   ): Task {
+    const { title, ...rest } = extra ?? {};
     const task: Task = {
       id: crypto.randomUUID(),
-      title: titleFrom(prompt),
+      title: title ? titleFrom(title) : titleFrom(prompt),
       session,
       createdAt: Date.now(),
       worktree: worktree && { ...worktree, state: "open", applied: 0 },
-      ...extra,
+      ...rest,
     };
     session.space = spaceOf(task.id, worktree);
     this.watch(task);

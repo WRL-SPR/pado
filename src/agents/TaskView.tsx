@@ -23,6 +23,7 @@ import { Markdown } from "./Markdown";
 import { Terminal } from "../components/Terminal";
 import { type AgentSession, type Change, type Item, type SessionState } from "./session";
 import type { Task, TaskStore } from "./tasks";
+import { Scorecard } from "./Scorecard";
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
 
@@ -560,6 +561,7 @@ function CompareBar({ task, store, onOpenTask }: { task: Task; store: TaskStore;
           </button>
         )}
       </div>
+      {candidates.length > 1 && <Scorecard candidates={candidates} current={task.id} chosen={chosen} onOpenTask={onOpenTask} />}
       {chosen && (
         <div className="muted compare-note">
           {chosen === task.id ? "이 결과를 골라서 원래 폴더로 가져왔어요." : "다른 후보를 골랐어요. 이 후보의 작업 공간은 지웠어요."}

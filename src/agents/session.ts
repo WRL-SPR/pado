@@ -50,6 +50,14 @@ export type TestState =
 
 export type Status = "idle" | "starting" | "running" | "waiting" | "error";
 
+/** A turn that just ended: the files it changed and the id of its check item, when it changed any. */
+export interface TurnEnd {
+  /** The user stopped it. */
+  stopped: boolean;
+  files: string[];
+  check?: string;
+}
+
 export interface Usage {
   fiveHour?: number;
   sevenDay?: number;
@@ -668,13 +676,23 @@ export class AgentSession {
     // which the next turn starts over.
     void this.collectChanges(id)
       .then(() => this.checkTurn())
-      .catch(() => {})
+      .catch(() => undefined)
+      // The work board judges the turn (and may send it back) before anything queued goes out.
+      .then((check) => Promise.all([...this.turnListeners].map((l) => Promise.resolve(l({ stopped, files: [...this.turnFiles], check })).catch(() => {}))))
       .then(() => {
         const [next, ...rest] = this.state.queued ?? [];
         if (next === undefined || stopped || this.busy) return;
         this.set({ queued: rest.length ? rest : undefined });
         void this.send(next);
       });
+  }
+
+  private turnListeners = new Set<(turn: TurnEnd) => void | Promise<void>>();
+
+  /** Calls `cb` after each turn, once its changes are collected and checked; queued messages wait for it. */
+  onTurnEnd(cb: (turn: TurnEnd) => void | Promise<void>) {
+    this.turnListeners.add(cb);
+    return () => void this.turnListeners.delete(cb);
   }
 
   /** Each changed file as it was when the turn began (from the turn's snapshot), by lower-case path. */
@@ -684,9 +702,9 @@ export class AgentSession {
    * The verification gate's check of the turn just ended: risk signals, the blast radius, and the
    * project's tests (once the user has confirmed the command). Never applies or merges anything.
    */
-  private async checkTurn() {
+  private async checkTurn(): Promise<string | undefined> {
     const paths = [...this.turnFiles];
-    if (!paths.length) return;
+    if (!paths.length) return undefined;
     const files: ChangedFile[] = await Promise.all(
       paths.map(async (path) => {
         const after = await fs.readFile(path).then((b) => decoder.decode(b), () => null);
@@ -710,6 +728,7 @@ export class AgentSession {
     else this.patchCheck(id, () => ({ test: info?.off ? { state: "off" } : { state: "ask", suggestion: info?.suggestion ?? null } }));
     this.patchCheck(id, () => ({ status: "done" }));
     this.reportCheck(id);
+    return id;
   }
 
   /** Which changed functions other code calls, from the language servers (best effort, a few files). */
