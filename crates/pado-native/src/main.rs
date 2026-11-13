@@ -6,6 +6,7 @@
 //! not read.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
+mod finder;
 mod git_info;
 mod workspace;
 mod native_ui;
@@ -37,7 +38,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent,
     ]
 );
 
@@ -51,6 +52,8 @@ fn colour(kind: Kind) -> u32 {
     theme::syntax(kind)
 }
 const GUTTER: f32 = 64.;
+/// How wide the strip at the editor's right edge is where the scroll bar sits.
+const SCROLL_BAR: f32 = 12.;
 const ASYNC_SYNTAX_BYTES: usize = 128 * 1024;
 
 /// An open file that isn't the one being shown: its text, its undo, and where the cursor was.
@@ -106,6 +109,20 @@ struct Editor {
     /// The folder down the side; None when a lone file was opened from nowhere.
     tree: Option<Tree>,
     sidebar: bool,
+    /// The box that opens a file by a few letters of its name, while it is up.
+    finder: Option<finder::Finder>,
+    finder_focus: FocusHandle,
+    finder_bounds: Option<Bounds<Pixels>>,
+    /// How wide the tree and the work panel are; the user drags the gap beside them.
+    side_width: f32,
+    panel_width: f32,
+    /// Which of the two is being dragged: 1 the tree, 2 the work panel.
+    resizing: u8,
+    /// The scroll bar of the editor is being dragged.
+    scrolling: bool,
+    /// The conversation follows its newest message.
+    chat_scroll: gpui::ScrollHandle,
+    chat_seen: (Option<String>, usize),
     /// The unsaved tab the user was just warned about closing.
     armed: Option<PathBuf>,
     /// The cursors besides the main one (`anchor`, `head`).
@@ -184,6 +201,15 @@ impl Editor {
             parked: HashMap::new(),
             tree: None,
             sidebar: true,
+            finder: None,
+            finder_focus: cx.focus_handle(),
+            finder_bounds: None,
+            side_width: 250.,
+            panel_width: 380.,
+            resizing: 0,
+            scrolling: false,
+            chat_scroll: gpui::ScrollHandle::new(),
+            chat_seen: (None, 0),
             armed: None,
             more: vec![],
             changes: None,
@@ -399,6 +425,7 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
+        if self.finder.as_mut().is_some_and(|f| f.poll()) { cx.notify(); }
         if let Some(job) = &self.syntax_job {
             match job.try_recv() {
                 Ok((path, epoch, revision, syntax)) => {
@@ -1134,6 +1161,44 @@ impl Editor {
         }
         cx.notify();
     }
+    /// Ctrl+P: the box that opens a file by a few letters of its name.
+    fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else {
+            self.note = "폴더를 열면 파일을 찾을 수 있어요".into();
+            return cx.notify();
+        };
+        if let Some(w) = self.workspace.as_mut() { w.typing = false; }
+        self.finder = Some(finder::Finder::open(&root));
+        window.focus(&self.finder_focus);
+        cx.notify();
+    }
+    fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        self.finder_bounds = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+    /// Opens the file the box's keys are on.
+    fn finder_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = self.finder.as_ref().and_then(|f| f.chosen().map(String::from));
+        let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+        self.close_finder(window, cx);
+        if let (Some(file), Some(root)) = (picked, root) {
+            self.load(root.join(file), cx);
+        }
+    }
+    /// Ctrl+L: to the box where the agent is asked, opening the panel if it is away.
+    fn focus_agent(&mut self, _: &FocusAgent, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        if let Some(w) = self.workspace.as_mut() {
+            w.open = true;
+            w.view = workspace::View::Tasks;
+            w.typing = true;
+            w.input.get_or_insert_with(ai::Prompt::chat);
+            window.focus(&self.native_input_focus);
+        }
+        cx.notify();
+    }
     fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
         cx.spawn(async move |this, cx| {
@@ -1146,9 +1211,21 @@ impl Editor {
         .detach();
     }
 
+    /// Puts the line that far down the scroll bar at the top.
+    fn scroll_to_y(&mut self, y: Pixels) {
+        let Some(bounds) = self.bounds else { return };
+        let last = self.text().len_lines().saturating_sub(1) as f32;
+        let share = ((y - bounds.top()) / bounds.size.height).clamp(0., 1.);
+        self.scroll = (share * (last + self.rows as f32) - self.rows as f32 / 2.).clamp(0., last).floor();
+    }
     fn mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(w)=self.workspace.as_mut(){w.typing=false;}
         self.ai_prompt = None;
+        if self.path.is_some() && self.bounds.is_some_and(|b| e.position.x >= b.right() - px(SCROLL_BAR) && self.text().len_lines() > self.rows) {
+            self.scrolling = true;
+            self.scroll_to_y(e.position.y);
+            return cx.notify();
+        }
         self.selecting = true;
         self.goal_col = None;
         // Alt and a click leaves the cursors there are and adds one.
@@ -1165,8 +1242,13 @@ impl Editor {
     }
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
+        self.scrolling = false;
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scrolling {
+            self.scroll_to_y(e.position.y);
+            return cx.notify();
+        }
         if self.selecting {
             self.move_to(self.offset_at(e.position), true, cx);
         }
@@ -1242,6 +1324,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if self.finder.is_some() { return self.finder_bounds; }
         if self.workspace.as_ref().is_some_and(|w| w.typing) { return self.native_input_bounds; }
         let bounds = self.bounds?;
         let (line, col) = self.position(self.from_utf16(&range).start);
@@ -1310,6 +1393,11 @@ impl Element for Lines {
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
         let ghost = ed.suggestion.as_ref().filter(|s| !s.editing).map(|s| (s.stamp.range.start, s.replacement.clone()));
+        let palette = ui::pal();
+        // The line the cursor is on is lit, unless something is selected: then the selection speaks.
+        let cursor_line = (all.len() == 1 && all[0].range().is_empty()).then(|| ed.position(ed.head).0);
+        let (total, top, dragging) = (ed.text().len_lines(), ed.scroll, ed.scrolling);
+        let marks: Vec<(usize, bool)> = ed.problems.iter().map(|d| (d.line as usize, d.severity <= 1)).collect();
 
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
         let focused = focus.is_focused(window);
@@ -1321,7 +1409,12 @@ impl Element for Lines {
             let chars = text.chars().count();
             let byte_of = |col: usize| text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
             let number: SharedString = format!("{:>5}", line + 1).into();
-            let shaped_number = window.text_system().shape_line(number.clone(), font_size, &[run(number.len(), 0x5c6370)], None);
+            let lit = cursor_line == Some(line);
+            if lit {
+                window.paint_quad(fill(Bounds::from_corners(point(bounds.left(), y), point(bounds.right(), y + height)), gpui::rgb(palette.raised)));
+            }
+            let number_run = TextRun { len: number.len(), font: style.font(), color: gpui::rgb(if lit { palette.fg2 } else { palette.fg4 }).into(), background_color: None, underline: None, strikethrough: None };
+            let shaped_number = window.text_system().shape_line(number.clone(), font_size, &[number_run], None);
             // Coloured stretches with plain text between them; a span never ends inside a char.
             let mut runs = vec![];
             let mut at = 0;
@@ -1380,6 +1473,22 @@ impl Element for Lines {
             shown.push((line, shaped));
         }
 
+        // The scroll bar: where this screenful is in the file, and where its problems are.
+        if total > rows {
+            let (track_top, track) = (bounds.top(), bounds.size.height);
+            let span = (total + rows) as f32;
+            let x = bounds.right() - px(SCROLL_BAR - 3.);
+            for (line, error) in marks {
+                let y = track_top + track * (line as f32 / span);
+                window.paint_quad(fill(Bounds::new(point(bounds.right() - px(4.), y), size(px(4.), px(2.))), gpui::rgb(if error { palette.err } else { palette.warn })));
+            }
+            let thumb = (track * (rows as f32 / span)).max(px(28.));
+            let y = track_top + (track - thumb) * (top / (total - 1).max(1) as f32).clamp(0., 1.);
+            let mut bar = fill(Bounds::new(point(x, y), size(px(6.), thumb)), gpui::Rgba { a: if dragging { 0.34 } else { 0.18 }, ..gpui::rgb(palette.fg) });
+            bar.corner_radii = gpui::Corners::all(px(3.));
+            window.paint_quad(bar);
+        }
+
         self.editor.update(cx, |ed, _| {
             ed.shown = shown;
             ed.bounds = Some(bounds);
@@ -1399,6 +1508,10 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.render_workspace(cx);
         let rail = self.render_rail(cx);
+        let finder = self.render_finder(cx);
+        let wide = window.viewport_size().width;
+        // What the agent is and may do, for the status bar.
+        let agent = self.workspace.as_ref().map(|w| (w.agent.clone(), w.writable, !w.busy.is_empty()));
         let (line, col) = self.position(self.head);
         let here = self.problems.iter().find(|d| (d.line as usize..=d.end_line as usize).contains(&line)).map(|d| d.message.lines().next().unwrap_or_default().to_string());
         let breadcrumb = self.path.as_ref().map(|path| {
@@ -1472,7 +1585,7 @@ impl Render for Editor {
         let side = rows.map(|(root, rows)| {
             ui::panel()
                 .id("tree")
-                .w(px(250.))
+                .w(px(self.side_width))
                 .h_full()
                 .flex_none()
                 .text_size(px(12.5))
@@ -1518,9 +1631,17 @@ impl Render for Editor {
                 .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
                 .cursor(CursorStyle::PointingHand)
                 .child(ui::icon("folder-open", 14., p.fg3))
-                .child(project.unwrap_or_else(|| "폴더 열기".into()))
+                .child(project.clone().unwrap_or_else(|| "폴더 열기".into()))
                 .tooltip(ui::tip("폴더 열기"))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(div().id("search-button").w(px(380.)).h(px(28.)).flex_shrink().min_w(px(0.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(8.)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_color(c(p.fg3))
+                .hover(move |style| style.border_color(c(p.line_strong)).text_color(c(p.fg2)))
+                .cursor(CursorStyle::PointingHand)
+                .child(ui::icon("search", 14., p.fg3))
+                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if project.is_some() { "파일 찾기" } else { "폴더를 열면 파일을 찾을 수 있어요" }))
+                .child(ui::kbd("Ctrl P"))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(div().flex().gap(px(2.)).pr(px(8.))
                 .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
@@ -1534,10 +1655,30 @@ impl Render for Editor {
             .child(control("window-min", "minus", 15., WindowControlArea::Min))
             .child(control("window-max", if window.is_maximized() { "copy" } else { "square" }, 12., WindowControlArea::Max))
             .child(control("window-close", "x", 16., WindowControlArea::Close));
+        let has_side = side.is_some();
+        let has_panel = panel.is_some();
+        let splitter = |which: u8| {
+            div().id(("splitter", which as usize)).w(px(ui::GAP)).h_full().flex_none().cursor(CursorStyle::ResizeLeftRight).flex().items_center().justify_center()
+                .child(div().w(px(2.)).h(px(64.)).rounded(px(1.)).when(self.resizing == which, |v| v.bg(c(p.fg4))))
+                .hover(move |style| style.bg(c(p.line)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { this.resizing = which; cx.stop_propagation(); cx.notify(); }))
+        };
+        let (left_gap, right_gap) = (has_side.then(|| splitter(1)), has_panel.then(|| splitter(2)));
         let shortcut = |what: &'static str, keys: &[&'static str]| div().flex().items_center().gap(px(18.)).child(div().w(px(120.)).flex().justify_end().child(what)).child(div().w(px(120.)).flex().gap(px(4.)).children(keys.iter().map(|k| ui::kbd(k))));
-        div().size_full().on_action(cx.listener(Self::quit)).font(font(ui::UI)).text_size(px(13.)).flex().flex_col().bg(c(p.window)).text_color(c(p.fg)).child(titlebar).child(
+        div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open)).on_action(cx.listener(Self::focus_agent))
+        // A gap between panels being dragged: the pointer may be anywhere in the window meanwhile.
+        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+            match this.resizing {
+                1 => this.side_width = (f32::from(e.position.x) - 48.).clamp(170., 520.),
+                2 => this.panel_width = (f32::from(wide - e.position.x) - ui::GAP * 2.).clamp(300., 720.),
+                _ => return,
+            }
+            cx.notify();
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| { if this.resizing != 0 { this.resizing = 0; cx.notify(); } }))
+        .font(font(ui::UI)).text_size(px(13.)).flex().flex_col().bg(c(p.window)).text_color(c(p.fg)).child(titlebar).child(
         div().flex_1().min_h(px(0.)).flex().flex_row().pr(px(ui::GAP)).child(rail).child(
-        div().flex_1().min_w(px(0.)).h_full().flex().flex_row().gap(px(ui::GAP)).children(side).child(
+        div().flex_1().min_w(px(0.)).h_full().flex().flex_row().children(side).children(left_gap).child(
         ui::panel()
             .h_full()
             .flex_1()
@@ -1634,12 +1775,18 @@ impl Render for Editor {
                         .child(ui::mark(72., p.line_strong, theme::blend(theme::SEAL, p.panel, 0.35)))
                         .child(div().text_size(px(14.)).text_color(c(p.fg2)).child("생각에서 코드까지, 가볍게."))
                         .child(div().flex().flex_col().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3))
+                            .child(shortcut("파일 찾기", &["Ctrl", "P"]))
+                            .child(shortcut("에이전트에게 요청", &["Ctrl", "L"]))
                             .child(shortcut("파일 열기", &["Ctrl", "O"]))
                             .child(shortcut("탐색기 보기/숨기기", &["Ctrl", "B"]))
                             .child(shortcut("열린 파일 전환", &["Ctrl", "Tab"]))
-                            .child(shortcut("저장", &["Ctrl", "S"])))),
+                            .child(shortcut("저장", &["Ctrl", "S"])))
+                        // The two ways in, as things to press: nobody has to know a key first.
+                        .child(div().flex().gap(px(8.)).pt(px(6.))
+                            .child(ui::primary("empty-open-folder", "폴더 열기").on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| { cx.stop_propagation(); this.open_project(e, window, cx); })))
+                            .child(ui::secondary("empty-open-file", "파일 열기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))),
             ),
-        ).children(panel))).child(
+        ).children(right_gap).children(panel))).child(
             div().h(px(28.)).flex_none().px(px(14.)).flex().items_center().gap(px(16.)).text_size(px(12.)).text_color(c(p.fg3))
                 .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(ui::dot(if here.is_some() { p.warn } else { p.ok })).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(status.to_string())))
                 // Who last changed the line gives way first when the window is narrow; where the cursor is never does.
@@ -1648,8 +1795,17 @@ impl Render for Editor {
                 .when(selection_count > 1, |view| view.child(div().flex_none().child(format!("커서 {selection_count}"))))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
-                .child(div().flex_none().child("UTF-8")),
+                .child(div().flex_none().child("UTF-8"))
+                // Which agent, what it may do, and whether it is at work; a press goes to it.
+                .when_some(agent, |view, (name, writable, busy)| view.child(div().id("status-agent").flex_none().h(px(22.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).text_color(c(p.fg2))
+                    .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(ui::dot(if busy { p.accent } else { p.fg4 }))
+                    .child(format!("{name} · {}{}", if writable { "수정 허용" } else { "읽기 전용" }, if busy { " · 일하는 중" } else { "" }))
+                    .tooltip(ui::tip("에이전트에게 요청 (Ctrl+L)"))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx))))),
         )
+        .children(finder)
     }
 }
 
@@ -1734,6 +1890,18 @@ fn main() {
             KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
             KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("ctrl-p", QuickOpen, None),
+            KeyBinding::new("ctrl-l", FocusAgent, None),
+            KeyBinding::new("up", Up, Some("Finder")),
+            KeyBinding::new("down", Down, Some("Finder")),
+            KeyBinding::new("enter", Enter, Some("Finder")),
+            KeyBinding::new("escape", OneCursor, Some("Finder")),
+            KeyBinding::new("backspace", Backspace, Some("Finder")),
+            KeyBinding::new("delete", Delete, Some("Finder")),
+            KeyBinding::new("left", Left, Some("Finder")),
+            KeyBinding::new("right", Right, Some("Finder")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("Finder")),
+            KeyBinding::new("ctrl-v", Paste, Some("Finder")),
         ]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

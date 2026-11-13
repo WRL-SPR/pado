@@ -187,6 +187,9 @@ impl Editor {
             ))
     }
     pub fn workspace_input(&self) -> Option<&ai::Prompt> {
+        if let Some(finder) = self.finder.as_ref() {
+            return Some(&finder.prompt);
+        }
         self.workspace
             .as_ref()
             .filter(|w| w.typing)
@@ -194,6 +197,9 @@ impl Editor {
             .or(self.ai_prompt.as_ref())
     }
     pub fn workspace_input_mut(&mut self) -> Option<&mut ai::Prompt> {
+        if let Some(finder) = self.finder.as_mut() {
+            return Some(&mut finder.prompt);
+        }
         self.workspace
             .as_mut()
             .filter(|w| w.typing)
@@ -266,12 +272,21 @@ impl Editor {
         let focus = self.native_input_focus.clone();
         let p = pal();
         let busy = tasks.iter().any(|t| t.2);
+        let working = w.selected_busy();
+        let width = self.panel_width;
+        // A new message, or another task: the conversation goes to its newest end.
+        let seen = (selected.clone(), active.as_ref().and_then(|t| t["state"]["items"].as_array().map(|a| a.len())).unwrap_or(0) + working as usize);
+        if view == View::Tasks && self.chat_seen != seen {
+            self.chat_seen = seen;
+            self.chat_scroll.scroll_to_bottom();
+        }
+        let chat_scroll = self.chat_scroll.clone();
         let talk = active.as_ref().map(|t| {
             t["state"]["items"].as_array().into_iter().flatten().rev().take(12).collect::<Vec<_>>().into_iter().rev()
                 .filter_map(|item| item["text"].as_str().map(|s| (item["kind"] == "user", s.chars().take(4000).collect::<String>())))
                 .collect::<Vec<_>>()
         });
-        let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
+        let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
             .when(loading, |v| v.child(ui::muted("읽는 중…")))
             .when(!error.is_empty(), |v| v.child(div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(c(p.err_bg)).border_1().border_color(c(p.err_line)).text_size(px(12.5)).text_color(c(p.err)).child(error)))
             .when(view == View::Agents, |v| {
@@ -352,12 +367,14 @@ impl Editor {
                 .when_some(talk, |v, talk| {
                     v.child(div().pt(px(10.)).border_t_1().border_color(c(p.line)).flex().flex_col().gap(px(10.)).children(talk.into_iter().map(|(user, text)| {
                         if user {
-                            div().flex().justify_end().child(div().max_w(px(310.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).child(text))
+                            div().flex().justify_end().child(div().max_w(px(width - 70.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).child(text))
                         } else {
                             div().text_color(c(theme::blend(p.fg, p.panel, 0.88))).child(text)
                         }
                     })))
                 })
+                // Something is happening even when nothing has been said yet.
+                .when(working, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::dot(p.accent)).child(format!("{agent}가 일하는 중이에요…"))))
             })
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
@@ -463,7 +480,7 @@ impl Editor {
         let has_text = input.as_ref().is_some_and(|s| !s.trim().is_empty());
         Some(
             ui::panel()
-                .w(px(380.))
+                .w(px(width))
                 .key_context("NativePrompt")
                 .track_focus(&self.native_input_focus)
                 .on_action(cx.listener(|this, _: &crate::Backspace, _, cx| {
@@ -774,6 +791,116 @@ impl Editor {
                         )
                     })),
             )
+    }
+    /// The box that opens a file by a few letters of its name, over everything else.
+    pub fn render_finder(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let finder = self.finder.as_mut()?;
+        finder.refresh();
+        let p = pal();
+        let typed = finder.prompt.text.clone();
+        let reading = finder.job.is_some();
+        let full = finder.files.len() >= crate::finder::LIMIT;
+        let rows: Vec<(usize, String, bool)> = finder.hits.iter().enumerate().map(|(i, hit)| (i, finder.files[*hit].clone(), i == finder.at)).collect();
+        let entity = cx.entity();
+        let focus = self.finder_focus.clone();
+        Some(
+            div()
+                .id("finder-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .justify_center()
+                .pt(px(64.))
+                .bg(gpui::rgba(if crate::theme::name() == "Pado Paper" { 0x0000002e } else { 0x00000059 }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_finder(window, cx)))
+                .child(
+                    div()
+                        .id("finder")
+                        .key_context("Finder")
+                        .track_focus(&self.finder_focus)
+                        .on_action(cx.listener(|this, _: &crate::OneCursor, window, cx| this.close_finder(window, cx)))
+                        .on_action(cx.listener(|this, _: &crate::Enter, window, cx| this.finder_pick(window, cx)))
+                        .on_action(cx.listener(|this, _: &crate::Up, _, cx| { if let Some(f) = this.finder.as_mut() { f.step(-1); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::Down, _, cx| { if let Some(f) = this.finder.as_mut() { f.step(1); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::Backspace, _, cx| { if let Some(f) = this.finder.as_mut() { f.prompt.backspace(); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::Delete, _, cx| { if let Some(f) = this.finder.as_mut() { f.prompt.delete(); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::Left, _, cx| { if let Some(f) = this.finder.as_mut() { f.prompt.move_cursor(false, false); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::Right, _, cx| { if let Some(f) = this.finder.as_mut() { f.prompt.move_cursor(true, false); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::SelectAll, _, cx| { if let Some(f) = this.finder.as_mut() { f.prompt.selection = 0..f.prompt.text.encode_utf16().count(); } cx.notify(); }))
+                        .on_action(cx.listener(|this, _: &crate::Paste, _, cx| {
+                            // A path copied from somewhere else: its first line.
+                            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                                if let Some(f) = this.finder.as_mut() {
+                                    f.prompt.replace(None, text.lines().next().unwrap_or(""), None, false);
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .w(px(620.))
+                        .max_w(gpui::relative(0.92))
+                        .h_auto()
+                        .mb_auto()
+                        .flex()
+                        .flex_col()
+                        .bg(c(p.raised))
+                        .border_1()
+                        .border_color(c(p.line_strong))
+                        .rounded(px(12.))
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .child(
+                            div().relative().h(px(46.)).flex_none().flex().items_center().gap(px(10.)).px(px(14.)).border_b_1().border_color(c(p.line))
+                                .child(
+                                    canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                                        entity.update(cx, |editor, _| editor.finder_bounds = Some(bounds));
+                                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                                    })
+                                    .absolute()
+                                    .size_full(),
+                                )
+                                .child(ui::icon("search", 16., p.fg3))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if typed.is_empty() { p.fg4 } else { p.fg })).child(if typed.is_empty() { "▏파일 이름 몇 글자".to_string() } else { format!("{typed}▏") }))
+                                .child(ui::kbd("Esc")),
+                        )
+                        .child(
+                            div().p(px(6.)).flex().flex_col()
+                                .when(rows.is_empty(), |v| v.child(div().p(px(8.)).text_color(c(p.fg3)).child(if reading { "파일을 읽는 중이에요…" } else { "맞는 파일이 없어요." })))
+                                .children(rows.into_iter().map(|(i, path, on)| {
+                                    let (folder, name) = match path.rsplit_once('/') {
+                                        Some((folder, name)) => (folder.to_string(), name.to_string()),
+                                        None => (String::new(), path.clone()),
+                                    };
+                                    div()
+                                        .id(("finder-row", i))
+                                        .h(px(32.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(9.))
+                                        .px(px(10.))
+                                        .rounded(px(7.))
+                                        .text_color(c(if on { p.fg } else { p.fg2 }))
+                                        .when(on, |v| v.bg(c(p.hover)))
+                                        .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .child(ui::file_icon(&name))
+                                        .child(div().flex_none().whitespace_nowrap().child(name))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                            if let Some(f) = this.finder.as_mut() {
+                                                f.at = i;
+                                            }
+                                            cx.stop_propagation();
+                                            this.finder_pick(window, cx);
+                                        }))
+                                }))
+                                .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(format!("파일이 많아서 앞의 {}개 안에서만 찾아요.", crate::finder::LIMIT)))),
+                        ),
+                ),
+        )
     }
     pub fn open_project(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
