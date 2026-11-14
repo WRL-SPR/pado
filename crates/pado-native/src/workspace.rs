@@ -163,6 +163,8 @@ pub struct Workspace {
     pub flow_input: Option<String>,
     /// The inputs of the flow about to run whose values are shown as dots while typed.
     pub flow_secrets: Vec<String>,
+    /// The flow about to run goes to a light browser nobody watches, not the task's window.
+    pub flow_unwatched: bool,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -628,6 +630,7 @@ impl Workspace {
             recording_flow: false,
             flow_input: None,
             flow_secrets: vec![],
+            flow_unwatched: false,
             flow_run: None,
             ai_field: None,
             shell,
@@ -1614,12 +1617,18 @@ impl Workspace {
         if !download && !pado_core::flows::installed(&dir) {
             return Err("흐름 실행기를 먼저 내려받아야 해요".into());
         }
-        let (host, gate, browsers) = (self.host.clone(), self.gate.clone(), self.browsers.clone());
-        self.flow_run = Some(FlowRun { name: name.into(), steps: vec![], done: None });
+        let (host, gate, browsers, unwatched) = (self.host.clone(), self.gate.clone(), self.browsers.clone(), self.flow_unwatched);
+        self.flow_run = Some(FlowRun { name: if unwatched { format!("{name} (보지 않고)") } else { name.into() }, steps: vec![], done: None });
         std::thread::spawn(move || {
             let done = (|| -> Result<Value, String> {
                 let script = pado_core::flows::ensure_runner(&dir)?;
-                let cdp_port = pado_core::taskbrowser::ensure(&*host, &browsers, &task)?;
+                // Unwatched: a light browser of the task's own (no window, no logins, no images),
+                // gone when the run ends. The gate's questions still wait in the task.
+                let light = if unwatched { Some(pado_core::taskbrowser::light(&*host, &task)?) } else { None };
+                let cdp_port = match &light {
+                    Some(light) => light.port,
+                    None => pado_core::taskbrowser::ensure(&*host, &browsers, &task)?,
+                };
                 let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
                 pado_core::flows::run(pado_core::flows::Run { script: &script, flow: &flow, cdp_port, page_url: "", space: &task, gate: way_in, input }, |step| host.emit("native-flow", json!({"step": step})))
             })();

@@ -1020,7 +1020,7 @@ impl Editor {
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
         let (naming_flow, flow_input, flow_run) = (w.naming_flow, w.flow_input.clone(), w.flow_run.clone());
-        let recording_flow = w.recording_flow;
+        let (recording_flow, flow_unwatched) = (w.recording_flow, w.flow_unwatched);
         let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
@@ -1505,7 +1505,7 @@ impl Editor {
                                         }
                                         cx.notify();
                                     })))
-                                    .child(ui::secondary(("native-flow-run", i), "실행").tooltip(ui::tip("지금 보는 작업의 브라우저에서 에이전트 없이 돌려요. 위험한 단계는 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    .child(ui::secondary(("native-flow-run", i), "실행").tooltip(ui::tip("지금 보는 작업의 브라우저에서 에이전트 없이 돌려요. 위험한 단계는 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener({ let runs = runs.clone(); move |this, _, window, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
                                             let mut line = ai::Prompt::default();
                                             let (first, secrets) = w.flow_input_line(&runs);
@@ -1515,6 +1515,23 @@ impl Editor {
                                             w.typing = true;
                                             (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
                                             w.flow_input = Some(runs.clone());
+                                            w.flow_unwatched = false;
+                                            w.error.clear();
+                                        }
+                                        window.focus(&this.native_input_focus);
+                                        cx.notify();
+                                    } })))
+                                    .child(ui::secondary(("native-flow-run-light", i), "보지 않고 실행").tooltip(ui::tip("창 없는 가벼운 브라우저에서 돌려요. 로그인이 없고 이미지를 받지 않아요. 끝나면 닫혀요. 위험한 단계는 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            let mut line = ai::Prompt::default();
+                                            let (first, secrets) = w.flow_input_line(&runs);
+                                            line.replace(None, &first, None, false);
+                                            w.flow_secrets = secrets;
+                                            w.input = Some(line);
+                                            w.typing = true;
+                                            (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
+                                            w.flow_input = Some(runs.clone());
+                                            w.flow_unwatched = true;
                                             w.error.clear();
                                         }
                                         window.focus(&this.native_input_focus);
@@ -2703,7 +2720,7 @@ impl Editor {
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Memory if naming_note => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
-                                            View::Agents if flow_input.is_some() => "Enter 실행 · 지금 보는 작업의 브라우저 · 비밀값은 가려요",
+                                            View::Agents if flow_input.is_some() => if flow_unwatched { "Enter 실행 · 창 없는 가벼운 브라우저 · 비밀값은 가려요" } else { "Enter 실행 · 지금 보는 작업의 브라우저 · 비밀값은 가려요" },
                                             View::Agents if naming_skill && naming_flow && recording_flow => "Enter 초안 만들고 열기 · Esc 그만두기",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",

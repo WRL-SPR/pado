@@ -95,6 +95,60 @@ pub fn ensure(host: &dyn Host, browsers: &Browsers, space: &str) -> Result<u16, 
     Ok(port)
 }
 
+/// A light browser for work nobody watches (a flow run): Edge without a window, with a profile of
+/// its own that holds no logins, and no images fetched. It ends, and its profile is deleted, when
+/// this is dropped.
+pub struct Light {
+    pub port: u16,
+    profile: PathBuf,
+}
+
+impl Drop for Light {
+    fn drop(&mut self) {
+        end(self.port);
+        // The browser lets go of its files a moment after it ends.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+}
+
+/// What the light browser adds to a task browser's arguments.
+fn light_args(profile: &std::path::Path, port: u16) -> Vec<String> {
+    let mut list = args(profile, port);
+    let page = list.pop();
+    list.extend(["--headless=new", "--blink-settings=imagesEnabled=false", "--mute-audio", "--disable-extensions", "--disable-sync"].map(String::from));
+    list.extend(page);
+    list
+}
+
+/// Starts a light browser for a task. One at a time for a task: a profile left by a run that
+/// was cut off is cleared first. Waits for it to answer: call off the UI thread.
+pub fn light(host: &dyn Host, space: &str) -> Result<Light, String> {
+    crate::space::check_id(space)?;
+    let program = edge().ok_or("Microsoft Edge를 찾지 못했어요. 가벼운 브라우저는 Edge로 띄워요")?;
+    let profile = crate::space::browser_dir(host, Some(space))?.join("light");
+    if profile.exists() && std::fs::remove_dir_all(&profile).is_err() {
+        return Err("이 작업의 가벼운 브라우저가 아직 돌고 있어요. 끝난 뒤에 다시 해 주세요".into());
+    }
+    std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+    let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+    std::process::Command::new(program).args(light_args(&profile, port)).spawn().map_err(|e| format!("브라우저를 띄우지 못했어요: {e}"))?;
+    // From here on, dropping this ends the browser and clears the profile.
+    let light = Light { port, profile };
+    let start = Instant::now();
+    while !answers(port) {
+        if start.elapsed() > Duration::from_secs(20) {
+            return Err("가벼운 브라우저가 준비되지 않았어요".into());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(light)
+}
+
 /// The process listening on a local port, when it is Edge. Never anything else: this is what
 /// gets closed.
 #[cfg(windows)]
@@ -154,6 +208,11 @@ mod tests {
         assert!(!list.iter().any(|a| a.contains("remote-debugging-address")) && list.contains(&"--disable-component-update".to_string()));
         // It keeps drawing while another window covers it.
         assert!(list.contains(&"--disable-backgrounding-occluded-windows".to_string()));
+        // The light one has no window and fetches no images; the page to open stays last.
+        let light = light_args(std::path::Path::new("C:/data/browser/t1/light"), 9334);
+        assert!(light.contains(&"--headless=new".to_string()) && light.contains(&"--blink-settings=imagesEnabled=false".to_string()) && light.contains(&"--remote-debugging-port=9334".to_string()));
+        assert_eq!(light.last().map(String::as_str), Some("about:blank"));
+        assert!(super::light(&crate::DirHost(std::env::temp_dir()), "../x").is_err());
         // A task's name can't lead out of the browsers' folder, and nothing is started for one that tries.
         let host = crate::DirHost(std::env::temp_dir().join(format!("pado-taskbrowser-{}", std::process::id())));
         let browsers = Browsers::default();
