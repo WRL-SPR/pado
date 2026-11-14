@@ -26,6 +26,8 @@ pub struct Search {
     pub source: Source,
     pub results: Results,
     pub job: Option<Receiver<Results>>,
+    /// Whether "Needle" answers a search for "needle".
+    pub ignore_case: bool,
     cancel: Arc<AtomicBool>,
     wanted: String,
     started: String,
@@ -33,9 +35,19 @@ pub struct Search {
 }
 impl Search {
     pub fn new(source: Source) -> Self {
-        Self { source, results: Results::default(), job: None, cancel: Arc::new(AtomicBool::new(false)), wanted: String::new(), started: String::new(), changed: Instant::now() }
+        Self { source, results: Results::default(), job: None, ignore_case: false, cancel: Arc::new(AtomicBool::new(false)), wanted: String::new(), started: String::new(), changed: Instant::now() }
     }
     pub fn folder(&self) -> bool { matches!(self.source, Source::Folder(_)) }
+    /// Changes the choice about case; what was found the other way is dropped and looked for again.
+    pub fn set_case(&mut self, ignore_case: bool) {
+        if self.ignore_case != ignore_case {
+            self.ignore_case = ignore_case;
+            self.cancel.store(true, Ordering::Relaxed);
+            self.started.clear();
+            self.results = Results::default();
+            self.changed = Instant::now();
+        }
+    }
     pub fn query(&mut self, query: &str) {
         if self.wanted != query {
             self.cancel.store(true, Ordering::Relaxed);
@@ -66,10 +78,10 @@ impl Search {
             self.started = self.wanted.clone();
             if !self.wanted.is_empty() {
                 let (tx, rx) = mpsc::sync_channel(1);
-                let (source, query, cancel) = (self.source.clone(), self.wanted.clone(), Arc::new(AtomicBool::new(false)));
+                let (source, query, cancel, ignore_case) = (self.source.clone(), self.wanted.clone(), Arc::new(AtomicBool::new(false)), self.ignore_case);
                 self.cancel = cancel.clone();
                 self.job = Some(rx);
-                std::thread::spawn(move || { let _ = tx.send(run(&source, &query, &cancel)); });
+                std::thread::spawn(move || { let _ = tx.send(run(&source, &query, ignore_case, &cancel)); });
             }
             changed = true;
         }
@@ -80,12 +92,12 @@ impl Search {
 impl Drop for Search {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
 }
-fn run(source: &Source, query: &str, cancel: &AtomicBool) -> Results {
+fn run(source: &Source, query: &str, ignore_case: bool, cancel: &AtomicBool) -> Results {
     let mut out = Results::default();
     match source {
         Source::Buffer { path, text, .. } => {
             if text.len_bytes() > BUFFER_BYTES { out.error = "파일 안 검색은 16MiB까지예요".into(); return out; }
-            out.hits = pado_editor::search::find(text, query, HITS+1, cancel).into_iter().map(|found| Hit { path: path.clone(), found }).collect();
+            out.hits = pado_editor::search::find_with(text, query, ignore_case, HITS+1, cancel).into_iter().map(|found| Hit { path: path.clone(), found }).collect();
         }
         Source::Folder(root) => {
             let began = Instant::now();
@@ -110,7 +122,7 @@ fn run(source: &Source, query: &str, cancel: &AtomicBool) -> Results {
                 if data.len() as u64 > FILE_BYTES || data.contains(&0) { out.skipped += 1; continue; }
                 let Ok(text) = String::from_utf8(data) else { out.skipped += 1; continue };
                 let text = Rope::from_str(&text);
-                let found = pado_editor::search::find(&text, query, HITS+1-out.hits.len(), cancel);
+                let found = pado_editor::search::find_with(&text, query, ignore_case, HITS+1-out.hits.len(), cancel);
                 out.hits.extend(found.into_iter().map(|found| Hit { path: path.clone(), found }));
                 if out.hits.len() > HITS { break; }
             }
@@ -131,12 +143,12 @@ mod tests {
         std::fs::write(root.join("binary.bin"), b"needle\0").unwrap();
         std::fs::write(root.join("large.txt"), vec![b'x'; FILE_BYTES as usize+1]).unwrap();
         std::fs::write(root.join("node_modules/a.txt"), "needle").unwrap();
-        let results = run(&Source::Folder(root.clone()), "needle", &AtomicBool::new(false));
+        let results = run(&Source::Folder(root.clone()), "needle", false, &AtomicBool::new(false));
         assert_eq!(results.hits.len(), 2);
         assert_eq!(results.skipped, 2);
         assert_eq!(results.hits[0].found.range, 4..10);
         std::fs::write(root.join("a.txt"), "needle\n".repeat(HITS+1)).unwrap();
-        let results = run(&Source::Folder(root.clone()), "needle", &AtomicBool::new(false));
+        let results = run(&Source::Folder(root.clone()), "needle", false, &AtomicBool::new(false));
         assert!(results.limited && results.hits.len() == HITS);
         std::fs::remove_dir_all(root).unwrap();
     }

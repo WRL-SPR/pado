@@ -16,6 +16,12 @@ const SKIP: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".nex
 pub struct Finder {
     pub prompt: ai::Prompt,
     pub content: Option<crate::search::Search>,
+    /// What each match is to become, when the box is also replacing.
+    pub replace: ai::Prompt,
+    /// The replacement's row is showing.
+    pub with_replace: bool,
+    /// The keys go to the replacement rather than to what is looked for.
+    pub replacing: bool,
     /// Paths under the folder, with `/` between the parts.
     pub files: Vec<String>,
     /// The listing still on its way from another thread.
@@ -35,13 +41,28 @@ impl Finder {
         std::thread::spawn(move || {
             let _ = tx.send(listing(&root, None));
         });
-        Finder { prompt: ai::Prompt::default(), content: None, files: vec![], job: Some(rx), hits: vec![], at: 0, truncated: false, ranked_for: None }
+        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: Some(rx), hits: vec![], at: 0, truncated: false, ranked_for: None }
     }
     pub fn content(source: crate::search::Source, query: &str) -> Finder {
-        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), files: vec![], job: None, hits: vec![], at: 0, truncated: false, ranked_for: None };
+        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: None, hits: vec![], at: 0, truncated: false, ranked_for: None };
         finder.prompt.replace(None, query, None, false);
         finder.prompt.selection = 0..finder.prompt.text.encode_utf16().count();
         finder
+    }
+    /// The field the keys are going to.
+    pub fn field(&mut self) -> &mut ai::Prompt {
+        if self.replacing { &mut self.replace } else { &mut self.prompt }
+    }
+    /// The text was changed under the box (a replacement was made): look again, in the new text.
+    pub fn rescan(&mut self, source: crate::search::Source) {
+        let ignore_case = self.content.as_ref().is_some_and(|c| c.ignore_case);
+        let mut search = crate::search::Search::new(source);
+        search.ignore_case = ignore_case;
+        self.content = Some(search);
+        self.files.clear();
+        self.hits.clear();
+        self.at = 0;
+        self.ranked_for = None;
     }
     /// Takes the listing if it has arrived. True when something changed.
     pub fn poll(&mut self) -> bool {

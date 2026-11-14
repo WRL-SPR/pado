@@ -10,6 +10,8 @@ use crate::Host;
 
 const MAX_TEXT: usize = 20_000;
 const MAX_NOTES: usize = 2_000;
+const MAX_TITLE: usize = 200;
+const MAX_KEY: usize = 300;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Note {
@@ -104,6 +106,10 @@ pub fn save(dir: &Path, mut n: Note) -> Result<Note, String> {
     }
     if n.title.trim().is_empty() {
         return Err("제목이 필요해요".into());
+    }
+    // A note is kept whole and read whole, so each of its fields has a limit too.
+    if n.title.chars().count() > MAX_TITLE || n.key.len() > MAX_KEY || n.source.len() > MAX_KEY {
+        return Err(format!("제목은 {MAX_TITLE}자, 키와 출처는 {MAX_KEY}바이트까지예요"));
     }
     if n.text.len() > MAX_TEXT {
         return Err(format!("메모가 너무 길어요 ({MAX_TEXT}바이트까지)"));

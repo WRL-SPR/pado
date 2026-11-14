@@ -39,7 +39,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase,
     ]
 );
 
@@ -113,6 +113,8 @@ struct Editor {
     /// The box that opens a file by a few letters of its name, while it is up.
     finder: Option<finder::Finder>,
     last_find: String,
+    /// The last choice about case, kept while the app runs.
+    find_ignore_case: bool,
     search_next: Option<bool>,
     /// When each open file was last written on disk, as Pado last read or saved it: a file that
     /// has changed since (an agent, a terminal) is read again. Only open files are in here.
@@ -209,6 +211,7 @@ impl Editor {
             sidebar: true,
             finder: None,
             last_find: String::new(),
+            find_ignore_case: false,
             search_next: None,
             on_disk: HashMap::new(),
             finder_focus: cx.focus_handle(),
@@ -1273,8 +1276,72 @@ impl Editor {
         let query = selected.unwrap_or_else(|| self.last_find.clone());
         if let Some(w) = self.workspace.as_mut() { w.typing = false; }
         self.search_next = None;
-        self.finder = Some(finder::Finder::content(source, &query));
+        let mut finder = finder::Finder::content(source, &query);
+        if let Some(content) = finder.content.as_mut() {
+            content.ignore_case = self.find_ignore_case;
+        }
+        self.finder = Some(finder);
         window.focus(&self.finder_focus);
+        cx.notify();
+    }
+    /// Ctrl+H: finding in the file, with the row for what each match becomes.
+    fn replace_text(&mut self, _: &ReplaceText, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_text_search(false, window, cx);
+        if let Some(f) = self.finder.as_mut().filter(|f| f.content.is_some()) {
+            f.with_replace = true;
+        }
+    }
+    /// Alt+C in the box: whether "Needle" answers a search for "needle".
+    fn toggle_case(&mut self, _: &ToggleCase, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_ignore_case = !self.find_ignore_case;
+        if let Some(content) = self.finder.as_mut().and_then(|f| f.content.as_mut()) {
+            content.set_case(self.find_ignore_case);
+        }
+        cx.notify();
+    }
+    /// Puts the replacement over the match the keys are on, or over every match found, as one
+    /// change that one undo takes back. Only in the open file, and only while its text is still
+    /// what was searched: a match that is no longer there is not written over.
+    fn replace_hits(&mut self, all: bool, cx: &mut Context<Self>) {
+        let Some(finder) = &self.finder else { return };
+        let Some(content) = &finder.content else { return };
+        let search::Source::Buffer { path, epoch, revision, .. } = &content.source else { return };
+        if content.waiting() {
+            self.note = "찾는 중이에요. 끝나면 바꿔 주세요".into();
+            return cx.notify();
+        }
+        if self.path.as_ref() != Some(path) || self.document_epoch != *epoch || self.buffer.revision() != *revision {
+            self.note = "파일이 바뀌었어요. 다시 찾아 주세요".into();
+            return cx.notify();
+        }
+        let path = path.clone();
+        let (query, with, ignore_case, limited) = (finder.prompt.text.clone(), finder.replace.text.clone(), content.ignore_case, content.results.limited);
+        let hits: Vec<Range<usize>> = if all { content.results.hits.iter().map(|h| h.found.range.clone()).collect() } else { content.results.hits.get(finder.at).map(|h| h.found.range.clone()).into_iter().collect() };
+        if hits.is_empty() || with.contains(['\r', '\n']) {
+            self.note = "바꿀 곳이 없어요".into();
+            return cx.notify();
+        }
+        if hits.iter().any(|r| r.end > self.text().len_chars() || !pado_editor::search::same(&self.text().slice(r.clone()).to_string(), &query, ignore_case)) {
+            self.note = "찾은 뒤 내용이 달라졌어요. 다시 찾아 주세요".into();
+            return cx.notify();
+        }
+        let (count, first) = (hits.len(), hits[0].start);
+        let edits: Vec<(Range<usize>, String)> = hits.into_iter().map(|r| (r, with.clone())).collect();
+        self.invalidate_ai();
+        self.more.clear();
+        let done = self.buffer.edit_many(&edits);
+        self.settle(done, 0, cx);
+        // One cursor, where the first change was: not one at every place that changed.
+        self.more.clear();
+        self.head = (first + with.chars().count()).min(self.text().len_chars());
+        self.anchor = self.head;
+        self.last_find = query;
+        self.note = format!("{count}곳을 바꿨어요{} · Ctrl+Z로 되돌려요", if all && limited { " (한도까지만. 다시 찾으면 나머지가 나와요)" } else { "" }).into();
+        // What is left is looked for again, in the text as it is now.
+        let source = search::Source::Buffer { path, text: self.text().clone(), epoch: self.document_epoch, revision: self.buffer.revision() };
+        if let Some(f) = self.finder.as_mut() {
+            f.rescan(source);
+        }
         cx.notify();
     }
     fn find_next(&mut self, _: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
@@ -1297,6 +1364,7 @@ impl Editor {
         let Some(finder) = &self.finder else { return };
         let Some(content) = &finder.content else { return };
         let query = finder.prompt.text.clone();
+        let ignore_case = content.ignore_case;
         self.last_find = query.clone();
         let Some(hit) = content.results.hits.get(finder.at).cloned() else {
             self.note = if content.results.error.is_empty() { "맞는 내용이 없어요".into() } else { content.results.error.clone().into() };
@@ -1313,7 +1381,7 @@ impl Editor {
             }
         }
         if self.path.as_ref() != Some(&hit.path) { self.load(hit.path.clone(), cx); }
-        if self.path.as_ref() != Some(&hit.path) || hit.found.range.end > self.text().len_chars() || self.text().slice(hit.found.range.clone()).to_string() != query {
+        if self.path.as_ref() != Some(&hit.path) || hit.found.range.end > self.text().len_chars() || !pado_editor::search::same(&self.text().slice(hit.found.range.clone()).to_string(), &query, ignore_case) {
             self.note = "검색 뒤 파일 내용이 달라졌어요. 다시 찾아 주세요".into(); return cx.notify();
         }
         self.invalidate_ai();
@@ -1347,7 +1415,11 @@ impl Editor {
     }
     /// Opens the file the box's keys are on.
     fn finder_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.finder.as_ref().is_some_and(|f| f.prompt.marked.is_some()) { return; }
+        if self.finder.as_ref().is_some_and(|f| f.prompt.marked.is_some() || f.replace.marked.is_some()) { return; }
+        // Enter in the replacement's row replaces the match the keys are on and stays.
+        if self.finder.as_ref().is_some_and(|f| f.replacing && f.content.is_some()) {
+            return self.replace_hits(false, cx);
+        }
         if self.finder.as_ref().is_some_and(|f| f.content.as_ref().is_some_and(|s| s.waiting())) { return; }
         if self.finder.as_ref().is_some_and(|f| f.content.is_some()) {
             self.apply_search_hit(cx);
@@ -1843,6 +1915,7 @@ impl Render for Editor {
         div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open))
         .on_action(cx.listener(Self::find_text))
         .on_action(cx.listener(Self::find_folder))
+        .on_action(cx.listener(Self::replace_text))
         .on_action(cx.listener(Self::find_next))
         .on_action(cx.listener(Self::find_previous)).on_action(cx.listener(Self::focus_agent))
         // A gap between panels being dragged: the pointer may be anywhere in the window meanwhile.
@@ -2072,6 +2145,9 @@ fn main() {
             KeyBinding::new("ctrl-p", QuickOpen, None),
             KeyBinding::new("ctrl-f", FindText, None),
             KeyBinding::new("ctrl-shift-f", FindFolder, None),
+            KeyBinding::new("ctrl-h", ReplaceText, None),
+            KeyBinding::new("alt-c", ToggleCase, Some("Finder")),
+            KeyBinding::new("tab", Tab, Some("Finder")),
             KeyBinding::new("f3", FindNext, Some("Editor")),
             KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
             KeyBinding::new("ctrl-l", FocusAgent, None),
