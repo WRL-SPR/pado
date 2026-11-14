@@ -88,3 +88,70 @@ pub fn breaches(index: &Index, cwd: &Path, board: &Board, id: &str, before: &[(S
     }
     plan::breaches(item, board, &reshaped)
 }
+
+/// A check that no longer says what it said. An item was looked at (its tests, its report) with
+/// the folder as it was then; since then another item's work changed a file this one changed
+/// too, or a file whose declarations this one's files take. Each item passing on its own says
+/// nothing about the two together, and this is where that shows: one line per other item, for
+/// the report of the item that waits.
+///
+/// Only work that stopped after this item did is counted (by the time each was last touched),
+/// and only what the index can read. It says where to look again, not that something is broken.
+pub fn stale(index: &Index, board: &Board, id: &str) -> Vec<String> {
+    let Some(item) = board.item(id).filter(|i| matches!(i.status, Status::Review | Status::Done) && !i.changed.is_empty()) else { return vec![] };
+    let some = |list: &[String]| if list.len() > 3 { format!("{} 외 {}개", list[..3].join(", "), list.len() - 3) } else { list.join(", ") };
+    let same = |a: &str, b: &str| a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
+    let mut out = vec![];
+    for other in board.items.iter().filter(|o| o.id != item.id && o.updated > item.updated && matches!(o.status, Status::Doing | Status::Review | Status::Done) && !o.changed.is_empty()) {
+        let both: Vec<String> = item.changed.iter().filter(|f| other.changed.iter().any(|g| same(f, g))).cloned().collect();
+        if !both.is_empty() {
+            out.push(format!("이 일이 확인된 뒤에 '{}'이(가) 같은 파일을 고쳤어요: {}", other.title, some(&both)));
+        }
+        let mut taken: Vec<String> = index.uses(&item.changed, &other.changed).into_iter().map(|u| format!("{} ({})", u.name, u.from)).collect();
+        taken.dedup();
+        if !taken.is_empty() {
+            out.push(format!("이 일이 확인된 뒤에 '{}'이(가) 이 일이 가져다 쓰는 코드를 고쳤어요: {}", other.title, some(&taken)));
+        }
+    }
+    out.truncate(6);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pado_board::Item;
+
+    fn index(files: &[(&str, &str)]) -> Index {
+        let mut index = Index::default();
+        for (path, text) in files {
+            index.update(path, text);
+        }
+        index
+    }
+    fn item(id: &str, status: Status, updated: u64, changed: &[&str]) -> Item {
+        Item { id: id.into(), title: format!("일 {id}"), status, updated, changed: changed.iter().map(|c| c.to_string()).collect(), session: format!("s-{id}"), ..Default::default() }
+    }
+
+    #[test]
+    fn a_check_goes_stale_when_later_work_changes_what_it_stood_on() {
+        let index = index(&[
+            ("src/store.ts", "export function load(root: string): string[] {\n  return [];\n}\n"),
+            ("src/panel.ts", "import { load } from \"./store\";\nexport function panel(root: string) {\n  return load(root);\n}\n"),
+            ("src/other.ts", "export const other = 1;\n"),
+        ]);
+        let board = |items: Vec<Item>| Board { items, ..Default::default() };
+        // The panel was looked at; then the store it calls was changed by another item.
+        let b = board(vec![item("panel", Status::Review, 100, &["src/panel.ts"]), item("store", Status::Review, 200, &["src/store.ts"])]);
+        let said = stale(&index, &b, "panel");
+        assert!(said.len() == 1 && said[0].contains("'일 store'") && said[0].contains("load (src/store.ts)"), "{said:?}");
+        // The later item's own check is fresh: nothing after it.
+        assert!(stale(&index, &b, "store").is_empty());
+        // The same file changed by both: said as that.
+        let b = board(vec![item("a", Status::Done, 100, &["src\\store.ts"]), item("b", Status::Doing, 200, &["src/store.ts", "src/other.ts"])]);
+        assert!(stale(&index, &b, "a")[0].contains("같은 파일을 고쳤어요: src\\store.ts"));
+        // Unrelated later work, earlier work, and an item not yet looked at say nothing.
+        let b = board(vec![item("panel", Status::Review, 100, &["src/panel.ts"]), item("x", Status::Review, 200, &["src/other.ts"]), item("old", Status::Done, 50, &["src/store.ts"]), item("busy", Status::Doing, 10, &["src/panel.ts"])]);
+        assert!(stale(&index, &b, "panel").is_empty() && stale(&index, &b, "busy").is_empty() && stale(&index, &b, "none").is_empty());
+    }
+}

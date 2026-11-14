@@ -49,6 +49,11 @@ pub struct Workspace {
     pub returning: Option<String>,
     /// The folder's test command as the user confirmed it, and what Pado would suggest.
     pub tests: pado_core::testrun::Info,
+    /// The last look at the finished work together: what went stale, and how the tests went over
+    /// the folder as it stands. Held in memory only; a new look replaces it.
+    pub together: Option<Together>,
+    /// A look at the finished work together is on its way.
+    pub checking_together: bool,
     pub agent: String,
     pub writable: bool,
     pub tasks: Vec<Value>,
@@ -244,6 +249,22 @@ pub fn review_record(item: &pado_board::Item, flow: &pado_board::Flow, commit: b
     }
 }
 
+/// What looking at the finished work together found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Together {
+    /// When it was looked at (ms since 1970).
+    pub at: u64,
+    /// For each item whose check no longer says what it said: its id and why.
+    pub stale: Vec<(String, Vec<String>)>,
+    /// How the tests went over the folder as it stands, in a line; empty when they weren't run.
+    pub tests: String,
+    /// The end of a failing run's output.
+    pub output: String,
+    pub failed: bool,
+    /// Work still in progress whose changes were in the folder too, when the tests ran.
+    pub mixed: usize,
+}
+
 /// A week, in milliseconds: how far back the board's numbers look.
 pub const WEEK: u64 = 7 * 24 * 3600 * 1000;
 
@@ -305,6 +326,8 @@ impl Workspace {
             ranging: None,
             returning: None,
             tests: Default::default(),
+            together: None,
+            checking_together: false,
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -741,6 +764,41 @@ impl Workspace {
         let extra = self.board.holds.len().saturating_sub(pado_board::REVIEW_KEEP);
         self.board.holds.drain(..extra);
     }
+    /// How many items have finished work in the folder that hasn't been committed for them: what a
+    /// look at them together is about.
+    pub fn finished_together(&self) -> usize {
+        self.board.items.iter().filter(|i| (i.status == "review" || i.status == "done") && i.commit.is_empty() && !i.changed.is_empty()).count()
+    }
+    /// Looks at the finished work together. Each item was checked on its own, with the folder as
+    /// it was then; this finds the checks that later work made stale and, with `run_tests`, runs
+    /// the confirmed test command once over the folder as it stands now. On another thread.
+    pub fn check_together(&mut self, run_tests: bool) {
+        let (Some(root), Ok(board)) = (self.root.clone(), recast::<_, pado_board::Board>(&self.board)) else { return };
+        if self.checking_together {
+            return;
+        }
+        self.checking_together = true;
+        let (host, index) = (self.host.clone(), self.index.clone());
+        let mixed = self.board.items.iter().filter(|i| i.status == "doing").count();
+        std::thread::spawn(move || {
+            let root_text = root.to_string_lossy().to_string();
+            let ids: Vec<String> = board.items.iter().filter(|i| matches!(i.status, pado_board::Status::Review | pado_board::Status::Done)).map(|i| i.id.clone()).collect();
+            let stale: Vec<Value> = index
+                .with_index(&root, |index| ids.iter().filter_map(|id| Some(pado_index::board::stale(index, &board, id)).filter(|said| !said.is_empty()).map(|said| json!({"item": id, "said": said}))).collect())
+                .unwrap_or_default();
+            let tests = if !run_tests {
+                Value::Null
+            } else {
+                match pado_core::testrun::run(&*host, &root_text) {
+                    Ok(run) if run.timed_out => json!({"line": format!("테스트가 시간 안에 끝나지 않았어요 ({})", run.command), "failed": true}),
+                    Ok(run) if run.success => json!({"line": format!("테스트 통과 ({}, {}초)", run.command, run.seconds), "failed": false}),
+                    Ok(run) => json!({"line": format!("테스트 실패 ({})", run.command), "failed": true, "output": run.output.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>()}),
+                    Err(error) => json!({"line": error, "failed": true}),
+                }
+            };
+            host.emit("native-together", json!({"root": root_text, "stale": stale, "tests": tests, "mixed": mixed}));
+        });
+    }
     /// The week's numbers, for the board: None when there is nothing to say yet.
     pub fn tally(&self) -> Option<pado_board::review::Tally> {
         let board = recast::<_, pado_board::Board>(&self.board).ok()?;
@@ -919,6 +977,21 @@ impl Workspace {
                 }
                 continue;
             }
+            if event == "native-together" {
+                self.checking_together = false;
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() != p["root"].as_str() {
+                    continue;
+                }
+                self.together = Some(Together {
+                    at: now(),
+                    stale: p["stale"].as_array().into_iter().flatten().filter_map(|s| Some((s["item"].as_str()?.to_string(), s["said"].as_array()?.iter().filter_map(|l| l.as_str().map(String::from)).collect()))).collect(),
+                    tests: p["tests"]["line"].as_str().unwrap_or("").to_string(),
+                    output: p["tests"]["output"].as_str().unwrap_or("").to_string(),
+                    failed: p["tests"]["failed"] == true,
+                    mixed: p["mixed"].as_u64().unwrap_or(0) as usize,
+                });
+                continue;
+            }
             if event == "native-committed" {
                 if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() != p["root"].as_str() {
                     continue;
@@ -1034,6 +1107,9 @@ impl Workspace {
                 let closed = !done.is_empty();
                 for id in done {
                     self.commit_item(&id);
+                }
+                if !ask_review && self.finished_together() >= 2 {
+                    self.check_together(false);
                 }
                 if closed {
                     self.hand_next();

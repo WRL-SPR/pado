@@ -384,6 +384,9 @@ impl Editor {
         let ranging_title = ranging.as_ref().or(returning.as_ref()).and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| format!("'{}'{}", i.title.chars().take(24).collect::<String>(), if ranging.is_some() { "의 범위" } else { "을(를) 돌려보내기" }));
         let tally = w.tally().filter(|_| view == View::Board);
         let auto_next = w.flow.auto_next;
+        let together = w.together.clone().filter(|_| view == View::Board);
+        let (finished, checking, has_command) = (w.finished_together(), w.checking_together, w.tests.command.is_some());
+        let stale_of: std::collections::HashMap<String, Vec<String>> = together.as_ref().map(|t| t.stale.iter().cloned().collect()).unwrap_or_default();
         // What to look at first about each item that waits or is stuck.
         let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
         let error = w.error.clone();
@@ -507,6 +510,38 @@ impl Editor {
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
                     .when(board.is_empty(), |v| v.child(ui::muted("할 일이 없어요. 아래에 적으면 여기에 쌓여요.").py(px(8.))))
+                    // The finished work together: each item was checked alone, with the folder as it was then.
+                    .when(finished >= 2, |v| {
+                        v.child(
+                            div().flex().flex_col().gap(px(6.)).px(px(12.)).py(px(10.)).rounded(px(ui::RADIUS)).border_1().border_color(c(match &together { Some(t) if t.failed || !t.stale.is_empty() => p.warn_line, _ => p.line })).bg(c(p.sunken))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(format!("끝난 일 {finished}개를 함께 보기")))
+                                    .child(if checking { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() })
+                                    .child(ui::secondary("native-together", if has_command { "함께 테스트하기" } else { "다시 보기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.check_together(has_command);
+                                        }
+                                        cx.notify();
+                                    }))))
+                                .child(match &together {
+                                    None => ui::muted("일마다 따로 확인했어요. 함께 두었을 때 어긋나는 곳이 있는지 볼 수 있어요.").text_size(px(12.)),
+                                    Some(t) => {
+                                        let mut lines = vec![];
+                                        lines.push(if t.stale.is_empty() { "뒤에 온 일 때문에 확인이 낡은 일은 찾지 못했어요.".to_string() } else { format!("확인이 낡은 일 {}개: 아래 카드의 '먼저 볼 곳'에 적었어요.", t.stale.len()) });
+                                        if !t.tests.is_empty() {
+                                            lines.push(format!("지금 폴더 그대로: {}", t.tests));
+                                            if t.mixed > 0 {
+                                                lines.push(format!("진행 중인 일 {}개의 변경도 섞여 있었어요.", t.mixed));
+                                            }
+                                        } else if !has_command {
+                                            lines.push("확인한 테스트 명령이 없어서 테스트는 돌리지 않았어요.".to_string());
+                                        }
+                                        div().text_size(px(12.)).line_height(px(18.)).text_color(c(if t.failed { p.warn } else { p.fg2 })).child(lines.join(" "))
+                                    }
+                                })
+                                .when_some(together.as_ref().filter(|t| !t.output.is_empty()), |v, t| v.child(div().font(font(ui::MONO)).text_size(px(11.)).line_height(px(16.)).text_color(c(p.fg3)).child(t.output.clone()))),
+                        )
+                    })
                     // Whether looking takes less time, and whether the report points at real trouble.
                     .when_some(tally, |v, t| {
                         let span = |seconds: u64| if seconds < 90 { format!("{seconds}초") } else if seconds < 5400 { format!("{}분", (seconds + 30) / 60) } else { format!("{}시간", (seconds + 1800) / 3600) };
@@ -537,7 +572,11 @@ impl Editor {
                         let id5 = id.clone();
                         let id6 = id.clone();
                         let needs_tests = item.tests;
-                        let (look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
+                        let (mut look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
+                        // What later work did to this item's check comes first: it is the newest news.
+                        if let Some(said) = stale_of.get(&item.id) {
+                            look.splice(0..0, said.iter().cloned());
+                        }
                         let has_work = !item.session.is_empty() && item.status != "todo";
                         let waiting = item.status == "review";
                         let todo = item.status == "todo";
