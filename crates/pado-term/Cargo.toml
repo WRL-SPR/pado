@@ -1,0 +1,9 @@
+[package]
+name = "pado-term"
+version = "0.1.0"
+description = "A terminal's screen as plain rules: what a shell prints becomes a grid of cells. No window, no process, no dependencies"
+authors = ["The Pado authors"]
+license = "GPL-3.0-or-later"
+edition = "2024"
+
+[dependencies]

@@ -43,6 +43,25 @@ fn which(exe: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Makes sure Ctrl+C reaches what the shell runs. A process started with Ctrl+C turned off (from
+/// a background job, by a launcher that makes a new process group) hands that down to every
+/// child: the shell's prompt would still take the key, but a running program would never be
+/// interrupted. Turning it back on here is inherited by the shell this is about to start.
+fn allow_interrupt() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: *const core::ffi::c_void, add: i32) -> i32;
+        }
+        // SAFETY: a null handler with FALSE only restores the normal handling of Ctrl+C for
+        // this process; it registers nothing and touches no memory.
+        unsafe {
+            SetConsoleCtrlHandler(core::ptr::null(), 0);
+        }
+    }
+}
+
 /// Starts a shell in a pseudo terminal. When `command` is given (for example `claude`),
 /// the shell runs it and stays open afterwards, so commands resolve the same way they do
 /// in the user's own terminal (including `.cmd` shims on Windows).
@@ -71,6 +90,7 @@ pub fn spawn(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<Stri
         cmd.env("PATH", path);
     }
 
+    allow_interrupt();
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;

@@ -17,6 +17,8 @@ pado-lsp = { path = "../pado-lsp" }
 pado-core = { path = "../pado-core" }
 pado-index = { path = "../pado-index" }
 pado-board = { path = "../pado-board" }
+# The terminal panel's screen.
+pado-term = { path = "../pado-term" }
 
 [profile.release]
 opt-level = 3

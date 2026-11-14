@@ -11,6 +11,7 @@ mod search;
 mod git_info;
 mod workspace;
 mod native_ui;
+mod terminal;
 mod theme;
 mod ui;
 
@@ -39,7 +40,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleTerminal,
     ]
 );
 
@@ -87,6 +88,13 @@ struct Editor {
     workspace: Option<workspace::Workspace>,
     native_input_bounds: Option<Bounds<Pixels>>,
     native_input_focus: FocusHandle,
+    /// The terminal under the editor, once one was opened; it keeps running while hidden.
+    terminal: Option<terminal::Terminal>,
+    terminal_open: bool,
+    terminal_focus: FocusHandle,
+    /// How many columns and rows fit the panel as last drawn.
+    terminal_size: (usize, usize),
+    terminal_height: f32,
     document_epoch: u64,
     syntax_job: Option<Receiver<(PathBuf, u64, u64, Option<Syntax>)>>,
     syntax_requested: Option<(PathBuf, u64, u64)>,
@@ -188,6 +196,11 @@ impl Editor {
             workspace: None,
             native_input_bounds: None,
             native_input_focus: cx.focus_handle(),
+            terminal: None,
+            terminal_open: false,
+            terminal_focus: cx.focus_handle(),
+            terminal_size: (100, 12),
+            terminal_height: 260.,
             document_epoch: 0,
             syntax_job: None,
             syntax_requested: None,
@@ -1912,6 +1925,10 @@ impl Render for Editor {
             .child(ui::secondary("find-in-folder", "폴더 내용").tooltip(ui::tip("폴더 전체 찾기 (Ctrl+Shift+F)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.find_folder(&FindFolder, window, cx))))
             .child(div().flex().gap(px(2.)).pr(px(8.))
                 .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
+                .child(ui::icon_button("toggle-terminal", "terminal", 16., self.terminal_open).tooltip(ui::tip("터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_terminal(&ToggleTerminal, window, cx);
+                })))
                 .child(ui::icon_button("toggle-panel", "panel-right", 16., panel_open).tooltip(ui::tip("작업 패널 보기/숨기기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.open = !w.open;
@@ -1924,6 +1941,7 @@ impl Render for Editor {
             .child(control("window-close", "x", 16., WindowControlArea::Close));
         let has_side = side.is_some();
         let has_panel = panel.is_some();
+        let terminal_panel = self.terminal_panel(window, cx);
         let splitter = |which: u8| {
             div().id(("splitter", which as usize)).w(px(ui::GAP)).h_full().flex_none().cursor(CursorStyle::ResizeLeftRight).flex().items_center().justify_center()
                 .child(div().w(px(2.)).h(px(64.)).rounded(px(1.)).when(self.resizing == which, |v| v.bg(c(p.fg4))))
@@ -1938,6 +1956,7 @@ impl Render for Editor {
         .on_action(cx.listener(Self::replace_text))
         .on_action(cx.listener(Self::find_next))
         .on_action(cx.listener(Self::find_previous)).on_action(cx.listener(Self::focus_agent))
+        .on_action(cx.listener(Self::toggle_terminal))
         // A gap between panels being dragged: the pointer may be anywhere in the window meanwhile.
         .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
             match this.resizing {
@@ -1951,9 +1970,11 @@ impl Render for Editor {
         .font(font(ui::UI)).text_size(px(13.)).flex().flex_col().bg(c(p.window)).text_color(c(p.fg)).child(titlebar).child(
         div().flex_1().min_h(px(0.)).flex().flex_row().pr(px(ui::GAP)).child(rail).child(
         div().flex_1().min_w(px(0.)).h_full().flex().flex_row().children(side).children(left_gap).child(
+        // The editor, and under it the terminal while it is shown.
+        div().flex_1().min_w(px(0.)).h_full().flex().flex_col().gap(px(ui::GAP)).child(
         ui::panel()
-            .h_full()
             .flex_1()
+            .min_h(px(0.))
             .when(!self.tabs.paths().is_empty(), |view| view.child(tab_row))
             .when_some(closing, |view, path| view.child(
                 div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().gap(px(8.)).bg(c(p.warn_bg)).border_b_1().border_color(c(p.warn_line)).text_size(px(12.5)).text_color(c(p.warn))
@@ -2058,7 +2079,7 @@ impl Render for Editor {
                             .child(ui::primary("empty-open-folder", "폴더 열기").on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| { cx.stop_propagation(); this.open_project(e, window, cx); })))
                             .child(ui::secondary("empty-open-file", "파일 열기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))),
             ),
-        ).children(right_gap).children(panel))).child(
+        ).children(terminal_panel)).children(right_gap).children(panel))).child(
             div().h(px(28.)).flex_none().px(px(14.)).flex().items_center().gap(px(16.)).text_size(px(12.)).text_color(c(p.fg3))
                 .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(ui::dot(if here.is_some() { p.warn } else { p.ok })).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(status.to_string())))
                 // Who last changed the line gives way first when the window is narrow; where the cursor is never does.
@@ -2171,6 +2192,7 @@ fn main() {
             KeyBinding::new("f3", FindNext, Some("Editor")),
             KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
             KeyBinding::new("ctrl-l", FocusAgent, None),
+            KeyBinding::new("ctrl-`", ToggleTerminal, None),
             KeyBinding::new("up", Up, Some("Finder")),
             KeyBinding::new("down", Down, Some("Finder")),
             KeyBinding::new("enter", Enter, Some("Finder")),

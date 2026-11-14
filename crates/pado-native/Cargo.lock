@@ -3849,11 +3849,16 @@ dependencies = [
  "pado-editor",
  "pado-index",
  "pado-lsp",
+ "pado-term",
  "reqwest",
  "ropey",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "pado-term"
+version = "0.1.0"
 
 [[package]]
 name = "parking"
