@@ -23,6 +23,7 @@ pub mod pty;
 pub mod registry;
 pub mod space;
 pub mod storage;
+pub mod taskbrowser;
 pub mod taskstore;
 pub mod testrun;
 pub mod url;

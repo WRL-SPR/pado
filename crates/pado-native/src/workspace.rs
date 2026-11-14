@@ -81,6 +81,8 @@ pub struct Workspace {
     pub gate: pado_core::gate::Gate,
     /// New runs get the browser tool, behind the gate.
     pub browser: bool,
+    /// The tasks' browser windows, kept open between an agent's turns.
+    pub browsers: pado_core::taskbrowser::Browsers,
     /// The sessions a line typed on the overview goes to.
     pub chosen: Vec<String>,
     pub agent: String,
@@ -411,6 +413,7 @@ impl Workspace {
             overview: false,
             gate: Default::default(),
             browser: false,
+            browsers: Default::default(),
             chosen: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
@@ -583,7 +586,7 @@ impl Workspace {
         self.error.clear();
         let (host, state, index) = (self.host.clone(), self.state.clone(), self.index.clone());
         let writable = self.writable;
-        let (gate, browser) = (self.gate.clone(), self.browser);
+        let (gate, browser, browsers) = (self.gate.clone(), self.browser, self.browsers.clone());
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
@@ -647,7 +650,12 @@ impl Workspace {
                     let command = match std::env::var("PADO_BROWSER_MCP").ok().map(|line| pado_core::registry::split_command(&line)).filter(|parts| !parts.is_empty()) {
                         // A browser tool of the user's own choosing (installed locally, say).
                         Some(parts) => parts,
-                        None => pado_core::gate::playwright(vec!["--browser".into(), "msedge".into(), "--user-data-dir".into(), dir.join("profile").to_string_lossy().into_owned(), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]),
+                        // Attached to the task's own browser window, which stays open between
+                        // turns: the pages it has open are still there on the next one.
+                        None => {
+                            let port = pado_core::taskbrowser::ensure(&*host, &browsers, &id)?;
+                            pado_core::gate::playwright(vec!["--cdp-endpoint".into(), format!("http://127.0.0.1:{port}"), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()])
+                        }
                     };
                     let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
                     Some(pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default()))
@@ -957,6 +965,7 @@ impl Workspace {
             .to_string();
         // Its questions are answered "no" and what it was told not to ask again is forgotten.
         pado_core::gate::close_space(&self.gate, id);
+        pado_core::taskbrowser::close(&self.browsers, id);
         pado_core::taskstore::delete(&*self.host, &root, id)?;
         self.tasks.retain(|t| t["id"] != id);
         if self.selected.as_deref() == Some(id) {
@@ -2160,6 +2169,7 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        pado_core::taskbrowser::close_all(&self.browsers);
         for c in self.cancelled.values() {
             c.store(true, Ordering::Relaxed);
         }
