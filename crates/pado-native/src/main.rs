@@ -89,7 +89,9 @@ struct Editor {
     native_input_bounds: Option<Bounds<Pixels>>,
     native_input_focus: FocusHandle,
     /// The terminal under the editor, once one was opened; it keeps running while hidden.
-    terminal: Option<terminal::Terminal>,
+    terminals: Vec<terminal::Terminal>,
+    /// Which of them the panel shows.
+    terminal_tab: usize,
     terminal_open: bool,
     terminal_focus: FocusHandle,
     /// How many columns and rows fit the panel as last drawn.
@@ -205,7 +207,8 @@ impl Editor {
             workspace: None,
             native_input_bounds: None,
             native_input_focus: cx.focus_handle(),
-            terminal: None,
+            terminals: vec![],
+            terminal_tab: 0,
             terminal_open: false,
             terminal_focus: cx.focus_handle(),
             terminal_size: (100, 12),
@@ -1573,7 +1576,7 @@ impl Editor {
 impl Editor {
     /// Typed and composed text goes to the terminal: its panel has the keyboard.
     fn in_terminal(&self, window: &Window) -> bool {
-        self.terminal_open && self.terminal.is_some() && self.terminal_focus.is_focused(window)
+        self.terminal_open && !self.terminals.is_empty() && self.terminal_focus.is_focused(window)
     }
 }
 
@@ -1619,7 +1622,7 @@ impl EntityInputHandler for Editor {
         // Text that is finished (typed, or composed and committed) is sent to the shell as it is.
         if self.in_terminal(window) {
             self.terminal_marked.clear();
-            if let Some(terminal) = self.terminal.as_mut().filter(|_| !new.is_empty()) {
+            if let Some(terminal) = self.terminals.get_mut(self.terminal_tab).filter(|_| !new.is_empty()) {
                 terminal.send(new);
             }
             return cx.notify();

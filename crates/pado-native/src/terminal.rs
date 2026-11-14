@@ -32,6 +32,8 @@ const WAITING: usize = 256;
 const MAX_PASTE: usize = 200_000;
 /// What the screen has to say back (answers, a title) between two looks; more than this is dropped.
 const MAX_EVENTS: usize = 64;
+/// How many terminals may be open at once; each is a shell process of its own.
+pub const MAX_TERMINALS: usize = 6;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -436,8 +438,13 @@ fn rows(screen: &Screen, cursor: bool, fg: u32, bg: u32, palette: &[u32; 16]) ->
 }
 
 impl Editor {
-    /// Where a new terminal starts: the open folder, else the user's home.
+    /// Where a new terminal starts: the copy the task on screen works in, when it has one; else
+    /// the open folder; else the user's home.
     fn terminal_cwd(&self) -> String {
+        let copy = self.workspace.as_ref().and_then(|w| w.active()).filter(|t| t["worktree"]["state"] == "open").and_then(|t| t["agent"]["cwd"].as_str()).filter(|cwd| std::path::Path::new(cwd).is_dir());
+        if let Some(cwd) = copy {
+            return cwd.to_string();
+        }
         self.tree.as_ref().map(|t| t.root().to_path_buf()).or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)).unwrap_or_else(|| PathBuf::from(".")).to_string_lossy().to_string()
     }
     pub fn start_terminal(&mut self, cx: &mut Context<Self>) {
@@ -445,17 +452,23 @@ impl Editor {
             self.note = "터미널을 열 준비가 아직 안 됐어요".into();
             return;
         };
+        if self.terminals.len() >= MAX_TERMINALS {
+            self.note = format!("터미널은 {MAX_TERMINALS}개까지 열어요. 쓰지 않는 것을 끝내 주세요").into();
+            return;
+        }
         let (cols, rows) = self.terminal_size;
         match Terminal::start(data, self.terminal_cwd(), cols, rows) {
             Ok(terminal) => {
                 let generation = terminal.generation;
-                self.terminal = Some(terminal);
+                self.terminals.push(terminal);
+                self.terminal_tab = self.terminals.len() - 1;
+                self.terminal_marked.clear();
                 // A shell answers fast, so it is looked in on more often than the rest, and only
                 // while this terminal exists.
                 cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                        let alive = this.update(cx, |editor, cx| match editor.terminal.as_mut().filter(|t| t.generation == generation) {
+                        let alive = this.update(cx, |editor, cx| match editor.terminals.iter_mut().find(|t| t.generation == generation) {
                             Some(terminal) => {
                                 if terminal.poll() {
                                     cx.notify();
@@ -482,7 +495,7 @@ impl Editor {
             window.focus(&self.focus);
         } else {
             self.terminal_open = true;
-            if self.terminal.is_none() {
+            if self.terminals.is_empty() {
                 self.start_terminal(cx);
             }
             window.focus(&self.terminal_focus);
@@ -492,7 +505,7 @@ impl Editor {
     /// The panel's grid changed size: the shell is told, so it wraps where the panel does.
     fn fit_terminal(&mut self, cols: usize, rows: usize) {
         self.terminal_size = (cols, rows);
-        if let Some(terminal) = self.terminal.as_mut() {
+        if let Some(terminal) = self.terminals.get_mut(self.terminal_tab) {
             terminal.fit(cols, rows);
         }
     }
@@ -505,15 +518,20 @@ impl Editor {
         let cell = window.text_system().advance(font_id, px(FONT), 'm').map(|s| f32::from(s.width)).unwrap_or(7.2).max(4.);
         let focused = self.terminal_focus.is_focused(window);
         let (fg, bg, palette) = (p.fg, p.panel, base(dark(p.panel)));
-        let (shown, title, alive, scroll, history) = match self.terminal.as_ref() {
+        let (shown, title, alive, scroll, history) = match self.terminals.get(self.terminal_tab) {
             Some(t) => (rows(&t.screen, t.alive && focused, fg, bg, &palette), t.screen.title.clone(), t.alive, t.screen.scrolled(), t.screen.history()),
             None => (vec![], String::new(), false, 0, 0),
         };
-        let cwd = self.terminal.as_ref().map(|t| t.cwd.clone()).unwrap_or_default();
-        let place = std::path::Path::new(&cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(cwd);
+        let cwd = self.terminals.get(self.terminal_tab).map(|t| t.cwd.clone()).unwrap_or_default();
+        let _ = cwd;
+        // A tab per terminal: its number and the folder it started in.
+        let tabs: Vec<(String, bool)> = self.terminals.iter().enumerate().map(|(i, t)| {
+            let place = std::path::Path::new(&t.cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| t.cwd.clone());
+            (format!("{} {}", i + 1, place.chars().take(18).collect::<String>()), t.alive)
+        }).collect();
         let entity = cx.entity();
         let input_focus = self.terminal_focus.clone();
-        let caret = self.terminal.as_ref().filter(|t| t.alive).and_then(|t| t.caret());
+        let caret = self.terminals.get(self.terminal_tab).filter(|t| t.alive).and_then(|t| t.caret());
         // What an input method is still composing, shown at the cursor until it is committed.
         let composing = Some(self.terminal_marked.clone()).filter(|m| !m.is_empty()).zip(caret);
         let body = div()
@@ -532,7 +550,7 @@ impl Editor {
             // Dragging chooses text; a second click chooses a word and a third a line.
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 window.focus(&this.terminal_focus);
-                if let (Some((col, row, right)), Some(t)) = (this.terminal_at(e.position), this.terminal.as_mut()) {
+                if let (Some((col, row, right)), Some(t)) = (this.terminal_at(e.position), this.terminals.get_mut(this.terminal_tab)) {
                     t.select_from(col, row, right, e.click_count);
                     this.terminal_selecting = true;
                 }
@@ -542,7 +560,7 @@ impl Editor {
                 if !this.terminal_selecting || e.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                if let (Some((col, row, right)), Some(t)) = (this.terminal_at(e.position), this.terminal.as_mut()) {
+                if let (Some((col, row, right)), Some(t)) = (this.terminal_at(e.position), this.terminals.get_mut(this.terminal_tab)) {
                     t.select_to(col, row, right);
                     cx.notify();
                 }
@@ -550,7 +568,7 @@ impl Editor {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.terminal_selecting = false;
                 // A click that chose nothing leaves nothing chosen.
-                if let Some(t) = this.terminal.as_mut().filter(|t| t.selected().is_none()) {
+                if let Some(t) = this.terminals.get_mut(this.terminal_tab).filter(|t| t.selected().is_none()) {
                     t.clear_selection();
                 }
                 cx.notify();
@@ -558,7 +576,7 @@ impl Editor {
             // The right button copies what is chosen, or pastes when nothing is.
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
                 window.focus(&this.terminal_focus);
-                let Some(t) = this.terminal.as_mut() else { return };
+                let Some(t) = this.terminals.get_mut(this.terminal_tab) else { return };
                 match t.selected() {
                     Some(text) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -574,14 +592,14 @@ impl Editor {
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
-                if let Some(t) = this.terminal.as_mut() {
+                if let Some(t) = this.terminals.get_mut(this.terminal_tab) {
                     t.scroll((f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE).round() as i32);
                     cx.notify();
                 }
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 let (key, m) = (e.keystroke.key.as_str(), e.keystroke.modifiers);
-                let Some(t) = this.terminal.as_mut() else { return };
+                let Some(t) = this.terminals.get_mut(this.terminal_tab) else { return };
                 let page = t.screen.size.rows.saturating_sub(1).max(1) as i32;
                 // Ctrl+Shift+C copies what is chosen. So does Ctrl+C while something is chosen,
                 // and only then: with nothing chosen it interrupts the running program.
@@ -656,20 +674,50 @@ impl Editor {
                 .when(focused, |v| v.border_color(c(p.line_strong)))
                 .child(ui::panel_header()
                     .child(ui::icon("terminal", 14., p.fg3))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("터미널"))
-                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if title.is_empty() { place } else { format!("{place} · {title}") }))
+                    .child(div().id("terminal-tabs").flex().items_center().gap(px(3.)).flex_none().children(tabs.into_iter().enumerate().map(|(i, (label, running))| {
+                        let on = i == self.terminal_tab;
+                        div().id(("terminal-tab", i)).h(px(24.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(6.)).text_size(px(12.)).cursor(CursorStyle::PointingHand)
+                            .text_color(c(if on { p.fg } else { p.fg3 }))
+                            .when(on, |v| v.bg(c(p.raised)).font_weight(FontWeight::SEMIBOLD))
+                            .hover(move |style| style.bg(c(p.hover)))
+                            .child(ui::dot(if running { p.ok } else { p.fg4 }))
+                            .child(label)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                this.terminal_tab = i;
+                                this.terminal_marked.clear();
+                                window.focus(&this.terminal_focus);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                    })))
+                    .child(ui::icon_button("terminal-add", "plus", 14., false).tooltip(ui::tip("터미널 하나 더 · 지금 보는 작업에 복사본이 있으면 거기서 열어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.start_terminal(cx);
+                        window.focus(&this.terminal_focus);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).max_h(px(18.)).overflow_hidden().text_color(c(p.fg3)).child(title))
                     .when(scroll > 0, |v| v.child(div().flex_none().text_size(px(11.5)).text_color(c(p.warn)).child(format!("위로 {scroll}줄 · 모두 {history}줄"))))
                     .when(!alive, |v| v.child(div().flex_none().text_size(px(12.)).text_color(c(p.fg3)).child("셸이 끝났어요")).child(ui::secondary("terminal-restart", "다시 시작").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        this.terminal = None;
+                        if this.terminal_tab < this.terminals.len() {
+                            this.terminals.remove(this.terminal_tab);
+                        }
                         this.start_terminal(cx);
                         window.focus(&this.terminal_focus);
                         cx.stop_propagation();
                         cx.notify();
                     }))))
                     .when(alive, |v| v.child(ui::secondary("terminal-end", "끝내기").tooltip(ui::tip("셸과 셸이 띄운 프로그램을 끝내요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        this.terminal = None;
-                        this.terminal_open = false;
-                        window.focus(&this.focus);
+                        if this.terminal_tab < this.terminals.len() {
+                            this.terminals.remove(this.terminal_tab);
+                        }
+                        this.terminal_tab = this.terminal_tab.min(this.terminals.len().saturating_sub(1));
+                        this.terminal_marked.clear();
+                        // The last one gone puts the panel away; otherwise the next one is shown.
+                        if this.terminals.is_empty() {
+                            this.terminal_open = false;
+                            window.focus(&this.focus);
+                        }
                         cx.stop_propagation();
                         cx.notify();
                     }))))
