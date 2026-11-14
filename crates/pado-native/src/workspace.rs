@@ -58,6 +58,25 @@ pub enum McpUpdates {
     Found(Vec<McpUpdate>, String),
 }
 /// A flow being run, or the last one run: its steps as they came, and how it ended.
+/// A typed line as the screen shows it: the value of a `secret NAME=value` part, and of a part
+/// whose name is one of `secret_names`, is dots. Parts are split at " || " as the lines are read.
+/// Only what is shown changes; the line itself is read as typed.
+pub fn veiled(line: &str, secret_names: &[String]) -> String {
+    line.split(" || ")
+        .map(|part| {
+            let Some((name, value)) = part.split_once('=') else { return part.to_string() };
+            let plain = name.trim();
+            if plain.starts_with("secret ") || secret_names.iter().any(|s| s == plain) {
+                // Spaces around the value stay, so the caret at the end is where it was.
+                format!("{name}={}", value.chars().map(|c| if c == ' ' { ' ' } else { '•' }).collect::<String>())
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" || ")
+}
+
 /// One task's copy as a look at the folder's copies found it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CopyRow {
@@ -142,6 +161,8 @@ pub struct Workspace {
     pub recording_flow: bool,
     /// The flow the agents panel's box is taking input for.
     pub flow_input: Option<String>,
+    /// The inputs of the flow about to run whose values are shown as dots while typed.
+    pub flow_secrets: Vec<String>,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -606,6 +627,7 @@ impl Workspace {
             copy_note: String::new(),
             recording_flow: false,
             flow_input: None,
+            flow_secrets: vec![],
             flow_run: None,
             ai_field: None,
             shell,
@@ -1570,9 +1592,11 @@ impl Workspace {
     pub fn flow_needs_download(&self) -> bool {
         pado_core::flows::runner_dir(&*self.host).is_ok_and(|dir| !pado_core::flows::installed(&dir))
     }
-    /// The line a flow's run starts from: the inputs its SKILL.md lists, with the values recorded.
-    pub fn flow_input_line(&self, name: &str) -> String {
-        self.library_at().and_then(|(root, _)| pado_core::library::read(&root, name, None)).map(|content| pado_core::flows::input_line(&pado_core::flows::inputs(&content.skill_md))).unwrap_or_default()
+    /// The line a flow's run starts from (the inputs its SKILL.md lists, with the values
+    /// recorded), and which of them are secret.
+    pub fn flow_input_line(&self, name: &str) -> (String, Vec<String>) {
+        let inputs = self.library_at().and_then(|(root, _)| pado_core::library::read(&root, name, None)).map(|content| pado_core::flows::inputs(&content.skill_md)).unwrap_or_default();
+        (pado_core::flows::input_line(&inputs), inputs.into_iter().filter(|i| i.secret).map(|i| i.name).collect())
     }
     /// Runs a flow in the browser of the task on screen, with the input typed (`name=value`).
     /// Its acting steps go through the gate, whose questions wait in that task. `download` says
@@ -3580,6 +3604,17 @@ mod tests {
         let tally = pado_board::review::tally(&[read], &[69_000], 0);
         assert_eq!((tally.reviews, tally.sent_back, tally.flagged, tally.flagged_sent_back, tally.wait_median, tally.holds), (1, 1, 1, 1, 60, 1));
     }
+    #[test]
+    fn secret_values_on_a_typed_line_are_shown_as_dots() {
+        assert_eq!(veiled("docs = npx -y x || LOG=warn || secret API_KEY=sk-12 3", &[]), "docs = npx -y x || LOG=warn || secret API_KEY=••••• •");
+        let names = ["password".to_string(), "비밀번호".to_string()];
+        assert_eq!(veiled("url=https://a.test/?q=1 || password=hunter2 || 비밀번호 = 한글", &names), "url=https://a.test/?q=1 || password=••••••• || 비밀번호 = ••");
+        // The same length either way, so the caret and what is being typed stay in place.
+        assert_eq!(veiled("password=ab || x", &names).chars().count(), "password=ab || x".chars().count());
+        assert_eq!(veiled("secret", &names), "secret");
+        assert_eq!(veiled("", &names), "");
+    }
+
     #[test]
     fn a_range_is_paths_inside_the_folder_and_nothing_else() {
         assert_eq!(parse_range(" src/store.ts, .\\src\\ui\\ ,\n docs/ , SRC/store.ts").unwrap(), ["src/store.ts", "src/ui", "docs"]);

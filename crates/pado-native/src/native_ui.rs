@@ -1011,7 +1011,9 @@ impl Editor {
         let error = w.error.clone();
         // The agents view is long: what went wrong is also said by the box that was just used.
         let error_near = if w.view == View::Agents { w.error.clone() } else { String::new() };
-        let input = w.input.as_ref().map(|p| p.text.clone());
+        // In the agents view a line may carry a secret (a server's or a profile's `secret NAME=…`,
+        // a flow's secret input): its value is drawn as dots.
+        let input = w.input.as_ref().map(|p| if w.view == View::Agents { crate::workspace::veiled(&p.text, if w.flow_input.is_some() { &w.flow_secrets } else { &[] }) } else { p.text.clone() });
         let root = w.root.clone();
         let installed = w.installed.clone();
         let mcp = w.mcp.clone();
@@ -1506,7 +1508,9 @@ impl Editor {
                                     .child(ui::secondary(("native-flow-run", i), "실행").tooltip(ui::tip("지금 보는 작업의 브라우저에서 에이전트 없이 돌려요. 위험한 단계는 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
                                             let mut line = ai::Prompt::default();
-                                            line.replace(None, &w.flow_input_line(&runs), None, false);
+                                            let (first, secrets) = w.flow_input_line(&runs);
+                                            line.replace(None, &first, None, false);
+                                            w.flow_secrets = secrets;
                                             w.input = Some(line);
                                             w.typing = true;
                                             (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
@@ -2699,7 +2703,7 @@ impl Editor {
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Memory if naming_note => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
-                                            View::Agents if flow_input.is_some() => "Enter 실행 · 지금 보는 작업의 브라우저에서 돌아요 · Esc 그만두기",
+                                            View::Agents if flow_input.is_some() => "Enter 실행 · 지금 보는 작업의 브라우저 · 비밀값은 가려요",
                                             View::Agents if naming_skill && naming_flow && recording_flow => "Enter 초안 만들고 열기 · Esc 그만두기",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
