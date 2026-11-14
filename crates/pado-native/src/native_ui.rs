@@ -2529,14 +2529,15 @@ impl Editor {
         let typed = finder.prompt.text.clone();
         let content = finder.content.is_some();
         let ignore_case = finder.content.as_ref().is_some_and(|s| s.ignore_case);
+        let (whole_word, as_regex) = finder.content.as_ref().map(|s| (s.word, s.regex)).unwrap_or_default();
         let (with_replace, replacing, replacement) = (finder.with_replace, finder.replacing, finder.replace.text.clone());
         let folder_search = finder.content.as_ref().is_some_and(|s| s.folder());
         let reading = finder.job.is_some() || finder.content.as_ref().is_some_and(|s| s.waiting());
         let count = finder.hits.len();
         let detail = finder.content.as_ref().map(|s| {
             if !s.results.error.is_empty() { return s.results.error.clone(); }
-            format!("{}곳{} · 글자 그대로 · 대소문자 {}{}{}",
-                count, if s.results.limited { " 이상 (한도에 닿아 일부만 찾았어요)" } else { "" }, if s.ignore_case { "구분 안 함" } else { "구분" },
+            format!("{}곳{} · {}{} · 대소문자 {}{}{}",
+                count, if s.results.limited { " 이상 (한도에 닿아 일부만 찾았어요)" } else { "" }, if s.regex { "정규식" } else { "글자 그대로" }, if s.word { " · 낱말 단위" } else { "" }, if s.ignore_case { "구분 안 함" } else { "구분" },
                 if folder_search { " · 디스크 기준" } else { " · 미저장 내용 포함" },
                 if s.results.skipped > 0 { format!(" · 읽지 않은 파일 {}개", s.results.skipped) } else { String::new() })
         });
@@ -2565,6 +2566,8 @@ impl Editor {
                         .on_action(cx.listener(|this, _: &crate::OneCursor, window, cx| this.close_finder(window, cx)))
                         .on_action(cx.listener(|this, _: &crate::Enter, window, cx| this.finder_pick(window, cx)))
                         .on_action(cx.listener(Self::toggle_case))
+                        .on_action(cx.listener(Self::toggle_word))
+                        .on_action(cx.listener(Self::toggle_regex))
                         // Tab goes between what is looked for and what it becomes.
                         .on_action(cx.listener(|this, _: &crate::Tab, _, cx| { if let Some(f) = this.finder.as_mut().filter(|f| f.with_replace) { f.replacing = !f.replacing; } cx.notify(); }))
                         .on_action(cx.listener(|this, _: &crate::Up, _, cx| { if let Some(f) = this.finder.as_mut() { f.step(-1); } cx.notify(); }))
@@ -2609,6 +2612,8 @@ impl Editor {
                                 .child(ui::icon("search", 16., p.fg3))
                                 .child(div().id("finder-query").flex_1().min_w(px(0.)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(f) = this.finder.as_mut() { f.replacing = false; } cx.notify(); })).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if typed.is_empty() { p.fg4 } else { p.fg })).child(if typed.is_empty() && content && replacing { if folder_search { "폴더 전체에서 찾을 내용".to_string() } else { "파일 안에서 찾을 내용".to_string() } } else if typed.is_empty() { if content { if folder_search { "▏폴더 전체에서 찾을 내용".to_string() } else { "▏파일 안에서 찾을 내용".to_string() } } else { "▏파일 이름 몇 글자".to_string() } } else { format!("{typed}▏") }))
                                 .when(content, |v| v.child(ui::segment("finder-case", "Aa", !ignore_case).tooltip(ui::tip("대소문자 구분 (Alt+C)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_case(&crate::ToggleCase, window, cx); }))))
+                                .when(content, |v| v.child(ui::segment("finder-word", "낱말", whole_word).tooltip(ui::tip("낱말 단위로만 (Alt+W)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_word(&crate::ToggleWord, window, cx); }))))
+                                .when(content, |v| v.child(ui::segment("finder-regex", ".*", as_regex).tooltip(ui::tip("정규식으로 읽기 (Alt+R) · 바꿀 글은 적은 그대로 들어가요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_regex(&crate::ToggleRegex, window, cx); }))))
                                 .when(content && !folder_search && !with_replace, |v| v.child(ui::secondary("finder-replace-open", "바꾸기").tooltip(ui::tip("찾아서 바꾸기 (Ctrl+H)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); if let Some(f) = this.finder.as_mut() { f.with_replace = true; f.replacing = true; } cx.notify(); }))))
                                 .child(ui::kbd("Esc")),
                         )
@@ -2653,7 +2658,7 @@ impl Editor {
                                             this.finder_pick(window, cx);
                                         }))
                                 }))
-                                .when_some(detail, |v, detail| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(detail).child(if with_replace { "↑↓ 결과 이동 · Tab 칸 옮기기 · 바꿀 글 칸에서 Enter 하나 바꾸기 · Esc 닫기" } else { "↑↓ 결과 이동 · Enter 열기 · Alt+C 대소문자 · Esc 닫기" })))
+                                .when_some(detail, |v, detail| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(detail).child(if with_replace { "↑↓ 결과 이동 · Tab 칸 옮기기 · 바꿀 글 칸에서 Enter 하나 바꾸기 · Esc 닫기" } else { "↑↓ 결과 이동 · Enter 열기 · Alt+C 대소문자 · Alt+W 낱말 · Alt+R 정규식 · Esc 닫기" })))
                                 .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(format!("목록을 일부만 읽었어요 (항목 {}개·3초까지).", crate::finder::LIMIT)))),
                         ),
                 ),

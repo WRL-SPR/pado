@@ -1,5 +1,5 @@
-//! Literal, single-line search, with or without regard to case. Positions use chars like the
-//! editor buffer.
+//! Single-line search: the text as typed or a regular expression, with or without regard to
+//! case, anywhere or as a whole word. Positions use chars like the editor buffer.
 use ropey::Rope;
 use std::{ops::Range, sync::atomic::{AtomicBool, Ordering}};
 
@@ -55,6 +55,61 @@ pub fn find_with(text: &Rope, query: &str, ignore_case: bool, limit: usize, canc
     out
 }
 
+/// How a search reads what was typed.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct How {
+    pub ignore_case: bool,
+    /// Only where it stands as a word of its own.
+    pub word: bool,
+    /// What was typed is a regular expression (the `regex` crate's kind: no look-around or
+    /// back-references, and a search takes time in proportion to the text).
+    pub regex: bool,
+}
+
+fn pattern(query: &str, how: How, whole: bool) -> Result<regex::Regex, String> {
+    let inner = if how.regex { query.to_string() } else { regex::escape(query) };
+    let full = if whole { format!("^(?:{inner})$") } else if how.word { format!(r"\b(?:{inner})\b") } else { inner };
+    regex::RegexBuilder::new(&full).case_insensitive(how.ignore_case).size_limit(1 << 20).build().map_err(|_| "정규식이 올바르지 않아요".to_string())
+}
+
+/// [`find`], read the way `how` says. A regular expression that can't be read is an error; one
+/// that matches nothing at a place (an empty match) finds nothing there.
+pub fn find_how(text: &Rope, query: &str, how: How, limit: usize, cancel: &AtomicBool) -> Result<Vec<Match>, String> {
+    if !how.word && !how.regex {
+        return Ok(find_with(text, query, how.ignore_case, limit, cancel));
+    }
+    if query.is_empty() || query.contains(['\r', '\n']) { return Ok(vec![]); }
+    let wanted = pattern(query, how, false)?;
+    let mut out = vec![];
+    let mut offset = 0;
+    for (line, slice) in text.lines().enumerate() {
+        if cancel.load(Ordering::Relaxed) { break; }
+        let whole = slice.to_string();
+        let text = whole.trim_end_matches(['\r', '\n']);
+        let (mut byte, mut column) = (0, 0);
+        for found in wanted.find_iter(text).filter(|m| !m.is_empty()) {
+            if cancel.load(Ordering::Relaxed) || out.len() >= limit { return Ok(out); }
+            column += text[byte..found.start()].chars().count();
+            byte = found.start();
+            let before: String = text[..byte].chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
+            let preview: String = before.chars().chain(text[byte..].chars().take(140)).collect();
+            out.push(Match { range: offset + column..offset + column + found.as_str().chars().count(), line, column, preview });
+        }
+        offset += slice.len_chars();
+    }
+    Ok(out)
+}
+
+/// Whether `found` is still something the search would find: checked before a replacement is
+/// made over it. (Whether it still stands as a word of its own is not something a piece of text
+/// can say; the place is checked, not its neighbours.)
+pub fn same_how(found: &str, query: &str, how: How) -> bool {
+    if !how.word && !how.regex {
+        return same(found, query, how.ignore_case);
+    }
+    pattern(query, how, true).is_ok_and(|p| p.is_match(found))
+}
+
 /// Bounded results; cancellation is checked between lines and matches.
 /// An extra result lets callers say that the limit was reached.
 pub fn find(text: &Rope, query: &str, limit: usize, cancel: &AtomicBool) -> Vec<Match> {
@@ -99,6 +154,32 @@ mod tests {
         assert_eq!(find_with(&text, "AA", true, 10, &cancel).iter().filter(|m| m.line == 1 && m.column > 4).count(), 1);
         assert!(!same("Needle", "needle", false) && same("Needle", "needle", true) && !same("Needl", "needle", true));
         assert_eq!(find_with(&text, "needle", true, 2, &cancel).len(), 2);
+    }
+    #[test]
+    fn whole_words_and_regular_expressions() {
+        let text = Rope::from_str("cat concat Cat cat_x\r\n한글 cat. (cat)\nab12 ab34\n");
+        let cancel = AtomicBool::new(false);
+        let ranges = |query: &str, how: How| find_how(&text, query, how, 50, &cancel).unwrap().into_iter().map(|m| m.range).collect::<Vec<_>>();
+        let word = How { word: true, ..How::default() };
+        // As a word of its own: not inside "concat" or "cat_x".
+        assert_eq!(ranges("cat", word), [0..3, 25..28, 31..34]);
+        assert_eq!(ranges("cat", How { word: true, ignore_case: true, ..How::default() }).len(), 4);
+        // What is typed is not read as a pattern unless asked.
+        assert!(ranges("c.t", How::default()).is_empty());
+        let regex = How { regex: true, ..How::default() };
+        assert_eq!(ranges("c.t", regex).len(), 5);
+        let found = find_how(&text, r"ab\d+", regex, 50, &cancel).unwrap();
+        assert_eq!(found.iter().map(|m| (m.line, m.column, m.range.clone())).collect::<Vec<_>>(), [(2, 0, 36..40), (2, 5, 41..45)]);
+        assert_eq!(text.slice(found[1].range.clone()).to_string(), "ab34");
+        // A match never takes the line's end with it, and an empty match finds nothing.
+        assert_eq!(ranges("cat_x.*", regex), [15..20]);
+        assert!(ranges("x*", regex).iter().all(|r| r.end > r.start));
+        assert!(find_how(&text, "(", regex, 50, &cancel).is_err());
+        assert_eq!(find_how(&text, "cat", word, 2, &cancel).unwrap().len(), 2);
+        // Before a replacement: is what is there still what was looked for.
+        assert!(same_how("ab99", r"ab\d+", regex) && !same_how("ab", r"ab\d+", regex) && !same_how("xab99", r"ab\d+", regex));
+        assert!(same_how("Cat", "cat", How { word: true, ignore_case: true, ..How::default() }) && !same_how("Cat", "cat", word));
+        assert!(same_how("c.t", "c.t", How::default()) && !same_how("cat", "c.t", How::default()));
     }
     #[test]
     fn unicode_crlf_limits_cancellation_and_literal_case_are_preserved() {

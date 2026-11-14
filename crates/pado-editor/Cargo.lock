@@ -278,6 +278,7 @@ name = "pado-editor"
 version = "0.1.0"
 dependencies = [
  "pado-index",
+ "regex",
  "ropey",
  "tree-sitter",
 ]

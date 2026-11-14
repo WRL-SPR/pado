@@ -55,9 +55,9 @@ impl Finder {
     }
     /// The text was changed under the box (a replacement was made): look again, in the new text.
     pub fn rescan(&mut self, source: crate::search::Source) {
-        let ignore_case = self.content.as_ref().is_some_and(|c| c.ignore_case);
+        let how = self.content.as_ref().map(|c| c.how()).unwrap_or_default();
         let mut search = crate::search::Search::new(source);
-        search.ignore_case = ignore_case;
+        (search.ignore_case, search.word, search.regex) = (how.ignore_case, how.word, how.regex);
         self.content = Some(search);
         self.files.clear();
         self.hits.clear();

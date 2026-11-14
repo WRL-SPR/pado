@@ -42,7 +42,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleTerminal,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal,
     ]
 );
 
@@ -136,6 +136,8 @@ struct Editor {
     last_find: String,
     /// The last choice about case, kept while the app runs.
     find_ignore_case: bool,
+    find_word: bool,
+    find_regex: bool,
     search_next: Option<bool>,
     /// When each open file was last written on disk, as Pado last read or saved it: a file that
     /// has changed since (an agent, a terminal) is read again. Only open files are in here.
@@ -243,6 +245,8 @@ impl Editor {
             finder: None,
             last_find: String::new(),
             find_ignore_case: false,
+            find_word: false,
+            find_regex: false,
             search_next: None,
             on_disk: HashMap::new(),
             finder_focus: cx.focus_handle(),
@@ -1336,7 +1340,7 @@ impl Editor {
         self.search_next = None;
         let mut finder = finder::Finder::content(source, &query);
         if let Some(content) = finder.content.as_mut() {
-            content.ignore_case = self.find_ignore_case;
+            (content.ignore_case, content.word, content.regex) = (self.find_ignore_case, self.find_word, self.find_regex);
         }
         self.finder = Some(finder);
         window.focus(&self.finder_focus);
@@ -1352,8 +1356,22 @@ impl Editor {
     /// Alt+C in the box: whether "Needle" answers a search for "needle".
     fn toggle_case(&mut self, _: &ToggleCase, _: &mut Window, cx: &mut Context<Self>) {
         self.find_ignore_case = !self.find_ignore_case;
+        self.find_how_changed(cx);
+    }
+    /// Alt+W in the box: only where what is typed stands as a word of its own.
+    fn toggle_word(&mut self, _: &ToggleWord, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_word = !self.find_word;
+        self.find_how_changed(cx);
+    }
+    /// Alt+R in the box: what is typed is a regular expression.
+    fn toggle_regex(&mut self, _: &ToggleRegex, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_regex = !self.find_regex;
+        self.find_how_changed(cx);
+    }
+    fn find_how_changed(&mut self, cx: &mut Context<Self>) {
+        let how = pado_editor::search::How { ignore_case: self.find_ignore_case, word: self.find_word, regex: self.find_regex };
         if let Some(content) = self.finder.as_mut().and_then(|f| f.content.as_mut()) {
-            content.set_case(self.find_ignore_case);
+            content.set_how(how);
         }
         cx.notify();
     }
@@ -1373,13 +1391,13 @@ impl Editor {
             return cx.notify();
         }
         let path = path.clone();
-        let (query, with, ignore_case, limited) = (finder.prompt.text.clone(), finder.replace.text.clone(), content.ignore_case, content.results.limited);
+        let (query, with, how, limited) = (finder.prompt.text.clone(), finder.replace.text.clone(), content.how(), content.results.limited);
         let hits: Vec<Range<usize>> = if all { content.results.hits.iter().map(|h| h.found.range.clone()).collect() } else { content.results.hits.get(finder.at).map(|h| h.found.range.clone()).into_iter().collect() };
         if hits.is_empty() || with.contains(['\r', '\n']) {
             self.note = "바꿀 곳이 없어요".into();
             return cx.notify();
         }
-        if hits.iter().any(|r| r.end > self.text().len_chars() || !pado_editor::search::same(&self.text().slice(r.clone()).to_string(), &query, ignore_case)) {
+        if hits.iter().any(|r| r.end > self.text().len_chars() || !pado_editor::search::same_how(&self.text().slice(r.clone()).to_string(), &query, how)) {
             self.note = "찾은 뒤 내용이 달라졌어요. 다시 찾아 주세요".into();
             return cx.notify();
         }
@@ -1422,7 +1440,7 @@ impl Editor {
         let Some(finder) = &self.finder else { return };
         let Some(content) = &finder.content else { return };
         let query = finder.prompt.text.clone();
-        let ignore_case = content.ignore_case;
+        let how = content.how();
         self.last_find = query.clone();
         let Some(hit) = content.results.hits.get(finder.at).cloned() else {
             self.note = if content.results.error.is_empty() { "맞는 내용이 없어요".into() } else { content.results.error.clone().into() };
@@ -1439,7 +1457,7 @@ impl Editor {
             }
         }
         if self.path.as_ref() != Some(&hit.path) { self.load(hit.path.clone(), cx); }
-        if self.path.as_ref() != Some(&hit.path) || hit.found.range.end > self.text().len_chars() || !pado_editor::search::same(&self.text().slice(hit.found.range.clone()).to_string(), &query, ignore_case) {
+        if self.path.as_ref() != Some(&hit.path) || hit.found.range.end > self.text().len_chars() || !pado_editor::search::same_how(&self.text().slice(hit.found.range.clone()).to_string(), &query, how) {
             self.note = "검색 뒤 파일 내용이 달라졌어요. 다시 찾아 주세요".into(); return cx.notify();
         }
         self.invalidate_ai();
@@ -2258,6 +2276,8 @@ fn main() {
             KeyBinding::new("ctrl-shift-f", FindFolder, None),
             KeyBinding::new("ctrl-h", ReplaceText, None),
             KeyBinding::new("alt-c", ToggleCase, Some("Finder")),
+            KeyBinding::new("alt-w", ToggleWord, Some("Finder")),
+            KeyBinding::new("alt-r", ToggleRegex, Some("Finder")),
             KeyBinding::new("tab", Tab, Some("Finder")),
             KeyBinding::new("f3", FindNext, Some("Editor")),
             KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),

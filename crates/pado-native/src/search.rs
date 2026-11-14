@@ -28,6 +28,9 @@ pub struct Search {
     pub job: Option<Receiver<Results>>,
     /// Whether "Needle" answers a search for "needle".
     pub ignore_case: bool,
+    /// Only whole words; and whether what is typed is a regular expression.
+    pub word: bool,
+    pub regex: bool,
     cancel: Arc<AtomicBool>,
     wanted: String,
     started: String,
@@ -35,13 +38,16 @@ pub struct Search {
 }
 impl Search {
     pub fn new(source: Source) -> Self {
-        Self { source, results: Results::default(), job: None, ignore_case: false, cancel: Arc::new(AtomicBool::new(false)), wanted: String::new(), started: String::new(), changed: Instant::now() }
+        Self { source, results: Results::default(), job: None, ignore_case: false, word: false, regex: false, cancel: Arc::new(AtomicBool::new(false)), wanted: String::new(), started: String::new(), changed: Instant::now() }
     }
     pub fn folder(&self) -> bool { matches!(self.source, Source::Folder(_)) }
-    /// Changes the choice about case; what was found the other way is dropped and looked for again.
-    pub fn set_case(&mut self, ignore_case: bool) {
-        if self.ignore_case != ignore_case {
-            self.ignore_case = ignore_case;
+    pub fn how(&self) -> pado_editor::search::How {
+        pado_editor::search::How { ignore_case: self.ignore_case, word: self.word, regex: self.regex }
+    }
+    /// Changes how what is typed is read; what was found the other way is dropped and looked for again.
+    pub fn set_how(&mut self, how: pado_editor::search::How) {
+        if self.how() != how {
+            (self.ignore_case, self.word, self.regex) = (how.ignore_case, how.word, how.regex);
             self.cancel.store(true, Ordering::Relaxed);
             self.started.clear();
             self.results = Results::default();
@@ -78,10 +84,10 @@ impl Search {
             self.started = self.wanted.clone();
             if !self.wanted.is_empty() {
                 let (tx, rx) = mpsc::sync_channel(1);
-                let (source, query, cancel, ignore_case) = (self.source.clone(), self.wanted.clone(), Arc::new(AtomicBool::new(false)), self.ignore_case);
+                let (source, query, cancel, how) = (self.source.clone(), self.wanted.clone(), Arc::new(AtomicBool::new(false)), self.how());
                 self.cancel = cancel.clone();
                 self.job = Some(rx);
-                std::thread::spawn(move || { let _ = tx.send(run(&source, &query, ignore_case, &cancel)); });
+                std::thread::spawn(move || { let _ = tx.send(run(&source, &query, how, &cancel)); });
             }
             changed = true;
         }
@@ -92,12 +98,17 @@ impl Search {
 impl Drop for Search {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
 }
-fn run(source: &Source, query: &str, ignore_case: bool, cancel: &AtomicBool) -> Results {
+fn run(source: &Source, query: &str, how: pado_editor::search::How, cancel: &AtomicBool) -> Results {
     let mut out = Results::default();
+    // A regular expression that can't be read is said once, before any file is opened.
+    if let Err(error) = pado_editor::search::find_how(&Rope::new(), query, how, 1, cancel) {
+        out.error = error;
+        return out;
+    }
     match source {
         Source::Buffer { path, text, .. } => {
             if text.len_bytes() > BUFFER_BYTES { out.error = "파일 안 검색은 16MiB까지예요".into(); return out; }
-            out.hits = pado_editor::search::find_with(text, query, ignore_case, HITS+1, cancel).into_iter().map(|found| Hit { path: path.clone(), found }).collect();
+            out.hits = pado_editor::search::find_how(text, query, how, HITS+1, cancel).unwrap_or_default().into_iter().map(|found| Hit { path: path.clone(), found }).collect();
         }
         Source::Folder(root) => {
             let began = Instant::now();
@@ -122,7 +133,7 @@ fn run(source: &Source, query: &str, ignore_case: bool, cancel: &AtomicBool) -> 
                 if data.len() as u64 > FILE_BYTES || data.contains(&0) { out.skipped += 1; continue; }
                 let Ok(text) = String::from_utf8(data) else { out.skipped += 1; continue };
                 let text = Rope::from_str(&text);
-                let found = pado_editor::search::find_with(&text, query, ignore_case, HITS+1-out.hits.len(), cancel);
+                let found = pado_editor::search::find_how(&text, query, how, HITS+1-out.hits.len(), cancel).unwrap_or_default();
                 out.hits.extend(found.into_iter().map(|found| Hit { path: path.clone(), found }));
                 if out.hits.len() > HITS { break; }
             }
@@ -143,12 +154,12 @@ mod tests {
         std::fs::write(root.join("binary.bin"), b"needle\0").unwrap();
         std::fs::write(root.join("large.txt"), vec![b'x'; FILE_BYTES as usize+1]).unwrap();
         std::fs::write(root.join("node_modules/a.txt"), "needle").unwrap();
-        let results = run(&Source::Folder(root.clone()), "needle", false, &AtomicBool::new(false));
+        let results = run(&Source::Folder(root.clone()), "needle", pado_editor::search::How { ignore_case: false, ..Default::default() }, &AtomicBool::new(false));
         assert_eq!(results.hits.len(), 2);
         assert_eq!(results.skipped, 2);
         assert_eq!(results.hits[0].found.range, 4..10);
         std::fs::write(root.join("a.txt"), "needle\n".repeat(HITS+1)).unwrap();
-        let results = run(&Source::Folder(root.clone()), "needle", false, &AtomicBool::new(false));
+        let results = run(&Source::Folder(root.clone()), "needle", pado_editor::search::How { ignore_case: false, ..Default::default() }, &AtomicBool::new(false));
         assert!(results.limited && results.hits.len() == HITS);
         std::fs::remove_dir_all(root).unwrap();
     }
