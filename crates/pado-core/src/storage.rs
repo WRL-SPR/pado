@@ -41,7 +41,8 @@ pub struct Part {
     pub files: u64,
 }
 
-fn measure(path: &Path) -> (u64, u64) {
+/// The bytes and files under a path. Links are not followed.
+pub fn measure(path: &Path) -> (u64, u64) {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return (0, 0) };
     if meta.is_file() {
         return (meta.len(), 1);

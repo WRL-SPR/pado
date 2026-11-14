@@ -997,6 +997,7 @@ impl Editor {
         let tests = w.tests.clone();
         let (commits, reviewer) = (w.board.commit, w.flow.cross_review.clone());
         let (storage, measuring, cleaned) = (w.storage.clone().filter(|_| view == View::Settings), w.measuring, w.cleaned.clone());
+        let (copy_survey, surveying, copy_note, copies_done) = (w.copy_survey.clone().filter(|_| view == View::Settings), w.surveying, w.copy_note.clone(), w.copies_done().len());
         let returning = w.returning.clone().filter(|_| w.view == View::Board && ranging.is_none());
         // Which item the box is about, and what it is being asked.
         let ranging_title = ranging.as_ref().or(returning.as_ref()).and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| format!("'{}'{}", i.title.chars().take(24).collect::<String>(), if ranging.is_some() { "의 범위" } else { "을(를) 돌려보내기" }));
@@ -2405,6 +2406,33 @@ impl Editor {
                         })))
                         .when(storage.as_ref().is_some_and(|(_, plan)| !plan.is_empty()), |v| v.child(ui::secondary("native-storage-clean", "정리하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clean_storage(window, cx)))))
                         .child(if measuring { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() }))
+                    .child(ui::section("이 폴더의 작업 복사본"))
+                    .child(match &copy_survey {
+                        None => ui::muted("\"따로 복사본\"으로 일한 작업의 복사본이 얼마나 차지하는지, 지워도 잃는 것이 없는지 볼 수 있어요.").text_size(px(12.)),
+                        Some(rows) if rows.is_empty() => ui::muted("남아 있는 복사본이 없어요.").text_size(px(12.)),
+                        Some(rows) => div().flex().flex_col().gap(px(3.)).text_size(px(12.)).line_height(px(18.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("복사본 {}개 · {}", rows.len(), size_text(rows.iter().map(|row| row.bytes).sum()))))
+                            .children(rows.iter().take(pado_core::worktree::MAX_COPIES).map(|row| div().flex().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_color(c(p.fg2)).child(if row.title.is_empty() { "(제목 없음)".to_string() } else { row.title.clone() }))
+                                .child(div().flex_none().text_color(c(if row.waiting == Some(0) { p.fg3 } else { p.warn })).child(match row.waiting { Some(0) => "가져올 것 없음".to_string(), Some(n) => format!("가져오지 않은 파일 {n}개"), None => "확인하지 못함".to_string() }))
+                                .child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(size_text(row.bytes))))),
+                    })
+                    .when(!copy_note.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.ok)).child(copy_note.clone())))
+                    .child(div().flex().items_center().gap(px(6.))
+                        .child(ui::secondary("native-copies-survey", if copy_survey.is_some() { "다시 보기" } else { "복사본 살펴보기" }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.copy_note.clear();
+                                w.survey_copies();
+                            }
+                            cx.notify();
+                        })))
+                        .when(copy_survey.is_some() && copies_done > 0, |v| v.child(ui::secondary("native-copies-sweep", format!("가져올 것이 없는 {copies_done}개 지우기")).tooltip(ui::tip("가져오지 않은 변경이 없는 복사본만 지워요. 대화는 남고, 변경이 있는 복사본과 일하는 중인 작업의 복사본은 그대로 둬요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.sweep_copies();
+                            }
+                            cx.notify();
+                        }))))
+                        .child(if surveying { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() }))
                     .child(ui::section("그 밖의 설정"))
                     .child(ui::muted("확장은 아직 호환 화면에 있어요. MCP 서버와 스킬은 에이전트 연결에 있어요."))
             })

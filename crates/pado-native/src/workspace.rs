@@ -58,6 +58,16 @@ pub enum McpUpdates {
     Found(Vec<McpUpdate>, String),
 }
 /// A flow being run, or the last one run: its steps as they came, and how it ended.
+/// One task's copy as a look at the folder's copies found it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CopyRow {
+    pub task: String,
+    pub title: String,
+    pub bytes: u64,
+    /// Files changed there and not brought into the folder; `None` when that couldn't be read.
+    pub waiting: Option<usize>,
+}
+
 #[derive(Clone, Default)]
 pub struct FlowRun {
     pub name: String,
@@ -111,6 +121,10 @@ pub struct Workspace {
     /// What Pado keeps on disk and what a clean-up would remove, as last measured. Measured only
     /// when asked: it walks every file.
     pub storage: Option<(Vec<pado_core::storage::Part>, Vec<pado_core::storage::Removal>)>,
+    /// The open folder's task copies, as last looked at (Settings).
+    pub copy_survey: Option<Vec<CopyRow>>,
+    pub surveying: bool,
+    pub copy_note: String,
     pub measuring: bool,
     /// What the last clean-up did, in a line.
     pub cleaned: String,
@@ -587,6 +601,9 @@ impl Workspace {
             naming_skill: false,
             naming_role: false,
             naming_flow: false,
+            copy_survey: None,
+            surveying: false,
+            copy_note: String::new(),
             recording_flow: false,
             flow_input: None,
             flow_run: None,
@@ -2134,6 +2151,42 @@ impl Workspace {
             host.emit("native-storage", json!({"parts": parts, "plan": plan}));
         });
     }
+    /// Looks at the open folder's task copies: how much room each takes and whether it holds
+    /// changes that were not brought in. Reads only (walks the files and asks git).
+    pub fn survey_copies(&mut self) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        if self.surveying {
+            return;
+        }
+        self.surveying = true;
+        let copies: Vec<(String, String, String)> = self.tasks.iter().filter(|t| t["worktree"]["state"] == "open").filter_map(|t| Some((t["id"].as_str()?.to_string(), t["title"].as_str().unwrap_or("").chars().take(60).collect(), t["worktree"]["path"].as_str()?.to_string()))).filter(|(_, _, path)| places::in_copies(&*self.host, path)).collect();
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let rows: Vec<CopyRow> = copies.into_iter().map(|(task, title, path)| CopyRow { task, title, bytes: pado_core::storage::measure(Path::new(&path)).0, waiting: pado_core::worktree::unapplied(&path).ok().map(|files| files.len()) }).collect();
+            host.emit("native-copies", json!({"root": root, "rows": rows}));
+        });
+    }
+    /// The copies of the last look that deleting loses nothing from: nothing waiting there and
+    /// the task not running.
+    pub fn copies_done(&self) -> Vec<String> {
+        self.copy_survey.iter().flatten().filter(|row| row.waiting == Some(0) && !self.busy.contains_key(&row.task)).map(|row| row.task.clone()).collect()
+    }
+    /// Deletes those copies; the conversations stay. Each is asked again first, so one that got
+    /// changes since the look stays.
+    pub fn sweep_copies(&mut self) {
+        let (mut gone, mut bytes, mut kept) = (0, 0, 0);
+        for id in self.copies_done() {
+            let size = self.copy_survey.iter().flatten().find(|row| row.task == id).map_or(0, |row| row.bytes);
+            if !self.copy_waiting(&id).is_empty() || self.remove_copy(&id).is_err() {
+                kept += 1;
+                continue;
+            }
+            gone += 1;
+            bytes += size;
+        }
+        self.copy_note = format!("복사본 {gone}개를 지워 {} 비웠어요. 대화는 그대로예요.{}", crate::native_ui::size_text(bytes), if kept > 0 { format!(" {kept}개는 그 사이 바뀌었거나 지우지 못해서 남겼어요.") } else { String::new() });
+        self.survey_copies();
+    }
     /// Removes what the last measurement said may go. **Called only after the user said yes in
     /// the system's own dialog**, which listed it (`Editor::clean_storage`).
     pub fn clean_storage(&mut self) {
@@ -2510,6 +2563,13 @@ impl Workspace {
             }
             if event == "native-storage-auto" {
                 self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
+                continue;
+            }
+            if event == "native-copies" {
+                self.surveying = false;
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() == p["root"].as_str() {
+                    self.copy_survey = serde_json::from_value(p["rows"].clone()).ok();
+                }
                 continue;
             }
             if event == "native-storage" {
