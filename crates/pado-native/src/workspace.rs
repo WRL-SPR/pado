@@ -83,6 +83,11 @@ pub struct Workspace {
     cancelled: HashMap<String, Arc<AtomicBool>>,
     permissions: VecDeque<Value>,
     chart_version: u64,
+    pub goal_mode: bool,
+    pub planning: Option<String>,
+    pub plan_problems: Vec<Value>,
+    plan_stamp: String,
+    plan_pending: bool,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -97,6 +102,17 @@ impl Host for Confirmed<'_> {
     fn emit(&self, event: &str, payload: Value) {
         self.0.emit(event, payload)
     }
+}
+/// The same stop the old board's planStop presents, before starting a worker.
+fn plan_stop(problems: &[pado_board::plan::Problem], id: &str) -> Option<String> {
+    problems.iter().find(|p| p.blocks_start && p.items.iter().any(|i| i == id)).map(|p| p.text.clone())
+}
+fn planned_items(answer: &str, existing: usize, at: u64) -> Result<Vec<board::Item>, String> {
+    if answer.len() > 128 * 1024 { return Err("계획 답이 128KiB를 넘었어요".into()); }
+    let drafts = pado_board::plan::parse_plan(answer)?;
+    if existing + drafts.len() > 200 { return Err("작업판은 200개까지예요. 계획을 추가하지 않았어요".into()); }
+    let ids: Vec<String> = (0..drafts.len()).map(|n| format!("plan-{at}-{n}")).collect();
+    Ok(drafts.into_iter().enumerate().map(|(n, d)| board::Item { id: ids[n].clone(), title: d.title, goal: d.goal, files: d.files, after: d.after.into_iter().map(|n| ids[n-1].clone()).collect(), tests: d.tests, output: d.output, decision: true, status: "todo".into(), updated: at, ..Default::default() }).collect())
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -341,6 +357,11 @@ impl Workspace {
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
             chart_version: 0,
+            goal_mode: false,
+            planning: None,
+            plan_problems: vec![],
+            plan_stamp: String::new(),
+            plan_pending: false,
         };
         // What task browsers fetched for themselves is cleared as the app starts: it comes back
         // when wanted and nothing else is touched (`storage::clear_rebuildable`).
@@ -375,6 +396,9 @@ impl Workspace {
         places::trust(&*self.host, &root_text)?;
         places::open(&*self.host, &self.places, root_text.clone())?;
         self.root = Some(root);
+        self.planning = None;
+        self.plan_problems.clear();
+        self.plan_stamp.clear();
         self.tasks.clear();
         self.selected = None;
         self.chart = Value::Null;
@@ -415,8 +439,11 @@ impl Workspace {
             .is_some_and(|id| self.busy.contains_key(id))
     }
     pub fn send(&mut self, prompt: String) -> Result<(), String> {
-        if prompt.trim().is_empty() || prompt.len() > 16000 {
-            return Err("요청을 16,000바이트 안으로 적어 주세요".into());
+        self.send_bounded(prompt, 16000)
+    }
+    fn send_bounded(&mut self, prompt: String, limit: usize) -> Result<(), String> {
+        if prompt.trim().is_empty() || prompt.len() > limit {
+            return Err(format!("요청을 {limit}바이트 안으로 적어 주세요"));
         }
         if self.loading {
             return Err("저장된 작업을 읽고 있어요".into());
@@ -654,6 +681,57 @@ impl Workspace {
             );
         });
     }
+    /// One replaceable in-memory report; stale board/root results are discarded.
+    pub fn check_plan(&mut self, assign: Option<String>) -> Result<(), String> {
+        if self.plan_pending { return Err("계획을 검사하는 중이에요. 잠시 뒤 넘겨 주세요".into()); }
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        let board = recast::<_, pado_board::Board>(&self.board)?;
+        let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
+        let (index, host) = (self.index.clone(), self.host.clone());
+        self.plan_pending = true;
+        std::thread::spawn(move || {
+            let result = index.with_index(&root, |index| {
+                let problems = pado_board::plan::check(&board, &pado_index::board::facts(index, &board));
+                let code = assign.as_ref().and_then(|id| board.item(id)).map(|item| pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))).unwrap_or_default();
+                let stop = assign.as_ref().and_then(|id| plan_stop(&problems, id));
+                json!({"problems": problems, "code": code, "stop": stop})
+            });
+            host.emit("native-plan-check", json!({"stamp":stamp,"assign":assign,"result":result.as_ref().ok(),"error":result.as_ref().err()}));
+        });
+        Ok(())
+    }
+    pub fn plan_goal(&mut self, goal: String) -> Result<(), String> {
+        if self.planning.is_some() { return Err("계획을 기다리는 중이에요".into()); }
+        if goal.trim().is_empty() || goal.len() > 8192 { return Err("목표는 1~8192바이트로 적어 주세요".into()); }
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        let (index, host) = (self.index.clone(), self.host.clone());
+        let token = format!("brief-{}", now());
+        self.planning = Some(token.clone());
+        std::thread::spawn(move || {
+            let result = index.with_index(&root, |index| pado_index::board::plan_brief(index, &format!("native-{}", now()), &goal));
+            host.emit("native-plan-brief", json!({"root":root,"token":token,"goal":goal,"brief":result.as_ref().ok(),"error":result.as_ref().err()}));
+        });
+        Ok(())
+    }
+    pub fn add_contract(&mut self, n: usize) -> Result<(), String> {
+        let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+        if stamp != self.plan_stamp { return Err("작업판이 바뀌었어요. 계획을 다시 검사해 주세요".into()); }
+        let problem = self.plan_problems.get(n).ok_or("계획을 다시 검사해 주세요")?;
+        let contract = &problem["contract"];
+        if contract.is_null() || self.board.items.len() >= 200 { return Err("선언 일을 만들 수 없어요 (최대 200개)".into()); }
+        let ids: Vec<String> = serde_json::from_value(problem["items"].clone()).map_err(|e| e.to_string())?;
+        if ids.iter().any(|id| !self.board.items.iter().any(|i| &i.id == id && i.status == "todo")) { return Err("이미 시작한 일은 기다리게 할 수 없어요".into()); }
+        let id = format!("contract-{}", now());
+        let item = board::Item { id: id.clone(), title: contract["title"].as_str().unwrap_or("").into(), goal: contract["goal"].as_str().unwrap_or("").into(), files: serde_json::from_value(contract["files"].clone()).unwrap_or_default(), tests: true, output: "정한 선언의 목록".into(), status: "todo".into(), ..Default::default() };
+        for other in self.board.items.iter_mut().filter(|i| ids.contains(&i.id)) { other.after.push(id.clone()); }
+        self.board.items.insert(0, item);
+        self.save_board()
+    }
+    pub fn decide(&mut self, id: &str) -> Result<(), String> {
+        let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or("시작 전의 일이 없어요")?;
+        item.decision = false;
+        self.save_board()
+    }
     pub fn add_board(&mut self, title: String) -> Result<(), String> {
         if self.board.items.len() >= 200 || title.trim().is_empty() {
             return Err("할 일을 확인해 주세요 (최대 200개)".into());
@@ -703,6 +781,9 @@ impl Workspace {
         self.save_board()
     }
     pub fn assign(&mut self, id: &str) -> Result<(), String> {
+        self.check_plan(Some(id.into()))
+    }
+    fn assign_checked(&mut self, id: &str, code: &str) -> Result<(), String> {
         let b: pado_board::Board =
             serde_json::from_value(serde_json::to_value(&self.board).unwrap())
                 .map_err(|e| e.to_string())?;
@@ -733,10 +814,8 @@ impl Workspace {
         }
         // What Pado read of the code beforehand goes with the item, so the worker starts from the
         // right files instead of searching for them: its range's outlines, or with no range the
-        // route for the goal's words. Without it the brief still goes out.
-        let goal = format!("{} {}", item.title, item.goal);
-        let code = self.root.as_ref().and_then(|root| self.index.with_index(root, |index| pado_index::board::packet(index, &item.files, &goal)).ok()).unwrap_or_default();
-        let prompt = pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code: &code, ..Default::default() }, &f);
+        // route for the goal's words.
+        let prompt = pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code, ..Default::default() }, &f);
         let title: String = item.title.chars().take(28).collect();
         self.selected = None;
         self.send(prompt)?;
@@ -980,11 +1059,49 @@ impl Workspace {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if !self.loading && !self.plan_pending && self.root.is_some() {
+            let stamp = format!("{}:{}", self.root.as_ref().unwrap().display(), serde_json::to_string(&self.board).unwrap());
+            if stamp != self.plan_stamp { let _ = self.check_plan(None); }
+        }
         for _ in 0..128 {
             let Ok((event, p)) = self.rx.try_recv() else {
                 break;
             };
             changed = true;
+            if event == "native-plan-brief" {
+                if self.planning.as_deref() != p["token"].as_str() || self.root.as_ref().map(|r| json!(r)) != Some(p["root"].clone()) { continue; }
+                self.planning = None;
+                if let Some(brief) = p["brief"].as_str() {
+                    let writable = self.writable;
+                    let selected = self.selected.take();
+                    self.writable = false;
+                    let result = self.send_bounded(brief.into(), 64 * 1024);
+                    self.writable = writable;
+                    if result.is_ok() {
+                        self.planning = self.selected.clone();
+                        if let Some(task) = self.tasks.iter_mut().find(|t| t["id"].as_str() == self.selected.as_deref()) {
+                            task["title"] = json!(format!("계획: {}", p["goal"].as_str().unwrap_or("").chars().take(24).collect::<String>()));
+                        }
+                    } else { self.selected = selected; self.error = result.unwrap_err(); }
+                } else { self.error = format!("계획 안내문을 만들지 못했어요: {}", p["error"]); }
+                continue;
+            }
+            if event == "native-plan-check" {
+                self.plan_pending = false;
+                let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+                if p["stamp"].as_str() != Some(&stamp) {
+                    if p["assign"].is_string() { self.error = "검사하는 동안 작업판이 바뀌었어요. 다시 넘겨 주세요".into(); }
+                    continue;
+                }
+                self.plan_stamp = stamp;
+                if let Some(error) = p["error"].as_str() { self.error = format!("계획을 검사하지 못했어요: {error}"); continue; }
+                self.plan_problems = p["result"]["problems"].as_array().cloned().unwrap_or_default();
+                if let Some(id) = p["assign"].as_str() {
+                    if let Some(stop) = p["result"]["stop"].as_str() { self.error = stop.into(); }
+                    else if let Err(error) = self.assign_checked(id, p["result"]["code"].as_str().unwrap_or("")) { self.error = error; }
+                }
+                continue;
+            }
             if event == "workspace-loaded" {
                 if p["root"].as_str().is_some_and(|root| {
                     self.root
@@ -1263,7 +1380,7 @@ impl Workspace {
             } else if event == "agent-exit" || event == "native-failed" {
                 self.busy.remove(&id);
                 self.runs.remove(run);
-                self.cancelled.remove(run);
+                let stopped = self.cancelled.remove(run).is_some_and(|c| c.load(Ordering::Relaxed));
                 let snapshot = self.snapshots.remove(run).or_else(|| task["state"]["nativeSnapshot"].as_str().map(String::from));
                 self.permissions.retain(|p| p["run"] != run);
                 if self.pending.as_ref().is_some_and(|p| p["run"] == run) {
@@ -1284,6 +1401,16 @@ impl Workspace {
                             "notice",
                         ),
                     );
+                }
+                if self.planning.as_deref() == Some(&id) {
+                    let answer = task["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str()).unwrap_or("").to_string();
+                    let snapshot = task.clone();
+                    if let Some(root) = self.root.as_ref() { if let Err(error) = save(&*self.host, &root.to_string_lossy(), &snapshot) { self.error = error; } }
+                    self.planning = None;
+                    let result = if failed || stopped { Err("계획 세우기가 멈췄어요. 작업판은 그대로예요".into()) } else { planned_items(&answer, self.board.items.len(), now()).map(|items| self.board.items.extend(items)) };
+                    if let Err(error) = result { self.error = error; }
+                    if let Err(error) = self.save_board() { self.error = error; }
+                    continue;
                 }
                 // The tests run only for work that says it is done and whose item asked for them.
                 let said_done = matches!(
@@ -1483,6 +1610,33 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_plan_stops_work_on_declarations_still_owned_by_a_running_or_waiting_item() {
+        use pado_board::{Board, Item, Status, plan::{check, Facts, Uses}};
+        let mut board = Board { items: vec![
+            Item { id: "store".into(), title: "store".into(), files: vec!["src/store.ts".into()], status: Status::Doing, ..Default::default() },
+            Item { id: "ui".into(), title: "ui".into(), files: vec!["src/ui.ts".into()], ..Default::default() },
+        ], ..Default::default() };
+        let facts = Facts { uses: vec![Uses { from: "ui".into(), on: "store".into(), names: vec!["load".into()], files: vec!["src/store.ts".into()] }], ..Default::default() };
+        assert!(plan_stop(&check(&board, &facts), "ui").unwrap().contains("load"));
+        board.items[0].status = Status::Review;
+        assert!(plan_stop(&check(&board, &facts), "ui").is_some());
+        board.items[0].status = Status::Todo;
+        assert!(plan_stop(&check(&board, &facts), "ui").is_none());
+        board.items[0].status = Status::Done;
+        assert!(plan_stop(&check(&board, &facts), "ui").is_none());
+    }
+    #[test]
+    fn plans_keep_dependencies_require_decisions_and_fail_without_partial_items() {
+        let answer = r#"[{"title":"store","files":["src/store.ts"]},{"title":"ui","after":[1],"files":["src/ui.ts"]}]"#;
+        let items = super::planned_items(answer, 198, 7).unwrap();
+        assert_eq!(items[1].after, [items[0].id.clone()]);
+        assert!(items.iter().all(|i| i.decision && i.status == "todo"));
+        assert!(super::planned_items(answer, 199, 7).is_err());
+        assert!(super::planned_items(r#"[{"title":"x","after":[1]}]"#, 0, 7).is_err());
+        assert!(super::planned_items(r#"[{"title":"x","files":["../outside"]}]"#, 0, 7).is_err());
+        assert!(super::planned_items(&"x".repeat(128 * 1024 + 1), 0, 7).is_err());
+    }
     #[test]
     fn saved_task_items_are_compatible_and_bounded() {
         let mut t = json!({"state":{"items":[]}});

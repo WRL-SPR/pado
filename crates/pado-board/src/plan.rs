@@ -52,6 +52,8 @@ pub enum Kind {
 #[derive(Clone, Serialize, Debug, PartialEq, Eq)]
 pub struct Problem {
     pub kind: Kind,
+    /// Starting either item would build on declarations a worker may still reshape.
+    pub blocks_start: bool,
     /// The ids of the items it is about.
     pub items: Vec<String>,
     pub text: String,
@@ -123,6 +125,7 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
             if !paths.is_empty() {
                 out.push(Problem {
                     kind: Kind::Overlap,
+                    blocks_start: false,
                     items: vec![a.id.clone(), b.id.clone()],
                     text: format!("'{}'와(과) '{}'이(가) 같은 파일을 건드려요: {}. 어느 쪽이 먼저인지 정하거나 범위를 나눠 주세요.", a.title, b.title, some(&paths, 4)),
                     contract: None,
@@ -145,6 +148,7 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
         let names: Vec<&str> = u.names.iter().map(String::as_str).collect();
         out.push(Problem {
             kind: Kind::Order,
+            blocks_start: matches!(from.status, Status::Doing | Status::Review) || matches!(on.status, Status::Doing | Status::Review),
             items: vec![from.id.clone(), on.id.clone()],
             text: format!(
                 "'{}'은(는) '{}'의 범위에 있는 선언을 써요: {}. 같이 돌리면 그 선언이 바뀔 때 깨져요. 어느 쪽이 먼저인지 정하거나, 그 선언만 먼저 정하는 일을 둘 앞에 두세요.",
@@ -162,18 +166,20 @@ pub fn check(board: &Board, facts: &Facts) -> Vec<Problem> {
         if item.files.is_empty() && open.iter().any(|o| o.id != item.id && together(item, o)) {
             out.push(Problem {
                 kind: Kind::NoRange,
+                blocks_start: false,
                 items: vec![item.id.clone()],
                 text: format!("'{}'에 건드릴 파일이 적혀 있지 않아서, 다른 일과 겹치는지 알 수 없어요.", item.title),
                 contract: None,
             });
         }
         if let Some((_, n)) = facts.sizes.iter().find(|(id, n)| *id == item.id && *n > BIG) {
-            out.push(Problem { kind: Kind::Big, items: vec![item.id.clone()], text: format!("'{}'의 범위가 넓어요(파일 {n}개). 더 쪼개면 작업자가 덜 읽고 시작해요.", item.title), contract: None });
+            out.push(Problem { kind: Kind::Big, blocks_start: false, items: vec![item.id.clone()], text: format!("'{}'의 범위가 넓어요(파일 {n}개). 더 쪼개면 작업자가 덜 읽고 시작해요.", item.title), contract: None });
         }
         if let Some((_, files)) = facts.unread.iter().find(|(id, files)| *id == item.id && !files.is_empty()) {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             out.push(Problem {
                 kind: Kind::Unread,
+                blocks_start: false,
                 items: vec![item.id.clone()],
                 text: format!("'{}'의 범위에 Pado가 선언을 읽지 못하는 파일이 있어요: {}. 이 파일들이 다른 일과 얽히는지는 계산하지 못했어요.", item.title, some(&files, 4)),
                 contract: None,
@@ -503,6 +509,7 @@ mod tests {
         let contract = board(vec![item("shape", &["src/store.ts"], &[]), item("store", &["src/store.ts"], &["shape"]), item("ui", &["src/ui"], &["shape"])]);
         assert!(check(&contract, &facts).is_empty());
         // The problem itself says what that item would be; making it and having both wait settles it.
+        assert!(!found[0].blocks_start);
         let c = found[0].contract.clone().unwrap();
         assert!(c.title.starts_with("선언 먼저 정하기: load, Item") && c.goal.contains("'일 ui'") && c.goal.contains("src/store.ts"), "{c:?}");
         assert_eq!(c.files, ["src/store.ts"]);
@@ -514,6 +521,9 @@ mod tests {
         let mut started = b.clone();
         started.items[0].status = Status::Doing;
         assert_eq!(check(&started, &facts)[0].contract, None);
+        assert!(check(&started, &facts)[0].blocks_start);
+        started.items[0].status = Status::Review;
+        assert!(check(&started, &facts)[0].blocks_start);
         // One that owns something else doesn't.
         let other = board(vec![item("shape", &["docs"], &[]), item("store", &["src/store.ts"], &["shape"]), item("ui", &["src/ui"], &["shape"])]);
         assert_eq!(kinds(&other, &facts), [(Kind::Order, "ui+store".to_string())]);

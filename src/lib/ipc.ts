@@ -473,6 +473,7 @@ export const boardApi = {
 };
 
 export interface PlanProblem {
+  blocks_start: boolean;
   kind: "overlap" | "order" | "norange" | "big" | "unread";
   /** The ids of the items it is about. */
   items: string[];

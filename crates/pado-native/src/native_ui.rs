@@ -400,6 +400,7 @@ impl Editor {
             View::Board => match (w.ranging.clone(), w.returning.clone()) {
                 (Some(id), _) => w.set_range(&id, &input.text).map(|()| w.ranging = None),
                 (_, Some(id)) => w.send_back(&id, &input.text).map(|()| w.returning = None),
+                _ if w.goal_mode => w.plan_goal(input.text.clone()),
                 _ => w.add_board(input.text.clone()),
             },
             View::Chart => {
@@ -462,6 +463,9 @@ impl Editor {
         let chart = w.chart.clone();
         let review = w.review.clone();
         let writable = w.writable;
+        let goal_mode = w.goal_mode;
+        let planning = w.planning.is_some();
+        let plan_problems = w.plan_problems.clone();
         let agent = w.agent.clone();
         let loading = w.loading;
         let editing = w.typing;
@@ -575,6 +579,20 @@ impl Editor {
             })
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
+                    .child(div().flex().gap(px(6.))
+                        .child(ui::segment("native-board-item", "할 일 적기", !goal_mode).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.goal_mode = false; } cx.notify(); })))
+                        .child(ui::segment("native-board-goal", "목표 쪼개기", goal_mode).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() { w.goal_mode = true; w.ranging = None; w.returning = None; w.input = Some(ai::Prompt::default()); w.typing = true; }
+                            window.focus(&this.native_input_focus); cx.notify();
+                        })))
+                        .child(ui::secondary("native-plan-refresh", "계획 검사").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.check_plan(None) { w.error = e; } } cx.notify(); }))))
+                    .when(goal_mode, |v| v.child(ui::muted(format!("{}에게 해도 지도를 붙여 읽기 전용으로 계획을 청해요. 만든 일은 '결정했어요'를 눌러야 시작해요.", agent))))
+                    .when(planning, |v| v.child(ui::muted("계획을 기다리는 중이에요… 작업 탭에서 대화를 보거나 중지할 수 있어요.")))
+                    .children(plan_problems.into_iter().enumerate().map(|(n, problem)| {
+                        div().flex().flex_col().gap(px(6.)).px(px(12.)).py(px(10.)).rounded(px(ui::RADIUS)).border_1().border_color(c(p.warn_line)).bg(c(p.sunken))
+                            .child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(problem["text"].as_str().unwrap_or("").to_string()))
+                            .when(!problem["contract"].is_null(), |v| v.child(ui::secondary(("native-contract", n), "선언을 먼저 정하는 일 만들기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.add_contract(n) { w.error = e; } } cx.notify(); }))))
+                    }))
                     .when(board.is_empty(), |v| v.child(ui::muted("할 일이 없어요. 아래에 적으면 여기에 쌓여요.").py(px(8.))))
                     // The finished work together: each item was checked alone, with the folder as it was then.
                     .when(finished >= 2, |v| {
@@ -632,11 +650,14 @@ impl Editor {
                         let id2 = id.clone();
                         let id3 = id.clone();
                         let id4 = id.clone();
+                        let after = item.after.iter().filter_map(|id| self.workspace.as_ref()?.board.items.iter().find(|i| &i.id == id).map(|i| i.title.clone())).collect::<Vec<_>>().join(", ");
                         let range = if item.files.is_empty() { None } else { Some(item.files.join(", ")) };
                         let range_text = range.clone().unwrap_or_default();
                         let being_ranged = ranging.as_deref() == Some(item.id.as_str());
                         let id5 = id.clone();
                         let id6 = id.clone();
+                        let decide_id = id.clone();
+                        let decision = item.decision;
                         let needs_tests = item.tests;
                         let (mut look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
                         // What later work did to this item's check comes first: it is the newest news.
@@ -650,6 +671,7 @@ impl Editor {
                         ui::card()
                             .when(waiting, |v| v.border_color(c(p.warn_line)))
                             .child(div().flex().items_start().gap(px(8.)).child(div().flex_1().min_w(px(0.)).child(item.title)).child(ui::pill(word, color)))
+                            .when(!after.is_empty(), |v| v.child(ui::muted(format!("먼저 끝낼 일: {after}"))))
                             .when(being_ranged, |v| v.border_color(c(p.fg4)))
                             // What it may touch: said before it goes out, and held to afterwards.
                             .when_some(range, |v, range| v.child(div().flex().items_start().gap(px(6.)).font(font(ui::MONO)).text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(ui::icon("folder", 13., p.fg4).mt(px(2.))).child(div().flex_1().min_w(px(0.)).child(range))))
@@ -690,7 +712,8 @@ impl Editor {
                                             }
                                             cx.notify();
                                         }))))
-                                        .when(todo, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        .when(todo && decision, |v| v.child(ui::secondary(("native-decide", i), "결정했어요").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.decide(&decide_id) { w.error = e; } } cx.notify(); }))))
+                                        .when(todo && !decision, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             if let Some(w) = this.workspace.as_mut() {
                                                 if let Err(e) = w.assign(&id) {
                                                     w.error = e;
@@ -1011,6 +1034,7 @@ impl Editor {
                                     None => match view {
                                         View::Board if ranging.is_some() => "건드릴 파일·폴더 (예: src/store.ts, src/ui)".to_string(),
                                         View::Board if returning.is_some() => "무엇이 아직 잘못됐는지".to_string(),
+                                        View::Board if goal_mode => "쪼갤 목표 적기".to_string(),
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
@@ -1023,6 +1047,7 @@ impl Editor {
                                         .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match view {
                                             View::Board if ranging.is_some() => "Enter 범위 정하기 · 비우고 Enter 범위 없음 · Esc 그만두기",
                                             View::Board if returning.is_some() => "Enter 돌려보내기 · Shift+Enter 줄바꿈 · Esc 그만두기",
+                                            View::Board if goal_mode => "Enter 목표 쪼개기 · Esc 편집기로",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Settings => "Enter 확인 창 열기 · Esc 그만두기",

@@ -207,8 +207,7 @@ export class WorkBoard {
    */
   async planStop(id: string): Promise<{ text: string; canForce: boolean } | null> {
     const problems = await boardApi.plan(this.root, this.state.board).catch(() => []);
-    const running = (other: string) => ["doing", "review"].includes(this.item(other)?.status ?? "");
-    const hit = problems.find((p) => p.kind === "order" && p.items.includes(id) && p.items.some((o) => o !== id && running(o)));
+    const hit = problems.find((p) => p.blocks_start && p.items.includes(id));
     return hit ? { text: hit.text, canForce: true } : null;
   }
 
