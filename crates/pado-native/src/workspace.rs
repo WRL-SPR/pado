@@ -54,6 +54,12 @@ pub struct Workspace {
     pub together: Option<Together>,
     /// A look at the finished work together is on its way.
     pub checking_together: bool,
+    /// What Pado keeps on disk and what a clean-up would remove, as last measured. Measured only
+    /// when asked: it walks every file.
+    pub storage: Option<(Vec<pado_core::storage::Part>, Vec<pado_core::storage::Removal>)>,
+    pub measuring: bool,
+    /// What the last clean-up did, in a line.
+    pub cleaned: String,
     pub agent: String,
     pub writable: bool,
     pub tasks: Vec<Value>,
@@ -328,6 +334,9 @@ impl Workspace {
             tests: Default::default(),
             together: None,
             checking_together: false,
+            storage: None,
+            measuring: false,
+            cleaned: String::new(),
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -764,6 +773,35 @@ impl Workspace {
         let extra = self.board.holds.len().saturating_sub(pado_board::REVIEW_KEEP);
         self.board.holds.drain(..extra);
     }
+    /// Measures what Pado keeps on disk and works out what a clean-up would remove. Reads only.
+    pub fn measure_storage(&mut self) {
+        if self.measuring {
+            return;
+        }
+        self.measuring = true;
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let parts = pado_core::storage::usage(&*host).unwrap_or_default();
+            let plan = pado_core::storage::plan(&*host, SystemTime::now()).unwrap_or_default();
+            host.emit("native-storage", json!({"parts": parts, "plan": plan}));
+        });
+    }
+    /// Removes what the last measurement said may go. **Called only after the user said yes in
+    /// the system's own dialog**, which listed it (`Editor::clean_storage`).
+    pub fn clean_storage(&mut self) {
+        let Some((_, plan)) = self.storage.clone() else { return };
+        if self.measuring || plan.is_empty() {
+            return;
+        }
+        self.measuring = true;
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let done = pado_core::storage::clean(&*host, &plan);
+            let parts = pado_core::storage::usage(&*host).unwrap_or_default();
+            let left = pado_core::storage::plan(&*host, SystemTime::now()).unwrap_or_default();
+            host.emit("native-storage", json!({"parts": parts, "plan": left, "cleaned": done.as_ref().ok(), "error": done.as_ref().err()}));
+        });
+    }
     /// How many items have finished work in the folder that hasn't been committed for them: what a
     /// look at them together is about.
     pub fn finished_together(&self) -> usize {
@@ -974,6 +1012,17 @@ impl Workspace {
             if event == "native-review" {
                 if p["id"].as_str() == self.selected.as_deref() {
                     self.review = p["text"].as_str().unwrap_or("").into();
+                }
+                continue;
+            }
+            if event == "native-storage" {
+                self.measuring = false;
+                self.storage = Some((serde_json::from_value(p["parts"].clone()).unwrap_or_default(), serde_json::from_value(p["plan"].clone()).unwrap_or_default()));
+                if let Ok(done) = serde_json::from_value::<pado_core::storage::Cleaned>(p["cleaned"].clone()) {
+                    self.cleaned = format!("{}개를 지워 {} 비웠어요.{}", done.removed, crate::native_ui::size_text(done.bytes), if done.kept.is_empty() { String::new() } else { format!(" 쓰는 중이라 남긴 것 {}개.", done.kept.len()) });
+                }
+                if let Some(error) = p["error"].as_str() {
+                    self.error = error.into();
                 }
                 continue;
             }

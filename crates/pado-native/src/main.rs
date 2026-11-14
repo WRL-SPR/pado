@@ -480,7 +480,7 @@ impl Editor {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
         if self.finder.as_mut().is_some_and(|f| f.poll()) { cx.notify(); }
         // The wave that shows an agent at work moves with this tick, and only while one works.
-        if self.workspace.as_ref().is_some_and(|w| !w.busy.is_empty()) { cx.notify(); }
+        if self.workspace.as_ref().is_some_and(|w| !w.busy.is_empty() || w.measuring || w.checking_together) { cx.notify(); }
         if let Some(job) = &self.syntax_job {
             match job.try_recv() {
                 Ok((path, epoch, revision, syntax)) => {

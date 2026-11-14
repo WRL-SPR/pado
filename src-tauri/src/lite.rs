@@ -27,7 +27,7 @@ pub struct Lites {
 /// The browser's arguments. Replacing them drops Tauri's defaults, so those are repeated here.
 fn browser_args(port: u16) -> String {
     format!(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port} --remote-allow-origins=http://127.0.0.1:{port} \
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-component-update --remote-debugging-port={port} --remote-allow-origins=http://127.0.0.1:{port} \
          --mute-audio --autoplay-policy=user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding"
     )
 }

@@ -36,6 +36,52 @@ fn status_word(status: &str) -> (&'static str, u32) {
     }
 }
 
+/// A number of bytes as a person reads it.
+pub fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024. * 1024.);
+    if mb >= 1024. { format!("{:.1}GB", mb / 1024.) } else if mb >= 1. { format!("{mb:.0}MB") } else { format!("{}KB", bytes.div_ceil(1024)) }
+}
+/// What a part of the data folder is, in the user's words.
+fn part_name(name: &str) -> &str {
+    match name {
+        "browser" => "작업별 브라우저 프로필",
+        "EBWebView" => "호환 화면의 웹뷰 데이터",
+        "servers" => "언어 서버",
+        "checkpoints" => "폴더 스냅샷",
+        "tasks" => "작업 기록",
+        "boards" => "작업판",
+        "worktrees" => "작업 복사본",
+        "gate-log" => "관문 기록",
+        "memory" => "기억 메모",
+        "library" => "스킬·흐름",
+        "extensions" => "확장",
+        other => other,
+    }
+}
+/// What a clean-up would remove, as lines for the dialog and the settings.
+fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String> {
+    use pado_core::storage::Why;
+    let of = |why: Why| plan.iter().filter(move |r| r.why == why);
+    let total = |why: Why| of(why).map(|r| r.bytes).sum::<u64>();
+    let mut lines = vec![];
+    if of(Why::Rebuildable).count() > 0 {
+        lines.push(format!("작업 {}개의 브라우저가 스스로 받아 둔 부속과 캐시 ({}, 다시 받아요. 로그인은 그대로예요)", of(Why::Rebuildable).count(), size_text(total(Why::Rebuildable))));
+    }
+    if of(Why::NoTask).count() > 0 {
+        lines.push(format!("작업이 없어진 브라우저 프로필 {}개 ({})", of(Why::NoTask).count(), size_text(total(Why::NoTask))));
+    }
+    if of(Why::IdleTask).count() > 0 {
+        lines.push(format!("{}일 넘게 쓰지 않은 작업의 브라우저 프로필 {}개 ({})", pado_core::storage::PROFILE_DAYS, of(Why::IdleTask).count(), size_text(total(Why::IdleTask))));
+    }
+    if of(Why::OldLog).count() > 0 {
+        lines.push(format!("{}일 지난 관문 기록 {}개 ({})", pado_core::storage::GATE_LOG_DAYS, of(Why::OldLog).count(), size_text(total(Why::OldLog))));
+    }
+    if of(Why::OldSnapshots).count() > 0 {
+        lines.push(format!("폴더마다 최근 {}개를 넘는 스냅샷 {}개", pado_core::storage::SNAPSHOTS_KEPT, of(Why::OldSnapshots).map(|r| r.count).sum::<usize>()));
+    }
+    lines
+}
+
 fn view_title(view: View) -> &'static str {
     match view {
         View::Tasks => "작업",
@@ -257,6 +303,25 @@ impl Editor {
         .detach();
         true
     }
+    /// Removes what the last measurement said may go, once the user has agreed to exactly that
+    /// list in the system's own dialog. A browser profile holds the logins the user gave that
+    /// task, and none of this comes back.
+    pub fn clean_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.workspace.as_ref().and_then(|w| w.storage.as_ref()).map(|(_, plan)| plan.clone()).filter(|plan| !plan.is_empty()) else { return };
+        let detail = format!("{}\n\n지운 것은 되돌릴 수 없어요. 통째로 지우는 브라우저 프로필에는 그 작업에 넘겨준 로그인이 들어 있어요. 내 프로필(personal)은 건드리지 않아요.", removal_lines(&plan).iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"));
+        let answer = window.prompt(PromptLevel::Warning, "Pado가 쌓아 둔 것 가운데 이것들을 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        w.clean_storage();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     /// Whether the next ready item goes out by itself when one closes. Turning it off just
     /// happens. Turning it on has Pado do more unasked, so the user is asked in the system's own
     /// dialog first.
@@ -379,6 +444,7 @@ impl Editor {
         let ranging = w.ranging.clone().filter(|_| w.view == View::Board);
         let tests = w.tests.clone();
         let (commits, reviewer) = (w.board.commit, w.flow.cross_review.clone());
+        let (storage, measuring, cleaned) = (w.storage.clone().filter(|_| view == View::Settings), w.measuring, w.cleaned.clone());
         let returning = w.returning.clone().filter(|_| w.view == View::Board && ranging.is_none());
         // Which item the box is about, and what it is being asked.
         let ranging_title = ranging.as_ref().or(returning.as_ref()).and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| format!("'{}'{}", i.title.chars().take(24).collect::<String>(), if ranging.is_some() { "의 범위" } else { "을(를) 돌려보내기" }));
@@ -752,6 +818,28 @@ impl Editor {
                             ui::segment(("native-reviewer", i), label, reviewer == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_reviewer(id, window, cx)))
                         }))))
                     .child(ui::muted("일을 한 에이전트와 다른 회사의 에이전트가 변경을 읽기만 하고 봐요. 그 에이전트의 사용량을 써요. 꼭 볼 것이 나오면 일이 확인을 기다려요.").text_size(px(12.)))
+                    .child(ui::section("저장 공간"))
+                    .child(match &storage {
+                        None => ui::muted("Pado가 디스크에 두는 것과 지워도 되는 것을 볼 수 있어요. 파일을 모두 세어서 잠깐 걸려요.").text_size(px(12.)),
+                        Some((parts, plan)) => {
+                            let total: u64 = parts.iter().map(|part| part.bytes).sum();
+                            let lines = removal_lines(plan);
+                            div().flex().flex_col().gap(px(3.)).text_size(px(12.)).line_height(px(18.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("모두 {}", size_text(total))))
+                                .children(parts.iter().take(6).map(|part| div().flex().gap(px(8.)).text_color(c(p.fg2)).child(div().flex_1().min_w(px(0.)).child(part_name(&part.name).to_string())).child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(size_text(part.bytes)))))
+                                .child(div().pt(px(4.)).text_color(c(if lines.is_empty() { p.fg3 } else { p.warn })).child(if lines.is_empty() { "지워도 되는 것을 찾지 못했어요.".to_string() } else { format!("지워도 되는 것: {}", lines.join(" · ")) }))
+                        }
+                    })
+                    .when(!cleaned.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.ok)).child(cleaned.clone())))
+                    .child(div().flex().items_center().gap(px(6.))
+                        .child(ui::secondary("native-storage-measure", if storage.is_some() { "다시 재기" } else { "용량 재기" }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.measure_storage();
+                            }
+                            cx.notify();
+                        })))
+                        .when(storage.as_ref().is_some_and(|(_, plan)| !plan.is_empty()), |v| v.child(ui::secondary("native-storage-clean", "정리하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clean_storage(window, cx)))))
+                        .child(if measuring { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() }))
                     .child(ui::section("그 밖의 설정"))
                     .child(ui::muted("스킬, MCP, 확장, 터미널 설정은 아직 호환 화면에 있어요."))
             })

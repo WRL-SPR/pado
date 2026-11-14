@@ -256,7 +256,7 @@ fn new_tab(app: &AppHandle, space: &str, url: Option<Url>) -> Result<String, Str
         .data_directory(dir.join("profile"))
         // Replacing the arguments drops Tauri's defaults, so they are repeated here.
         .additional_browser_args(&format!(
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port} --remote-allow-origins=http://127.0.0.1:{port}"
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-component-update --remote-debugging-port={port} --remote-allow-origins=http://127.0.0.1:{port}"
         ))
         // Developer tools open in a window of Pado's own (open_devtools), the same in every build.
         .devtools(false)
