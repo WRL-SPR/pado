@@ -416,6 +416,55 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // A new session profile. Its variables reach every program the agent runs, so one with
+        // variables is kept only after the system's own dialog has shown them.
+        if w.naming_profile {
+            let profile = match crate::workspace::parse_profile(&input.text) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    w.error = error;
+                    cx.notify();
+                    return true;
+                }
+            };
+            if profile.env.is_empty() {
+                match w.add_profile(profile, false) {
+                    Ok(()) => {
+                        w.input = None;
+                        w.typing = false;
+                        w.naming_profile = false;
+                        w.error.clear();
+                    }
+                    Err(error) => w.error = error,
+                }
+                cx.notify();
+                return true;
+            }
+            let lines: Vec<String> = profile.env.iter().map(|v| if v.secret { format!("{} = (비밀값, 자격 증명 관리자에 저장)", v.name) } else { format!("{} = {}", v.name, v.value.chars().take(200).collect::<String>()) }).collect();
+            let detail = format!("세션 프로필 '{}'의 에이전트({})에게 다음 환경 변수를 줘요. 에이전트와 에이전트가 실행하는 모든 프로그램이 이 값을 받아요.\n\n{}\n\n직접 정한 값이 아니라면 취소하세요.", profile.name, profile.agent, lines.join("\n"));
+            let answer = window.prompt(PromptLevel::Warning, "이 환경 변수로 프로필을 저장할까요?", Some(&detail), &["저장", "취소"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            match w.add_profile(profile, true) {
+                                Ok(()) => {
+                                    w.input = None;
+                                    w.typing = false;
+                                    w.naming_profile = false;
+                                    w.error.clear();
+                                }
+                                Err(error) => w.error = error,
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+            return true;
+        }
         // A pack's name: the chosen procedures are written as a new folder, and its README opened.
         if w.packing {
             match w.pack_skills(&input.text.clone()) {
@@ -494,6 +543,29 @@ impl Editor {
     }
     /// Taking a server off the list also removes the secret values kept for it, which do not come
     /// back, so the user is asked in the system's own dialog first.
+    /// A removed profile and its secrets do not come back, so the user is asked in the system's
+    /// own dialog first.
+    pub fn remove_profile_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.workspace.as_ref().and_then(|w| w.profiles.iter().find(|p| p.id == id)) else { return };
+        let secrets: Vec<&str> = profile.env.iter().filter(|v| v.secret).map(|v| v.name.as_str()).collect();
+        let after = if secrets.is_empty() { "목록에서 지워요. 이 프로필을 고른 할 일은 프로필을 다시 골라야 해요.".to_string() } else { format!("목록에서 지우고, 이 프로필에 저장해 둔 비밀값({})도 자격 증명 관리자에서 지워요. 되돌릴 수 없어요.", secrets.join(", ")) };
+        let detail = format!("{} ({})\n\n{after}", profile.name, profile.agent);
+        let id = id.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "이 세션 프로필을 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.remove_profile(&id) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn remove_mcp_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.workspace.as_ref().and_then(|w| w.mcp.iter().find(|m| m.id == id)) else { return };
         let after = if server.secrets.is_empty() { "목록에서 지워요. 다시 쓰려면 다시 등록해야 해요.".to_string() } else { format!("목록에서 지우고, 이 서버에 저장해 둔 비밀값({})도 자격 증명 관리자에서 지워요. 되돌릴 수 없어요.", server.secrets.join(", ")) };
@@ -788,6 +860,8 @@ impl Editor {
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
+        let (naming_profile, profile_cards, profile_now) = (w.naming_profile, w.profiles.clone(), w.profile.clone());
+        let next_roles: Vec<String> = w.profiles.iter().map(|p| w.next_role(&p.role)).collect();
         let (skill_diff, skill_compare) = (w.skill_diff.clone(), w.skill_compare.clone());
         let library_names: Vec<String> = library.iter().map(|m| m.name.clone()).collect();
         // What of a skill on its way in the panel shows.
@@ -914,6 +988,84 @@ impl Editor {
                             }))
                     }))
                     .child(ui::muted("로그인은 터미널에서 해요: codex login, claude auth login, agy(Antigravity는 한 번 실행해 로그인). 그 밖의 에이전트와 확장은 아직 호환 화면에서만 돼요.").text_size(px(12.)))
+                    .child(ui::section("세션 프로필"))
+                    .child(ui::muted("새 작업을 시작하는 방식에 이름을 붙여 둬요: 에이전트, 작업 방식, 일하는 곳, 역할, 에이전트에게 줄 환경 변수. \"대화\"와 작업판에서 골라 써요.").text_size(px(12.)))
+                    .when(profile_cards.is_empty(), |v| v.child(ui::muted("저장한 프로필이 없어요.")))
+                    .children(profile_cards.into_iter().zip(next_roles).enumerate().map(|(i, (m, next_role))| {
+                        let ids: Vec<String> = (0..8).map(|_| m.id.clone()).collect();
+                        let options: Vec<String> = m.options.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}")).collect();
+                        let secrets = m.env.iter().filter(|v| v.secret).count();
+                        let about = [options.join(", "), if m.env.is_empty() { String::new() } else if secrets > 0 { format!("환경 변수 {}개(비밀값 {secrets}개)", m.env.len()) } else { format!("환경 변수 {}개", m.env.len()) }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                        let using = profile_now == m.id;
+                        let role_label = if m.role.is_empty() { "역할: 없음".to_string() } else { format!("역할: {}", m.role) };
+                        let mode = |n: usize, key: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                            let id = ids[n].clone();
+                            ui::segment((key, i), label, m.mode == key).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.edit_profile(&id, |p| p.mode = key.into()) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                        };
+                        let place = |n: usize, key: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                            let id = ids[n].clone();
+                            ui::segment((key, i), label, m.place == key).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.edit_profile(&id, |p| p.place = key.into()) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                        };
+                        let (role_id, use_id, gone) = (ids[5].clone(), ids[6].clone(), ids[7].clone());
+                        ui::card()
+                            .gap(px(7.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(ui::dot(if using { p.ok } else { p.fg4 }))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(m.name.clone()))
+                                .child(ui::pill(m.agent.clone(), p.fg2))
+                                .child(ui::icon_button(("native-profile-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_profile_dialog(&gone, window, cx)))))
+                            .when(!about.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(about)))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("작업 방식"))
+                                .child(ui::segmented().child(mode(0, "plan-only", "읽기만", cx)).child(mode(1, "plan", "물어보고", cx)).child(mode(2, "quick", "바로", cx))))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("일하는 곳"))
+                                .child(ui::segmented().child(place(3, "folder", "이 폴더", cx)).child(place(4, "copy", "따로 복사본", cx))))
+                            .child(div().flex().flex_wrap().items_center().gap(px(6.))
+                                .child(ui::secondary(("native-profile-role", i), role_label).tooltip(ui::tip("누르면 라이브러리의 다음 역할 · 마지막 다음은 없음")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        let next = next_role.clone();
+                                        if let Err(e) = w.edit_profile(&role_id, |p| p.role = next) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::secondary(("native-profile-use", i), if using { "새 작업에 쓰는 중" } else { "새 작업에 쓰기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.profile = if w.profile == use_id { String::new() } else { use_id.clone() };
+                                    }
+                                    cx.notify();
+                                }))))
+                    }))
+                    .child(div().flex().child(ui::secondary("native-profile-add", "새 프로필").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.input = Some(ai::Prompt::default());
+                            w.typing = true;
+                            w.naming_skill = false;
+                            w.fetching_skill = false;
+                            w.packing = false;
+                            w.naming_profile = true;
+                            w.error.clear();
+                        }
+                        window.focus(&this.native_input_focus);
+                        cx.notify();
+                    }))))
+                    .child(ui::muted("새 프로필은 읽기만, 이 폴더에서 시작해요. 모델(model=)과 생각 깊이(effort=, Codex만), 환경 변수는 만들 때 적어요: 바꾸려면 지우고 다시 만들어요. Antigravity에는 모델을 아직 넘기지 않아요.").text_size(px(12.)))
                     .child(ui::section("MCP 서버"))
                     .child(ui::muted("에이전트가 시작할 때 함께 띄우는 도구 서버예요. 켜 둔 서버는 어느 폴더의 작업에든 넘겨요. Pado의 코드 해도는 늘 함께 가요.").text_size(px(12.)))
                     .when(mcp.is_empty(), |v| v.child(ui::muted("등록한 서버가 없어요.")))
@@ -953,6 +1105,7 @@ impl Editor {
                             w.naming_skill = false;
                             w.fetching_skill = false;
                             w.packing = false;
+                            w.naming_profile = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1044,6 +1197,7 @@ impl Editor {
                                 w.naming_skill = true;
                                 w.fetching_skill = false;
                                 w.packing = false;
+                                w.naming_profile = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1056,6 +1210,7 @@ impl Editor {
                                 w.naming_skill = false;
                                 w.fetching_skill = true;
                                 w.packing = false;
+                                w.naming_profile = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1073,6 +1228,7 @@ impl Editor {
                                 w.pack_picked.clear();
                                 w.naming_skill = false;
                                 w.fetching_skill = false;
+                                w.naming_profile = false;
                                 w.error.clear();
                                 w.input = w.packing.then(ai::Prompt::default);
                                 w.typing = w.packing;
@@ -1253,7 +1409,7 @@ impl Editor {
                 .child(div().flex().gap(px(6.)).items_center()
                     .child(ui::secondary("native-profile", format!("새 작업 프로필: {profile_label}")).tooltip(ui::tip("누르면 다음 프로필 · 프로필의 작업 방식이 위 설정보다 우선해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(None) { w.error = e; } } cx.notify(); })))
                     .child(ui::secondary("native-profile-reload", "목록 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.refresh_profiles(); } cx.notify(); }))))
-                .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필 편집은 호환 화면에서 해요.")))
+                .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필은 에이전트 연결 화면에서 만들고 고쳐요.")))
                 .when(leftovers > 0, |v| v.child(ui::card().gap(px(7.)).border_color(c(p.warn_line))
                     .child(div().text_size(px(12.5)).line_height(px(19.)).child(format!("지난 실행이 남긴 복사본 {leftovers}개에 가져오지 않은 변경이 있어요. 맡았던 작업은 남아 있지 않아요.")))
                     .child(div().flex().items_center().gap(px(6.))
@@ -1932,6 +2088,7 @@ impl Editor {
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),
+                                        View::Agents if naming_profile => "이름 = codex || model=… || 변수=값 || secret 토큰=값".to_string(),
                                         View::Agents => "이름 = 명령 || 변수=값 || secret 토큰=값".to_string(),
                                         View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
@@ -1951,6 +2108,7 @@ impl Editor {
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
+                                            View::Agents if naming_profile => "Enter 저장 · 환경 변수가 있으면 확인 창을 거쳐요 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",

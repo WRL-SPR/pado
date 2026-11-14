@@ -99,6 +99,8 @@ pub struct Workspace {
     pub skill_compare: Option<SkillCompare>,
     /// Procedures are being chosen for a pack, and the agents panel's box takes its name.
     pub packing: bool,
+    /// The agents panel's box is taking a new session profile.
+    pub naming_profile: bool,
     pub pack_picked: Vec<String>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
@@ -178,11 +180,52 @@ impl Host for Confirmed<'_> {
 }
 /// The same stop the old board's planStop presents, before starting a worker.
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
-    if !["claude", "codex"].contains(&profile.agent.as_str()) { return Err("이 프로필은 ACP 연결이 필요해요. 네이티브에서 아직 시작하지 않았어요".into()); }
-    if profile.options.iter().any(|(key,value)| !value.is_empty() && key != "model" && !(profile.agent == "codex" && key == "effort")) {
+    let acp = crate::acp::program(&profile.agent).is_some();
+    if !acp && !["claude", "codex"].contains(&profile.agent.as_str()) { return Err("이 프로필의 에이전트는 네이티브에 아직 연결되지 않았어요".into()); }
+    // An agent reached over ACP is started bare: no model or thinking choice is passed to it yet.
+    if profile.options.iter().any(|(key,value)| !value.is_empty() && (acp || (key != "model" && !(profile.agent == "codex" && key == "effort")))) {
         return Err("이 프로필에 네이티브가 아직 적용하지 못하는 옵션이 있어요. 건너뛰지 않고 멈췄어요".into());
     }
     Ok(())
+}
+/// The way of working a profile asks for, as the agent's run takes it. An agent reached over ACP
+/// is told only whether it may change files ("plan-only" may not).
+fn profile_mode(agent: &str, mode: &str) -> Result<String, String> {
+    if crate::acp::program(agent).is_none() {
+        return pado_core::profiles::cli_mode(agent, mode);
+    }
+    match mode {
+        "plan-only" => Ok("read-only".into()),
+        "quick" | "plan" => Ok("workspace-write".into()),
+        _ => Err("알 수 없는 프로필 작업 방식".into()),
+    }
+}
+/// A new profile as typed in the agents panel: `name = agent`, then after " || " each: `model=…`,
+/// `effort=…`, a variable `NAME=value`, or a secret one `secret NAME=value`. It starts reading
+/// only, in the open folder; the card's switches change that.
+pub fn parse_profile(line: &str) -> Result<pado_core::profiles::Profile, String> {
+    let shape = "이름 = 에이전트 꼴로 적어 주세요 (예: 검토자 = codex || model=gpt-5 || LOG=warn || secret API_KEY=…)";
+    let mut parts = line.split(" || ");
+    let (name, agent) = parts.next().and_then(|first| first.split_once('=')).map(|(n, a)| (n.trim(), a.trim())).filter(|(n, a)| !n.is_empty() && !a.is_empty()).ok_or(shape)?;
+    if !["codex", "claude"].contains(&agent) && crate::acp::program(agent).is_none() {
+        return Err(format!("에이전트는 codex, claude, {} 가운데 하나예요", crate::acp::AGENTS.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")));
+    }
+    let mut profile = pado_core::profiles::Profile { name: name.into(), agent: agent.into(), mode: "plan-only".into(), place: "folder".into(), ..Default::default() };
+    for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
+        let (secret, pair) = match part.strip_prefix("secret ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, part),
+        };
+        let (key, value) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).ok_or("뒤에는 model=값, effort=값, 변수=값을 적어요 (비밀값은 앞에 secret)")?;
+        if !secret && ["model", "effort"].contains(&key) {
+            profile.options.insert(key.into(), value.into());
+        } else {
+            profile.env.push(pado_core::profiles::EnvVar { name: key.into(), value: value.into(), secret });
+        }
+    }
+    // What native can't apply is refused now rather than when a task starts.
+    native_profile(&profile)?;
+    Ok(profile)
 }
 fn plan_stop(problems: &[pado_board::plan::Problem], id: &str) -> Option<String> {
     problems.iter().find(|p| p.blocks_start && p.items.iter().any(|i| i == id)).map(|p| p.text.clone())
@@ -458,6 +501,7 @@ impl Workspace {
             skill_diff: String::new(),
             skill_compare: None,
             packing: false,
+            naming_profile: false,
             pack_picked: vec![],
             copy_new: false,
             copy_ok: false,
@@ -542,7 +586,7 @@ impl Workspace {
                     .collect::<Vec<_>>();
                 let tests = pado_core::testrun::info(&*host, &root_text);
                 let (mut profiles, profiles_error) = match pado_core::profiles::load_checked(&*host) { Ok(list) => (list, None), Err(error) => (vec![], Some(error)) };
-                for p in &mut profiles { p.env.clear(); }
+                for p in &mut profiles { p.env.iter_mut().for_each(|v| v.value.clear()); }
                 // Copies none of the saved tasks owns: the clean ones go, the rest are shown so
                 // their work can still be kept. Every saved task counts, not only the ones listed.
                 let copies = pado_core::worktree::supported(&root_text);
@@ -600,7 +644,7 @@ impl Workspace {
                 native_profile(profile)?;
                 Some(profile)
             };
-            let profile_mode = profile.map(|p| pado_core::profiles::cli_mode(&p.agent, &p.mode)).transpose()?;
+            let profile_mode = profile.map(|p| profile_mode(&p.agent, &p.mode)).transpose()?;
             let kind = profile.map(|p| p.agent.as_str()).unwrap_or(&self.agent);
             let copy = may_copy && profile.map(|p| p.place == "copy").unwrap_or(self.copy_new);
             if copy && !self.copy_ok {
@@ -679,7 +723,9 @@ impl Workspace {
                 } else {
                     "read-only"
                 };
-                let mode = prepared.as_ref().map(|p| p.mode.as_str()).unwrap_or(mode);
+                // `prepare` leaves an ACP agent's way of working as the profile has it.
+                let prepared_mode = prepared.as_ref().map(|p| profile_mode(&p.profile.agent, &p.profile.mode)).transpose()?;
+                let mode = prepared_mode.as_deref().unwrap_or(mode);
                 let options = prepared.as_ref().map(|p| &p.profile.options);
                 // An agent that speaks ACP is started bare; the conversation itself says the rest.
                 let acp = crate::acp::program(&kind);
@@ -1447,9 +1493,50 @@ impl Workspace {
         self.profiles_loading = true;
         let host = self.host.clone();
         std::thread::spawn(move || {
-            let result = pado_core::profiles::load_checked(&*host).map(|mut list| { for p in &mut list { p.env.clear(); } list });
+            let result = pado_core::profiles::load_checked(&*host).map(|mut list| { for p in &mut list { p.env.iter_mut().for_each(|v| v.value.clear()); } list });
             host.emit("native-profiles", json!({"profiles":result.as_ref().ok(),"error":result.as_ref().err()}));
         });
+    }
+    fn took_profiles(&mut self, mut list: Vec<pado_core::profiles::Profile>) {
+        for p in &mut list {
+            p.env.iter_mut().for_each(|v| v.value.clear());
+        }
+        if !list.iter().any(|p| p.id == self.profile) {
+            self.profile.clear();
+        }
+        self.profiles = list;
+    }
+    /// Keeps a new profile. One with variables is kept only with `confirmed`: **the caller has
+    /// shown them in the system's own dialog and the user said yes** (`Editor::profile_submit`).
+    pub fn add_profile(&mut self, profile: pado_core::profiles::Profile, confirmed: bool) -> Result<(), String> {
+        let saved = if confirmed { pado_core::profiles::save(&Confirmed(&*self.host), profile) } else { pado_core::profiles::save(&*self.host, profile) }?;
+        self.took_profiles(saved.ok_or("환경 변수는 확인 창을 거쳐야 저장해요")?);
+        Ok(())
+    }
+    /// Changes how a profile works: read again from the file (the screen's copy has no values),
+    /// changed, and saved. The variables stay as they are, so nothing needs asking.
+    pub fn edit_profile(&mut self, id: &str, change: impl FnOnce(&mut pado_core::profiles::Profile)) -> Result<(), String> {
+        let mut profile = pado_core::profiles::load_checked(&*self.host)?.into_iter().find(|p| p.id == id).ok_or("세션 프로필을 찾지 못했어요")?;
+        change(&mut profile);
+        native_profile(&profile)?;
+        let saved = pado_core::profiles::save(&*self.host, profile)?;
+        self.took_profiles(saved.ok_or("환경 변수가 바뀌는 수정은 여기서 하지 않아요")?);
+        Ok(())
+    }
+    /// The role after the one a profile has, among the library's roles; after the last, none.
+    pub fn next_role(&self, current: &str) -> String {
+        let roles: Vec<&str> = self.library.iter().filter(|p| p.kind == "role").map(|p| p.name.as_str()).collect();
+        match roles.iter().position(|r| *r == current) {
+            Some(at) => roles.get(at + 1).map(|r| r.to_string()).unwrap_or_default(),
+            None => roles.first().map(|r| r.to_string()).unwrap_or_default(),
+        }
+    }
+    /// Removes a profile and the secrets kept for it. **Called after the system's own dialog**
+    /// (`Editor::remove_profile_dialog`): the secrets do not come back.
+    pub fn remove_profile(&mut self, id: &str) -> Result<(), String> {
+        let list = pado_core::profiles::remove(&*self.host, id)?;
+        self.took_profiles(list);
+        Ok(())
     }
     /// Only after the user approved these ids in the system dialog.
     pub fn clear_done(&mut self, root: &Path, ids: &[String]) -> Result<(), String> {
@@ -2767,6 +2854,19 @@ mod tests {
         assert!(native_profile(&p).is_ok());
         assert!(native_profile(&pado_core::profiles::Profile { place: "copy".into(), ..p.clone() }).is_ok());
         assert!(native_profile(&pado_core::profiles::Profile { agent: "acp".into(), ..p.clone() }).is_err());
+        // An agent reached over ACP runs, told only whether it may change files; it takes no options.
+        let agy = pado_core::profiles::Profile { agent: "antigravity".into(), ..p.clone() };
+        assert!(native_profile(&agy).is_ok());
+        assert_eq!((profile_mode("antigravity", "plan-only").unwrap(), profile_mode("antigravity", "plan").unwrap(), profile_mode("codex", "plan-only").unwrap(), profile_mode("claude", "quick").unwrap()), ("read-only".into(), "workspace-write".into(), "read-only".into(), "acceptEdits".into()));
+        assert!(profile_mode("antigravity", "other").is_err());
+        let typed = parse_profile("검토자 = codex || model=gpt-x || effort=high || LOG=warn || secret API_KEY=abc").unwrap();
+        assert_eq!((typed.name.as_str(), typed.agent.as_str(), typed.mode.as_str(), typed.place.as_str()), ("검토자", "codex", "plan-only", "folder"));
+        assert_eq!(typed.options.get("model").map(String::as_str), Some("gpt-x"));
+        assert_eq!(typed.env.iter().map(|v| (v.name.as_str(), v.secret)).collect::<Vec<_>>(), [("LOG", false), ("API_KEY", true)]);
+        assert!(parse_profile("a = antigravity").is_ok());
+        for bad in ["이름만", "a = other", "a = antigravity || model=x", "a = claude || effort=high", "a = codex || nothing"] {
+            assert!(parse_profile(bad).is_err(), "{bad}");
+        }
         let mut options = std::collections::BTreeMap::new();
         options.insert("unknown".into(), "value".into());
         assert!(native_profile(&pado_core::profiles::Profile { options, ..p }).is_err());
