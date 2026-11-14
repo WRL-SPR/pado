@@ -198,8 +198,8 @@ impl Host for Confirmed<'_> {
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
     let acp = crate::acp::program(&profile.agent).is_some();
     if !acp && !["claude", "codex"].contains(&profile.agent.as_str()) { return Err("이 프로필의 에이전트는 네이티브에 아직 연결되지 않았어요".into()); }
-    // An agent reached over ACP is started bare: no model or thinking choice is passed to it yet.
-    if profile.options.iter().any(|(key,value)| !value.is_empty() && (acp || (key != "model" && !(profile.agent == "codex" && key == "effort")))) {
+    // An agent reached over ACP takes a model (by its own id) in the conversation, and nothing else.
+    if profile.options.iter().any(|(key,value)| !value.is_empty() && key != "model" && !(!acp && profile.agent == "codex" && key == "effort")) {
         return Err("이 프로필에 네이티브가 아직 적용하지 못하는 옵션이 있어요. 건너뛰지 않고 멈췄어요".into());
     }
     Ok(())
@@ -825,7 +825,7 @@ impl Workspace {
                     .ok_or(format!("{kind} CLI를 먼저 설치하고 로그인해 주세요"))?;
                 // The turn's state is in place before the agent's first line can arrive.
                 if acp.is_some() {
-                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only"}));
+                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty())}));
                 }
                 agent::start(
                     host.clone(),
@@ -2334,7 +2334,9 @@ impl Workspace {
             }
             if event == "native-acp" {
                 if let Some(run) = p["run"].as_str() {
-                    self.acp.insert(run.into(), crate::acp::Run::new(p["prompt"].as_str().unwrap_or("").into(), p["resume"].as_str().map(String::from), p["read_only"] == true));
+                    let mut turn = crate::acp::Run::new(p["prompt"].as_str().unwrap_or("").into(), p["resume"].as_str().map(String::from), p["read_only"] == true);
+                    turn.model = p["model"].as_str().map(String::from);
+                    self.acp.insert(run.into(), turn);
                 }
                 continue;
             }
@@ -2961,7 +2963,8 @@ mod tests {
         assert_eq!(typed.options.get("model").map(String::as_str), Some("gpt-x"));
         assert_eq!(typed.env.iter().map(|v| (v.name.as_str(), v.secret)).collect::<Vec<_>>(), [("LOG", false), ("API_KEY", true)]);
         assert!(parse_profile("a = antigravity").is_ok());
-        for bad in ["이름만", "a = other", "a = antigravity || model=x", "a = claude || effort=high", "a = codex || nothing"] {
+        assert_eq!(parse_profile("a = antigravity || model=gemini-x").unwrap().options.get("model").map(String::as_str), Some("gemini-x"));
+        for bad in ["이름만", "a = other", "a = antigravity || effort=high", "a = claude || effort=high", "a = codex || nothing"] {
             assert!(parse_profile(bad).is_err(), "{bad}");
         }
         let mut options = std::collections::BTreeMap::new();

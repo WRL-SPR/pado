@@ -24,6 +24,8 @@ pub enum Stage {
     Session,
     /// Waiting for the agent to take the mode the task asks for.
     Mode,
+    /// Waiting for the agent to take the model the task asks for.
+    Model,
     Prompt,
 }
 
@@ -40,11 +42,13 @@ pub struct Run {
     pub streaming: bool,
     /// The agent said the turn is over; its process ending after that is not a failure.
     pub done: bool,
+    /// The model the task asks for, by the agent's own id. None leaves the agent's choice.
+    pub model: Option<String>,
 }
 
 impl Run {
     pub fn new(prompt: String, resume: Option<String>, read_only: bool) -> Self {
-        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false }
+        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false, model: None }
     }
 }
 
@@ -109,6 +113,18 @@ fn prompt(run: &mut Run) -> Step {
     Step::Send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": run.session, "prompt": [{"type": "text", "text": run.prompt}]}}).to_string())
 }
 
+/// With the mode settled: the model the task asks for is set before the request goes out; with
+/// none asked for, the request goes out as it is.
+fn model_or_prompt(run: &mut Run) -> Step {
+    match run.model.clone() {
+        Some(model) => {
+            run.stage = Stage::Model;
+            Step::Send(json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_model", "params": {"sessionId": run.session, "modelId": model}}).to_string())
+        }
+        None => prompt(run),
+    }
+}
+
 /// Takes one line from the agent.
 pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
     let method = msg["method"].as_str();
@@ -169,6 +185,12 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
             }
             let Some(session) = msg["result"]["sessionId"].as_str().map(String::from).or(run.resume.clone()) else { return vec![Step::Failed("에이전트가 대화 id를 주지 않았어요".into())] };
             run.session = Some(session.clone());
+            // A model the agent doesn't list is not asked for: the task does not start on another
+            // one. The ones it has are named, so the profile can be put right.
+            let listed: Vec<&str> = msg["result"]["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| m["modelId"].as_str()).collect();
+            if let Some(model) = run.model.as_deref().filter(|model| !listed.is_empty() && !listed.contains(model)) {
+                return vec![Step::Session(session), Step::Failed(format!("이 에이전트에 {} 모델이 없어서 시작하지 않았어요. 쓸 수 있는 모델: {}", model.chars().take(80).collect::<String>(), listed.iter().take(30).copied().collect::<Vec<_>>().join(", ")))];
+            }
             // An agent decides by its own settings what it asks about, so a read-only task is not
             // kept read-only by refusing questions alone: the agent is put in its planning mode,
             // where it changes nothing. A task that may change things is put back in the usual one.
@@ -181,12 +203,17 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
             if run.read_only {
                 return vec![Step::Session(session), Step::Failed("이 에이전트에는 읽기만 하는 모드가 없어서 읽기 전용으로는 시작하지 않았어요. 수정 허용으로 바꿔서 보내 주세요.".into())];
             }
-            vec![Step::Session(session), prompt(run)]
+            vec![Step::Session(session), model_or_prompt(run)]
         }
         (Some(4), Stage::Mode) => match error_of(msg) {
             // Without the mode a read-only task would not be read-only, so it does not start.
             Some(error) if run.read_only => vec![Step::Failed(format!("에이전트를 읽기 전용으로 두지 못해서 시작하지 않았어요: {error}"))],
-            _ => vec![prompt(run)],
+            _ => vec![model_or_prompt(run)],
+        },
+        (Some(5), Stage::Model) => match error_of(msg) {
+            // The profile names a model; running on another one would not be what was asked.
+            Some(error) => vec![Step::Failed(format!("모델을 바꾸지 못해서 시작하지 않았어요: {error}"))],
+            None => vec![prompt(run)],
         },
         (Some(3), Stage::Prompt) => match error_of(msg) {
             Some(error) => vec![Step::Failed(error)],
@@ -300,6 +327,29 @@ mod tests {
         let mut run = Run::new("x".into(), None, false);
         step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
         assert_eq!(sent(&step(&mut run, &modes))["params"]["modeId"], "default");
+        // A model asked for is set after the mode and before the request; one the agent doesn't
+        // have, or won't take, stops the task.
+        let with_models = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]}, "models": {"availableModels": [{"modelId": "fast"}, {"modelId": "deep"}]}}});
+        let start = |model: &str| {
+            let mut run = Run::new("x".into(), None, false);
+            run.model = Some(model.into());
+            step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+            run
+        };
+        let mut run = start("deep");
+        assert_eq!(sent(&step(&mut run, &with_models))["method"], "session/set_mode");
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+        assert_eq!((sent(&steps)["method"].as_str(), sent(&steps)["params"]["modelId"].as_str(), sent(&steps)["params"]["sessionId"].as_str()), (Some("session/set_model"), Some("deep"), Some("s")));
+        assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 5, "result": {}})))["method"], "session/prompt");
+        let mut run = start("deep");
+        step(&mut run, &with_models);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+        assert!(matches!(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 5, "error": {"message": "Unknown model ID"}}))[0], Step::Failed(text) if text.contains("Unknown model ID")));
+        let mut run = start("other");
+        assert!(step(&mut run, &with_models).iter().any(|s| matches!(s, Step::Failed(text) if text.contains("fast, deep"))));
+        // An agent that lists no models is asked anyway, with no mode to set first.
+        let mut run = start("deep");
+        assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}})))["method"], "session/set_model");
         assert_eq!(program("antigravity"), Some(("agy", &["acp"][..])));
         assert_eq!(program("claude"), None);
     }

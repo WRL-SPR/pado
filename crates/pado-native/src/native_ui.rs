@@ -1095,7 +1095,7 @@ impl Editor {
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     }))))
-                    .child(ui::muted("새 프로필은 읽기만, 이 폴더에서 시작해요. 모델(model=)과 생각 깊이(effort=, Codex만), 환경 변수는 만들 때 적어요: 바꾸려면 지우고 다시 만들어요. Antigravity에는 모델을 아직 넘기지 않아요.").text_size(px(12.)))
+                    .child(ui::muted("새 프로필은 읽기만, 이 폴더에서 시작해요. 모델(model=)과 생각 깊이(effort=, Codex만), 환경 변수는 만들 때 적어요: 바꾸려면 지우고 다시 만들어요. Antigravity의 모델은 그 에이전트가 쓰는 id로 적어요(예: model=gemini-3.8-flash-low). 없는 id면 시작하지 않고 쓸 수 있는 id를 알려 줘요.").text_size(px(12.)))
                     .child(ui::section("MCP 서버"))
                     .child(ui::muted("에이전트가 시작할 때 함께 띄우는 도구 서버예요. 켜 둔 서버는 어느 폴더의 작업에든 넘겨요. Pado의 코드 해도는 늘 함께 가요.").text_size(px(12.)))
                     .when(mcp.is_empty(), |v| v.child(ui::muted("등록한 서버가 없어요.")))
