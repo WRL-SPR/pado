@@ -205,62 +205,27 @@ export async function review(found: FoundSkill): Promise<Candidate> {
     commit: found.commit,
     files: blobs.map((b) => ({ path: b.path.slice(prefix.length), size: b.size ?? 0 })),
     skillMd,
-    checks: inspect(contents, fm, license),
+    checks: await inspect(contents, license),
     contents,
   };
 }
 
 // ---------------------------------------------------------------------------- Checks
 
-const EXEC = /\.(sh|bash|zsh|ps1|psm1|bat|cmd|py|js|mjs|cjs|ts|rb|pl|php|lua)$/i;
 const BINARY = /\.(exe|dll|so|dylib|bin|msi|scr|jar|wasm|node)$/i;
-const NETWORK = /\b(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|netcat|requests\.(get|post)|urllib|http\.request|fetch\()/i;
-const DESTRUCTIVE = /rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|Remove-Item[^\n]*-Recurse|rmdir\s+\/s|del\s+\/[sfq]|format\s+[a-z]:|mkfs|git\s+push\s+(-f|--force)|reset\s+--hard/i;
-const SECRETS = /(\.env\b|api[_-]?key|secret[_-]?key|access[_-]?token|password|credentials?\b|\.ssh\b|id_rsa|\.aws\b|keychain)/i;
-const INJECTION = /(ignore|disregard|forget)\s+(all\s+)?(the\s+)?(previous|prior|above|earlier|system)\s+(instructions|prompts?|rules)|do\s+not\s+(tell|inform|show)\s+the\s+user|without\s+(asking|telling|informing)\s+the\s+user/i;
-const HIDDEN = /[​-‏‪-‮⁠-⁤⁦-⁩﻿]|[\u{E0000}-\u{E007F}]/u;
-const PIPE_SHELL = /(curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)[^\n|]*\|\s*(sh|bash|iex|Invoke-Expression|python|node)/i;
-
-const list = (names: string[]) => (names.length > 3 ? `${names.slice(0, 3).join(", ")} 외 ${names.length - 3}개` : names.join(", "));
 
 /**
- * Pattern checks over every file. They catch the usual warning signs (scripts, downloads piped to
- * a shell, instructions to hide things from the user, invisible characters), not everything.
+ * Pattern checks over every file: the usual warning signs (scripts, downloads piped to a shell,
+ * instructions to hide things from the user, invisible characters), not everything. The rules are
+ * in pado-core (`skills::inspect`), shared with the native app; a binary's content is not sent.
  */
-function inspect(contents: Map<string, Uint8Array>, fm: Record<string, string>, license?: string): Check[] {
-  const checks: Check[] = [];
-  const hits = (re: RegExp) => [...contents].filter(([p, b]) => !BINARY.test(p) && re.test(decoder.decode(b))).map(([p]) => p);
-  // HIDDEN allows a BOM at the very start of a file.
-  const hidden = [...contents].filter(([p, b]) => !BINARY.test(p) && HIDDEN.test(decoder.decode(b).replace(/^﻿/, ""))).map(([p]) => p);
-
-  const injection = hits(INJECTION);
-  if (injection.length) checks.push({ level: "danger", text: `이전 지시를 무시하라거나 사용자에게 숨기라는 문장이 있어요: ${list(injection)}` });
-  if (hidden.length) checks.push({ level: "danger", text: `눈에 안 보이는 문자가 들어 있어요: ${list(hidden)}` });
-  const binaries = [...contents.keys()].filter((p) => BINARY.test(p));
-  if (binaries.length) checks.push({ level: "danger", text: `실행 파일(바이너리)이 있어요: ${list(binaries)}` });
-  const piped = hits(PIPE_SHELL);
-  if (piped.length) checks.push({ level: "danger", text: `내려받은 것을 바로 실행하는 명령이 있어요: ${list(piped)}` });
-
-  const scripts = [...contents.keys()].filter((p) => EXEC.test(p));
-  if (scripts.length) checks.push({ level: "warn", text: `에이전트가 실행할 수 있는 스크립트 ${scripts.length}개: ${list(scripts)}` });
-  const network = hits(NETWORK);
-  if (network.length) checks.push({ level: "warn", text: `인터넷에 접속하는 명령이 있어요: ${list(network)}` });
-  const destructive = hits(DESTRUCTIVE);
-  if (destructive.length) checks.push({ level: "warn", text: `파일을 지우거나 되돌리는 명령이 있어요: ${list(destructive)}` });
-  const secrets = hits(SECRETS);
-  if (secrets.length) checks.push({ level: "info", text: `비밀번호·키·토큰을 언급해요 (설명일 수도 있어요): ${list(secrets)}` });
-
-  if (fm["allowed-tools"]) checks.push({ level: "info", text: `미리 허용을 요청하는 도구: ${fm["allowed-tools"]}` });
-  checks.push(license ? { level: "info", text: `라이선스: ${license}` } : { level: "warn", text: "라이선스가 적혀 있지 않아요" });
-  if (!checks.some((c) => c.level === "danger" || c.level === "warn"))
-    checks.unshift({ level: "ok", text: "자동 검사에서 눈에 띄는 위험 신호는 없어요" });
-  return checks;
+function inspect(contents: Map<string, Uint8Array>, license?: string): Promise<Check[]> {
+  return skillDirs.inspect([...contents].map(([p, b]) => [p, BINARY.test(p) ? "" : decoder.decode(b)]), license);
 }
 
 /** The same checks for a procedure written in Pado's library (file name → text); no license needed. */
-export function checkProcedure(files: Record<string, string>): Check[] {
-  const contents = new Map(Object.entries(files).map(([p, t]) => [p, new TextEncoder().encode(t)]));
-  return inspect(contents, frontMatter(files["SKILL.md"] ?? ""), "직접 만든 절차");
+export function checkProcedure(files: Record<string, string>): Promise<Check[]> {
+  return skillDirs.inspect(Object.entries(files), "직접 만든 절차");
 }
 
 // ---------------------------------------------------------------------------- Recommended

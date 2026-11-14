@@ -62,7 +62,7 @@ fn fingerprint(bytes: &[u8]) -> String {
 }
 
 /// `key: value` lines of SKILL.md's front matter.
-fn front(md: &str) -> std::collections::HashMap<String, String> {
+pub(crate) fn front(md: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     let Some(rest) = md.strip_prefix("---").map(|r| r.trim_start_matches(['\r', '\n'])) else { return out };
     let mut last: Option<String> = None;
@@ -143,6 +143,8 @@ pub struct Procedure {
     /// An exported copy was edited outside Pado since the last export.
     pub changed_outside: bool,
     pub files: Vec<String>,
+    /// Where it was taken from, for one that came from outside ([`import`]).
+    pub source: Option<String>,
 }
 
 fn describe(root: &Path, name: &str, skill_roots: &[PathBuf]) -> Option<Procedure> {
@@ -172,6 +174,7 @@ fn describe(root: &Path, name: &str, skill_roots: &[PathBuf]) -> Option<Procedur
         exported,
         changed_outside: changed,
         files: files(&dir).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect(),
+        source: std::fs::read_to_string(dir.join(MARKER)).ok().and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok()).and_then(|m| m["source"].as_str().map(String::from)),
     })
 }
 
@@ -322,6 +325,40 @@ pub fn save(root: &Path, skill_roots: &[PathBuf], name: &str, skill_md: &str, fl
     Ok(n)
 }
 
+/// Takes a checked skill from outside into the library, with where it came from. **The shell has
+/// shown the user the check and the content first.** What a procedure of that name held is kept as
+/// a version, so nothing is lost; the agents' folders get it only when it is exported.
+pub fn import(root: &Path, skill_roots: &[PathBuf], c: &crate::skills::Candidate, now_ms: u64) -> Result<usize, String> {
+    use crate::skills::{MAX_FILES, MAX_TOTAL, safe_path};
+    let dir = proc_dir(root, &c.name)?;
+    check_md(&c.skill_md)?;
+    if c.files.len() > MAX_FILES || c.files.iter().map(|(_, b)| b.len() as u64).sum::<u64>() > MAX_TOTAL {
+        return Err("스킬이 너무 커요".into());
+    }
+    // Nothing may land outside the folder, in the version history, or on Pado's own marker.
+    if let Some((bad, _)) = c.files.iter().find(|(p, _)| !safe_path(p) || p.split('/').next() == Some(VERSIONS) || p == MARKER) {
+        return Err(format!("가져올 수 없는 파일 이름이 있어요: {}", bad.chars().take(80).collect::<String>()));
+    }
+    if !dir.join("SKILL.md").is_file() && std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.path().join("SKILL.md").is_file()).count() >= MAX_PROCEDURES {
+        return Err(format!("라이브러리에는 {MAX_PROCEDURES}개까지 둬요. 쓰지 않는 것을 지워 주세요"));
+    }
+    keep_version(&dir)?;
+    for old in files(&dir) {
+        let _ = std::fs::remove_file(dir.join(old));
+    }
+    for (path, bytes) in &c.files {
+        let target = dir.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    }
+    let marker = serde_json::json!({ "source": c.source, "commit": c.commit, "installedAt": now_ms });
+    std::fs::write(dir.join(MARKER), marker.to_string()).map_err(|e| e.to_string())?;
+    refresh_exports(root, skill_roots, &c.name);
+    Ok(versions_of(&dir).len())
+}
+
 /// Brings back an earlier version, as a new version (nothing is lost).
 pub fn rollback(root: &Path, skill_roots: &[PathBuf], name: &str, version: u32) -> Result<usize, String> {
     let old = read_at(&proc_dir(root, name)?.join(VERSIONS).join(version.to_string()))?;
@@ -444,6 +481,46 @@ pub fn packs_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_a_checked_skill_and_keeps_what_was_there() {
+        let (root, agents) = (temp("imp"), temp("imp-agents"));
+        let found = crate::skills::Found { repo: "o/r".into(), commit: "abc1234def".into(), dir: "skills/rev".into(), name: "rev".into() };
+        let take = |md: &str, more: Vec<(String, Vec<u8>)>| {
+            let mut files = vec![("SKILL.md".to_string(), md.as_bytes().to_vec())];
+            files.extend(more);
+            crate::skills::candidate(&found, files, Some("MIT".into())).unwrap()
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        let first = take(MD, vec![("scripts/run.sh".into(), b"echo 1".to_vec())]);
+        assert_eq!(import(&root, &[agents.clone()], &first, 5).unwrap(), 0);
+        assert_eq!(std::fs::read(root.join("rev/scripts/run.sh")).unwrap(), b"echo 1");
+        let listed = &list(&root, &[agents.clone()]).unwrap()[0];
+        assert_eq!((listed.source.as_deref(), listed.exported), (Some("github.com/o/r/tree/abc1234/skills/rev"), false));
+        // The marker is Pado's own: not among the files, and not in an exported copy's content.
+        assert_eq!(listed.files, ["SKILL.md", "scripts/run.sh"]);
+        assert!(!agents.join("rev").exists());
+
+        // Again, with a file gone: the earlier content is a version, the copy in the agents' folder follows.
+        export(&root, &[agents.clone()], "rev", true, false).unwrap();
+        assert_eq!(import(&root, &[agents.clone()], &take(&MD.replace("본문 1", "본문 2"), vec![]), 6).unwrap(), 1);
+        assert!(!root.join("rev/scripts/run.sh").exists() && root.join("rev").join(VERSIONS).join("1/scripts/run.sh").is_file());
+        assert!(std::fs::read_to_string(agents.join("rev/SKILL.md")).unwrap().contains("본문 2"));
+
+        // What can't be written safely, or isn't a skill, is refused and nothing changes.
+        let mut out = first.clone();
+        out.files.push(("../x".into(), vec![]));
+        assert!(import(&root, &[], &out, 7).is_err());
+        let mut history = first.clone();
+        history.files.push((format!("{VERSIONS}/9/SKILL.md"), vec![]));
+        assert!(import(&root, &[], &history, 7).is_err());
+        let mut plain = first.clone();
+        plain.skill_md = "머리글 없음".into();
+        assert!(import(&root, &[], &plain, 7).is_err());
+        assert_eq!(versions(&root, "rev").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&agents);
+    }
 
     #[test]
     fn packs_in_the_marketplace_layout() {

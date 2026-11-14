@@ -1,6 +1,6 @@
 //! GPUI workbench views, using the same backend that the compatibility shell calls. How they
 //! look is `ui.rs`: the old shell's ink and ivory.
-use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::View};
+use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{SkillStage, View}};
 use gpui::{div, prelude::*, px, *};
 
 /// A button of the rail: a drawing, with its name shown when the pointer rests on it.
@@ -404,6 +404,20 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // A GitHub address: its skill is fetched into memory and checked; nothing is written yet.
+        if w.fetching_skill {
+            match w.find_skill(&input.text.clone()) {
+                Ok(()) => {
+                    w.input = None;
+                    w.typing = false;
+                    w.fetching_skill = false;
+                    w.error.clear();
+                }
+                Err(error) => w.error = error,
+            }
+            cx.notify();
+            return true;
+        }
         // A new skill's name: made from a template in Pado's own folder and opened to write.
         if w.naming_skill {
             match w.new_skill(&input.text.clone()) {
@@ -745,6 +759,15 @@ impl Editor {
         let installed = w.installed.clone();
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
+        let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
+        let library_names: Vec<String> = library.iter().map(|m| m.name.clone()).collect();
+        // What of a skill on its way in the panel shows.
+        let skill_stage = match &w.skill_stage {
+            SkillStage::Idle => SkillStage::Idle,
+            SkillStage::Loading(text) => SkillStage::Loading(text.clone()),
+            SkillStage::Choose(found) => SkillStage::Choose(found.clone()),
+            SkillStage::Review(c) => SkillStage::Review(c.clone()),
+        };
         let chart = w.chart.clone();
         let review = w.review.clone();
         let writable = w.writable;
@@ -898,6 +921,7 @@ impl Editor {
                             w.input = Some(ai::Prompt::default());
                             w.typing = true;
                             w.naming_skill = false;
+                            w.fetching_skill = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -917,6 +941,7 @@ impl Editor {
                                 .child(ui::pill(match m.kind.as_str() { "role" => "역할", "flow" => "흐름", _ => "스킬" }, p.fg2))
                                 .when(m.versions > 0, |v| v.child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(format!("이전 버전 {}", m.versions)))))
                             .when(!m.description.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).max_h(px(36.)).overflow_hidden().child(m.description.chars().take(300).collect::<String>())))
+                            .when_some(m.source.clone(), |v, source| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("가져온 곳: {source}"))))
                             .when(m.changed_outside, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child("에이전트 폴더의 사본이 Pado 바깥에서 고쳐졌어요.")))
                             .child(div().flex().items_center().gap(px(8.))
                                 .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("에이전트에게 보이기"))
@@ -948,6 +973,18 @@ impl Editor {
                                 w.input = Some(ai::Prompt::default());
                                 w.typing = true;
                                 w.naming_skill = true;
+                                w.fetching_skill = false;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-skill-fetch", "GitHub에서 가져오기").tooltip(ui::tip("받아서 검사하고 보여 드려요. 확인하기 전에는 아무것도 저장하지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_skill = false;
+                                w.fetching_skill = true;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -959,7 +996,90 @@ impl Editor {
                             }
                             cx.notify();
                         }))))
-                    .child(ui::muted("설치 전 검사, 찾아보기(마켓플레이스), 버전 비교, 팩으로 내보내기, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .when(!skill_note.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.ok)).child(skill_note)))
+                    .children(match skill_stage {
+                        SkillStage::Idle => None,
+                        SkillStage::Loading(text) => Some(ui::card()
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
+                                .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.drop_skill();
+                                    }
+                                    cx.notify();
+                                }))))),
+                        SkillStage::Choose(found) => {
+                            let more = found.len().saturating_sub(30);
+                            Some(ui::card()
+                                .gap(px(7.))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(format!("스킬 {}개를 찾았어요. 어느 것을 볼까요?", found.len())))
+                                    .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.drop_skill();
+                                        }
+                                        cx.notify();
+                                    }))))
+                                .children(found.into_iter().take(30).enumerate().map(|(i, f)| {
+                                    let (name, dir) = (f.name.clone(), f.dir.clone());
+                                    div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_none().text_size(px(12.5)).child(name))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(dir))
+                                        .child(ui::secondary(("native-skill-pick", i), "받아서 검사").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.review_skill(f.clone());
+                                            }
+                                            cx.notify();
+                                        })))
+                                }))
+                                .when(more > 0, |v| v.child(ui::muted(format!("{more}개가 더 있어요. 스킬 폴더의 주소를 넣으면 바로 그것을 봐요.")).text_size(px(12.)))))
+                        }
+                        SkillStage::Review(k) => {
+                            let size: usize = k.files.iter().map(|(_, b)| b.len()).sum();
+                            let danger = k.checks.iter().any(|x| x.level == "danger");
+                            let exists = library_names.contains(&k.name);
+                            let names: Vec<&str> = k.files.iter().map(|(path, _)| path.as_str()).collect();
+                            let listed = if names.len() > 12 { format!("{} 외 {}개", names[..12].join(", "), names.len() - 12) } else { names.join(", ") };
+                            // SKILL.md as it is, up to a screenful or so; the rest is named, not hidden.
+                            let total = k.skill_md.lines().count();
+                            let shown: String = k.skill_md.lines().take(200).collect::<Vec<_>>().join("\n").chars().take(12_000).collect();
+                            let cut = total > 200 || shown.chars().count() >= 12_000;
+                            Some(ui::card()
+                                .gap(px(7.))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("가져오기 전에 확인: {}", k.name)))
+                                    .child(ui::pill(k.license.clone().map_or("라이선스 없음".to_string(), |l| l.chars().take(24).collect()), p.fg2)))
+                                .child(ui::muted("자동 검사는 흔한 위험 신호만 찾아요. 아래 내용도 직접 읽어 보세요. 가져오기 전에는 아무것도 저장하지 않아요.").text_size(px(12.)))
+                                .when(!k.description.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(k.description.chars().take(400).collect::<String>())))
+                                .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("{} · 파일 {}개 · {}", k.source, k.files.len(), if size < 1024 { format!("{size}B") } else { format!("{:.1}KB", size as f64 / 1024.) })))
+                                .children(k.checks.iter().map(|x| {
+                                    let color = match x.level.as_str() { "danger" => p.err, "warn" => p.warn, "ok" => p.ok, _ => p.fg3 };
+                                    div().flex().items_start().gap(px(7.))
+                                        .child(div().pt(px(6.)).child(ui::dot(color)))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).text_color(c(if x.level == "danger" { p.err } else { p.fg })).child(x.text.clone()))
+                                }))
+                                .when(exists, |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child("같은 이름의 절차가 라이브러리에 있어요. 가져오면 지금 내용은 이전 버전으로 남아요.")))
+                                .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("파일: {listed}")))
+                                .child(div().px(px(9.)).py(px(7.)).rounded(px(6.)).border_1().border_color(c(p.line)).bg(c(p.raised)).font(font(ui::MONO)).text_size(px(11.)).line_height(px(16.)).text_color(c(p.fg2)).child(shown))
+                                .when(cut, |v| v.child(ui::muted(format!("SKILL.md는 모두 {total}줄이에요. 여기에는 앞부분만 보여요.")).text_size(px(12.))))
+                                .child(div().flex().items_center().gap(px(6.))
+                                    .child(ui::primary("native-skill-import", if danger { "위험 신호가 있지만 가져오기" } else { "라이브러리로 가져오기" }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            if let Err(e) = w.import_skill() {
+                                                w.error = e;
+                                            }
+                                        }
+                                        cx.notify();
+                                    })))
+                                    .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.drop_skill();
+                                        }
+                                        cx.notify();
+                                    })))))
+                        }
+                    })
+                    .child(ui::muted("찾아보기(마켓플레이스), 업데이트 확인, 버전 비교, 팩으로 내보내기, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -1680,6 +1800,7 @@ impl Editor {
                                         View::Memory => "메모에서 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
+                                        View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents => "이름 = 명령 || 변수=값 || secret 토큰=값".to_string(),
                                         View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
@@ -1697,6 +1818,7 @@ impl Editor {
                                             View::Memory if naming_note => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
+                                            View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",

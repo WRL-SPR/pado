@@ -9,6 +9,7 @@ mod acp;
 mod ai;
 mod finder;
 mod search;
+mod skillfetch;
 mod git_info;
 mod workspace;
 mod native_ui;

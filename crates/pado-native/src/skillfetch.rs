@@ -1,0 +1,114 @@
+//! Fetching a skill from a public GitHub repository into memory, pinned to one commit, to be
+//! checked and shown before anything is kept. What to take, the limits and the check itself are
+//! `pado_core::skills`; this file only asks GitHub. Nothing here writes a file.
+use pado_core::skills::{self, Candidate, Found, TreeFile};
+use serde_json::Value;
+use std::io::Read;
+use std::time::Duration;
+
+/// The longest answers taken: a repository's or a commit's description, and its list of files.
+const MAX_JSON: u64 = 4 * 1024 * 1024;
+const MAX_TREE: u64 = 16 * 1024 * 1024;
+
+/// Where GitHub's API and its raw files are. `PADO_SKILL_HOST` (development) puts a stand-in on
+/// this computer in their place: only plain http to this computer itself is taken.
+fn hosts() -> (String, String) {
+    if let Ok(host) = std::env::var("PADO_SKILL_HOST") {
+        let local = reqwest::Url::parse(&host).is_ok_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
+        if local {
+            let host = host.trim_end_matches('/');
+            return (format!("{host}/api"), format!("{host}/raw"));
+        }
+    }
+    ("https://api.github.com".into(), "https://raw.githubusercontent.com".into())
+}
+
+fn client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent("Pado")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        // A renamed repository answers with a redirect; it is followed only on the same host.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same = attempt.previous().last().is_some_and(|from| from.host_str() == attempt.url().host_str() && from.scheme() == attempt.url().scheme());
+            if same && attempt.previous().len() <= 3 { attempt.follow() } else { attempt.stop() }
+        }))
+        .build()
+        .map_err(|_| "연결을 만들지 못했어요".to_string())
+}
+
+/// An address under `base` with each part as one path segment (so a name can't add segments).
+fn url(base: &str, parts: &[&str]) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(base).map_err(|_| "주소가 올바르지 않아요".to_string())?;
+    url.path_segments_mut().map_err(|_| "주소가 올바르지 않아요".to_string())?.pop_if_empty().extend(parts);
+    Ok(url)
+}
+
+fn get(client: &reqwest::blocking::Client, url: reqwest::Url, most: u64) -> Result<Vec<u8>, String> {
+    let response = client.get(url).header("Accept", "application/vnd.github+json").send().map_err(|_| "GitHub에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.".to_string())?;
+    match response.status().as_u16() {
+        403 | 429 => return Err("GitHub 요청 한도에 걸렸어요. 잠시 뒤 다시 해 주세요.".into()),
+        404 => return Err("저장소나 경로를 찾지 못했어요. 공개 저장소인지 확인해 주세요.".into()),
+        code if !response.status().is_success() => return Err(format!("GitHub 응답 오류 ({code})")),
+        _ => {}
+    }
+    let mut bytes = Vec::new();
+    response.take(most + 1).read_to_end(&mut bytes).map_err(|_| "GitHub 응답을 읽지 못했어요".to_string())?;
+    if bytes.len() as u64 > most {
+        return Err("GitHub 응답이 너무 커요".into());
+    }
+    Ok(bytes)
+}
+
+fn json(client: &reqwest::blocking::Client, url: reqwest::Url, most: u64) -> Result<Value, String> {
+    serde_json::from_slice(&get(client, url, most)?).map_err(|_| "GitHub 응답을 읽지 못했어요".to_string())
+}
+
+/// The files of a repository at one commit: the one a branch points at now, or the one named.
+fn tree(client: &reqwest::blocking::Client, repo: &str, reference: Option<&str>) -> Result<(String, Vec<TreeFile>), String> {
+    let (api, _) = hosts();
+    let (owner, name) = repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
+    let branch = match reference {
+        Some(reference) => reference.to_string(),
+        None => json(client, url(&api, &["repos", owner, name])?, MAX_JSON)?["default_branch"].as_str().ok_or("저장소의 기본 브랜치를 알 수 없어요")?.to_string(),
+    };
+    let commit = json(client, url(&api, &["repos", owner, name, "commits", &branch])?, MAX_JSON)?["sha"].as_str().filter(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).ok_or("커밋을 찾지 못했어요")?.to_string();
+    let mut at = url(&api, &["repos", owner, name, "git", "trees", &commit])?;
+    at.set_query(Some("recursive=1"));
+    let listed = json(client, at, MAX_TREE)?;
+    let files = listed["tree"].as_array().ok_or("저장소의 파일 목록을 읽지 못했어요")?.iter().filter(|i| i["type"] == "blob").filter_map(|i| Some(TreeFile { path: i["path"].as_str()?.to_string(), size: i["size"].as_u64().unwrap_or(0) })).collect();
+    Ok((commit, files))
+}
+
+/// The skills under a GitHub address.
+pub fn find(address: &str) -> Result<Vec<Found>, String> {
+    let at = skills::parse_github(address)?;
+    let (commit, files) = tree(&client()?, &at.repo, at.reference.as_deref())?;
+    Ok(skills::find(&at.repo, &commit, &files, &at.path))
+}
+
+/// Fetches one skill into memory and checks it. Nothing is written.
+pub fn review(found: &Found) -> Result<Candidate, String> {
+    let client = client()?;
+    let (api, raw) = hosts();
+    let (owner, name) = found.repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
+    let (commit, files) = tree(&client, &found.repo, Some(&found.commit))?;
+    if commit != found.commit {
+        return Err("저장소가 그 사이에 바뀌었어요. 다시 찾아 주세요.".into());
+    }
+    let mut taken = Vec::new();
+    let mut total = 0u64;
+    for (path, inside) in skills::plan(found, &files)? {
+        let mut parts = vec![owner, name, commit.as_str()];
+        parts.extend(path.split('/'));
+        let bytes = get(&client, url(&raw, &parts)?, skills::MAX_TOTAL).map_err(|e| format!("{inside}: {e}"))?;
+        total += bytes.len() as u64;
+        if total > skills::MAX_TOTAL {
+            return Err("스킬이 너무 커요.".into());
+        }
+        taken.push((inside, bytes));
+    }
+    // The repository's license, for a skill that names none. Not knowing it is not a failure.
+    let license = json(&client, url(&api, &["repos", owner, name])?, MAX_JSON).ok().and_then(|r| r["license"]["spdx_id"].as_str().map(String::from));
+    skills::candidate(found, taken, license)
+}

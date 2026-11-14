@@ -82,6 +82,7 @@ pub fn run() {
             extensions::dev_log,
             skills::skill_roots,
             skills::skill_remove,
+            skills::skill_inspect,
             library::library_list,
             library::library_read,
             library::library_versions,

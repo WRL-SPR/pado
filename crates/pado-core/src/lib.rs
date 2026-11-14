@@ -21,6 +21,7 @@ pub mod proc;
 pub mod profiles;
 pub mod pty;
 pub mod registry;
+pub mod skills;
 pub mod space;
 pub mod storage;
 pub mod taskbrowser;

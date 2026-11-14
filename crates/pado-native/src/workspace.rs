@@ -27,6 +27,16 @@ impl Host for NativeHost {
         let _ = self.tx.send((event.into(), payload));
     }
 }
+/// A skill from outside on its way in. Held in memory: nothing is kept until the user says so.
+pub enum SkillStage {
+    Idle,
+    /// Being fetched or checked; what is being done.
+    Loading(String),
+    /// The address holds several: which one.
+    Choose(Vec<pado_core::skills::Found>),
+    /// Fetched and checked, shown for the user's word.
+    Review(Box<pado_core::skills::Candidate>),
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Tasks,
@@ -67,6 +77,12 @@ pub struct Workspace {
     pub library: Vec<pado_core::library::Procedure>,
     /// The agents panel's box is taking a new skill's name (rather than an MCP server).
     pub naming_skill: bool,
+    /// The agents panel's box is taking a GitHub address to fetch a skill from.
+    pub fetching_skill: bool,
+    pub skill_stage: SkillStage,
+    /// What the last skill that came in did, in a line.
+    pub skill_note: String,
+    skill_rx: Option<std::sync::mpsc::Receiver<Result<SkillStage, String>>>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
     /// The open folder is a git repository with a commit, so a task can have a copy.
@@ -418,6 +434,10 @@ impl Workspace {
             mcp: vec![],
             library: vec![],
             naming_skill: false,
+            fetching_skill: false,
+            skill_stage: SkillStage::Idle,
+            skill_note: String::new(),
+            skill_rx: None,
             copy_new: false,
             copy_ok: false,
             leftovers: vec![],
@@ -1208,6 +1228,57 @@ impl Workspace {
         self.reload_library();
         done
     }
+    /// Looks for skills under a GitHub address. One alone is fetched and checked right away;
+    /// several are listed to choose from. Nothing is written by this.
+    pub fn find_skill(&mut self, address: &str) -> Result<(), String> {
+        let address = address.trim().to_string();
+        pado_core::skills::parse_github(&address)?;
+        self.skill_note.clear();
+        self.skill_work("저장소에서 스킬을 찾는 중…".into(), move || {
+            let found = crate::skillfetch::find(&address)?;
+            match found.len() {
+                0 => Err("이 주소에서 SKILL.md가 있는 폴더를 찾지 못했어요.".into()),
+                1 => crate::skillfetch::review(&found[0]).map(|c| SkillStage::Review(Box::new(c))),
+                _ => Ok(SkillStage::Choose(found)),
+            }
+        });
+        Ok(())
+    }
+    /// Fetches one of the skills found into memory and checks it.
+    pub fn review_skill(&mut self, found: pado_core::skills::Found) {
+        self.skill_work(format!("{} 받아서 검사하는 중…", found.name), move || crate::skillfetch::review(&found).map(|c| SkillStage::Review(Box::new(c))));
+    }
+    fn skill_work(&mut self, text: String, work: impl FnOnce() -> Result<SkillStage, String> + Send + 'static) {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+        });
+        self.skill_rx = Some(receive);
+        self.skill_stage = SkillStage::Loading(text);
+    }
+    /// Lets go of the skill being looked at; what was fetched is only in memory and goes with it.
+    pub fn drop_skill(&mut self) {
+        self.skill_rx = None;
+        self.skill_stage = SkillStage::Idle;
+    }
+    /// Keeps the skill on screen in the library (`library::import`), and notes it in the gate's
+    /// log with the check the user saw. **Only from the button under that check.** The agents'
+    /// folders get it only when the user turns "에이전트에게 보이기" on.
+    pub fn import_skill(&mut self) -> Result<(), String> {
+        let SkillStage::Review(c) = &self.skill_stage else { return Ok(()) };
+        let (root, roots) = self.library_at()?;
+        let kept = pado_core::library::import(&root, &roots, c, now())?;
+        let findings = c.checks.iter().map(|k| pado_core::gate::Finding {
+            level: match k.level.as_str() { "danger" => pado_core::gate::Level::Danger, "warn" => pado_core::gate::Level::Warn, "info" => pado_core::gate::Level::Info, _ => pado_core::gate::Level::Ok },
+            rule: "skill-check".into(),
+            text: k.text.clone(),
+        }).collect();
+        pado_core::gate::report(&*self.host, "skill".into(), format!("{} 가져오기", c.name), c.source.clone(), None, findings);
+        self.skill_note = format!("{}을(를) 라이브러리에 가져왔어요.{} \"에이전트에게 보이기\"를 켜면 에이전트가 써요.", c.name, if kept > 0 { " 전에 있던 내용은 이전 버전으로 남겼어요." } else { "" });
+        self.skill_stage = SkillStage::Idle;
+        self.reload_library();
+        Ok(())
+    }
     /// Registers an MCP server every agent run is handed from then on. **The caller has already
     /// had the user confirm the exact command in the system's own dialog** (`Editor::mcp_submit`).
     pub fn add_mcp(&mut self, new: pado_core::registry::NewMcp) -> Result<(), String> {
@@ -1689,6 +1760,26 @@ impl Workspace {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        // A skill being fetched: has it come.
+        if let Some(came) = self.skill_rx.as_ref().map(|rx| rx.try_recv()) {
+            use std::sync::mpsc::TryRecvError;
+            let done = match came {
+                Ok(done) => Some(done),
+                Err(TryRecvError::Disconnected) => Some(Err("스킬을 받아 오다 멈췄어요. 다시 해 주세요.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(done) = done {
+                self.skill_rx = None;
+                match done {
+                    Ok(stage) => self.skill_stage = stage,
+                    Err(error) => {
+                        self.skill_stage = SkillStage::Idle;
+                        self.error = error;
+                    }
+                }
+                changed = true;
+            }
+        }
         if !self.loading && !self.plan_pending && self.root.is_some() {
             let stamp = format!("{}:{}", self.root.as_ref().unwrap().display(), serde_json::to_string(&self.board).unwrap());
             if stamp != self.plan_stamp { let _ = self.check_plan(None); }

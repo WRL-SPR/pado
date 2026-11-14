@@ -20,7 +20,7 @@ const TEMPLATE: Record<Kind, (name: string) => string> = {
 };
 const FLOW_TEMPLATE = `// Playwright: page is the task's browser tab, input holds the values named in SKILL.md.\nexport default async function run(page, input) {\n  await page.goto(input.url);\n}\n`;
 
-const asFindings = (files: Record<string, string>): GateFinding[] => checkProcedure(files).map((c) => ({ ...c, rule: "procedure-check" }));
+const asFindings = async (files: Record<string, string>): Promise<GateFinding[]> => (await checkProcedure(files)).map((c) => ({ ...c, rule: "procedure-check" }));
 
 export function ProcedurePanel() {
   const [list, setList] = useState<Procedure[] | null>(null);
@@ -169,18 +169,30 @@ function Editor({ name, kind, isNew, info, onClose, onChanged }: { name: string;
     library.versions(name).then(setVersions, () => {});
   }, [name, isNew]);
 
-  const findings = useMemo(() => (md === null ? [] : asFindings({ "SKILL.md": md, ...(js !== null ? { "flow.js": js } : {}) })), [md, js]);
-  const danger = findings.some((f) => f.level === "danger");
+  // The check runs in the backend (shared with the native app), so what is shown follows the text.
+  const files = useMemo(() => (md === null ? null : { "SKILL.md": md, ...(js !== null ? { "flow.js": js } : {}) }), [md, js]);
+  const [findings, setFindings] = useState<GateFinding[]>([]);
+  useEffect(() => {
+    let live = true;
+    if (files === null) setFindings([]);
+    else asFindings(files).then((f) => live && setFindings(f), () => {});
+    return () => {
+      live = false;
+    };
+  }, [files]);
   const dirty = isNew || (saved !== null && (md !== saved.md || js !== saved.js));
 
   const save = async () => {
-    if (md === null) return;
-    if (danger && !confirmRisk) {
-      setConfirmRisk(true);
-      return;
-    }
+    if (md === null || files === null) return;
     setNote(null);
     try {
+      // Checked again on what is being saved, so a check still on its way can't be skipped.
+      const findings = await asFindings(files);
+      setFindings(findings);
+      if (findings.some((f) => f.level === "danger") && !confirmRisk) {
+        setConfirmRisk(true);
+        return;
+      }
       const n = await library.save(name, md, js ?? undefined);
       void gate.report("procedure", `${name} 저장 (v${n + 1})`, name, null, findings).catch(() => {});
       setSaved({ md, js });

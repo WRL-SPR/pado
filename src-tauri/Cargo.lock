@@ -2586,6 +2586,7 @@ dependencies = [
  "keyring",
  "pado-board",
  "portable-pty",
+ "regex",
  "serde",
  "serde_json",
 ]

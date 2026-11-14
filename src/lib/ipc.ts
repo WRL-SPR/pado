@@ -67,6 +67,9 @@ export const extensions = {
 export const skillDirs = {
   roots: () => invoke<string[]>("skill_roots"),
   remove: (name: string) => invoke<void>("skill_remove", { name }),
+  /** The skill check, shared with the native app (pado-core). A binary's text is left empty. */
+  inspect: (files: [string, string][], license?: string) =>
+    invoke<{ level: "ok" | "info" | "warn" | "danger"; text: string }[]>("skill_inspect", { files, license: license ?? null }),
 };
 
 export const system = {
