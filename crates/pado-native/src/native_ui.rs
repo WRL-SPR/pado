@@ -610,6 +610,7 @@ impl Editor {
                 w.query_chart(input.text.clone());
                 Ok(())
             }
+            View::Tasks if w.overview => w.send_to_sessions(input.text.clone()).map(|said| w.leftover_note = said),
             _ => w.send(input.text.clone()),
         };
         if let Err(error) = result {
@@ -688,6 +689,8 @@ impl Editor {
         let p = pal();
         let busy = tasks.iter().any(|t| t.2);
         let working = w.selected_busy();
+        let overview = w.overview && view == View::Tasks;
+        let cards = if overview { w.sessions() } else { vec![] };
         let width = self.panel_width;
         // A new message, or another task: the conversation goes to its newest end.
         let seen = (selected.clone(), active.as_ref().and_then(|t| t["state"]["items"].as_array().map(|a| a.len())).unwrap_or(0) + working as usize);
@@ -892,8 +895,69 @@ impl Editor {
                     .child(ui::segmented()
                         .child(ui::segment("native-place-folder", "이 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
                         .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); }))))))
-                .when(!tasks.is_empty(), |v| v.child(self.task_tabs(tasks, selected, cx)))
-                .when_some(copy, |v, (id, state, said, problem)| {
+                .child(div().flex().items_center().gap(px(10.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(format!("세션 {}개", tasks.len())))
+                    .child(ui::segmented()
+                        .child(ui::segment("native-view-talk", "대화", !overview).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.overview = false; } cx.notify(); })))
+                        .child(ui::segment("native-view-all", "모아 보기", overview).tooltip(ui::tip("모든 세션을 카드로 보고, 고른 세션이나 @번호로 한 번에 말해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.overview = true; } cx.notify(); })))))
+                .when(overview && cards.is_empty(), |v| v.child(ui::muted("아직 세션이 없어요. 아래에 적으면 새 작업으로 시작하지 않아요: \"대화\"에서 새 작업을 시작해 주세요.")))
+                .when(overview, |v| v.children(cards.into_iter().enumerate().map(|(i, card)| {
+                    let (pick, open, stop, clear) = (card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone());
+                    let (dot, status) = match card.status.as_str() {
+                        "running" => (p.accent, "일하는 중"),
+                        "waiting" => (p.warn, "허락 대기"),
+                        "error" => (p.err, "오류"),
+                        _ => (p.fg4, "기다림"),
+                    };
+                    let running = matches!(card.status.as_str(), "running" | "waiting");
+                    let meta = [status.to_string(), card.kind.clone(), card.profile.clone(), if card.copy { "따로 복사본".to_string() } else { String::new() }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                    ui::card()
+                        .id(("native-session", i))
+                        .gap(px(5.))
+                        .when(card.chosen, |v| v.border_color(c(p.fg4)))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.choose_session(&pick);
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().flex().items_center().gap(px(7.))
+                            .child(ui::pill(format!("@{}", card.n), if card.chosen { p.fg } else { p.fg3 }))
+                            .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(card.title.clone()))
+                            .when(running, |v| v.child(ui::secondary(("native-session-stop", i), "멈추기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.stop_task(&stop);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))))
+                            .child(ui::secondary(("native-session-open", i), "열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.selected = Some(open.clone());
+                                    w.overview = false;
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))))
+                        .child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(c(p.fg2)).child(ui::dot(dot)).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(meta)))
+                        .when(!card.job.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("맡은 일: {}", card.job))))
+                        .child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(if card.now.is_empty() { p.fg4 } else { p.fg })).child(if card.now.is_empty() { "아직 없음".to_string() } else { card.now.clone() }))
+                        .child(div().flex().items_center().gap(px(8.)).text_size(px(11.5)).text_color(c(p.fg3))
+                            .child(div().flex_1().min_w(px(0.)).child(match card.tokens {
+                                Some((input, output, cached)) => format!("입력 {} · 출력 {}{}", crate::workspace::count_text(input), crate::workspace::count_text(output), if cached > 0 { format!(" · 캐시 {}", crate::workspace::count_text(cached)) } else { String::new() }),
+                                None => "토큰 정보 없음".to_string(),
+                            }))
+                            .when(card.queued > 0, |v| v.child(div().flex_none().text_color(c(p.warn)).child(format!("대기 {}", card.queued))).child(ui::secondary(("native-session-clear", i), "비우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.clear_queue(&clear);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            })))))
+                })))
+                .when(!tasks.is_empty() && !overview, |v| v.child(self.task_tabs(tasks.clone(), selected, cx)))
+                .when_some(copy.filter(|_| !overview), |v, (id, state, said, problem)| {
                     let (bring, gone) = (id.clone(), id);
                     v.child(ui::card().gap(px(7.))
                         .child(div().flex().items_center().gap(px(8.))
@@ -916,14 +980,14 @@ impl Editor {
                             })))
                             .child(ui::secondary("native-copy-remove", "복사본 지우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_copy_dialog(&gone, window, cx)))))))
                 })
-                .when(talk.is_none(), |v| {
+                .when(talk.is_none() && !overview, |v| {
                     v.child(
                         div().py(px(14.)).flex().flex_col().gap(px(4.))
                             .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 할까요?"))
                             .child(ui::muted(format!("아래에 적으면 {agent}에게 새 작업으로 넘겨요. 에이전트는 {}", if writable { "파일을 고칠 수 있어요." } else { "읽기만 해요. 고치게 하려면 수정 허용을 골라요." }))),
                     )
                 })
-                .when_some(talk, |v, talk| {
+                .when_some(talk.filter(|_| !overview), |v, talk| {
                     v.child(div().pt(px(10.)).border_t_1().border_color(c(p.line)).flex().flex_col().gap(px(10.)).children(talk.into_iter().map(|(user, text)| {
                         if user {
                             div().flex().justify_end().child(div().max_w(px(width - 70.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).child(text))
@@ -933,7 +997,7 @@ impl Editor {
                     })))
                 })
                 // Something is happening even when nothing has been said yet.
-                .when(working, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::wave(40., 18.)).child(format!("{agent}가 일하는 중이에요…"))))
+                .when(working && !overview, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::wave(40., 18.)).child(format!("{agent}가 일하는 중이에요…"))))
             })
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
@@ -1429,6 +1493,7 @@ impl Editor {
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents => "이름 = 명령 (예: docs = npx -y @acme/docs-mcp)".to_string(),
+                                        View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
                                     },
                                 }))
@@ -1443,6 +1508,7 @@ impl Editor {
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
+                                            View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",
                                         }))
                                         .child(

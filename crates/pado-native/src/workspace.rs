@@ -75,6 +75,10 @@ pub struct Workspace {
     pub leftovers: Vec<(String, String)>,
     /// What settling the leftovers did.
     pub leftover_note: String,
+    /// The tasks view shows every session as a card rather than one conversation.
+    pub overview: bool,
+    /// The sessions a line typed on the overview goes to.
+    pub chosen: Vec<String>,
     pub agent: String,
     pub profile: String,
     profiles_loading: bool,
@@ -400,6 +404,8 @@ impl Workspace {
             copy_ok: false,
             leftovers: vec![],
             leftover_note: String::new(),
+            overview: false,
+            chosen: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -680,12 +686,135 @@ impl Workspace {
         Ok(())
     }
     pub fn stop(&mut self) {
-        if let Some(run) = self.selected.as_ref().and_then(|id| self.busy.get(id)) {
+        if let Some(id) = self.selected.clone() {
+            self.stop_task(&id);
+        }
+    }
+    /// Stops a session's agent. What was waiting to be sent to it is dropped: it was meant for
+    /// after work that has now been cut short.
+    pub fn stop_task(&mut self, id: &str) {
+        if let Some(run) = self.busy.get(id) {
             if let Some(c) = self.cancelled.get(run) {
                 c.store(true, Ordering::Relaxed);
             }
             agent::kill(&self.state, run);
+            if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) {
+                task["state"]["queued"] = Value::Null;
+            }
         }
+    }
+    /// Every session of the open folder, oldest first, numbered from 1.
+    pub fn sessions(&self) -> Vec<SessionCard> {
+        let mut tasks: Vec<&Value> = self.tasks.iter().collect();
+        tasks.sort_by_key(|t| t["createdAt"].as_u64().unwrap_or(0));
+        tasks.into_iter().enumerate().filter_map(|(i, t)| {
+            let id = t["id"].as_str()?.to_string();
+            let items = t["state"]["items"].as_array();
+            // What it said or was told last, in a line.
+            let now = items.into_iter().flatten().rev().filter(|i| matches!(i["kind"].as_str(), Some("text" | "notice"))).find_map(|i| i["text"].as_str()).and_then(|text| text.lines().find(|l| !l.trim().is_empty())).unwrap_or("").chars().take(160).collect();
+            let tokens = &t["state"]["tokens"];
+            Some(SessionCard {
+                n: i + 1,
+                title: t["title"].as_str().unwrap_or("작업").chars().take(60).collect(),
+                kind: t["agent"]["kind"].as_str().unwrap_or("").to_string(),
+                status: if self.pending.as_ref().is_some_and(|p| p["run"].as_str().is_some_and(|run| self.runs.get(run).is_some_and(|(owner, _)| *owner == id))) { "waiting".into() } else if self.busy.contains_key(&id) { "running".into() } else { t["state"]["status"].as_str().filter(|s| *s == "error").unwrap_or("idle").to_string() },
+                profile: t["state"]["profile"]["name"].as_str().unwrap_or("").to_string(),
+                copy: matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "new")),
+                job: self.board.items.iter().find(|item| item.session == id && matches!(item.status.as_str(), "doing" | "review")).map(|item| item.title.chars().take(80).collect()).unwrap_or_default(),
+                now,
+                tokens: tokens["input"].as_u64().map(|input| (input, tokens["output"].as_u64().unwrap_or(0), tokens["cached"].as_u64().unwrap_or(0))),
+                queued: t["state"]["queued"].as_array().map_or(0, Vec::len),
+                chosen: self.chosen.contains(&id),
+                id,
+            })
+        }).collect()
+    }
+    pub fn choose_session(&mut self, id: &str) {
+        match self.chosen.iter().position(|c| c == id) {
+            Some(i) => {
+                self.chosen.remove(i);
+            }
+            None => self.chosen.push(id.to_string()),
+        }
+    }
+    /// A line typed on the overview: to the sessions it names ("@2 …"), else to the chosen ones.
+    /// A session that is working gets it after its turn. Says where it went.
+    pub fn send_to_sessions(&mut self, text: String) -> Result<String, String> {
+        let cards = self.sessions();
+        let numbers: Vec<usize> = cards.iter().map(|c| c.n).collect();
+        let chosen: Vec<usize> = cards.iter().filter(|c| c.chosen).map(|c| c.n).collect();
+        let (to, text) = pado_board::rules::route(&text, &numbers, &chosen);
+        if text.is_empty() {
+            return Err("보낼 말을 적어 주세요".into());
+        }
+        if to.is_empty() {
+            return Err("보낼 세션을 고르거나 @번호로 적어 주세요 (예: @2 테스트 돌려 줘)".into());
+        }
+        let (mut sent, mut waiting, mut failed) = (vec![], vec![], vec![]);
+        for n in to {
+            let Some(card) = cards.iter().find(|c| c.n == n) else { continue };
+            match self.tell(&card.id, &text) {
+                Ok(true) => waiting.push(format!("@{n}")),
+                Ok(false) => sent.push(format!("@{n}")),
+                Err(error) => failed.push(format!("@{n}: {error}")),
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("보내지 못했어요. {}", failed.join(" / ")));
+        }
+        Ok(match (sent.is_empty(), waiting.is_empty()) {
+            (false, true) => format!("{}에 보냈어요", sent.join(", ")),
+            (true, false) => format!("{}은(는) 일하는 중이라 차례 뒤에 전해요", waiting.join(", ")),
+            _ => format!("{}에 보냈고, {}은(는) 차례 뒤에 전해요", sent.join(", "), waiting.join(", ")),
+        })
+    }
+    /// Sends to one session without leaving the one on screen. True when it was put in line
+    /// behind the session's current turn instead.
+    fn tell(&mut self, id: &str, text: &str) -> Result<bool, String> {
+        if self.busy.contains_key(id) {
+            if text.len() > 16000 {
+                return Err("요청을 16000바이트 안으로 적어 주세요".into());
+            }
+            let task = self.tasks.iter_mut().find(|t| t["id"] == id).ok_or("세션이 없어요")?;
+            let mut queue = task["state"]["queued"].as_array().cloned().unwrap_or_default();
+            if queue.len() >= MAX_QUEUED {
+                return Err(format!("기다리는 말이 이미 {MAX_QUEUED}개예요"));
+            }
+            queue.push(json!(text));
+            task["state"]["queued"] = json!(queue);
+            return Ok(true);
+        }
+        let shown = std::mem::replace(&mut self.selected, Some(id.to_string()));
+        let sent = self.send(text.to_string());
+        self.selected = shown;
+        sent.map(|()| false)
+    }
+    pub fn clear_queue(&mut self, id: &str) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) {
+            task["state"]["queued"] = Value::Null;
+        }
+    }
+    /// A session's turn ended: the next thing waiting for it goes out. Not while the board is
+    /// still judging its work (it may be sent back first), and not after an error.
+    fn send_queued(&mut self, id: &str) {
+        if self.busy.contains_key(id) || self.board.items.iter().any(|item| item.session == id && item.status == "doing") {
+            return;
+        }
+        let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) else { return };
+        if task["state"]["status"] == "error" {
+            return;
+        }
+        let mut queue = task["state"]["queued"].as_array().cloned().unwrap_or_default();
+        if queue.is_empty() {
+            return;
+        }
+        let next = queue.remove(0);
+        task["state"]["queued"] = if queue.is_empty() { Value::Null } else { json!(queue) };
+        let shown = std::mem::replace(&mut self.selected, Some(id.to_string()));
+        if let Err(error) = self.send(next.as_str().unwrap_or("").to_string()) {
+            self.error = format!("기다리던 말을 보내지 못했어요. {error}");
+        }
+        self.selected = shown;
     }
     /// The files the leftover copies hold that were never brought in.
     pub fn leftover_files(&self) -> Vec<String> {
@@ -1819,6 +1948,10 @@ impl Workspace {
                 for text in output_text(&message, &kind) {
                     append(task, text_item(&text, "text"));
                 }
+                // What the turn cost, as each agent reports it at the end of a turn.
+                if (kind == "claude" && message["type"] == "result") || (kind == "codex" && message["type"] == "turn.completed") {
+                    add_usage(task, &message["usage"]);
+                }
                 if kind == "claude" && message["type"] == "result" {
                     agent::close_input(&self.state, run);
                 }
@@ -1963,6 +2096,9 @@ impl Workspace {
                 if let Err(error) = self.save_board() {
                     self.error = error;
                 }
+                if event == "agent-exit" || event == "native-failed" {
+                    self.send_queued(&id);
+                }
             }
         }
         changed
@@ -1986,6 +2122,62 @@ fn error_text(message: &Value) -> String {
     let found = found.map(|text| serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().or(v["error"]["message"].as_str()).map(String::from)).unwrap_or(text));
     let text = found.unwrap_or_else(|| if message["error"].is_null() { String::new() } else { message["error"].to_string() });
     text.chars().take(2000).collect()
+}
+
+/// How many lines may wait behind a session's current turn.
+const MAX_QUEUED: usize = 5;
+
+/// A session as the overview shows it.
+pub struct SessionCard {
+    /// Its number on the board, to name it by ("@2").
+    pub n: usize,
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    /// "running", "waiting" (for a permission), "error" or "idle".
+    pub status: String,
+    pub profile: String,
+    /// It works in a copy of its own.
+    pub copy: bool,
+    /// The board item it is doing or whose result waits to be looked at.
+    pub job: String,
+    pub now: String,
+    /// Input, output and cached tokens so far, once a turn has reported them.
+    pub tokens: Option<(u64, u64, u64)>,
+    pub queued: usize,
+    pub chosen: bool,
+}
+
+/// Adds a turn's token counts to a task's running total. Codex counts cached input inside its
+/// input; Claude counts it apart, with what it wrote to the cache.
+fn add_usage(task: &mut Value, usage: &Value) {
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let inside = n("cached_input_tokens");
+    let (input, output, cached) = ((n("input_tokens") + n("cache_creation_input_tokens")).saturating_sub(inside), n("output_tokens"), n("cache_read_input_tokens") + inside);
+    if input + output + cached == 0 {
+        return;
+    }
+    let had = |key: &str| task["state"]["tokens"][key].as_u64().unwrap_or(0);
+    task["state"]["tokens"] = json!({"input": had("input") + input, "output": had("output") + output, "cached": had("cached") + cached});
+}
+
+/// "1.2만", "3,400": short enough for a card.
+pub fn count_text(n: u64) -> String {
+    if n >= 100_000 {
+        format!("{}만", n / 10_000)
+    } else if n >= 10_000 {
+        format!("{:.1}만", n as f64 / 10_000.)
+    } else {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, ch) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out
+    }
 }
 
 /// Whose request the permission card is showing, and what it would touch.
@@ -2101,6 +2293,21 @@ pub fn parse_mcp(line: &str) -> Result<pado_core::registry::NewMcp, String> {
 #[cfg(test)]
 mod asking_tests {
     use super::*;
+
+    #[test]
+    fn counts_a_turns_tokens_the_way_each_agent_reports_them() {
+        let mut task = json!({"state": {}});
+        // Claude: cached input apart from input, with what it wrote to the cache.
+        add_usage(&mut task, &json!({"input_tokens": 100, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 900, "output_tokens": 50}));
+        assert_eq!(task["state"]["tokens"], json!({"input": 120, "output": 50, "cached": 900}));
+        // Codex: cached input inside input. Added to what was there.
+        add_usage(&mut task, &json!({"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 30}));
+        assert_eq!(task["state"]["tokens"], json!({"input": 320, "output": 80, "cached": 1700}));
+        // A line without counts changes nothing.
+        add_usage(&mut task, &Value::Null);
+        assert_eq!(task["state"]["tokens"]["input"], 320);
+        assert_eq!((count_text(999).as_str(), count_text(3400).as_str(), count_text(12_345).as_str(), count_text(1_234_567).as_str()), ("999", "3,400", "1.2만", "123만"));
+    }
 
     #[test]
     fn says_a_failure_in_words_and_where_a_path_lies() {

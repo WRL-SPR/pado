@@ -419,6 +419,33 @@ pub fn relative(cwd: &str, path: &str) -> String {
     if inside { p[base.len() + 1..].to_string() } else { p }
 }
 
+/// Who a line typed on the session board goes to, and what it says. "@2 @5 할 일" names
+/// sessions by number; without names it goes to the chosen ones. Numbers that are not sessions
+/// are dropped. The same rule as the old board's `route` (src/agents/SessionBoard.tsx).
+pub fn route(text: &str, numbers: &[usize], chosen: &[usize]) -> (Vec<usize>, String) {
+    let mut rest = text.trim_start();
+    let mut named: Vec<usize> = vec![];
+    let mut any = false;
+    while let Some(after) = rest.strip_prefix('@') {
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            break;
+        }
+        any = true;
+        if let Ok(n) = after[..digits].parse::<usize>() {
+            if !named.contains(&n) {
+                named.push(n);
+            }
+        }
+        rest = after[digits..].trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+    }
+    if any {
+        (named.into_iter().filter(|n| numbers.contains(n)).collect(), rest.trim().to_string())
+    } else {
+        (chosen.iter().copied().filter(|n| numbers.contains(n)).collect(), text.trim().to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +700,18 @@ mod tests {
         }
         // An item that didn't ask for tests isn't held to them.
         assert_eq!(kind(&hold_untested(done(), &Item { tests: false, ..item("a") }, &["src/reset.ts"])), "done");
+    }
+
+    #[test]
+    fn a_board_line_goes_to_named_or_chosen_sessions() {
+        let all = [1, 2, 3];
+        assert_eq!(route("@2 테스트 돌려 줘", &all, &[1]), (vec![2], "테스트 돌려 줘".to_string()));
+        assert_eq!(route("  @3, @1 @3 둘 다", &all, &[]), (vec![3, 1], "둘 다".to_string()));
+        // Not a session: dropped, and the line still belongs to the names, not to the chosen.
+        assert_eq!(route("@9 없는 세션", &all, &[1]), (vec![], "없는 세션".to_string()));
+        // No names: the chosen ones. An "@" that isn't a number is just text.
+        assert_eq!(route(" 계속해 줘 ", &all, &[2, 7]), (vec![2], "계속해 줘".to_string()));
+        assert_eq!(route("@누구 이건 글", &all, &[1]), (vec![1], "@누구 이건 글".to_string()));
+        assert_eq!(route("a@2", &all, &[]), (vec![], "a@2".to_string()));
     }
 }
