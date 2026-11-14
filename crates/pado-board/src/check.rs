@@ -191,9 +191,131 @@ pub fn risk_signals(files: &[Changed]) -> Vec<Finding> {
     out
 }
 
+/// Past this many cells the middle of a file is shown as one block rather than compared line by line.
+const MAX_CELLS: usize = 1_000_000;
+/// Lines of unchanged text shown around a change.
+const CONTEXT: usize = 3;
+
+/// The blocks that turn `a` into `b`: (where in `a`, how many lines of it, where in `b`, how many).
+fn blocks(a: &[&str], b: &[&str]) -> Vec<(usize, usize, usize, usize)> {
+    // Agents usually touch a few places; the shared start and end need no table.
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (n, m) = (a.len() - pre - suf, b.len() - pre - suf);
+    if n == 0 && m == 0 {
+        return vec![];
+    }
+    if n == 0 || m == 0 || n * m > MAX_CELLS {
+        return vec![(pre, n, pre, m)];
+    }
+    // Longest common subsequence of the middle, read back into runs of differing lines.
+    let w = m + 1;
+    let mut lcs = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * w + j] = if a[pre + i] == b[pre + j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
+        }
+    }
+    let mut out = vec![];
+    let (mut i, mut j, mut si, mut sj) = (0, 0, 0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[pre + i] == b[pre + j] {
+            if i > si || j > sj {
+                out.push((pre + si, i - si, pre + sj, j - sj));
+            }
+            i += 1;
+            j += 1;
+            (si, sj) = (i, j);
+        } else if j < m && (i >= n || lcs[i * w + j + 1] >= lcs[(i + 1) * w + j]) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if i > si || j > sj {
+        out.push((pre + si, i - si, pre + sj, j - sj));
+    }
+    out
+}
+
+/// A turn's changes as one diff a reviewer can read: each file's changed blocks with a few lines
+/// around them, in the usual `-`/`+` form. Stops once it holds `limit` characters, saying how
+/// many files were left out, so a huge change costs no more than a big one.
+pub fn diff_text(files: &[Changed], limit: usize) -> String {
+    let mut out = String::new();
+    for (index, file) in files.iter().enumerate() {
+        if out.len() >= limit {
+            out.push_str(&format!("(변경이 커서 나머지 파일 {}개는 싣지 않았어요)\n", files.len() - index));
+            break;
+        }
+        let path = file.path.replace('\\', "/");
+        let a: Vec<&str> = file.before.as_deref().unwrap_or("").lines().collect();
+        let b: Vec<&str> = file.after.as_deref().unwrap_or("").lines().collect();
+        out.push_str(&match (&file.before, &file.after) {
+            (None, _) => format!("--- /dev/null\n+++ b/{path}\n"),
+            (_, None) => format!("--- a/{path}\n+++ /dev/null\n"),
+            _ => format!("--- a/{path}\n+++ b/{path}\n"),
+        });
+        for (ai, n, bj, m) in blocks(&a, &b) {
+            let (from, to) = (ai.saturating_sub(CONTEXT), (ai + n + CONTEXT).min(a.len()));
+            out.push_str(&format!("@@ -{},{} +{},{} @@\n", from + 1, to - from, bj - (ai - from) + 1, (to - from) + m - n));
+            for line in &a[from..ai] {
+                out.push_str(&format!(" {line}\n"));
+            }
+            for line in &a[ai..ai + n] {
+                out.push_str(&format!("-{line}\n"));
+            }
+            for line in &b[bj..bj + m] {
+                out.push_str(&format!("+{line}\n"));
+            }
+            for line in &a[ai + n..to] {
+                out.push_str(&format!(" {line}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// What a reviewer's answer says, as findings: `[필수]` is something a person must see before
+/// the item closes, `[권장]` a warning, `[참고]` a note. An answer with none of these found
+/// nothing. Anything else the reviewer wrote is not acted on.
+pub fn review_findings(reviewer: &str, answer: &str) -> Vec<Finding> {
+    let who = if reviewer == "codex" { "Codex" } else { "Claude Code" };
+    let rule = format!("review-{reviewer}");
+    let found: Vec<Finding> = answer
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix(['-', '*']).unwrap_or(line).trim_start();
+            let (level, rest) = [("[필수]", Level::Danger), ("[권장]", Level::Warn), ("[참고]", Level::Info)].into_iter().find_map(|(mark, level)| line.strip_prefix(mark).map(|rest| (level, rest.trim())))?;
+            (!rest.is_empty()).then(|| Finding { level, rule: rule.clone(), text: format!("{who}: {}", rest.chars().take(300).collect::<String>()) })
+        })
+        .take(20)
+        .collect();
+    if found.is_empty() { vec![Finding { level: Level::Ok, rule, text: format!("{who} 검토: 문제를 찾지 못했어요") }] } else { found }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turns_changes_read_as_a_diff_and_a_reviewers_answer_as_findings() {
+        let before = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+        let after = "one\ntwo\nthree\nFOUR\nfive\nsix\nseven\neight\nnine\n";
+        let diff = diff_text(&[file("src\\a.ts", Some(before), Some(after)), file("new.ts", None, Some("x\n")), file("gone.ts", Some("y\n"), None)], 10_000);
+        assert!(diff.contains("--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,7 +1,7 @@\n one\n two\n three\n-four\n+FOUR\n five\n six\n seven\n"), "{diff}");
+        assert!(diff.contains("+nine\n") && diff.contains("--- /dev/null\n+++ b/new.ts\n@@ -1,0 +1,1 @@\n+x\n") && diff.contains("+++ /dev/null\n@@ -1,1 +1,0 @@\n-y\n"), "{diff}");
+        // The same text gives no blocks; a cut diff says what it left out.
+        assert_eq!(diff_text(&[file("a.ts", Some("a\n"), Some("a\n"))], 100), "--- a/a.ts\n+++ b/a.ts\n");
+        assert!(diff_text(&[file("a.ts", None, Some("a\n")), file("b.ts", None, Some("b\n"))], 10).contains("나머지 파일 1개"));
+
+        let found = review_findings("codex", "생각해 보면\n- [필수] a.ts:4 — 빈 목록이면 터져요\n[권장] a.ts:9 — 이름\n  * [참고] 질문\n[필수]\n");
+        assert_eq!(found.iter().map(|f| (f.level, f.rule.as_str())).collect::<Vec<_>>(), [(Level::Danger, "review-codex"), (Level::Warn, "review-codex"), (Level::Info, "review-codex")]);
+        assert_eq!(found[0].text, "Codex: a.ts:4 — 빈 목록이면 터져요");
+        let none = review_findings("claude", "[없음]");
+        assert!(none.len() == 1 && none[0].level == Level::Ok && none[0].text.starts_with("Claude Code 검토"));
+    }
 
     fn file(path: &str, before: Option<&str>, after: Option<&str>) -> Changed {
         Changed { path: path.into(), before: before.map(String::from), after: after.map(String::from) }

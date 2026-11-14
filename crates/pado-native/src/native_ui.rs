@@ -255,6 +255,36 @@ impl Editor {
         .detach();
         true
     }
+    /// Who reads a finished item's diff. Asking for a reader, or another one, checks more and just
+    /// happens. Asking for none checks less, so the user is asked in the system's own dialog first.
+    pub fn choose_reviewer(&mut self, reviewer: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        if w.flow.cross_review == reviewer {
+            return;
+        }
+        if !reviewer.is_empty() {
+            if let Err(e) = w.set_cross_review(reviewer, false) {
+                w.error = e;
+            }
+            return cx.notify();
+        }
+        let folder = w.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+        let detail = format!("- 다른 회사 에이전트의 교차 검토를 하지 않아요\n\n폴더: {folder}");
+        let answer = window.prompt(PromptLevel::Warning, "이 폴더의 작업판 흐름을 이렇게 바꿀까요?", Some(&detail), &["바꾸기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.set_cross_review("", true) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn workspace_submit(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(w) = self.workspace.as_mut() else {
             return false;
@@ -314,6 +344,7 @@ impl Editor {
         let board = w.board.items.clone();
         let ranging = w.ranging.clone().filter(|_| w.view == View::Board);
         let tests = w.tests.clone();
+        let (commits, reviewer) = (w.board.commit, w.flow.cross_review.clone());
         let ranging_title = ranging.as_ref().and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| i.title.chars().take(24).collect::<String>());
         // What to look at first about each item that waits or is stuck.
         let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
@@ -466,6 +497,8 @@ impl Editor {
                                 .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg3)).child("먼저 볼 곳"))
                                 .children(look.into_iter().map(|line| div().flex().items_start().gap(px(7.)).text_size(px(12.)).line_height(px(18.)).child(ui::dot(p.warn).mt(px(6.))).child(div().flex_1().min_w(px(0.)).child(line))))))
                             .when(!rest.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg4)).child(rest.join(" · "))))
+                            // A finished item's own commit, when the board makes one.
+                            .when(item.status == "done" && !item.commit.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg4)).child(format!("커밋 {}", item.commit))))
                             .when(todo || waiting || has_work, |v| {
                                 v.child(
                                     div().flex().flex_wrap().gap(px(6.)).pt(px(2.))
@@ -580,6 +613,32 @@ impl Editor {
                             }
                             cx.notify();
                         })))))
+                    .child(ui::section("끝난 일"))
+                    .child(div().flex().items_center().gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child("끝나면 그 일의 파일만 커밋"))
+                        .child(ui::segmented()
+                            .child(ui::segment("native-commit-off", "끔", !commits).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.set_commit(false) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            })))
+                            .child(ui::segment("native-commit-on", "켬", commits).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.set_commit(true) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            })))))
+                    .child(div().flex().items_center().gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child("다른 회사 에이전트의 교차 검토"))
+                        .child(ui::segmented().children([("", "끔"), ("claude", "Claude"), ("codex", "Codex")].into_iter().enumerate().map(|(i, (id, label))| {
+                            ui::segment(("native-reviewer", i), label, reviewer == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_reviewer(id, window, cx)))
+                        }))))
+                    .child(ui::muted("일을 한 에이전트와 다른 회사의 에이전트가 변경을 읽기만 하고 봐요. 그 에이전트의 사용량을 써요. 꼭 볼 것이 나오면 일이 확인을 기다려요.").text_size(px(12.)))
                     .child(ui::section("그 밖의 설정"))
                     .child(ui::muted("스킬, MCP, 확장, 터미널 설정은 아직 호환 화면에 있어요."))
             })

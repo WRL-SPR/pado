@@ -71,6 +71,20 @@ pub struct Workspace {
     permissions: VecDeque<Value>,
     chart_version: u64,
 }
+/// The host as it is, but answering yes: for the one question the user has just been asked, and
+/// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
+struct Confirmed<'a>(&'a dyn Host);
+impl Host for Confirmed<'_> {
+    fn data_dir(&self) -> Result<PathBuf, String> {
+        self.0.data_dir()
+    }
+    fn confirm(&self, _: &Confirm) -> bool {
+        true
+    }
+    fn emit(&self, event: &str, payload: Value) {
+        self.0.emit(event, payload)
+    }
+}
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -87,12 +101,13 @@ fn text_item(text: &str, kind: &str) -> Value {
 /// `files` are the folder's changes since the turn began, `untested` those among them no test
 /// takes from or names, `tests` how the project's confirmed test command went, and `check` what
 /// the look at the changed text found (None when the files couldn't be read, so no look was
-/// taken). An item closes on its own only when every check its flow has for it really ran; the
-/// report names the ones that did not.
+/// taken), and `review` what another vendor's agent said of the diff (None when it wasn't
+/// asked; an error when it was asked and didn't answer). An item closes on its own only when the
+/// look at its text really ran; the report names the checks that did not.
 ///
 /// The second value is what to send back to the worker when its work didn't pass (failing tests,
 /// a result too long); the item then stays with it.
-pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_board::Flow, answer: &str, tests: &pado_board::rules::Tests, check: Option<&[pado_board::scoring::Finding]>, files: &[String], untested: &[String], now: u64) -> (pado_board::Item, Option<String>) {
+pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_board::Flow, answer: &str, tests: &pado_board::rules::Tests, check: Option<&[pado_board::scoring::Finding]>, review: Option<Result<&[pado_board::scoring::Finding], &str>>, files: &[String], untested: &[String], now: u64) -> (pado_board::Item, Option<String>) {
     use pado_board::{Stage, Status, rules::{self, Reply, Tests, Verdict}};
     let mut out = item.clone();
     for file in rules::own_changes(item, board, files) {
@@ -131,8 +146,19 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
             if check.is_some() {
                 out.ran.push(Stage::Danger);
             }
-            out.signals = pado_board::review::signals_of(found);
-            let judged = rules::judge(&out, reply.as_ref(), tests, &danger, flow, &[]);
+            // What the other agent insists on holds the item; a review that couldn't be had does too,
+            // rather than passing for one that found nothing.
+            let (insisted, reviewed): (Vec<String>, &[pado_board::scoring::Finding]) = match review {
+                Some(Ok(said)) => {
+                    out.ran.push(Stage::Review);
+                    (said.iter().filter(|f| f.level == pado_board::scoring::Level::Danger).map(|f| f.text.clone()).collect(), said)
+                }
+                Some(Err(why)) => (vec![format!("검토를 하지 못했어요 ({})", why.chars().take(160).collect::<String>())], &[]),
+                None => (vec![], &[]),
+            };
+            let all: Vec<pado_board::scoring::Finding> = found.iter().chain(reviewed).cloned().collect();
+            out.signals = pado_board::review::signals_of(&all);
+            let judged = rules::judge(&out, reply.as_ref(), tests, &danger, flow, &insisted);
             let seen = out.clone();
             let outside = pado_board::review::outside(&seen);
             let bare: Vec<&str> = untested.iter().map(String::as_str).filter(|f| seen.changed.iter().any(|c| c == f)).collect();
@@ -621,7 +647,7 @@ impl Workspace {
             .map_err(|e| e.to_string())?;
         let item = b.item(id).ok_or("할 일이 없어요")?;
         // What this window can't do yet is not skipped quietly: the item says which part stops it.
-        let missing: Vec<&str> = [(self.board.commit, "끝나면 커밋"), (!self.flow.cross_review.is_empty(), "교차 검토"), (!item.profile.is_empty(), "세션 프로필")].into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
+        let missing: Vec<&str> = [(!item.profile.is_empty(), "세션 프로필")].into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
         if !missing.is_empty() {
             return Err(format!("이 폴더나 이 일에 켜진 {}은(는) 이 창에서 아직 돌지 않아요. 건너뛰지 않으려고 넘기지 않았어요. 호환 화면에서 실행하거나 그 설정을 꺼 주세요.", missing.join(", ")));
         }
@@ -656,6 +682,8 @@ impl Workspace {
         let item = self.board.items.iter_mut().find(|i| i.id == id).unwrap();
         item.session = self.selected.clone().unwrap();
         item.status = "doing".into();
+        // When it was handed over: what other items did before this is not this one's doing.
+        item.updated = now();
         self.save_board()
     }
     /// What to look at first about an item's work, and under it what was checked.
@@ -684,7 +712,48 @@ impl Workspace {
         }
         item.status = "done".into();
         item.reason = "사용자가 직접 검토해 완료".into();
+        item.waiting = 0;
+        item.updated = now();
+        self.save_board()?;
+        self.commit_item(id);
+        Ok(())
+    }
+    /// Commits a finished item's own files as one commit, when the folder's board asks for it.
+    /// On another thread: a repository's hooks can take a while. The answer comes back as an event.
+    fn commit_item(&mut self, id: &str) {
+        let (Some(root), Some(item)) = (self.root.clone(), self.board.items.iter().find(|i| i.id == id)) else { return };
+        // Only files inside the folder; the rest were named by absolute path and aren't the project's.
+        let files: Vec<String> = item.changed.iter().filter(|f| !f.starts_with('/') && !f.contains(':')).cloned().collect();
+        if !self.board.commit || item.status != "done" || !item.commit.is_empty() || files.is_empty() {
+            return;
+        }
+        let (host, places, id, message) = (self.host.clone(), self.places.clone(), id.to_string(), format!("{} (Pado 작업판)", item.title));
+        std::thread::spawn(move || {
+            let root_text = root.to_string_lossy().to_string();
+            let done = board::board_commit(&*host, &places, root_text.clone(), files, message);
+            host.emit("native-committed", match done {
+                Ok(commit) => json!({"root": root_text, "item": id, "commit": commit}),
+                Err(error) => json!({"root": root_text, "item": id, "error": error}),
+            });
+        });
+    }
+    /// Whether a finished item's files are committed for it.
+    pub fn set_commit(&mut self, on: bool) -> Result<(), String> {
+        self.board.commit = on;
         self.save_board()
+    }
+    /// Who reads a finished item's diff before it closes: "claude", "codex", or "" for nobody.
+    /// Turning it on or changing the reader checks more and needs no asking. Turning it off
+    /// checks less: `confirmed` says the user has just agreed to that in the system's own dialog.
+    pub fn set_cross_review(&mut self, reviewer: &str, confirmed: bool) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        // From what is stored, not from memory: only this one setting changes, so the dialog the
+        // user answered was about everything that is being loosened.
+        let mut flow = board::board_load(&*self.host, &self.places, root.clone())?.flow;
+        flow.cross_review = reviewer.into();
+        let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
+        self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
+        Ok(())
     }
     fn save_board(&self) -> Result<(), String> {
         let root = self
@@ -742,6 +811,22 @@ impl Workspace {
                 }
                 continue;
             }
+            if event == "native-committed" {
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() != p["root"].as_str() {
+                    continue;
+                }
+                if let Some(item) = p["item"].as_str().and_then(|id| self.board.items.iter_mut().find(|i| i.id == id)) {
+                    match (p["commit"].as_str(), p["error"].as_str()) {
+                        (Some(commit), _) => item.commit = commit.chars().take(40).collect(),
+                        (_, Some(error)) => item.reason = format!("커밋하지 못했어요: {}", error.chars().take(300).collect::<String>()),
+                        _ => {}
+                    }
+                }
+                if let Err(error) = self.save_board() {
+                    self.error = error;
+                }
+                continue;
+            }
             if event == "native-settled" {
                 let (Some(id), Some(root)) = (p["task"].as_str(), self.root.as_ref()) else { continue };
                 if p["root"].as_str() != Some(&*root.to_string_lossy()) {
@@ -772,13 +857,39 @@ impl Workspace {
                         Some(pado_board::scoring::Finding { level, rule: f["rule"].as_str()?.into(), text: f["text"].as_str()?.into() })
                     }).collect()
                 });
+                // What the other agent said, on the second pass; nothing on the first.
+                let reviewer = self.flow.cross_review.clone();
+                let said: Option<Result<Vec<pado_board::scoring::Finding>, String>> = match p["review"]["state"].as_str() {
+                    Some("done") => Some(Ok(pado_board::check::review_findings(&reviewer, p["review"]["answer"].as_str().unwrap_or("")))),
+                    Some(_) => Some(Err(p["review"]["message"].as_str().unwrap_or("알 수 없는 오류").to_string())),
+                    None => None,
+                };
+                let review_arg = || said.as_ref().map(|r| r.as_ref().map(Vec::as_slice).map_err(String::as_str));
+                // Another vendor reads the diff: never the one that wrote it.
+                let worker = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["agent"]["kind"].as_str()).unwrap_or("").to_string();
+                let diff = p["diff"].as_str().unwrap_or("").to_string();
+                let can_review = said.is_none() && !reviewer.is_empty() && reviewer != worker && !diff.trim().is_empty();
+                let mut ask_review = false;
+                let mut done: Vec<String> = vec![];
                 let mut back: Vec<(String, String)> = vec![];
                 let answer = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str().map(String::from))).unwrap_or_default();
                 if let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) {
                     for item in board.items.iter().filter(|i| i.session == id && i.status == pado_board::Status::Doing) {
-                        let (mut settled, bounce) = settle(item, &board, &flow, &answer, &tests, check.as_deref(), &files, &untested, now());
+                        let (mut settled, bounce) = settle(item, &board, &flow, &answer, &tests, check.as_deref(), review_arg(), &files, &untested, now());
+                        // It costs the other agent's tokens, so only work that got past the tests is read.
+                        let past_tests = bounce.is_none() && (settled.status == pado_board::Status::Done || (settled.status == pado_board::Status::Review && !matches!(settled.stopped, Some(pado_board::Stage::Tests | pado_board::Stage::Result))));
+                        if can_review && past_tests {
+                            ask_review = true;
+                            if let Some(slot) = self.board.items.iter_mut().find(|i| i.id == item.id) {
+                                slot.reason = format!("{}가 변경을 검토하는 중이에요…", if reviewer == "codex" { "Codex" } else { "Claude Code" });
+                            }
+                            continue;
+                        }
                         if let Some(text) = bounce {
                             back.push((item.id.clone(), text));
+                        }
+                        if settled.status == pado_board::Status::Done {
+                            done.push(item.id.clone());
                         }
                         // A declaration other code takes was reshaped: said while the item is still open.
                         let mine: Vec<&(String, String, bool)> = breaches.iter().filter(|b| b.0 == item.id).collect();
@@ -799,6 +910,21 @@ impl Workspace {
                             *slot = settled;
                         }
                     }
+                }
+                // The same event comes back with the reviewer's answer in it, and is judged again then.
+                if ask_review {
+                    let (host, mut again, cwd) = (self.host.clone(), p.clone(), root.to_string_lossy().to_string());
+                    std::thread::spawn(move || {
+                        again["review"] = match pado_core::crossreview::run(&cwd, &reviewer, &diff) {
+                            Ok(answer) => json!({"state": "done", "answer": answer.chars().take(20_000).collect::<String>()}),
+                            Err(error) => json!({"state": "error", "message": error}),
+                        };
+                        again["diff"] = Value::Null;
+                        host.emit("native-settled", again);
+                    });
+                }
+                for id in done {
+                    self.commit_item(&id);
                 }
                 // Work that didn't pass goes back to the session that did it, with only what failed.
                 let task = id.to_string();
@@ -935,6 +1061,7 @@ impl Workspace {
                     if let Some(root) = self.root.clone() {
                         let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
                         let board = recast::<_, pado_board::Board>(&self.board).ok();
+                        let want_diff = !self.flow.cross_review.is_empty();
                         std::thread::spawn(move || {
                             let root_text = root.to_string_lossy().to_string();
                             let snapshot_for_read = snapshot.clone();
@@ -961,6 +1088,7 @@ impl Workspace {
                             };
                             // The look at the changed text: each file as it was and as it is. Without
                             // the folder's start there is nothing to compare, and no look is claimed.
+                            let mut diff = String::new();
                             let check = match (&before_tree, &error) {
                                 (Some(tree), None) => {
                                     let looked: Vec<pado_board::check::Changed> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).map(|(path, status)| pado_board::check::Changed {
@@ -969,6 +1097,9 @@ impl Workspace {
                                         after: if status == "D" { None } else { std::fs::read_to_string(root.join(path)).ok().map(|t| t.chars().take(400_000).collect()) },
                                     }).collect();
                                     let found: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", _ => "info" }, "rule": f.rule, "text": f.text})).collect();
+                                    if want_diff {
+                                        diff = pado_board::check::diff_text(&looked, pado_core::crossreview::DIFF_LIMIT);
+                                    }
                                     json!(found)
                                 }
                                 _ => Value::Null,
@@ -990,7 +1121,7 @@ impl Workspace {
                             }
                             let look: Vec<String> = changed.iter().take(60).cloned().collect();
                             let untested = index.with_index(&root, |i| i.untested(&look).unwrap_or_default().into_iter().map(String::from).collect::<Vec<_>>()).unwrap_or_default();
-                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "breaches": breaches, "tests": tests, "check": check, "error": error}));
+                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "breaches": breaches, "tests": tests, "check": check, "diff": diff, "error": error}));
                         });
                     }
                 }
@@ -1119,7 +1250,7 @@ mod tests {
         let files = vec!["src/store.ts".to_string(), "src/reset.ts".to_string()];
         // Said it is done, stayed in its range: waits for the look its item asked for.
         let it = item(&["src"]);
-        let settle = |item: &Item, board: &Board, flow: &Flow, answer: &str, files: &[String], untested: &[String], now: u64| super::settle(item, board, flow, answer, &pado_board::rules::Tests::None, None, files, untested, now).0;
+        let settle = |item: &Item, board: &Board, flow: &Flow, answer: &str, files: &[String], untested: &[String], now: u64| super::settle(item, board, flow, answer, &pado_board::rules::Tests::None, None, None, files, untested, now).0;
         let done = settle(&it, &board(&it), &flow, "고쳤어요.\n결과: load가 빈 목록을 돌려주던 것을 고침", &files, &[], 7);
         assert_eq!((done.status, done.stopped, done.waiting), (Status::Review, Some(Stage::Manual), 7));
         assert!(done.result.contains("고침") && done.reason.contains("직접 확인") && done.changed == files);
@@ -1147,13 +1278,25 @@ mod tests {
         assert_eq!(free.status, Status::Review);
         assert!(free.reason.contains("위험 신호 검사를 하지 못했어요"));
         // With the look taken and nothing found, that same item is done, and says what ran.
-        let (closed, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&[]), &files, &[], 7);
+        let (closed, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&[]), None, &files, &[], 7);
         assert_eq!((closed.status, closed.waiting, closed.ran.clone()), (Status::Done, 0, vec![Stage::Danger]));
         // A secret in the changed text holds it for a person, whatever else passed.
         let secret = [pado_board::scoring::Finding { level: pado_board::scoring::Level::Danger, rule: "secret".into(), text: "비밀값처럼 보이는 글이 코드에 들어갔어요: config.ts:2 (API 키)".into() }, pado_board::scoring::Finding { level: pado_board::scoring::Level::Warn, rule: "ci".into(), text: "CI 설정이 바뀌었어요: ci.yml".into() }];
-        let (held, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&secret), &files, &[], 7);
+        let (held, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&secret), None, &files, &[], 7);
         assert_eq!((held.status, held.stopped), (Status::Review, Some(Stage::Danger)));
         assert!(held.reason.contains("위험 신호") && held.signals[0].starts_with("위험:") && held.signals[1].starts_with("주의: CI"));
+        // Another agent read the diff. What it insists on holds the item; the rest is read on the card.
+        let said = pado_board::check::review_findings("claude", "[필수] store.ts:4 — 빈 목록이면 터져요\n[권장] store.ts:9 — 이름");
+        let (reviewed, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&[]), Some(Ok(&said)), &files, &[], 7);
+        assert_eq!((reviewed.status, reviewed.stopped), (Status::Review, Some(Stage::Review)));
+        assert!(reviewed.ran.contains(&Stage::Review) && reviewed.reason.contains("빈 목록이면 터져요") && reviewed.signals.iter().any(|s| s.contains("이름")));
+        // It found nothing: counted as a check that ran, and the item goes on.
+        let clean = pado_board::check::review_findings("claude", "[없음]");
+        let (passed, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&[]), Some(Ok(&clean)), &files, &[], 7);
+        assert!(passed.status == Status::Done && passed.ran == [Stage::Danger, Stage::Review]);
+        // It was asked and didn't answer: that is not a pass.
+        let (unread, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&[]), Some(Err("시간 초과")), &files, &[], 7);
+        assert!(unread.status == Status::Review && unread.reason.contains("검토를 하지 못했어요 (시간 초과)") && !unread.ran.contains(&Stage::Review));
         // Both crates read the item the same way.
         let core: pado_core::board::Item = recast(&done).unwrap();
         assert_eq!((core.status.as_str(), core.stopped.as_str(), core.changed.len()), ("review", "manual", 2));
@@ -1166,23 +1309,23 @@ mod tests {
         let flow = Flow::default();
         let files = vec!["src/store.ts".to_string()];
         // Passed: counted as a check that ran, and the item goes on to the look it asked for.
-        let (passed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Pass { command: "npm test".into(), seconds: 3 }, Some(&[]), &files, &[], 7);
+        let (passed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Pass { command: "npm test".into(), seconds: 3 }, Some(&[]), None, &files, &[], 7);
         assert!(back.is_none() && passed.status == Status::Review && passed.ran == [Stage::Tests, Stage::Danger] && passed.checked.contains("테스트 통과 (npm test, 3초)"));
         // Failed: back to the worker with the end of the output; the item stays with it.
-        let (failed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "expected 3 got 4".into() }, Some(&[]), &files, &[], 7);
+        let (failed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "expected 3 got 4".into() }, Some(&[]), None, &files, &[], 7);
         assert_eq!((failed.status, failed.bounces, failed.stopped), (Status::Doing, 1, Some(Stage::Tests)));
         let text = back.unwrap();
         assert!(text.contains("expected 3 got 4") && text.contains(&pado_board::rules::tag("a")) && failed.reason.contains("1/2") && !failed.ran.contains(&Stage::Tests));
         // Sent back as often as the flow allows and still failing: a person looks.
         let tired = Item { bounces: flow.bounce_limit, ..it.clone() };
-        let (stuck, back) = settle(&tired, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), &files, &[], 7);
+        let (stuck, back) = settle(&tired, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), None, &files, &[], 7);
         assert!(back.is_none() && stuck.status == Status::Blocked && stuck.reason.contains("통과하지 못했어요"));
         // No command was confirmed: the item says nobody checked, and waits.
-        let (none, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::None, Some(&[]), &files, &[], 7);
+        let (none, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::None, Some(&[]), None, &files, &[], 7);
         assert!(back.is_none() && none.status == Status::Review && none.stopped == Some(Stage::Tests) && none.reason.contains("테스트 명령이 없어서") && !none.ran.contains(&Stage::Tests));
         // An item that didn't ask for tests is not held to them even if some ran.
         let plain = Item { tests: false, ..it.clone() };
-        let (plain, _) = settle(&plain, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), &files, &[], 7);
+        let (plain, _) = settle(&plain, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), None, &files, &[], 7);
         assert!(plain.status == Status::Review && plain.stopped == Some(Stage::Manual) && !plain.ran.contains(&Stage::Tests));
     }
     #[test]

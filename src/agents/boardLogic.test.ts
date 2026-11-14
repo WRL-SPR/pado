@@ -267,6 +267,11 @@ test("files another session changed in the shared folder are not laid at this it
   const closed = (when: number) => board(item("mine", { status: "doing", session: "s1", files: ["app.py"], updated: 100 }), item("theirs", { status: "done", session: "s2", files: ["sub"], updated: when }));
   assert.deepEqual(ownChanges(closed(150).items[0], closed(150), ["app.py", "sub/greet.py"]), ["app.py"]);
   assert.deepEqual(ownChanges(closed(50).items[0], closed(50), ["app.py", "sub/greet.py"]), ["app.py", "sub/greet.py"]);
+  // The other's work already waited for its look before this one was handed over: what changes
+  // in its range now is this one's doing, whether or not this one has a range.
+  const waited = (when: number) => board(item("mine", { status: "doing", session: "s1", updated: 100 }), item("theirs", { status: "review", session: "s2", files: ["sub"], updated: when }));
+  assert.deepEqual(ownChanges(waited(50).items[0], waited(50), ["sub/greet.py"]), ["sub/greet.py"]);
+  assert.deepEqual(ownChanges(waited(150).items[0], waited(150), ["sub/greet.py"]), []);
   // With no range of its own, what lies in another session's range is still the other's.
   const open = board(item("mine", { status: "doing", session: "s1" }), item("theirs", { status: "doing", session: "s2", files: ["sub"] }));
   assert.deepEqual(ownChanges(open.items[0], open, ["app.py", "sub/greet.py"]), ["app.py"]);

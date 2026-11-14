@@ -530,12 +530,14 @@ export function startTally(starts: StartRecord[], since: number): { with: StartT
  * The files of a turn that are this item's doing. Sessions that share a folder see each other's
  * changes: a turn's changed files are whatever differs from the folder as the turn began. A file
  * outside this item's range and inside the range of an item another session is working on, or
- * finished since this one was last touched, is that session's, not this one's.
+ * stopped working on since this one was last touched, is that session's, not this one's. An item
+ * that already waited for its look, or was done, before this one was handed over had made its
+ * changes by then: they are in the folder this turn started from, not in what it changed.
  */
 export function ownChanges(item: BoardItem, board: Board, files: string[]): string[] {
   const within = (file: string, ranges: string[]) => ranges.map(norm).filter(Boolean).some((r) => r === norm(file) || norm(file).startsWith(r + "/"));
-  // The other may have closed first; it was at work alongside if it changed after this item was handed over.
-  const alongside = (o: BoardItem) => o.status === "doing" || o.status === "review" || (o.status === "done" && o.updated >= item.updated);
+  // The other may have stopped first; it was at work alongside if it changed after this item was handed over.
+  const alongside = (o: BoardItem) => o.status === "doing" || ((o.status === "review" || o.status === "done") && o.updated >= item.updated);
   const others = board.items.filter((o) => o.id !== item.id && o.session && o.session !== item.session && alongside(o));
   return files.filter((f) => within(f, item.files) || !others.some((o) => within(f, o.files)));
 }

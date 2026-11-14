@@ -294,11 +294,13 @@ pub fn judge(item: &Item, reply: Option<&Reply>, tests: &Tests, danger: &[String
 /// The files of a turn that are this item's doing. Sessions that share a folder see each other's
 /// changes: a turn's changed files are whatever differs from the folder as the turn began. A file
 /// outside this item's range and inside the range of an item another session is working on, or
-/// finished since this one was last touched, is that session's, not this one's.
+/// stopped working on since this one was last touched, is that session's, not this one's. An item
+/// that already waited for its look, or was done, before this one was handed over had made its
+/// changes by then: they are in the folder this turn started from, not in what it changed.
 pub fn own_changes<'a>(item: &Item, board: &Board, files: &'a [String]) -> Vec<&'a str> {
     let within = |file: &str, ranges: &[String]| ranges.iter().map(|r| norm(r)).filter(|r| !r.is_empty()).any(|r| norm(file) == r || norm(file).starts_with(&format!("{r}/")));
-    // The other may have closed first; it was at work alongside if it changed after this item was handed over.
-    let alongside = |o: &Item| matches!(o.status, Status::Doing | Status::Review) || (o.status == Status::Done && o.updated >= item.updated);
+    // The other may have stopped first; it was at work alongside if it changed after this item was handed over.
+    let alongside = |o: &Item| o.status == Status::Doing || (matches!(o.status, Status::Review | Status::Done) && o.updated >= item.updated);
     let others: Vec<&Item> = board.items.iter().filter(|o| o.id != item.id && !o.session.is_empty() && o.session != item.session && alongside(o)).collect();
     files.iter().filter(|f| within(f, &item.files) || !others.iter().any(|o| within(f, &o.files))).map(String::as_str).collect()
 }
@@ -636,6 +638,11 @@ mod tests {
         let closed = |when: u64| board(vec![Item { updated: 100, ..with("mine", Status::Doing, "s1", &["app.py"]) }, Item { updated: when, ..with("theirs", Status::Done, "s2", &["sub"]) }]);
         assert_eq!(own_changes(&closed(150).items[0], &closed(150), &s(&["app.py", "sub/greet.py"])), ["app.py"]);
         assert_eq!(own_changes(&closed(50).items[0], &closed(50), &s(&["app.py", "sub/greet.py"])), ["app.py", "sub/greet.py"]);
+        // The other's work already waited for its look before this one was handed over: what
+        // changes in its range now is this one's doing, whether or not this one has a range.
+        let waited = |when: u64| board(vec![Item { updated: 100, ..with("mine", Status::Doing, "s1", &[]) }, Item { updated: when, ..with("theirs", Status::Review, "s2", &["sub"]) }]);
+        assert_eq!(own_changes(&waited(50).items[0], &waited(50), &s(&["sub/greet.py"])), ["sub/greet.py"]);
+        assert!(own_changes(&waited(150).items[0], &waited(150), &s(&["sub/greet.py"])).is_empty());
         let open = board(vec![with("mine", Status::Doing, "s1", &[]), with("theirs", Status::Doing, "s2", &["sub"])]);
         assert_eq!(own_changes(&open.items[0], &open, &s(&["app.py", "sub/greet.py"])), ["app.py"]);
     }

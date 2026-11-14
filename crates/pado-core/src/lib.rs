@@ -9,6 +9,7 @@ pub mod agent;
 pub mod board;
 pub mod appstate;
 pub mod checkpoint;
+pub mod crossreview;
 pub mod folders;
 pub mod host;
 pub mod memory;
