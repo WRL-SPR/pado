@@ -359,10 +359,91 @@ pub fn import(root: &Path, skill_roots: &[PathBuf], c: &crate::skills::Candidate
     Ok(versions_of(&dir).len())
 }
 
-/// Brings back an earlier version, as a new version (nothing is lost).
+/// The most of a comparison that is made, in characters; past it the rest is named, not shown.
+pub const MAX_DIFF: usize = 20_000;
+
+/// What each file of a procedure says. A file that isn't text (or is too long to compare) is
+/// stood for by its size and fingerprint, so a change to it still shows as a change.
+fn texts(files: impl Iterator<Item = (String, Vec<u8>)>) -> std::collections::BTreeMap<String, String> {
+    files
+        .map(|(path, bytes)| {
+            let stand_in = || format!("(글이 아닌 파일 또는 긴 파일: {}바이트, {})", bytes.len(), fingerprint(&bytes));
+            let text = if bytes.len() > MAX_BYTES { stand_in() } else { String::from_utf8(bytes.clone()).unwrap_or_else(|_| stand_in()) };
+            (path, text)
+        })
+        .collect()
+}
+
+fn texts_in(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    texts(files(dir).into_iter().filter_map(|rel| Some((rel.to_string_lossy().replace('\\', "/"), std::fs::read(dir.join(&rel)).ok()?))))
+}
+
+/// The difference between two sets of files, in the usual `-`/`+` form (pado-board's, the one a
+/// turn's review uses). Empty when nothing differs.
+fn difference(before: &std::collections::BTreeMap<String, String>, after: &std::collections::BTreeMap<String, String>) -> String {
+    let paths: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let changed: Vec<pado_board::check::Changed> = paths
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path))
+        .map(|path| pado_board::check::Changed { path: path.clone(), before: before.get(path).cloned(), after: after.get(path).cloned() })
+        .collect();
+    pado_board::check::diff_text(&changed, MAX_DIFF)
+}
+
+/// What changed from an earlier version of a procedure to what it holds now.
+pub fn compare(root: &Path, name: &str, version: u32) -> Result<String, String> {
+    let dir = proc_dir(root, name)?;
+    let old = dir.join(VERSIONS).join(version.to_string());
+    if !old.join("SKILL.md").is_file() {
+        return Err("그 버전이 없어요".into());
+    }
+    Ok(difference(&texts_in(&old), &texts_in(&dir)))
+}
+
+/// What taking a skill in would change in the procedure of that name. Empty when there is no
+/// such procedure, or it already holds exactly this.
+pub fn diff_with(root: &Path, c: &crate::skills::Candidate) -> String {
+    let Ok(dir) = proc_dir(root, &c.name) else { return String::new() };
+    if !dir.join("SKILL.md").is_file() {
+        return String::new();
+    }
+    difference(&texts_in(&dir), &texts(c.files.iter().cloned()))
+}
+
+/// Where a procedure that came from outside was taken from, to look there for something newer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    /// owner/name
+    pub repo: String,
+    pub dir: String,
+    pub commit: String,
+}
+
+pub fn origin(root: &Path, name: &str) -> Option<Origin> {
+    let marker: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(proc_dir(root, name).ok()?.join(MARKER)).ok()?).ok()?;
+    // github.com/owner/repo/tree/<commit>/<dir>, as `skills::candidate` writes it.
+    let mut parts = marker["source"].as_str()?.strip_prefix("github.com/")?.splitn(5, '/');
+    let (owner, repo, tree, _short) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if tree != "tree" || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(Origin { repo: format!("{owner}/{repo}"), dir: parts.next().unwrap_or("").to_string(), commit: marker["commit"].as_str()?.to_string() })
+}
+
+/// Brings back an earlier version, as a new version (nothing is lost). Every file of that
+/// version comes back, and files it didn't have go: a skill from outside may hold more than
+/// SKILL.md.
 pub fn rollback(root: &Path, skill_roots: &[PathBuf], name: &str, version: u32) -> Result<usize, String> {
-    let old = read_at(&proc_dir(root, name)?.join(VERSIONS).join(version.to_string()))?;
-    save(root, skill_roots, name, &old.skill_md, old.flow_js.as_deref())
+    let dir = proc_dir(root, name)?;
+    let old = dir.join(VERSIONS).join(version.to_string());
+    check_md(&read_at(&old)?.skill_md)?;
+    keep_version(&dir)?;
+    for file in files(&dir) {
+        let _ = std::fs::remove_file(dir.join(file));
+    }
+    copy_files(&old, &dir)?;
+    refresh_exports(root, skill_roots, name);
+    Ok(versions_of(&dir).len())
 }
 
 /// Copies a procedure into every agent's skill folder, or takes Pado's copies back out. "changed"
@@ -507,6 +588,19 @@ mod tests {
         assert!(!root.join("rev/scripts/run.sh").exists() && root.join("rev").join(VERSIONS).join("1/scripts/run.sh").is_file());
         assert!(std::fs::read_to_string(agents.join("rev/SKILL.md")).unwrap().contains("본문 2"));
 
+        // What came from where, and what changed: between versions, and against what would come in.
+        assert_eq!(origin(&root, "rev"), Some(Origin { repo: "o/r".into(), dir: "skills/rev".into(), commit: "abc1234def".into() }));
+        assert_eq!(origin(&root, "none"), None);
+        let since = compare(&root, "rev", 1).unwrap();
+        assert!(since.contains("-본문 1") && since.contains("+본문 2") && since.contains("+++ /dev/null"), "{since}");
+        assert!(compare(&root, "rev", 9).is_err());
+        assert_eq!(diff_with(&root, &take(&MD.replace("본문 1", "본문 2"), vec![])), "");
+        let coming = diff_with(&root, &take(&MD.replace("본문 1", "본문 3"), vec![("tool.bin".into(), vec![0xff, 0xfe])]));
+        assert!(coming.contains("-본문 2") && coming.contains("+본문 3") && coming.contains("+(글이 아닌 파일"), "{coming}");
+        let mut other = first.clone();
+        other.name = "not-there".into();
+        assert_eq!(diff_with(&root, &other), "");
+
         // What can't be written safely, or isn't a skill, is refused and nothing changes.
         let mut out = first.clone();
         out.files.push(("../x".into(), vec![]));
@@ -518,6 +612,13 @@ mod tests {
         plain.skill_md = "머리글 없음".into();
         assert!(import(&root, &[], &plain, 7).is_err());
         assert_eq!(versions(&root, "rev").unwrap().len(), 1);
+
+        // Going back to a version brings back all its files, and what it didn't have goes.
+        import(&root, &[agents.clone()], &take(&MD.replace("본문 1", "본문 3"), vec![("extra.md".into(), b"x".to_vec())]), 8).unwrap();
+        assert_eq!(rollback(&root, &[agents.clone()], "rev", 1).unwrap(), 3);
+        assert!(root.join("rev/scripts/run.sh").is_file() && !root.join("rev/extra.md").exists());
+        assert_eq!(compare(&root, "rev", 1).unwrap(), "");
+        assert!(agents.join("rev/scripts/run.sh").is_file() && !agents.join("rev/extra.md").exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&agents);
     }

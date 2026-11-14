@@ -82,6 +82,18 @@ fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String> {
     lines
 }
 
+/// A comparison in the usual `-`/`+` form, a line each, coloured by what the line is. Shows up to
+/// 400 lines and says so when there are more.
+fn diff_block(text: &str) -> Div {
+    let p = pal();
+    let total = text.lines().count();
+    div().flex().flex_col().px(px(9.)).py(px(7.)).rounded(px(6.)).border_1().border_color(c(p.line)).bg(c(p.raised)).font(font(ui::MONO)).text_size(px(11.)).line_height(px(16.))
+        .children(text.lines().take(400).map(|line| {
+            let color = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") { p.fg3 } else if line.starts_with('+') { p.ok } else if line.starts_with('-') { p.err } else { p.fg2 };
+            div().min_h(px(16.)).text_color(c(color)).child(line.chars().take(400).collect::<String>())
+        }))
+        .when(total > 400, |v| v.child(div().text_color(c(p.fg3)).child(format!("… 모두 {total}줄 가운데 앞의 400줄"))))
+}
 fn view_title(view: View) -> &'static str {
     match view {
         View::Tasks => "작업",
@@ -760,6 +772,7 @@ impl Editor {
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
+        let (skill_diff, skill_compare) = (w.skill_diff.clone(), w.skill_compare.clone());
         let library_names: Vec<String> = library.iter().map(|m| m.name.clone()).collect();
         // What of a skill on its way in the panel shows.
         let skill_stage = match &w.skill_stage {
@@ -767,6 +780,7 @@ impl Editor {
             SkillStage::Loading(text) => SkillStage::Loading(text.clone()),
             SkillStage::Choose(found) => SkillStage::Choose(found.clone()),
             SkillStage::Review(c) => SkillStage::Review(c.clone()),
+            SkillStage::Done(_) => SkillStage::Idle,
         };
         let chart = w.chart.clone();
         let review = w.review.clone();
@@ -933,6 +947,7 @@ impl Editor {
                     .when(library.is_empty(), |v| v.child(ui::muted("라이브러리가 비어 있어요.")))
                     .children(library.into_iter().enumerate().map(|(i, m)| {
                         let (open, off, on, back, gone) = (library_at.as_ref().map(|d| d.join(&m.name).join("SKILL.md")), m.name.clone(), m.name.clone(), m.name.clone(), m.name.clone());
+                        let (versus, newer, from_outside) = (m.name.clone(), m.name.clone(), m.source.is_some());
                         ui::card()
                             .gap(px(7.))
                             .child(div().flex().items_center().gap(px(8.))
@@ -948,7 +963,7 @@ impl Editor {
                                 .child(ui::segmented()
                                     .child(ui::segment(("native-skill-off", i), "끔", !m.exported).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.export_skill(&off, false, window, cx))))
                                     .child(ui::segment(("native-skill-on", i), "켬", m.exported).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.export_skill(&on, true, window, cx))))))
-                            .child(div().flex().items_center().gap(px(6.))
+                            .child(div().flex().flex_wrap().items_center().gap(px(6.))
                                 .child(ui::secondary(("native-skill-open", i), "열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                     if let Some(path) = open.clone() {
                                         this.load(path, cx);
@@ -959,6 +974,22 @@ impl Editor {
                                 .when(m.versions > 0, |v| v.child(ui::secondary(("native-skill-back", i), "직전 버전으로").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         if let Err(e) = w.rollback_skill(&back) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                                .when(m.versions > 0, |v| v.child(ui::secondary(("native-skill-versus", i), "버전 비교").tooltip(ui::tip("이전 버전에서 지금까지 바뀐 것을 봐요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.compare_skill(&versus, None) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                                .when(from_outside, |v| v.child(ui::secondary(("native-skill-newer", i), "업데이트 확인").tooltip(ui::tip("가져온 저장소에 새 내용이 있는지 봐요. 있으면 검사해서 보여 드리고, 확인하기 전에는 바꾸지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.check_skill_update(&newer) {
                                             w.error = e;
                                         }
                                     }
@@ -996,9 +1027,51 @@ impl Editor {
                             }
                             cx.notify();
                         }))))
+                    .when_some(skill_compare, |v, k| {
+                        let at = k.versions.iter().position(|n| *n == k.version).unwrap_or(0);
+                        let (older, later) = (at.checked_sub(1).map(|i| k.versions[i]), k.versions.get(at + 1).copied());
+                        let (name_older, name_later, name_back, version) = (k.name.clone(), k.name.clone(), k.name.clone(), k.version);
+                        v.child(ui::card()
+                            .gap(px(7.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("{}: 버전 {} → 지금", k.name, k.version)))
+                                .child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(format!("{}개 가운데 {}번째", k.versions.len(), at + 1))))
+                            .child(if k.diff.is_empty() { ui::muted("이 버전과 지금 내용이 같아요.").text_size(px(12.)) } else { diff_block(&k.diff) })
+                            .child(div().flex().flex_wrap().items_center().gap(px(6.))
+                                .when_some(older, |v, n| v.child(ui::secondary("native-compare-older", "더 이전").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.compare_skill(&name_older, Some(n)) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                                .when_some(later, |v, n| v.child(ui::secondary("native-compare-later", "더 최근").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.compare_skill(&name_later, Some(n)) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                                .child(ui::secondary("native-compare-back", "이 버전으로 되돌리기").tooltip(ui::tip("지금 내용은 새 버전으로 남아요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.rollback_skill_to(&name_back, version) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::secondary("native-compare-close", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.skill_compare = None;
+                                    }
+                                    cx.notify();
+                                })))))
+                    })
                     .when(!skill_note.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.ok)).child(skill_note)))
                     .children(match skill_stage {
-                        SkillStage::Idle => None,
+                        SkillStage::Idle | SkillStage::Done(_) => None,
                         SkillStage::Loading(text) => Some(ui::card()
                             .child(div().flex().items_center().gap(px(8.))
                                 .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
@@ -1058,7 +1131,8 @@ impl Editor {
                                         .child(div().pt(px(6.)).child(ui::dot(color)))
                                         .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).text_color(c(if x.level == "danger" { p.err } else { p.fg })).child(x.text.clone()))
                                 }))
-                                .when(exists, |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child("같은 이름의 절차가 라이브러리에 있어요. 가져오면 지금 내용은 이전 버전으로 남아요.")))
+                                .when(exists, |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(if skill_diff.is_empty() { "같은 이름의 절차가 라이브러리에 있고, 내용이 지금과 같아요." } else { "같은 이름의 절차가 라이브러리에 있어요. 가져오면 아래처럼 바뀌고, 지금 내용은 이전 버전으로 남아요." })))
+                                .when(exists && !skill_diff.is_empty(), |v| v.child(diff_block(&skill_diff)))
                                 .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("파일: {listed}")))
                                 .child(div().px(px(9.)).py(px(7.)).rounded(px(6.)).border_1().border_color(c(p.line)).bg(c(p.raised)).font(font(ui::MONO)).text_size(px(11.)).line_height(px(16.)).text_color(c(p.fg2)).child(shown))
                                 .when(cut, |v| v.child(ui::muted(format!("SKILL.md는 모두 {total}줄이에요. 여기에는 앞부분만 보여요.")).text_size(px(12.))))
@@ -1079,7 +1153,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("찾아보기(마켓플레이스), 업데이트 확인, 버전 비교, 팩으로 내보내기, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("찾아보기(마켓플레이스), 추천 세트, 팩으로 내보내기, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(

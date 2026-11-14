@@ -36,6 +36,17 @@ pub enum SkillStage {
     Choose(Vec<pado_core::skills::Found>),
     /// Fetched and checked, shown for the user's word.
     Review(Box<pado_core::skills::Candidate>),
+    /// Nothing to show after all; what to say instead.
+    Done(String),
+}
+/// An earlier version of a procedure set against what it holds now.
+#[derive(Clone)]
+pub struct SkillCompare {
+    pub name: String,
+    pub version: u32,
+    /// Every version kept, oldest first.
+    pub versions: Vec<u32>,
+    pub diff: String,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -83,6 +94,9 @@ pub struct Workspace {
     /// What the last skill that came in did, in a line.
     pub skill_note: String,
     skill_rx: Option<std::sync::mpsc::Receiver<Result<SkillStage, String>>>,
+    /// What taking the skill on screen in would change in the procedure of that name.
+    pub skill_diff: String,
+    pub skill_compare: Option<SkillCompare>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
     /// The open folder is a git repository with a commit, so a task can have a copy.
@@ -438,6 +452,8 @@ impl Workspace {
             skill_stage: SkillStage::Idle,
             skill_note: String::new(),
             skill_rx: None,
+            skill_diff: String::new(),
+            skill_compare: None,
             copy_new: false,
             copy_ok: false,
             leftovers: vec![],
@@ -1214,10 +1230,48 @@ impl Workspace {
     }
     /// Brings back the version before this one, as a new version: nothing is lost by it.
     pub fn rollback_skill(&mut self, name: &str) -> Result<(), String> {
-        let (root, roots) = self.library_at()?;
+        let (root, _) = self.library_at()?;
         let last = pado_core::library::versions(&root, name)?.last().copied().ok_or("이전 버전이 없어요")?;
-        pado_core::library::rollback(&root, &roots, name, last)?;
+        self.rollback_skill_to(name, last)
+    }
+    /// Brings back any earlier version, as a new version: nothing is lost by it.
+    pub fn rollback_skill_to(&mut self, name: &str, version: u32) -> Result<(), String> {
+        let (root, roots) = self.library_at()?;
+        pado_core::library::rollback(&root, &roots, name, version)?;
+        self.skill_compare = None;
         self.reload_library();
+        Ok(())
+    }
+    /// Sets an earlier version (the latest one kept, when none is named) against what the
+    /// procedure holds now.
+    pub fn compare_skill(&mut self, name: &str, version: Option<u32>) -> Result<(), String> {
+        let (root, _) = self.library_at()?;
+        let versions = pado_core::library::versions(&root, name)?;
+        let version = version.or(versions.last().copied()).ok_or("이전 버전이 없어요")?;
+        let diff = pado_core::library::compare(&root, name, version)?;
+        self.skill_compare = Some(SkillCompare { name: name.into(), version, versions, diff });
+        Ok(())
+    }
+    /// Looks where a skill was taken from for something newer. What is newer comes up as a skill
+    /// to check, with what it would change; nothing is written by this.
+    pub fn check_skill_update(&mut self, name: &str) -> Result<(), String> {
+        let (root, _) = self.library_at()?;
+        let origin = pado_core::library::origin(&root, name).ok_or("이 절차를 가져온 곳을 알 수 없어요")?;
+        let name = name.to_string();
+        self.skill_note.clear();
+        self.skill_work(format!("{name}의 새 버전을 확인하는 중…"), move || {
+            let found = crate::skillfetch::find(&origin.repo)?.into_iter().find(|f| f.dir == origin.dir).ok_or("저장소에 이 스킬의 폴더가 이제 없어요.")?;
+            // Fetched even when the repository hasn't moved: what is here may have been edited or
+            // rolled back since, and then the same commit is still a change.
+            let moved = found.commit != origin.commit;
+            let mut newer = crate::skillfetch::review(&found)?;
+            // It comes in under the name it has here, whatever it calls itself now.
+            newer.name = name.clone();
+            if pado_core::library::diff_with(&root, &newer).is_empty() {
+                return Ok(SkillStage::Done(format!("{name}: {}", if moved { "저장소는 바뀌었지만 이 스킬은 지금 내용과 같아요." } else { "가져온 그대로이고, 저장소도 바뀌지 않았어요." })));
+            }
+            Ok(SkillStage::Review(Box::new(newer)))
+        });
         Ok(())
     }
     /// Deletes a procedure, its versions and Pado's copies. **Called after the system's own
@@ -1771,7 +1825,18 @@ impl Workspace {
             if let Some(done) = done {
                 self.skill_rx = None;
                 match done {
-                    Ok(stage) => self.skill_stage = stage,
+                    Ok(SkillStage::Done(note)) => {
+                        self.skill_note = note;
+                        self.skill_stage = SkillStage::Idle;
+                    }
+                    Ok(stage) => {
+                        // With a procedure of that name already here: what taking it in would change.
+                        self.skill_diff = match (&stage, self.library_at()) {
+                            (SkillStage::Review(c), Ok((root, _))) => pado_core::library::diff_with(&root, c),
+                            _ => String::new(),
+                        };
+                        self.skill_stage = stage;
+                    }
                     Err(error) => {
                         self.skill_stage = SkillStage::Idle;
                         self.error = error;
