@@ -866,6 +866,23 @@ impl Workspace {
             );
         });
     }
+    /// Whose request is waiting for an answer. With several tasks running at once, the card must
+    /// say which one is asking: it is not always the one on screen.
+    pub fn asking(&self) -> Option<Asking> {
+        let request = self.pending.as_ref()?;
+        let (id, _) = self.runs.get(request["run"].as_str()?)?;
+        let task = self.tasks.iter().find(|t| t["id"] == id.as_str())?;
+        let copy = task["worktree"]["path"].as_str().filter(|_| task["worktree"]["state"] != "removed").map(PathBuf::from);
+        // The path the tool names, when it names one.
+        let named = ["file_path", "path", "notebook_path"].into_iter().find_map(|key| request["input"][key].as_str()).map(PathBuf::from).filter(|p| p.is_absolute());
+        Some(Asking {
+            task: id.clone(),
+            title: task["title"].as_str().unwrap_or("작업").chars().take(40).collect(),
+            selected: self.selected.as_deref() == Some(id.as_str()),
+            place: named.map(|path| path_place(&path, self.root.as_deref(), copy.as_deref())),
+            behind: self.permissions.len(),
+        })
+    }
     pub fn permission(&mut self, allow: bool) -> Result<(), String> {
         let p = self.pending.take().ok_or("기다리는 권한 요청이 없어요")?;
         self.pending = self.permissions.pop_front();
@@ -1773,17 +1790,12 @@ impl Workspace {
                     || message["is_error"] == true
                 {
                     task["state"]["status"] = json!("error");
-                    append(
-                        task,
-                        text_item(
-                            &message["error"]
-                                .to_string()
-                                .chars()
-                                .take(2000)
-                                .collect::<String>(),
-                            "notice",
-                        ),
-                    );
+                    // Said once: Codex tells the same failure in two lines, one of them without a text.
+                    let said = error_text(&message);
+                    let repeated = task["state"]["items"].as_array().and_then(|items| items.last()).is_some_and(|last| last["text"].as_str() == Some(said.as_str()));
+                    if !said.is_empty() && !repeated {
+                        append(task, text_item(&said, "notice"));
+                    }
                 }
                 if let Some(session) = message["session_id"]
                     .as_str()
@@ -1967,6 +1979,38 @@ impl Drop for Workspace {
     }
 }
 
+/// What an agent's failure line says, in words: its message rather than the JSON around it.
+fn error_text(message: &Value) -> String {
+    let found = [&message["error"]["message"], &message["error"], &message["message"], &message["result"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()).map(String::from));
+    // Codex wraps the provider's answer as JSON in a string: its message is what matters.
+    let found = found.map(|text| serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().or(v["error"]["message"].as_str()).map(String::from)).unwrap_or(text));
+    let text = found.unwrap_or_else(|| if message["error"].is_null() { String::new() } else { message["error"].to_string() });
+    text.chars().take(2000).collect()
+}
+
+/// Whose request the permission card is showing, and what it would touch.
+pub struct Asking {
+    pub task: String,
+    pub title: String,
+    /// The task the user is looking at.
+    pub selected: bool,
+    /// Where the file it names is: in the open folder, in the task's copy, or neither.
+    pub place: Option<(String, bool)>,
+    /// Requests waiting behind this one.
+    pub behind: usize,
+}
+
+/// Where a path an agent names lies: (what to call it, whether that deserves a second look).
+fn path_place(path: &Path, root: Option<&Path>, copy: Option<&Path>) -> (String, bool) {
+    if copy.is_some_and(|c| places::inside(c, path)) {
+        ("이 작업의 복사본 안".into(), false)
+    } else if root.is_some_and(|r| places::inside(r, path)) {
+        ("열린 폴더 안".into(), copy.is_some())
+    } else {
+        ("열린 폴더 밖".into(), true)
+    }
+}
+
 fn output_text(message: &Value, kind: &str) -> Vec<String> {
     let mut texts = vec![];
     if kind == "claude" && message["type"] == "assistant" {
@@ -2052,6 +2096,32 @@ pub fn parse_mcp(line: &str) -> Result<pado_core::registry::NewMcp, String> {
     let (name, what) = line.split_once('=').map(|(n, w)| (n.trim(), w.trim())).filter(|(n, w)| !n.is_empty() && !w.is_empty()).ok_or(shape)?;
     let remote = what.starts_with("http://") || what.starts_with("https://");
     Ok(pado_core::registry::NewMcp { name: name.into(), command: if remote { String::new() } else { what.into() }, url: if remote { what.into() } else { String::new() }, ..Default::default() })
+}
+
+#[cfg(test)]
+mod asking_tests {
+    use super::*;
+
+    #[test]
+    fn says_a_failure_in_words_and_where_a_path_lies() {
+        // Codex: the provider's answer as JSON inside a string, then the same thing bare.
+        assert_eq!(error_text(&json!({"type": "error", "message": "{\"message\":\"한도에 닿았어요\"}"})), "한도에 닿았어요");
+        assert_eq!(error_text(&json!({"type": "turn.failed", "error": {"message": "한도에 닿았어요"}})), "한도에 닿았어요");
+        assert_eq!(error_text(&json!({"type": "result", "is_error": true, "result": "로그인이 필요해요"})), "로그인이 필요해요");
+        assert_eq!(error_text(&json!({"type": "error"})), "");
+        assert_eq!(error_text(&json!({"type": "error", "error": {"code": 7}})), "{\"code\":7}");
+        let base = std::env::temp_dir().join(format!("pado-asking-{}", std::process::id()));
+        let (root, copy) = (base.join("project"), base.join("copies").join("t-1"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(copy.join("src")).unwrap();
+        // In the task's own copy: as expected. In the open folder while the task has a copy, or
+        // outside both: worth a second look.
+        assert_eq!(path_place(&copy.join("src").join("a.ts"), Some(&root), Some(&copy)), ("이 작업의 복사본 안".to_string(), false));
+        assert_eq!(path_place(&root.join("src").join("a.ts"), Some(&root), Some(&copy)), ("열린 폴더 안".to_string(), true));
+        assert_eq!(path_place(&root.join("src").join("a.ts"), Some(&root), None), ("열린 폴더 안".to_string(), false));
+        assert_eq!(path_place(&base.join("elsewhere.txt"), Some(&root), Some(&copy)), ("열린 폴더 밖".to_string(), true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

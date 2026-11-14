@@ -632,6 +632,7 @@ impl Editor {
         let active = w.active().cloned();
         let selected = w.selected.clone();
         let pending = w.pending.clone();
+        let asking = w.asking();
         let tasks = w
             .tasks
             .iter()
@@ -1242,6 +1243,22 @@ impl Editor {
                 v.child(
                     div().flex().flex_col().gap(px(10.)).p(px(12.)).rounded(px(ui::RADIUS)).bg(c(p.warn_bg)).border_1().border_color(c(p.warn_line))
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.warn)).child(format!("권한 요청 · {}", request["tool"].as_str().unwrap_or("도구"))))
+                        // Whose request it is: with several tasks running, not always the one on screen.
+                        .when_some(asking, |v, asking| {
+                            let go = asking.task.clone();
+                            v.child(div().flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.)).line_height(px(18.))
+                                .child(div().text_color(c(p.fg2)).child(format!("작업: {}", asking.title)))
+                                .when_some(asking.place.clone(), |v, (place, look)| v.child(ui::pill(place, if look { p.warn } else { p.fg2 })))
+                                .when(asking.behind > 0, |v| v.child(div().text_color(c(p.fg3)).child(format!("· 뒤에 {}개 더 기다려요", asking.behind))))
+                                .when(!asking.selected, |v| v.child(ui::secondary("native-asking-go", "그 작업 보기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.selected = Some(go.clone());
+                                        w.view = View::Tasks;
+                                    }
+                                    cx.notify();
+                                })))))
+                            .when(!asking.selected, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child("지금 보고 있는 작업이 아니라 다른 작업의 요청이에요.")))
+                        })
                         .child(div().font(font(ui::MONO)).text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg2)).child(request["input"].to_string().chars().take(2000).collect::<String>()))
                         .child(
                             div().flex().gap(px(6.))
