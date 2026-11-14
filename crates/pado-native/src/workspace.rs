@@ -114,6 +114,12 @@ pub struct Workspace {
     pub naming_skill: bool,
     /// What the name being taken is for: a role rather than a skill.
     pub naming_role: bool,
+    /// The models each agent reached over ACP has said it offers (id, name). Not kept between runs.
+    pub agent_models: HashMap<String, Vec<(String, String)>>,
+    /// The model chosen for an agent, by the agent's own id. None leaves the agent's choice.
+    pub agent_model: HashMap<String, String>,
+    /// An agent is being asked for its models.
+    pub models_reading: bool,
     /// The agents panel's box is taking a GitHub address to fetch a skill from.
     pub fetching_skill: bool,
     pub skill_stage: SkillStage,
@@ -216,6 +222,8 @@ impl Host for Confirmed<'_> {
 }
 /// Where the agent chosen for new tasks is kept between runs (Pado's state file).
 const AGENT_KEY: &str = "pado.native.agent";
+/// Where the model chosen for an agent is kept (the agent's id follows).
+const MODEL_KEY: &str = "pado.native.model.";
 /// The same stop the old board's planStop presents, before starting a worker.
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
     let acp = crate::acp::program(&profile.agent).is_some();
@@ -495,6 +503,7 @@ impl Workspace {
         let host = Arc::new(NativeHost { data, tx });
         // The agent chosen last time, when it is still one Pado knows.
         let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
+        let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| crate::acp::program(kind).is_some()).collect();
         let mut this = Self {
             open: true,
             view: View::Tasks,
@@ -535,6 +544,9 @@ impl Workspace {
             library: vec![],
             naming_skill: false,
             naming_role: false,
+            agent_models: HashMap::new(),
+            agent_model: models_kept,
+            models_reading: false,
             fetching_skill: false,
             skill_stage: SkillStage::Idle,
             skill_note: String::new(),
@@ -740,6 +752,8 @@ impl Workspace {
         let writable = self.writable;
         let (gate, browser, browsers) = (self.gate.clone(), self.browser, self.browsers.clone());
         let memory_tool = self.memory_tool;
+        // The model chosen for this agent, used when the task's profile names none.
+        let own_model = self.agent_model.get(&kind).cloned();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
@@ -852,7 +866,7 @@ impl Workspace {
                     .ok_or(format!("{kind} CLI를 먼저 설치하고 로그인해 주세요"))?;
                 // The turn's state is in place before the agent's first line can arrive.
                 if acp.is_some() {
-                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty())}));
+                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty()).or(own_model.as_ref().filter(|_| prepared.is_none()))}));
                 }
                 agent::start(
                     host.clone(),
@@ -1655,6 +1669,57 @@ impl Workspace {
             self.error = error;
         }
     }
+    /// Chooses the model new tasks with this agent ask for ("" leaves it to the agent), and keeps
+    /// the choice for the next run. A profile's own model comes before this one.
+    pub fn choose_model(&mut self, kind: &str, model: &str) {
+        let kept = if model.is_empty() { self.agent_model.remove(kind); Value::Null } else { self.agent_model.insert(kind.into(), model.into()); json!(model) };
+        if let Err(error) = pado_core::appstate::set(&*self.host, format!("{MODEL_KEY}{kind}"), kept) {
+            self.error = error;
+        }
+    }
+    /// Asks an agent what models it offers: its program is started, a conversation is opened and
+    /// nothing is asked of it, and the program is ended. Up to 20 seconds.
+    pub fn read_agent_models(&mut self, kind: &str) -> Result<(), String> {
+        let (program, args) = crate::acp::program(kind).ok_or("이 에이전트는 모델 목록을 알려 주지 않아요")?;
+        let exe = agent::on_path(program).ok_or(format!("{kind} CLI를 먼저 설치하고 로그인해 주세요"))?;
+        let cwd = self.root.clone().unwrap_or_else(std::env::temp_dir);
+        let (host, kind) = (self.host.clone(), kind.to_string());
+        self.models_reading = true;
+        std::thread::spawn(move || {
+            let asked = (|| -> Result<Vec<(String, String)>, String> {
+                use std::io::{BufRead, Write};
+                let mut child = pado_core::proc::hidden_command(&exe).args(args).current_dir(&cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
+                let (mut input, output) = (child.stdin.take().ok_or("에이전트에 말을 걸지 못했어요")?, child.stdout.take().ok_or("에이전트의 답을 읽지 못했어요")?);
+                let (send, receive) = mpsc::channel();
+                let cwd = cwd.to_string_lossy().into_owned();
+                std::thread::spawn(move || {
+                    let _ = send.send((|| -> Result<Vec<(String, String)>, String> {
+                        writeln!(input, "{}", crate::acp::initialize()).map_err(|e| e.to_string())?;
+                        // Only so many lines are read: an agent that says something else is given up on.
+                        for line in std::io::BufReader::new(output).lines().take(400) {
+                            let msg: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).unwrap_or(Value::Null);
+                            if !msg["error"].is_null() && (msg["id"] == 1 || msg["id"] == 2) {
+                                return Err(if msg["error"]["code"] == -32000 { "로그인이 필요해요. 터미널에서 한 번 실행해 로그인해 주세요.".to_string() } else { msg["error"]["message"].as_str().unwrap_or("에이전트가 거절했어요").chars().take(300).collect() });
+                            }
+                            if msg["id"] == 1 && !msg["result"].is_null() {
+                                writeln!(input, "{}", crate::acp::open_to_ask(&cwd)).map_err(|e| e.to_string())?;
+                            }
+                            if msg["id"] == 2 && !msg["result"].is_null() {
+                                return Ok(crate::acp::models_in(&msg["result"]));
+                            }
+                        }
+                        Err("에이전트가 모델 목록을 알려 주지 않았어요".into())
+                    })());
+                });
+                let answer = receive.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| Err("에이전트가 20초 안에 답하지 않았어요".into()));
+                let _ = child.kill();
+                let _ = child.wait();
+                answer
+            })();
+            host.emit("native-models", json!({"kind": kind, "models": asked.as_ref().ok(), "error": asked.as_ref().err()}));
+        });
+        Ok(())
+    }
     fn took_profiles(&mut self, mut list: Vec<pado_core::profiles::Profile>) {
         for p in &mut list {
             p.env.iter_mut().for_each(|v| v.value.clear());
@@ -2418,6 +2483,22 @@ impl Workspace {
             if event == "gate-done" {
                 continue;
             }
+            if event == "native-models" {
+                self.models_reading = false;
+                match (p["kind"].as_str(), p["error"].as_str()) {
+                    (_, Some(error)) => self.error = error.into(),
+                    (Some(kind), None) => {
+                        let models: Vec<(String, String)> = serde_json::from_value(p["models"].clone()).unwrap_or_default();
+                        if models.is_empty() {
+                            self.error = "에이전트가 모델 목록을 알려 주지 않았어요".into();
+                        } else {
+                            self.agent_models.insert(kind.into(), models);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if event == "native-acp" {
                 if let Some(run) = p["run"].as_str() {
                     let mut turn = crate::acp::Run::new(p["prompt"].as_str().unwrap_or("").into(), p["resume"].as_str().map(String::from), p["read_only"] == true);
@@ -2551,6 +2632,9 @@ impl Workspace {
                                 task["state"]["status"] = json!("waiting");
                             }
                             Step::Session(session) => task["state"]["sessionId"] = json!(session),
+                            Step::Models(offered) => {
+                                self.agent_models.insert(kind.clone(), offered);
+                            }
                             Step::Done { stop, usage } => {
                                 add_usage(task, &usage);
                                 match stop.as_str() {

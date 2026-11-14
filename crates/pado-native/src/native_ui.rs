@@ -952,6 +952,9 @@ impl Editor {
         let planning = w.planning.is_some();
         let plan_problems = w.plan_problems.clone();
         let agent = w.agent.clone();
+        // The chosen agent's models, when it is one that says what it offers.
+        let acp_agent = crate::acp::program(&w.agent).is_some();
+        let (agent_models, agent_model, models_reading) = (w.agent_models.get(&w.agent).cloned().unwrap_or_default(), w.agent_model.get(&w.agent).cloned().unwrap_or_default(), w.models_reading);
         let loading = w.loading;
         let editing = w.typing;
         let entity = cx.entity();
@@ -1052,6 +1055,41 @@ impl Editor {
                                 cx.notify();
                             }))
                     }))
+                    .when(acp_agent, |v| {
+                        let (kind_none, kind_read) = (agent.clone(), agent.clone());
+                        let named = agent_models.iter().find(|(id, _)| *id == agent_model).map(|(_, name)| name.clone());
+                        v.child(ui::card()
+                            .gap(px(7.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).line_height(px(19.)).child(if agent_model.is_empty() { format!("{agent}의 모델: 에이전트가 고르는 대로") } else { format!("{agent}의 모델: {}", named.unwrap_or_else(|| agent_model.clone())) }))
+                                .child(ui::secondary("native-models-read", if models_reading { "읽는 중…" } else if agent_models.is_empty() { "모델 목록 읽기" } else { "다시 읽기" }).tooltip(ui::tip("에이전트를 잠깐 띄워 어떤 모델이 있는지만 물어요. 요청은 보내지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if !w.models_reading {
+                                            if let Err(e) = w.read_agent_models(&kind_read) {
+                                                w.error = e;
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                            .when(!agent_models.is_empty(), |v| v.child(div().flex().flex_wrap().gap(px(5.))
+                                .child(ui::segment("native-model-none", "에이전트가 고름", agent_model.is_empty()).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.choose_model(&kind_none, "");
+                                    }
+                                    cx.notify();
+                                })))
+                                .children(agent_models.iter().enumerate().map(|(i, (id, name))| {
+                                    let (kind, id, on) = (agent.clone(), id.clone(), *id == agent_model);
+                                    ui::segment(("native-model", i), name.clone(), on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.choose_model(&kind, &id);
+                                        }
+                                        cx.notify();
+                                    }))
+                                }))))
+                            .child(ui::muted("새 작업부터 적용돼요. 세션 프로필에 모델이 있으면 그쪽이 먼저예요.").text_size(px(11.5))))
+                    })
                     .child(ui::muted("로그인은 터미널에서 해요: codex login, claude auth login, agy(Antigravity는 한 번 실행해 로그인). 그 밖의 에이전트와 확장은 아직 호환 화면에서만 돼요.").text_size(px(12.)))
                     .child(ui::section("세션 프로필"))
                     .child(ui::muted("새 작업을 시작하는 방식에 이름을 붙여 둬요: 에이전트, 작업 방식, 일하는 곳, 역할, 에이전트에게 줄 환경 변수. \"대화\"와 작업판에서 골라 써요.").text_size(px(12.)))

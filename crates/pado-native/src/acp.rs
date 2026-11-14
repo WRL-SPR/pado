@@ -65,6 +65,8 @@ pub enum Step {
     Ask(Value),
     /// The conversation's id, to reopen it next turn.
     Session(String),
+    /// The models the agent offers (id, name), as it said when the conversation opened.
+    Models(Vec<(String, String)>),
     /// The turn is over: why it stopped, and what it used.
     Done { stop: String, usage: Value },
     Failed(String),
@@ -88,6 +90,21 @@ fn open(resume: Option<&str>, can_load: bool) -> String {
         None => json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "", "mcpServers": []}}),
     }
     .to_string()
+}
+
+/// The models an agent lists when a conversation opens: (id, name), at most 64.
+pub fn models_in(result: &Value) -> Vec<(String, String)> {
+    let short = |v: &Value| v.as_str().map(|s| s.chars().take(100).collect::<String>());
+    result["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| {
+        let id = short(&m["modelId"]).filter(|id| !id.is_empty())?;
+        Some((id.clone(), short(&m["name"]).filter(|n| !n.is_empty()).unwrap_or(id)))
+    }).take(64).collect()
+}
+
+/// The line that opens a conversation only to hear what the agent offers (its models): no request
+/// follows it. `cwd` is given whole, as this line is not written through pado-core.
+pub fn open_to_ask(cwd: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": cwd, "mcpServers": []}}).to_string()
 }
 
 /// The user's answer to a question the agent asked. With no option of the wanted kind the
@@ -123,6 +140,29 @@ fn model_or_prompt(run: &mut Run) -> Step {
         }
         None => prompt(run),
     }
+}
+
+/// With the conversation open: what is still to settle before the request goes out.
+fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
+    // A model the agent doesn't list is not asked for: the task does not start on another
+    // one. The ones it has are named, so the profile can be put right.
+    let listed: Vec<&str> = msg["result"]["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| m["modelId"].as_str()).collect();
+    if let Some(model) = run.model.as_deref().filter(|model| !listed.is_empty() && !listed.contains(model)) {
+        return vec![Step::Session(session), Step::Failed(format!("이 에이전트에 {} 모델이 없어서 시작하지 않았어요. 쓸 수 있는 모델: {}", model.chars().take(80).collect::<String>(), listed.iter().take(30).copied().collect::<Vec<_>>().join(", ")))];
+    }
+    // An agent decides by its own settings what it asks about, so a read-only task is not
+    // kept read-only by refusing questions alone: the agent is put in its planning mode,
+    // where it changes nothing. A task that may change things is put back in the usual one.
+    let has = |id: &str| msg["result"]["modes"]["availableModes"].as_array().is_some_and(|modes| modes.iter().any(|m| m["id"] == id));
+    let wanted = if run.read_only { "plan" } else { "default" };
+    if has(wanted) {
+        run.stage = Stage::Mode;
+        return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"sessionId": session, "modeId": wanted}}).to_string())];
+    }
+    if run.read_only {
+        return vec![Step::Session(session), Step::Failed("이 에이전트에는 읽기만 하는 모드가 없어서 읽기 전용으로는 시작하지 않았어요. 수정 허용으로 바꿔서 보내 주세요.".into())];
+    }
+    vec![Step::Session(session), model_or_prompt(run)]
 }
 
 /// Takes one line from the agent.
@@ -185,25 +225,13 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
             }
             let Some(session) = msg["result"]["sessionId"].as_str().map(String::from).or(run.resume.clone()) else { return vec![Step::Failed("에이전트가 대화 id를 주지 않았어요".into())] };
             run.session = Some(session.clone());
-            // A model the agent doesn't list is not asked for: the task does not start on another
-            // one. The ones it has are named, so the profile can be put right.
-            let listed: Vec<&str> = msg["result"]["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| m["modelId"].as_str()).collect();
-            if let Some(model) = run.model.as_deref().filter(|model| !listed.is_empty() && !listed.contains(model)) {
-                return vec![Step::Session(session), Step::Failed(format!("이 에이전트에 {} 모델이 없어서 시작하지 않았어요. 쓸 수 있는 모델: {}", model.chars().take(80).collect::<String>(), listed.iter().take(30).copied().collect::<Vec<_>>().join(", ")))];
+            let mut steps = Vec::new();
+            let offered = models_in(&msg["result"]);
+            if !offered.is_empty() {
+                steps.push(Step::Models(offered));
             }
-            // An agent decides by its own settings what it asks about, so a read-only task is not
-            // kept read-only by refusing questions alone: the agent is put in its planning mode,
-            // where it changes nothing. A task that may change things is put back in the usual one.
-            let has = |id: &str| msg["result"]["modes"]["availableModes"].as_array().is_some_and(|modes| modes.iter().any(|m| m["id"] == id));
-            let wanted = if run.read_only { "plan" } else { "default" };
-            if has(wanted) {
-                run.stage = Stage::Mode;
-                return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"sessionId": session, "modeId": wanted}}).to_string())];
-            }
-            if run.read_only {
-                return vec![Step::Session(session), Step::Failed("이 에이전트에는 읽기만 하는 모드가 없어서 읽기 전용으로는 시작하지 않았어요. 수정 허용으로 바꿔서 보내 주세요.".into())];
-            }
-            vec![Step::Session(session), model_or_prompt(run)]
+            steps.extend(opened(run, msg, session));
+            steps
         }
         (Some(4), Stage::Mode) => match error_of(msg) {
             // Without the mode a read-only task would not be read-only, so it does not start.
@@ -327,6 +355,13 @@ mod tests {
         let mut run = Run::new("x".into(), None, false);
         step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
         assert_eq!(sent(&step(&mut run, &modes))["params"]["modeId"], "default");
+        // What the agent offers is passed on when the conversation opens.
+        let mut run = Run::new("x".into(), None, false);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        let told = step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "models": {"availableModels": [{"modelId": "fast", "name": "Fast"}, {"modelId": "deep"}, {"name": "no id"}]}}}));
+        assert_eq!(told[0], Step::Models(vec![("fast".into(), "Fast".into()), ("deep".into(), "deep".into())]));
+        assert!(models_in(&json!({})).is_empty());
+        assert_eq!(serde_json::from_str::<Value>(&open_to_ask("C:\\repo")).unwrap()["params"]["cwd"], "C:\\repo");
         // A model asked for is set after the mode and before the request; one the agent doesn't
         // have, or won't take, stops the task.
         let with_models = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]}, "models": {"availableModels": [{"modelId": "fast"}, {"modelId": "deep"}]}}});
