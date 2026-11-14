@@ -416,6 +416,21 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // A pack's name: the chosen procedures are written as a new folder, and its README opened.
+        if w.packing {
+            match w.pack_skills(&input.text.clone()) {
+                Ok(path) => {
+                    w.input = None;
+                    w.typing = false;
+                    w.error.clear();
+                    self.load(path, cx);
+                    window.focus(&self.focus);
+                }
+                Err(error) => w.error = error,
+            }
+            cx.notify();
+            return true;
+        }
         // A GitHub address: its skill is fetched into memory and checked; nothing is written yet.
         if w.fetching_skill {
             match w.find_skill(&input.text.clone()) {
@@ -772,6 +787,7 @@ impl Editor {
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
+        let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
         let (skill_diff, skill_compare) = (w.skill_diff.clone(), w.skill_compare.clone());
         let library_names: Vec<String> = library.iter().map(|m| m.name.clone()).collect();
         // What of a skill on its way in the panel shows.
@@ -936,6 +952,7 @@ impl Editor {
                             w.typing = true;
                             w.naming_skill = false;
                             w.fetching_skill = false;
+                            w.packing = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -948,6 +965,7 @@ impl Editor {
                     .children(library.into_iter().enumerate().map(|(i, m)| {
                         let (open, off, on, back, gone) = (library_at.as_ref().map(|d| d.join(&m.name).join("SKILL.md")), m.name.clone(), m.name.clone(), m.name.clone(), m.name.clone());
                         let (versus, newer, from_outside) = (m.name.clone(), m.name.clone(), m.source.is_some());
+                        let (pick, picked) = (m.name.clone(), pack_picked.contains(&m.name));
                         ui::card()
                             .gap(px(7.))
                             .child(div().flex().items_center().gap(px(8.))
@@ -963,6 +981,26 @@ impl Editor {
                                 .child(ui::segmented()
                                     .child(ui::segment(("native-skill-off", i), "끔", !m.exported).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.export_skill(&off, false, window, cx))))
                                     .child(ui::segment(("native-skill-on", i), "켬", m.exported).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.export_skill(&on, true, window, cx))))))
+                            .when(packing, |v| v.child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("팩에 넣기"))
+                                .child(ui::segmented()
+                                    .child(ui::segment(("native-pack-out", i), "빼기", !picked).on_mouse_down(MouseButton::Left, cx.listener({
+                                        let pick = pick.clone();
+                                        move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.pack_picked.retain(|n| *n != pick);
+                                            }
+                                            cx.notify();
+                                        }
+                                    })))
+                                    .child(ui::segment(("native-pack-in", i), "넣기", picked).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            if !w.pack_picked.contains(&pick) {
+                                                w.pack_picked.push(pick.clone());
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))))))
                             .child(div().flex().flex_wrap().items_center().gap(px(6.))
                                 .child(ui::secondary(("native-skill-open", i), "열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                     if let Some(path) = open.clone() {
@@ -998,13 +1036,14 @@ impl Editor {
                                 .child(div().flex_1())
                                 .child(ui::icon_button(("native-skill-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.delete_skill_dialog(&gone, window, cx)))))
                     }))
-                    .child(div().flex().gap(px(6.))
+                    .child(div().flex().flex_wrap().gap(px(6.))
                         .child(ui::secondary("native-skill-add", "새 스킬").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
                                 w.typing = true;
                                 w.naming_skill = true;
                                 w.fetching_skill = false;
+                                w.packing = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1016,6 +1055,7 @@ impl Editor {
                                 w.typing = true;
                                 w.naming_skill = false;
                                 w.fetching_skill = true;
+                                w.packing = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1026,7 +1066,23 @@ impl Editor {
                                 w.reload_library();
                             }
                             cx.notify();
+                        })))
+                        .child(ui::secondary("native-skill-pack", if packing { "팩 그만두기" } else { "팩으로 내보내기" }).tooltip(ui::tip("고른 절차를 다른 사람이 설치할 수 있는 폴더로 써요: 문서\\Pado\\packs")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.packing = !w.packing;
+                                w.pack_picked.clear();
+                                w.naming_skill = false;
+                                w.fetching_skill = false;
+                                w.error.clear();
+                                w.input = w.packing.then(ai::Prompt::default);
+                                w.typing = w.packing;
+                            }
+                            if this.workspace.as_ref().is_some_and(|w| w.packing) {
+                                window.focus(&this.native_input_focus);
+                            }
+                            cx.notify();
                         }))))
+                    .when(packing, |v| v.child(ui::muted(format!("팩에 넣을 절차를 위에서 고르고({}개 골랐어요), 아래에 팩 이름을 적어 Enter를 눌러 주세요. 지금 버전만 들어가고 이전 버전과 출처 표시는 빠져요.", pack_picked.len())).text_size(px(12.))))
                     .when_some(skill_compare, |v, k| {
                         let at = k.versions.iter().position(|n| *n == k.version).unwrap_or(0);
                         let (older, later) = (at.checked_sub(1).map(|i| k.versions[i]), k.versions.get(at + 1).copied());
@@ -1153,7 +1209,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("찾아보기(마켓플레이스), 추천 세트, 팩으로 내보내기, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("찾아보기(마켓플레이스), 추천 세트, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -1875,6 +1931,7 @@ impl Editor {
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
+                                        View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),
                                         View::Agents => "이름 = 명령 || 변수=값 || secret 토큰=값".to_string(),
                                         View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
@@ -1893,6 +1950,7 @@ impl Editor {
                                             View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
+                                            View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",

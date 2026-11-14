@@ -97,6 +97,9 @@ pub struct Workspace {
     /// What taking the skill on screen in would change in the procedure of that name.
     pub skill_diff: String,
     pub skill_compare: Option<SkillCompare>,
+    /// Procedures are being chosen for a pack, and the agents panel's box takes its name.
+    pub packing: bool,
+    pub pack_picked: Vec<String>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
     /// The open folder is a git repository with a commit, so a task can have a copy.
@@ -454,6 +457,8 @@ impl Workspace {
             skill_rx: None,
             skill_diff: String::new(),
             skill_compare: None,
+            packing: false,
+            pack_picked: vec![],
             copy_new: false,
             copy_ok: false,
             leftovers: vec![],
@@ -1251,6 +1256,24 @@ impl Workspace {
         let diff = pado_core::library::compare(&root, name, version)?;
         self.skill_compare = Some(SkillCompare { name: name.into(), version, versions, diff });
         Ok(())
+    }
+    /// Writes the chosen procedures as a pack others can install (`library::pack_into`): a new
+    /// folder under Documents\\Pado\\packs, never over one that is there. `text` is the pack's
+    /// name, and after " || " what it is. Says where its README is, to open it.
+    pub fn pack_skills(&mut self, text: &str) -> Result<PathBuf, String> {
+        let (root, _) = self.library_at()?;
+        let (name, about) = text.split_once("||").unwrap_or((text, ""));
+        let (name, about) = (name.trim(), about.trim());
+        if !pado_core::library::valid_name(name) {
+            return Err("팩 이름은 영문, 숫자, -, _만 쓸 수 있어요".into());
+        }
+        let about = if about.is_empty() { format!("{name} 절차 모음") } else { about.chars().take(300).collect() };
+        let dest = pado_core::library::packs_dir()?.join(name);
+        pado_core::library::pack_into(&root, &self.pack_picked, name, &about, &dest)?;
+        self.skill_note = format!("절차 {}개를 {}에 팩으로 내보냈어요. GitHub에 올리는 것과 라이선스는 직접 해 주세요(README에 적어 뒀어요).", self.pack_picked.len(), dest.display());
+        self.packing = false;
+        self.pack_picked.clear();
+        Ok(dest.join("README.md"))
     }
     /// Looks where a skill was taken from for something newer. What is newer comes up as a skill
     /// to check, with what it would change; nothing is written by this.
