@@ -2177,9 +2177,10 @@ impl Workspace {
                     append(
                         task,
                         text_item(
-                            p["error"]
-                                .as_str()
-                                .or(p["stderr"].as_str())
+                            // A stop the user asked for is said as that, not as an empty error.
+                            Some("멈췄어요.").filter(|_| stopped)
+                                .or(p["error"].as_str().filter(|e| !e.trim().is_empty()))
+                                .or(p["stderr"].as_str().filter(|e| !e.trim().is_empty()))
                                 .unwrap_or("에이전트 실행 오류"),
                             "notice",
                         ),
