@@ -1357,7 +1357,7 @@ impl Editor {
                                     }
                                     cx.notify();
                                 }))))
-                            .child(ui::muted("공식 MCP 레지스트리의 목록이에요. Pado가 살펴본 것이 아니에요. \"등록 줄 채우기\"는 정확한 버전에 고정한 명령을 아래 칸에 넣기만 해요: 고쳐서 Enter를 누르면 확인 창에 명령이 그대로 나오고, 거기서 승인해야 등록돼요.").text_size(px(12.)))
+                            .child(ui::muted("마켓플레이스 출처의 플러그인이 가진 서버와, 공식 MCP 레지스트리의 목록이에요. Pado가 살펴본 것이 아니에요. \"등록 줄 채우기\"는 정확한 버전에 고정한 명령을 아래 칸에 넣기만 해요: 고쳐서 Enter를 누르면 확인 창에 명령이 그대로 나오고, 거기서 승인해야 등록돼요.").text_size(px(12.)))
                             .children(found.into_iter().enumerate().map(|(i, offer)| {
                                 let (title, about, id) = (offer.title.clone(), offer.about.clone(), [offer.id.clone(), offer.version.clone()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "));
                                 let (line, needs) = (offer.line.clone(), crate::workspace::Workspace::needs_lines(&offer.needs));
@@ -1740,7 +1740,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("마켓플레이스의 MCP 서버, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(

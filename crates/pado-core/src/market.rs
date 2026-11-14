@@ -168,6 +168,67 @@ pub fn offers(answer: &Value) -> Vec<Offer> {
         .collect()
 }
 
+// ------------------------------------------------------------------------------- Marketplace plugins
+
+/// An MCP server a marketplace plugin carries (`mcpServers` in its entry or its `.mcp.json`), as
+/// something to register. Only a package pinned to an exact version becomes a line: a server that
+/// runs a file from the plugin's own folder can't be registered from here, and one without a
+/// version would run whatever is newest each time.
+pub fn plugin_offer(market: &str, plugin: &str, about: &str, key: &str, config: &Value) -> Option<Offer> {
+    let command = config["command"].as_str().filter(|c| !c.trim().is_empty())?;
+    let args: Vec<String> = config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    let server = crate::registry::McpServer { command: command.into(), args: args.clone(), ..Default::default() };
+    let mut needs = Vec::new();
+    let line = match pinned(&server) {
+        None => {
+            let program = command.to_lowercase();
+            let runner = ["npx", "uvx", "cmd"].iter().any(|r| program == *r || program.strip_suffix(".cmd").or(program.strip_suffix(".exe")) == Some(*r));
+            Err(if runner { "버전이 고정되지 않은 패키지예요. \"MCP 서버 더하기\"에 정확한 버전을 적어 직접 등록해 주세요.".to_string() } else { "플러그인 폴더의 파일을 실행하는 서버라 여기서는 등록할 수 없어요 (npx·uvx 패키지만 돼요).".to_string() })
+        }
+        Some(_) if args.iter().any(|a| !SAFE.is_match(a)) => Err("쓸 수 없는 글자가 있는 명령이에요".into()),
+        Some(p) => {
+            // Started the way a registry's package is: npx through cmd (it is a .cmd on Windows),
+            // the package at its exact version, then what the plugin passes after it.
+            let mut parts: Vec<String> = if p.runtime == "npx" { vec!["cmd".into(), "/c".into(), "npx".into(), "-y".into(), format!("{}@{}", p.package, p.version)] } else { vec!["uvx".into(), format!("{}=={}", p.package, p.version)] };
+            parts.extend(args[p.at + 1..].iter().map(|a| quote(a)));
+            let mut line = format!("{} = {}", local_name(key), parts.join(" "));
+            let mut bad = false;
+            for (name, value) in config["env"].as_object().into_iter().flatten() {
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    bad = true;
+                    break;
+                }
+                let value = value.as_str().unwrap_or("");
+                let secret = SECRET_NAME.is_match(name);
+                // "${VAR}" stands for a value of the user's; a secret-looking name never goes in the line.
+                if !secret && !value.is_empty() && !value.contains("${") && SAFE.is_match(value) && !value.contains(" || ") {
+                    line.push_str(&format!(" || {name}={value}"));
+                } else {
+                    needs.push(Need { kind: "env", name: name.clone(), secret, required: true, about: String::new() });
+                }
+            }
+            if bad { Err("환경 변수 이름이 이상해요".into()) } else { Ok(line) }
+        }
+    };
+    if line.is_err() {
+        needs.clear();
+    }
+    Some(Offer {
+        id: short(&format!("{market} · {plugin}"), 200),
+        title: short(key, 120),
+        about: short(about, 300),
+        version: pinned(&server).map(|p| p.version).unwrap_or_default(),
+        line,
+        needs,
+    })
+}
+
+/// Whether an offer answers the words looked for.
+pub fn offer_answers(offer: &Offer, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || format!("{} {} {}", offer.title, offer.about, offer.id).to_lowercase().contains(&q)
+}
+
 // ------------------------------------------------------------------------------- Newer versions
 
 /// The npm or PyPI package a registered server runs, with the version it is pinned to.
@@ -246,6 +307,25 @@ pub fn at_version(server: &crate::registry::McpServer, p: &Pinned, version: &str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_plugins_server_is_offered_only_when_pinned() {
+        let offer = |config: Value| plugin_offer("m/market", "tools", "도구 모음", "docs server", &config).unwrap();
+        let pinned = offer(json!({"command": "npx", "args": ["-y", "@acme/docs-mcp@1.2.3", "--root", "my docs"], "env": {"LOG": "warn", "API_TOKEN": "${API_TOKEN}", "REGION": "${REGION}", "HOME_DIR": ""}}));
+        assert_eq!(pinned.line.as_deref(), Ok("docs-server = cmd /c npx -y @acme/docs-mcp@1.2.3 --root \"my docs\" || LOG=warn"));
+        assert_eq!((pinned.id.as_str(), pinned.title.as_str(), pinned.version.as_str()), ("m/market · tools", "docs server", "1.2.3"));
+        let mut needs: Vec<(String, bool)> = pinned.needs.iter().map(|n| (n.name.clone(), n.secret)).collect();
+        needs.sort();
+        assert_eq!(needs, [("API_TOKEN".to_string(), true), ("HOME_DIR".to_string(), false), ("REGION".to_string(), false)]);
+        // The line it gives is one the registering check takes.
+        assert!(pinned.line.as_ref().unwrap().split_once(" = ").is_some());
+        assert!(offer(json!({"command": "npx", "args": ["-y", "@acme/docs-mcp"]})).line.unwrap_err().contains("버전이 고정되지"));
+        assert!(offer(json!({"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.js"]})).line.unwrap_err().contains("플러그인 폴더의 파일"));
+        assert!(offer(json!({"command": "npx", "args": ["-y", "pkg@1.0.0", "a & b"]})).line.unwrap_err().contains("쓸 수 없는 글자"));
+        assert!(offer(json!({"command": "npx", "args": ["-y", "pkg@1.0.0"], "env": {"A B": "x"}})).line.is_err());
+        assert!(plugin_offer("m", "p", "", "k", &json!({"args": []})).is_none());
+        assert!(offer_answers(&pinned, "") && offer_answers(&pinned, "DOCS") && offer_answers(&pinned, "도구") && !offer_answers(&pinned, "postgres"));
+    }
 
     #[test]
     fn a_pinned_server_is_found_and_moved_to_another_version() {

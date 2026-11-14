@@ -1514,8 +1514,15 @@ impl Workspace {
         }
         let (send, receive) = std::sync::mpsc::channel();
         self.mcp_search = McpSearch::Loading(format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()));
+        let markets = self.markets.clone();
         std::thread::spawn(move || {
-            let _ = send.send(crate::skillfetch::registry(&query));
+            // The servers the marketplaces' plugins carry, then the registry's. A marketplace
+            // that can't be read is passed over here; looking for skills says which.
+            let mut found: Vec<pado_core::market::Offer> = markets.iter().filter_map(|repo| crate::skillfetch::marketplace(repo, false).ok()).flat_map(|listing| listing.servers).filter(|offer| pado_core::market::offer_answers(offer, &query)).collect();
+            let _ = send.send(crate::skillfetch::registry(&query).map(|listed| {
+                found.extend(listed);
+                found
+            }));
         });
         self.mcp_rx = Some(receive);
         Ok(())
@@ -1553,8 +1560,8 @@ impl Workspace {
             // A marketplace that can't be read doesn't hide the others; it is said in a line.
             let mut missed = Vec::new();
             for repo in &markets {
-                match crate::skillfetch::marketplace(repo) {
-                    Ok(listed) => found.extend(listed.into_iter().filter(|hit| pado_core::skills::answers(hit, &query))),
+                match crate::skillfetch::marketplace(repo, false) {
+                    Ok(listed) => found.extend(listed.skills.into_iter().filter(|hit| pado_core::skills::answers(hit, &query))),
                     Err(error) => missed.push(format!("{repo} ({error})")),
                 }
             }
@@ -1585,7 +1592,7 @@ impl Workspace {
         self.skill_note.clear();
         let host = self.host.clone();
         self.skill_work(format!("{repo}을(를) 읽는 중…"), move || {
-            let listed = crate::skillfetch::marketplace(&repo)?;
+            let listed = crate::skillfetch::marketplace(&repo, true)?.skills;
             if listed.is_empty() {
                 return Err("이 저장소의 marketplace.json에서 스킬을 찾지 못했어요.".into());
             }

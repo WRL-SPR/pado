@@ -353,6 +353,15 @@ pub fn market_skills(repo: &str, files: &[TreeFile], manifest: &serde_json::Valu
     out
 }
 
+/// The plugins of a marketplace that are in its own repository: (name, description, folder, the
+/// servers written in the entry itself). Their MCP servers are read from these (`market`).
+pub fn market_plugins(manifest: &serde_json::Value) -> Vec<(String, String, String, serde_json::Value)> {
+    manifest["plugins"].as_array().into_iter().flatten().filter(|p| !p["source"].is_object()).map(|p| {
+        let text = |key: &str, most: usize| p[key].as_str().unwrap_or("").chars().take(most).collect::<String>();
+        (text("name", 80), text("description", 300), tidy(p["source"].as_str().unwrap_or("")), p["mcpServers"].clone())
+    }).filter(|(_, _, base, _)| base.is_empty() || safe_path(base)).take(100).collect()
+}
+
 /// Whether what was found answers the words looked for (anything answers none).
 pub fn answers(hit: &Hit, query: &str) -> bool {
     let q = query.trim().to_lowercase();

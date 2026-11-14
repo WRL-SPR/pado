@@ -138,8 +138,26 @@ pub fn search(query: &str) -> Result<Vec<skills::Hit>, String> {
     Ok(skills::hits(&json(&client()?, at, MAX_JSON)?))
 }
 
-/// The skills one marketplace lists, at its repository's current commit.
-pub fn marketplace(repo: &str) -> Result<Vec<skills::Hit>, String> {
+/// What one marketplace lists: its skills, and the MCP servers its plugins carry.
+#[derive(Clone)]
+pub struct Listing {
+    pub skills: Vec<skills::Hit>,
+    pub servers: Vec<pado_core::market::Offer>,
+}
+
+/// Listings read in the last few minutes, so looking again doesn't ask GitHub again (without
+/// signing in it answers sixty requests an hour). At most 20, each for five minutes.
+static LISTED: std::sync::Mutex<Vec<(String, std::time::Instant, Listing)>> = std::sync::Mutex::new(Vec::new());
+
+/// What one marketplace lists, at its repository's current commit. `fresh` asks GitHub even when
+/// it was read a moment ago.
+pub fn marketplace(repo: &str, fresh: bool) -> Result<Listing, String> {
+    if !fresh {
+        let kept = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, listing)) = kept.iter().find(|(name, at, _)| name == repo && at.elapsed() < Duration::from_secs(300)) {
+            return Ok(listing.clone());
+        }
+    }
     let client = client()?;
     let (_, raw) = hosts();
     let (owner, name) = repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
@@ -147,10 +165,33 @@ pub fn marketplace(repo: &str) -> Result<Vec<skills::Hit>, String> {
     if !files.iter().any(|f| f.path == skills::MARKET_FILE) {
         return Err(format!("{repo}에 {}이 없어요.", skills::MARKET_FILE));
     }
-    let mut parts = vec![owner, name, commit.as_str()];
-    parts.extend(skills::MARKET_FILE.split('/'));
-    let manifest = serde_json::from_slice(&get(&client, url(&raw, &parts)?, 1024 * 1024)?).map_err(|_| format!("{repo}의 marketplace.json을 읽지 못했어요"))?;
-    Ok(skills::market_skills(repo, &files, &manifest))
+    let file = |path: &str, most: u64| -> Result<Value, String> {
+        let mut parts = vec![owner, name, commit.as_str()];
+        parts.extend(path.split('/'));
+        serde_json::from_slice(&get(&client, url(&raw, &parts)?, most)?).map_err(|_| format!("{repo}의 {path}을 읽지 못했어요"))
+    };
+    let manifest = file(skills::MARKET_FILE, 1024 * 1024)?;
+    let mut servers = Vec::new();
+    for (plugin, about, base, inline) in skills::market_plugins(&manifest) {
+        // The servers are in the plugin's entry, or in its own .mcp.json. One that can't be read
+        // is left out; the rest of the marketplace is still shown.
+        let own = if base.is_empty() { ".mcp.json".to_string() } else { format!("{base}/.mcp.json") };
+        let listed = if inline.is_object() { inline } else if files.iter().any(|f| f.path == own) { file(&own, 256 * 1024).map(|v| v["mcpServers"].clone()).unwrap_or(Value::Null) } else { Value::Null };
+        let about = [plugin.as_str(), about.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        servers.extend(listed.as_object().into_iter().flatten().filter_map(|(key, config)| pado_core::market::plugin_offer(repo, &plugin, &about, key, config)));
+        if servers.len() >= 100 {
+            break;
+        }
+    }
+    servers.truncate(100);
+    let listing = Listing { skills: skills::market_skills(repo, &files, &manifest), servers };
+    let mut kept = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(name, at, _)| name != repo && at.elapsed() < Duration::from_secs(300));
+    if kept.len() >= 20 {
+        kept.remove(0);
+    }
+    kept.push((repo.to_string(), std::time::Instant::now(), listing.clone()));
+    Ok(listing)
 }
 
 /// Fetches one skill into memory and checks it. Nothing is written.
