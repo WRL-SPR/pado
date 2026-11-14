@@ -10,6 +10,8 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
+    index::{Column, Line as GridLine, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
     term::{Config, TermMode, cell::{Cell, Flags}},
     vte::ansi::{Color, CursorShape, NamedColor, Processor},
 };
@@ -149,6 +151,12 @@ impl Terminal {
         pty::spawn(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, screen.size.cols as u16, screen.size.rows as u16)?;
         Ok(Terminal { screen, alive: true, cwd, generation, state, id, rx })
     }
+    /// A terminal with no shell behind it: its screen can be fed and chosen from.
+    #[cfg(test)]
+    fn detached(screen: Screen) -> Self {
+        let (_, rx) = sync_channel(1);
+        Terminal { screen, alive: false, cwd: String::new(), generation: 0, state: PtyState::default(), id: "detached".into(), rx }
+    }
     /// Takes in what the shell printed since the last look. True when something changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
@@ -173,6 +181,8 @@ impl Terminal {
     }
     pub fn send(&mut self, bytes: &str) {
         if self.alive {
+            // Typing lets go of what was chosen, as terminals do.
+            self.screen.term.selection = None;
             self.screen.term.scroll_display(Scroll::Bottom);
             let _ = pty::write(&self.state, &self.id, bytes);
         }
@@ -189,6 +199,32 @@ impl Terminal {
         } else {
             self.send(&clean);
         }
+    }
+    fn grid_point(&self, col: usize, row: usize) -> GridPoint {
+        GridPoint::new(GridLine(row.min(self.screen.size.rows - 1) as i32 - self.screen.scrolled() as i32), Column(col.min(self.screen.size.cols - 1)))
+    }
+    /// Starts choosing text at a place on the grid as shown: by character, or with a second
+    /// click by word, or with a third by line. `right`: the right half of the cell was hit.
+    pub fn select_from(&mut self, col: usize, row: usize, right: bool, clicks: usize) {
+        let kind = match clicks {
+            0 | 1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        self.screen.term.selection = Some(Selection::new(kind, self.grid_point(col, row), if right { Side::Right } else { Side::Left }));
+    }
+    pub fn select_to(&mut self, col: usize, row: usize, right: bool) {
+        let point = self.grid_point(col, row);
+        if let Some(selection) = self.screen.term.selection.as_mut() {
+            selection.update(point, if right { Side::Right } else { Side::Left });
+        }
+    }
+    /// The chosen text, when some is chosen.
+    pub fn selected(&self) -> Option<String> {
+        self.screen.term.selection_to_string().filter(|text| !text.is_empty())
+    }
+    pub fn clear_selection(&mut self) {
+        self.screen.term.selection = None;
     }
     /// Where the cursor is on the grid as shown (column, row), when it is on screen.
     pub fn caret(&self) -> Option<(usize, usize)> {
@@ -341,20 +377,22 @@ struct Run {
 
 /// A row as stretches. Each has a width of its own in columns, so a character the font draws
 /// wider or narrower than its columns can't push the rest of the row out of place.
-fn runs(cells: &[&Cell], cursor: Option<usize>, fg: u32, bg: u32, palette: &[u32; 16]) -> Vec<Run> {
+fn runs(cells: &[(&Cell, bool)], cursor: Option<usize>, fg: u32, bg: u32, palette: &[u32; 16]) -> Vec<Run> {
     let looks = Flags::INVERSE | Flags::BOLD | Flags::DIM | Flags::ALL_UNDERLINES | Flags::HIDDEN;
     let plain = |cell: &Cell| cell.c == ' ' && cell.bg == Color::Named(NamedColor::Background) && !cell.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES);
-    // Blanks at the end with nothing to show are not painted.
-    let end = cells.iter().rposition(|cell| !plain(cell)).map_or(0, |i| i + 1).max(cursor.map_or(0, |x| x + 1)).min(cells.len());
+    // Blanks at the end with nothing to show are not painted; chosen ones are something to show.
+    let end = cells.iter().rposition(|(cell, chosen)| *chosen || !plain(cell)).map_or(0, |i| i + 1).max(cursor.map_or(0, |x| x + 1)).min(cells.len());
+    let chosen_bg = crate::theme::blend(fg, bg, 0.75);
     let mut out: Vec<Run> = vec![];
-    let mut last: Option<(Color, Color, Flags, bool)> = None;
-    for (x, cell) in cells.iter().enumerate().take(end) {
+    let mut last: Option<(Color, Color, Flags, bool, bool)> = None;
+    for (x, (cell, chosen)) in cells.iter().enumerate().take(end) {
+        let chosen = *chosen;
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
         let two = cell.flags.contains(Flags::WIDE_CHAR);
         let at_cursor = cursor == Some(x);
-        let key = (cell.fg, cell.bg, cell.flags & looks, two);
+        let key = (cell.fg, cell.bg, cell.flags & looks, two, chosen);
         if last != Some(key) || at_cursor || cursor.is_some_and(|c| c + 1 == x) {
             let (mut f, mut b) = (paint(cell.fg, fg, bg, palette), paint(cell.bg, fg, bg, palette));
             if cell.flags.contains(Flags::INVERSE) != at_cursor {
@@ -365,6 +403,10 @@ fn runs(cells: &[&Cell], cursor: Option<usize>, fg: u32, bg: u32, palette: &[u32
             }
             if cell.flags.contains(Flags::HIDDEN) {
                 f = b;
+            }
+            // Chosen text keeps its colour on a ground of its own.
+            if chosen && !at_cursor {
+                b = chosen_bg;
             }
             out.push(Run { text: String::new(), cells: 0, fg: f, bg: (b != bg).then_some(b), bold: cell.flags.contains(Flags::BOLD), underline: cell.flags.intersects(Flags::ALL_UNDERLINES) });
             last = Some(key);
@@ -382,11 +424,12 @@ fn rows(screen: &Screen, cursor: bool, fg: u32, bg: u32, palette: &[u32; 16]) ->
     let content = screen.term.renderable_content();
     let offset = content.display_offset as i32;
     let at = (cursor && content.cursor.shape != CursorShape::Hidden).then(|| ((content.cursor.point.line.0 + offset) as usize, content.cursor.point.column.0));
-    let mut lines: Vec<Vec<&Cell>> = vec![vec![]; screen.size.rows];
+    let chosen = content.selection;
+    let mut lines: Vec<Vec<(&Cell, bool)>> = vec![vec![]; screen.size.rows];
     for cell in content.display_iter {
         let row = cell.point.line.0 + offset;
         if let Some(line) = usize::try_from(row).ok().and_then(|row| lines.get_mut(row)) {
-            line.push(cell.cell);
+            line.push((cell.cell, chosen.is_some_and(|range| range.contains(cell.point))));
         }
     }
     lines.iter().enumerate().map(|(row, cells)| runs(cells, at.filter(|(y, _)| *y == row).map(|(_, x)| x), fg, bg, palette)).collect()
@@ -486,8 +529,48 @@ impl Editor {
             .line_height(px(LINE))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.terminal_focus)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+            // Dragging chooses text; a second click chooses a word and a third a line.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 window.focus(&this.terminal_focus);
+                if let (Some((col, row, right)), Some(t)) = (this.terminal_at(e.position), this.terminal.as_mut()) {
+                    t.select_from(col, row, right, e.click_count);
+                    this.terminal_selecting = true;
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if !this.terminal_selecting || e.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                if let (Some((col, row, right)), Some(t)) = (this.terminal_at(e.position), this.terminal.as_mut()) {
+                    t.select_to(col, row, right);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.terminal_selecting = false;
+                // A click that chose nothing leaves nothing chosen.
+                if let Some(t) = this.terminal.as_mut().filter(|t| t.selected().is_none()) {
+                    t.clear_selection();
+                }
+                cx.notify();
+            }))
+            // The right button copies what is chosen, or pastes when nothing is.
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                window.focus(&this.terminal_focus);
+                let Some(t) = this.terminal.as_mut() else { return };
+                match t.selected() {
+                    Some(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        t.clear_selection();
+                        this.note = "고른 글을 복사했어요".into();
+                    }
+                    None => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                            t.paste(&text);
+                        }
+                    }
+                }
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
@@ -500,7 +583,16 @@ impl Editor {
                 let (key, m) = (e.keystroke.key.as_str(), e.keystroke.modifiers);
                 let Some(t) = this.terminal.as_mut() else { return };
                 let page = t.screen.size.rows.saturating_sub(1).max(1) as i32;
-                if m.shift && key == "pageup" {
+                // Ctrl+Shift+C copies what is chosen. So does Ctrl+C while something is chosen,
+                // and only then: with nothing chosen it interrupts the running program.
+                let copying = m.control && key == "c" && (m.shift || t.selected().is_some());
+                if copying {
+                    if let Some(text) = t.selected() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        t.clear_selection();
+                        this.note = "고른 글을 복사했어요".into();
+                    }
+                } else if m.shift && key == "pageup" {
                     t.scroll(page);
                 } else if m.shift && key == "pagedown" {
                     t.scroll(-page);
@@ -524,6 +616,7 @@ impl Editor {
                 let at = caret.map(|(x, y)| Bounds::new(point(bounds.left() + px(cell * x as f32), bounds.top() + px(LINE * y as f32)), size(px(2.), px(LINE))));
                 entity.update(cx, |editor, cx| {
                     editor.terminal_caret = at;
+                    editor.terminal_grid = Some((bounds.origin, cell));
                     if cols >= 2 && rows >= 1 && editor.terminal_size != (cols, rows) {
                         editor.fit_terminal(cols, rows);
                         cx.notify();
@@ -545,7 +638,18 @@ impl Editor {
             .when_some(composing, |v, (text, (x, y))| {
                 v.child(div().absolute().left(px(12. + cell * x as f32)).top(px(LINE * y as f32)).h(px(LINE)).bg(c(bg)).text_color(c(fg)).underline().whitespace_nowrap().child(text))
             });
-        Some(
+        let resizing = self.resizing == 3;
+        Some(div().relative().flex_none().flex().flex_col()
+            // The gap above the panel, dragged to make the panel taller or shorter.
+            .child(div().id("terminal-resize").absolute().top(px(-ui::GAP)).left_0().right_0().h(px(ui::GAP)).cursor(CursorStyle::ResizeUpDown).flex().items_center().justify_center()
+                .child(div().h(px(2.)).w(px(64.)).rounded(px(1.)).when(resizing, |v| v.bg(c(p.fg4))))
+                .hover(move |style| style.bg(c(p.line)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.resizing = 3;
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+            .child(
             ui::panel()
                 .h(px(self.terminal_height))
                 .flex_none()
@@ -576,7 +680,14 @@ impl Editor {
                         cx.notify();
                     }))))
                 .child(body),
-        )
+        ))
+    }
+    /// The place on the terminal's grid under a point of the window: column, row, and whether
+    /// the right half of the cell was hit.
+    fn terminal_at(&self, position: Point<Pixels>) -> Option<(usize, usize, bool)> {
+        let (origin, cell) = self.terminal_grid?;
+        let (x, y) = (f32::from(position.x - origin.x).max(0.) / cell, f32::from(position.y - origin.y).max(0.) / LINE);
+        Some((x.floor() as usize, y.floor() as usize, x.fract() >= 0.5))
     }
 }
 
@@ -608,6 +719,22 @@ mod tests {
         screen.term.scroll_display(Scroll::Delta(1));
         let shown = rows(&screen, true, 1, 0, &palette);
         assert_eq!((text(&shown[0]).as_str(), text(&shown[1]).as_str(), screen.scrolled()), ("2", "3", 1));
+        // Chosen text: read back as text, and painted on a ground of its own.
+        let mut term = Terminal::detached(Screen::new(12, 2));
+        term.screen.feed("hello world\r\nsecond");
+        assert_eq!(term.selected(), None);
+        term.select_from(6, 0, false, 1);
+        term.select_to(10, 0, true);
+        assert_eq!(term.selected().as_deref(), Some("world"));
+        let shown = rows(&term.screen, false, 0xffffff, 0x000000, &palette);
+        assert_eq!(shown[0].iter().map(|r| (r.text.as_str(), r.bg.is_some())).collect::<Vec<_>>(), [("hello ", false), ("world", true)]);
+        // A second click takes the word, a third the line; clearing lets go.
+        term.select_from(1, 0, false, 2);
+        assert_eq!(term.selected().as_deref(), Some("hello"));
+        term.select_from(1, 1, false, 3);
+        assert_eq!(term.selected().as_deref(), Some("second\n"));
+        term.clear_selection();
+        assert_eq!(term.selected(), None);
         // The colours: the panel's sixteen, xterm's cube and greys.
         assert_eq!((indexed(1, &palette), indexed(16, &palette), indexed(196, &palette), indexed(231, &palette), indexed(255, &palette)), (0xe06c75, 0, 0xff0000, 0xffffff, 0xeeeeee));
         assert!(dark(0x161616) && !dark(0xf7f5f0));

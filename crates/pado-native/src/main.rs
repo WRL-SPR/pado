@@ -99,6 +99,11 @@ struct Editor {
     terminal_marked: String,
     /// Where the terminal's cursor is in the window, for the input method's own window.
     terminal_caret: Option<Bounds<Pixels>>,
+    /// Where the terminal's grid starts in the window and how wide a column is, to tell which
+    /// cell the mouse is on.
+    terminal_grid: Option<(Point<Pixels>, f32)>,
+    /// The left button went down in the terminal and is choosing text.
+    terminal_selecting: bool,
     document_epoch: u64,
     syntax_job: Option<Receiver<(PathBuf, u64, u64, Option<Syntax>)>>,
     syntax_requested: Option<(PathBuf, u64, u64)>,
@@ -207,6 +212,8 @@ impl Editor {
             terminal_height: 260.,
             terminal_marked: String::new(),
             terminal_caret: None,
+            terminal_grid: None,
+            terminal_selecting: false,
             document_epoch: 0,
             syntax_job: None,
             syntax_requested: None,
@@ -1832,6 +1839,7 @@ impl Render for Editor {
         let rail = self.render_rail(cx);
         let finder = self.render_finder(cx);
         let wide = window.viewport_size().width;
+        let tall = window.viewport_size().height;
         // What the agent is and may do, for the status bar.
         let agent = self.workspace.as_ref().map(|w| (w.agent.clone(), w.writable, !w.busy.is_empty()));
         let (line, col) = self.position(self.head);
@@ -2006,6 +2014,8 @@ impl Render for Editor {
             match this.resizing {
                 1 => this.side_width = (f32::from(e.position.x) - 48.).clamp(170., 520.),
                 2 => this.panel_width = (f32::from(wide - e.position.x) - ui::GAP * 2.).clamp(300., 720.),
+                // The terminal's top edge follows the pointer; the status bar is under it.
+                3 => this.terminal_height = (f32::from(tall - e.position.y) - 28. - ui::GAP).clamp(120., (f32::from(tall) - 220.).max(120.)),
                 _ => return,
             }
             cx.notify();
