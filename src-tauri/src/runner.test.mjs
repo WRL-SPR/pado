@@ -1,8 +1,9 @@
-// Tests for the flow runner's sandbox (runner.mjs): `node --test src-tauri/src/runner.test.mjs`.
+// Tests for the flow runner's sandbox (crates/pado-core/src/runner.mjs, shared with the native
+// app): `node --test src-tauri/src/runner.test.mjs`.
 // A flow must only reach the browser through the bridge, and every acting step through the gate.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sandbox, makeHost, Refused } from "./runner.mjs";
+import { sandbox, makeHost, Refused } from "../../crates/pado-core/src/runner.mjs";
 
 /** A fake Playwright page: records what was done, and says every element is button "결제하기". */
 function fakePage(log) {

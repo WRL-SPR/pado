@@ -485,6 +485,15 @@ pub fn role_template(name: &str) -> String {
     format!("---\nname: {name}\ndescription: 이 역할이 하는 일을 한 문장으로 적어요\npado-kind: role\n---\n\n# {name}\n\n이 작업에서 당신은 …예요.\n\n- 할 것\n- 하지 않을 것\n")
 }
 
+/// A first SKILL.md and flow.js for a new flow of this name: steps in a browser, run without an
+/// agent (`flows`).
+pub fn flow_template(name: &str) -> (String, String) {
+    (
+        format!("---\nname: {name}\ndescription: 이 흐름이 하는 일과 언제 쓰는지 적어요\npado-kind: flow\n---\n\n# {name}\n\n입력값: url\n\nflow.js를 작업의 브라우저에서 실행해요. 위험한 단계는 검증 관문이 물어요.\n"),
+        "// page는 작업 브라우저의 탭이고, input에는 실행할 때 적은 입력값이 들어 있어요.\nexport default async function run(page, input) {\n  await page.goto(input.url);\n}\n".to_string(),
+    )
+}
+
 /// The procedure a file belongs to, when it is a library procedure's own SKILL.md or flow.js.
 pub fn owner(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;

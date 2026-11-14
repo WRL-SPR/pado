@@ -57,6 +57,14 @@ pub enum McpUpdates {
     /// What is newer, and a line on the rest.
     Found(Vec<McpUpdate>, String),
 }
+/// A flow being run, or the last one run: its steps as they came, and how it ended.
+#[derive(Clone, Default)]
+pub struct FlowRun {
+    pub name: String,
+    pub steps: Vec<String>,
+    /// Whether it went through, and what it said at the end. None while it runs.
+    pub done: Option<(bool, String)>,
+}
 /// Looking for MCP servers in the registry.
 pub enum McpSearch {
     Idle,
@@ -114,6 +122,11 @@ pub struct Workspace {
     pub naming_skill: bool,
     /// What the name being taken is for: a role rather than a skill.
     pub naming_role: bool,
+    /// The name being taken is for a flow.
+    pub naming_flow: bool,
+    /// The flow the agents panel's box is taking input for.
+    pub flow_input: Option<String>,
+    pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
     pub ai_field: Option<&'static str>,
@@ -571,6 +584,9 @@ impl Workspace {
             library: vec![],
             naming_skill: false,
             naming_role: false,
+            naming_flow: false,
+            flow_input: None,
+            flow_run: None,
             ai_field: None,
             shell,
             agent_models: HashMap::new(),
@@ -1358,8 +1374,13 @@ impl Workspace {
         if pado_core::library::valid_name(name) && root.join(name).exists() {
             return Err("같은 이름이 이미 있어요".into());
         }
-        let first = if self.naming_role { pado_core::library::role_template(name) } else { pado_core::library::template(name) };
-        pado_core::library::save(&root, &roots, name, &first, None)?;
+        if self.naming_flow {
+            let (md, js) = pado_core::library::flow_template(name);
+            pado_core::library::save(&root, &roots, name, &md, Some(&js))?;
+        } else {
+            let first = if self.naming_role { pado_core::library::role_template(name) } else { pado_core::library::template(name) };
+            pado_core::library::save(&root, &roots, name, &first, None)?;
+        }
         self.reload_library();
         Ok(root.join(name).join("SKILL.md"))
     }
@@ -1507,6 +1528,39 @@ impl Workspace {
         if let McpUpdates::Found(list, _) = &mut self.mcp_updates {
             list.retain(|u| u.id != id);
         }
+        Ok(())
+    }
+    /// Whether running a flow would first download the runner's playwright-core.
+    pub fn flow_needs_download(&self) -> bool {
+        pado_core::flows::runner_dir(&*self.host).is_ok_and(|dir| !pado_core::flows::installed(&dir))
+    }
+    /// Runs a flow in the browser of the task on screen, with the input typed (`name=value`).
+    /// Its acting steps go through the gate, whose questions wait in that task. `download` says
+    /// the runner may be installed first: **only after the system's own dialog**
+    /// (`Editor::mcp_submit`) when it isn't there yet.
+    pub fn run_flow(&mut self, name: &str, input: &str, download: bool) -> Result<(), String> {
+        if self.flow_run.as_ref().is_some_and(|run| run.done.is_none()) {
+            return Err("흐름이 이미 돌고 있어요. 끝난 뒤에 다시 해 주세요".into());
+        }
+        let task = self.selected.clone().ok_or("흐름은 작업의 브라우저에서 돌려요. \"대화\"에서 작업을 하나 고른 뒤 실행해 주세요")?;
+        let (library, _) = self.library_at()?;
+        let flow = pado_core::flows::flow_file(&library, name)?;
+        let input = pado_core::flows::parse_input(input)?;
+        let dir = pado_core::flows::runner_dir(&*self.host)?;
+        if !download && !pado_core::flows::installed(&dir) {
+            return Err("흐름 실행기를 먼저 내려받아야 해요".into());
+        }
+        let (host, gate, browsers) = (self.host.clone(), self.gate.clone(), self.browsers.clone());
+        self.flow_run = Some(FlowRun { name: name.into(), steps: vec![], done: None });
+        std::thread::spawn(move || {
+            let done = (|| -> Result<Value, String> {
+                let script = pado_core::flows::ensure_runner(&dir)?;
+                let cdp_port = pado_core::taskbrowser::ensure(&*host, &browsers, &task)?;
+                let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
+                pado_core::flows::run(pado_core::flows::Run { script: &script, flow: &flow, cdp_port, page_url: "", space: &task, gate: way_in, input }, |step| host.emit("native-flow", json!({"step": step})))
+            })();
+            host.emit("native-flow", json!({"done": done.as_ref().ok(), "error": done.as_ref().err()}));
+        });
         Ok(())
     }
     /// Looks for MCP servers in the official registry. Nothing is registered by this.
@@ -2619,6 +2673,24 @@ impl Workspace {
                     self.markets.push(repo.to_string());
                     if let Err(error) = self.keep_markets() {
                         self.error = error;
+                    }
+                }
+                continue;
+            }
+            if event == "native-flow" {
+                let short = |v: &Value, most: usize| v.as_str().unwrap_or("").chars().take(most).collect::<String>();
+                if let Some(run) = self.flow_run.as_mut() {
+                    let step = &p["step"];
+                    if !step.is_null() && run.steps.len() < 200 {
+                        let how = match step["status"].as_str() { Some("ok") => "됨".to_string(), Some("refused") => "허락하지 않음".to_string(), Some("failed") => format!("실패: {}", short(&step["error"], 200)), _ => String::new() };
+                        run.steps.push(format!("{}. {}{}", step["n"].as_u64().unwrap_or(0), short(&step["what"], 200), if how.is_empty() { String::new() } else { format!(" · {how}") }));
+                    } else if let Some(error) = p["error"].as_str() {
+                        run.done = Some((false, error.chars().take(600).collect()));
+                    } else if !p["done"].is_null() {
+                        let done = &p["done"];
+                        let ok = done["ok"] == true;
+                        let said = if ok { let result = short(&done["result"], 600); if result.is_empty() { format!("{}단계를 마쳤어요.", done["steps"].as_u64().unwrap_or(0)) } else { format!("{}단계를 마쳤어요 · 결과: {result}", done["steps"].as_u64().unwrap_or(0)) } } else if done["refused"] == true { format!("멈췄어요: {}", short(&done["error"], 400)) } else { format!("{}번째 단계에서 실패했어요: {}", done["failedStep"].as_u64().unwrap_or(0), short(&done["error"], 400)) };
+                        run.done = Some((ok, said));
                     }
                 }
                 continue;

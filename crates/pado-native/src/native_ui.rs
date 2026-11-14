@@ -471,6 +471,47 @@ impl Editor {
             return true;
         }
         // Words to look for skills with. The box stays, to look again.
+        // A flow's input: it runs in the browser of the task on screen. The first run needs the
+        // runner's playwright-core from npm, which is asked about in the system's own dialog.
+        if let Some(name) = w.flow_input.clone() {
+            let text = input.text.clone();
+            if !w.flow_needs_download() {
+                match w.run_flow(&name, &text, false) {
+                    Ok(()) => {
+                        w.input = None;
+                        w.typing = false;
+                        w.flow_input = None;
+                        w.error.clear();
+                    }
+                    Err(error) => w.error = error,
+                }
+                cx.notify();
+                return true;
+            }
+            let detail = format!("흐름을 돌리는 실행기가 아직 없어요. {}을(를) npm에서 내려받아 Pado의 데이터 폴더(servers\\flow-runner)에 둬요. 한 번만 받아요. Node.js 23 이상과 npm이 필요해요.", pado_core::flows::PLAYWRIGHT_CORE);
+            let answer = window.prompt(PromptLevel::Info, "흐름 실행기를 내려받을까요?", Some(&detail), &["내려받고 실행", "취소"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            match w.run_flow(&name, &text, true) {
+                                Ok(()) => {
+                                    w.input = None;
+                                    w.typing = false;
+                                    w.flow_input = None;
+                                    w.error.clear();
+                                }
+                                Err(error) => w.error = error,
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+            return true;
+        }
         // One more marketplace: read first, kept once it lists something.
         if w.adding_market {
             match w.add_market(&input.text.clone()) {
@@ -478,6 +519,7 @@ impl Editor {
                     w.input = None;
                     w.typing = false;
                     w.adding_market = false;
+                    w.flow_input = None;
                     w.error.clear();
                 }
                 Err(error) => w.error = error,
@@ -511,6 +553,7 @@ impl Editor {
                         w.searching_skill = false;
                         w.searching_mcp = false;
                         w.adding_market = false;
+                        w.flow_input = None;
                         w.error.clear();
                     }
                     Err(error) => w.error = error,
@@ -533,6 +576,7 @@ impl Editor {
                                     w.searching_skill = false;
                                     w.searching_mcp = false;
                                     w.adding_market = false;
+                                    w.flow_input = None;
                                     w.error.clear();
                                 }
                                 Err(error) => w.error = error,
@@ -972,6 +1016,7 @@ impl Editor {
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
+        let (naming_flow, flow_input, flow_run) = (w.naming_flow, w.flow_input.clone(), w.flow_run.clone());
         let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
@@ -1235,6 +1280,7 @@ impl Editor {
                             w.searching_skill = false;
                             w.searching_mcp = false;
                             w.adding_market = false;
+                            w.flow_input = None;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1285,6 +1331,7 @@ impl Editor {
                             w.searching_skill = false;
                             w.searching_mcp = false;
                             w.adding_market = false;
+                            w.flow_input = None;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1308,6 +1355,7 @@ impl Editor {
                             w.searching_skill = false;
                             w.searching_mcp = true;
                             w.adding_market = false;
+                            w.flow_input = None;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1392,6 +1440,7 @@ impl Editor {
                     .children(library.into_iter().enumerate().map(|(i, m)| {
                         let (open, off, on, back, gone) = (library_at.as_ref().map(|d| d.join(&m.name).join("SKILL.md")), m.name.clone(), m.name.clone(), m.name.clone(), m.name.clone());
                         let (versus, newer, from_outside) = (m.name.clone(), m.name.clone(), m.source.is_some());
+                        let (flow, runs, script) = (m.kind == "flow" && m.files.iter().any(|f| f == "flow.js"), m.name.clone(), library_at.as_ref().map(|d| d.join(&m.name).join("flow.js")));
                         let (pick, picked) = (m.name.clone(), pack_picked.contains(&m.name));
                         ui::card()
                             .gap(px(7.))
@@ -1444,6 +1493,25 @@ impl Editor {
                                     }
                                     cx.notify();
                                 }))))
+                                .when(flow, |v| v
+                                    .child(ui::secondary(("native-flow-open", i), "flow.js 열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                        if let Some(path) = script.clone() {
+                                            this.load(path, cx);
+                                            window.focus(&this.focus);
+                                        }
+                                        cx.notify();
+                                    })))
+                                    .child(ui::secondary(("native-flow-run", i), "실행").tooltip(ui::tip("지금 보는 작업의 브라우저에서 에이전트 없이 돌려요. 위험한 단계는 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.input = Some(ai::Prompt::default());
+                                            w.typing = true;
+                                            (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
+                                            w.flow_input = Some(runs.clone());
+                                            w.error.clear();
+                                        }
+                                        window.focus(&this.native_input_focus);
+                                        cx.notify();
+                                    }))))
                                 .when(m.versions > 0, |v| v.child(ui::secondary(("native-skill-versus", i), "버전 비교").tooltip(ui::tip("이전 버전에서 지금까지 바뀐 것을 봐요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         if let Err(e) = w.compare_skill(&versus, None) {
@@ -1470,12 +1538,14 @@ impl Editor {
                                 w.typing = true;
                                 w.naming_skill = true;
                                 w.naming_role = false;
+                                w.naming_flow = false;
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
                                 w.adding_market = false;
+                                w.flow_input = None;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1487,12 +1557,33 @@ impl Editor {
                                 w.typing = true;
                                 w.naming_skill = true;
                                 w.naming_role = true;
+                                w.naming_flow = false;
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
                                 w.adding_market = false;
+                                w.flow_input = None;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-flow-add", "새 흐름").tooltip(ui::tip("브라우저에서 할 일을 flow.js로 적어 두고, 에이전트 없이 돌려요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_skill = true;
+                                w.naming_role = false;
+                                w.naming_flow = true;
+                                w.fetching_skill = false;
+                                w.packing = false;
+                                w.naming_profile = false;
+                                w.searching_skill = false;
+                                w.searching_mcp = false;
+                                w.adding_market = false;
+                                w.flow_input = None;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1509,6 +1600,7 @@ impl Editor {
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
                                 w.adding_market = false;
+                                w.flow_input = None;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1525,6 +1617,7 @@ impl Editor {
                                 w.searching_skill = true;
                                 w.searching_mcp = false;
                                 w.adding_market = false;
+                                w.flow_input = None;
                                 w.error.clear();
                                 w.search_skills("", false);
                             }
@@ -1547,6 +1640,7 @@ impl Editor {
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
                                 w.adding_market = false;
+                                w.flow_input = None;
                                 w.error.clear();
                                 w.input = w.packing.then(ai::Prompt::default);
                                 w.typing = w.packing;
@@ -1557,6 +1651,23 @@ impl Editor {
                             cx.notify();
                         }))))
                     .when(packing, |v| v.child(ui::muted(format!("팩에 넣을 절차를 위에서 고르고({}개 골랐어요), 아래에 팩 이름을 적어 Enter를 눌러 주세요. 지금 버전만 들어가고 이전 버전과 출처 표시는 빠져요.", pack_picked.len())).text_size(px(12.))))
+                    .when_some(flow_run, |v, run| {
+                        let running = run.done.is_none();
+                        v.child(ui::card()
+                            .gap(px(6.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(ui::dot(match &run.done { None => p.warn, Some((true, _)) => p.ok, Some((false, _)) => p.err }))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("흐름 {}{}", run.name, if running { " · 도는 중" } else { "" })))
+                                .when(!running, |v| v.child(ui::secondary("native-flow-close", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.flow_run = None;
+                                    }
+                                    cx.notify();
+                                })))))
+                            .when(running, |v| v.child(ui::muted("작업의 브라우저 창에서 돌아요. 관문이 물으면 \"대화\"의 그 작업에 카드가 떠요: 거기서 답해야 이어가요.").text_size(px(12.))))
+                            .children(run.steps.iter().map(|step| div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(step.clone())))
+                            .when_some(run.done.clone(), |v, (ok, said)| v.child(div().text_size(px(12.5)).line_height(px(19.)).text_color(c(if ok { p.ok } else { p.err })).child(said))))
+                    })
                     .when_some(skill_compare, |v, k| {
                         let at = k.versions.iter().position(|n| *n == k.version).unwrap_or(0);
                         let (older, later) = (at.checked_sub(1).map(|i| k.versions[i]), k.versions.get(at + 1).copied());
@@ -1647,6 +1758,7 @@ impl Editor {
                                         w.typing = true;
                                         (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
                                         w.adding_market = true;
+                                        w.flow_input = None;
                                         w.error.clear();
                                     }
                                     window.focus(&this.native_input_focus);
@@ -1741,7 +1853,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("흐름을 화면에서 녹화해 만드는 것은 아직 없어요: flow.js를 직접 적어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -2276,7 +2388,7 @@ impl Editor {
                 let danger = report.findings.iter().any(|f| f.level == Level::Danger);
                 let (allow, always, deny) = (report.id.clone(), report.id.clone(), report.id.clone());
                 div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(ui::RADIUS)).bg(c(if danger { p.err_bg } else { p.warn_bg })).border_1().border_color(c(if danger { p.err_line } else { p.warn_line }))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(if danger { p.err } else { p.warn })).child("에이전트가 브라우저에서 이 동작을 하려고 해요"))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(if danger { p.err } else { p.warn })).child(if report.subject.starts_with("흐름:") { "흐름이 브라우저에서 이 동작을 하려고 해요" } else { "에이전트가 브라우저에서 이 동작을 하려고 해요" }))
                     .child(div().text_size(px(12.)).text_color(c(p.fg2)).child(format!("작업: {title}")))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(report.subject.chars().take(200).collect::<String>()))
                     .when(!report.place.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(report.place.chars().take(300).collect::<String>())))
@@ -2506,6 +2618,8 @@ impl Editor {
                                         View::Settings if ai_field == Some("edit") => "지시 편집 주소 (chat-completions의 전체 주소)".to_string(),
                                         View::Settings if ai_field == Some("model") => "지시 편집 모델 이름".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
+                                        View::Agents if flow_input.is_some() => "입력값 (예: url=https://example.com || 이름=값)".to_string(),
+                                        View::Agents if naming_skill && naming_flow => "새 흐름 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if naming_skill && naming_role => "새 역할 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
@@ -2530,6 +2644,7 @@ impl Editor {
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Memory if naming_note => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
+                                            View::Agents if flow_input.is_some() => "Enter 실행 · 지금 보는 작업의 브라우저에서 돌아요 · Esc 그만두기",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
