@@ -168,10 +168,111 @@ pub fn offers(answer: &Value) -> Vec<Offer> {
         .collect()
 }
 
+// ------------------------------------------------------------------------------- Newer versions
+
+/// The npm or PyPI package a registered server runs, with the version it is pinned to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pinned {
+    /// "npx" or "uvx".
+    pub runtime: &'static str,
+    pub package: String,
+    pub version: String,
+    /// Which of the server's arguments names the package.
+    at: usize,
+}
+
+/// The package and exact version a server's command runs; None for anything else (a program of
+/// the user's own, a remote server, a package with no version pinned).
+pub fn pinned(server: &crate::registry::McpServer) -> Option<Pinned> {
+    let plain = |s: &str| {
+        let s = s.to_lowercase();
+        s.strip_suffix(".cmd").or(s.strip_suffix(".exe")).map(String::from).unwrap_or(s)
+    };
+    let (mut program, mut skip) = (plain(&server.command), 0);
+    if program == "cmd" && server.args.first().is_some_and(|a| a.eq_ignore_ascii_case("/c")) {
+        program = plain(server.args.get(1)?);
+        skip = 2;
+    }
+    let (runtime, split) = match program.as_str() {
+        "npx" => ("npx", "@"),
+        "uvx" => ("uvx", "=="),
+        _ => return None,
+    };
+    let at = skip + server.args[skip..].iter().position(|a| !a.starts_with('-'))?;
+    let named = &server.args[at];
+    // "@scope/name@1.2.3": the version follows the last "@", which is not the first character.
+    let cut = if runtime == "npx" { named.char_indices().skip(1).filter(|(_, c)| *c == '@').map(|(i, _)| i).last()? } else { named.find(split)? };
+    let (package, version) = (&named[..cut], &named[cut + split.len()..]);
+    (IDENT.is_match(package) && VERSION.is_match(version)).then(|| Pinned { runtime, package: package.into(), version: version.into(), at })
+}
+
+/// Where a package's newest released version is told.
+pub fn latest_address(p: &Pinned) -> String {
+    if p.runtime == "npx" { format!("https://registry.npmjs.org/{}/latest", p.package.replace('/', "%2F")) } else { format!("https://pypi.org/pypi/{}/json", p.package) }
+}
+
+/// The version in that answer; None when it isn't an exact version.
+pub fn latest_in(p: &Pinned, answer: &Value) -> Option<String> {
+    let version = if p.runtime == "npx" { answer["version"].as_str() } else { answer["info"]["version"].as_str() };
+    version.filter(|v| VERSION.is_match(v)).map(String::from)
+}
+
+/// The same server at another version, to register in place of the one there: the same name,
+/// arguments and variables, with its stored secrets carried over (`secrets_from`). It goes through
+/// `registry::check_new` and the user's confirmation like any new server.
+pub fn at_version(server: &crate::registry::McpServer, p: &Pinned, version: &str) -> Result<crate::registry::NewMcp, String> {
+    if !VERSION.is_match(version) {
+        return Err("정확한 버전이 아니에요".into());
+    }
+    let mut args = server.args.clone();
+    *args.get_mut(p.at).ok_or("등록된 명령이 바뀌었어요")? = format!("{}{}{version}", p.package, if p.runtime == "npx" { "@" } else { "==" });
+    if args.iter().any(|a| !SAFE.is_match(a)) {
+        return Err("쓸 수 없는 글자가 있는 인자가 있어요".into());
+    }
+    let mut env = server.env.clone();
+    // A secret is named without a value: the stored one is taken over when it is registered.
+    env.extend(server.secrets.iter().map(|k| (k.clone(), String::new())));
+    Ok(crate::registry::NewMcp {
+        name: server.name.clone(),
+        command: std::iter::once(server.command.clone()).chain(args).map(|a| quote(&a)).collect::<Vec<_>>().join(" "),
+        env,
+        secrets: server.secrets.clone(),
+        secrets_from: Some(server.id.clone()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_pinned_server_is_found_and_moved_to_another_version() {
+        let server = |command: &str, args: &[&str]| crate::registry::McpServer { id: "mcp-1".into(), name: "docs".into(), command: command.into(), args: args.iter().map(|a| a.to_string()).collect(), env: [("LOG".to_string(), "warn".to_string())].into(), secrets: vec!["TOKEN".into()], enabled: true, ..Default::default() };
+        let npm = server("cmd", &["/c", "npx", "-y", "@acme/docs-mcp@1.2.3", "--root", "my docs"]);
+        let p = pinned(&npm).unwrap();
+        assert_eq!((p.runtime, p.package.as_str(), p.version.as_str()), ("npx", "@acme/docs-mcp", "1.2.3"));
+        assert_eq!(latest_address(&p), "https://registry.npmjs.org/@acme%2Fdocs-mcp/latest");
+        assert_eq!(latest_in(&p, &json!({"version": "1.3.0"})).as_deref(), Some("1.3.0"));
+        assert_eq!(latest_in(&p, &json!({"version": "next & more"})), None);
+        let new = at_version(&npm, &p, "1.3.0").unwrap();
+        assert_eq!((new.name.as_str(), new.command.as_str()), ("docs", "cmd /c npx -y @acme/docs-mcp@1.3.0 --root \"my docs\""));
+        assert_eq!((new.env.get("LOG").map(String::as_str), new.env.get("TOKEN").map(String::as_str), new.secrets.as_slice(), new.secrets_from.as_deref()), (Some("warn"), Some(""), &["TOKEN".to_string()][..], Some("mcp-1")));
+        // What comes out is what the registering check takes, and splits back into the same arguments.
+        let (_, checked, _) = crate::registry::check_new(vec![], vec![new.clone()]).unwrap();
+        assert_eq!(crate::registry::split_command(&checked[0].command), ["cmd", "/c", "npx", "-y", "@acme/docs-mcp@1.3.0", "--root", "my docs"]);
+        assert!(at_version(&npm, &p, "latest").is_err());
+
+        let py = server("uvx.exe", &["py-mcp==0.4.0"]);
+        let p = pinned(&py).unwrap();
+        assert_eq!((p.runtime, latest_address(&p).as_str(), latest_in(&p, &json!({"info": {"version": "0.5.0"}})).as_deref()), ("uvx", "https://pypi.org/pypi/py-mcp/json", Some("0.5.0")));
+        assert_eq!(at_version(&py, &p, "0.5.0").unwrap().command, "uvx.exe py-mcp==0.5.0");
+        // No exact version, or not a package at all: nothing to look up.
+        for (command, args) in [("npx", &["-y", "@acme/docs-mcp"][..]), ("npx", &["-y", "plain"]), ("npx", &["-y"]), ("node", &["server.js"]), ("uvx", &["py-mcp"]), ("cmd", &["/c", "dir"])] {
+            assert_eq!(pinned(&server(command, args)), None, "{command} {args:?}");
+        }
+    }
 
     fn one(server: Value) -> Offer {
         offers(&json!({"servers": [{"server": server}]})).remove(0)

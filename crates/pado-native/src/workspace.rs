@@ -41,6 +41,22 @@ pub enum SkillStage {
     /// What looking for skills found: Pado's suggestions, then repositories.
     Results(Vec<pado_core::skills::Hit>),
 }
+/// A registered server whose package has a newer release.
+#[derive(Clone)]
+pub struct McpUpdate {
+    pub id: String,
+    pub name: String,
+    pub package: String,
+    pub from: String,
+    pub to: String,
+}
+/// Looking for newer versions of the registered servers' packages.
+pub enum McpUpdates {
+    Idle,
+    Checking,
+    /// What is newer, and a line on the rest.
+    Found(Vec<McpUpdate>, String),
+}
 /// Looking for MCP servers in the registry.
 pub enum McpSearch {
     Idle,
@@ -119,6 +135,8 @@ pub struct Workspace {
     mcp_rx: Option<std::sync::mpsc::Receiver<Result<Vec<pado_core::market::Offer>, String>>>,
     /// What the line just put in the box still needs from the user, for a server found.
     pub mcp_needs: Vec<String>,
+    pub mcp_updates: McpUpdates,
+    mcp_updates_rx: Option<std::sync::mpsc::Receiver<(Vec<McpUpdate>, String)>>,
     pub pack_picked: Vec<String>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
@@ -530,6 +548,8 @@ impl Workspace {
             mcp_search: McpSearch::Idle,
             mcp_rx: None,
             mcp_needs: vec![],
+            mcp_updates: McpUpdates::Idle,
+            mcp_updates_rx: None,
             pack_picked: vec![],
             copy_new: false,
             copy_ok: false,
@@ -1396,6 +1416,52 @@ impl Workspace {
         });
         Ok(())
     }
+    /// Asks npm and PyPI whether the packages the registered servers are pinned to have a newer
+    /// release. Changes nothing: a newer one is offered, and taking it is a registration.
+    pub fn check_mcp_updates(&mut self) {
+        let pinned: Vec<(pado_core::registry::McpServer, pado_core::market::Pinned)> = self.mcp.iter().filter_map(|m| pado_core::market::pinned(m).map(|p| (m.clone(), p))).collect();
+        let total = self.mcp.len();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut newer, mut failed) = (vec![], vec![]);
+            for (server, p) in &pinned {
+                match crate::skillfetch::latest(p) {
+                    Ok(to) if to != p.version => newer.push(McpUpdate { id: server.id.clone(), name: server.name.clone(), package: p.package.clone(), from: p.version.clone(), to }),
+                    Ok(_) => {}
+                    Err(error) => failed.push(format!("{} ({error})", server.name)),
+                }
+            }
+            let mut note = if pinned.is_empty() { "버전을 고정해 등록한 npx·uvx 서버가 없어요.".to_string() } else if newer.is_empty() { format!("확인한 {}개가 모두 최신이에요.", pinned.len() - failed.len()) } else { format!("새 버전이 있는 서버 {}개.", newer.len()) };
+            if total > pinned.len() && !pinned.is_empty() {
+                note.push_str(&format!(" 직접 적은 명령이나 원격 서버 {}개는 확인하지 않아요.", total - pinned.len()));
+            }
+            if !failed.is_empty() {
+                note.push_str(&format!(" 확인하지 못한 것: {}", failed.join(", ")));
+            }
+            let _ = send.send((newer, note));
+        });
+        self.mcp_updates_rx = Some(receive);
+        self.mcp_updates = McpUpdates::Checking;
+    }
+    /// What registering a server at a newer version would run, with the lines a confirmation shows.
+    pub fn mcp_update_plan(&self, id: &str, to: &str) -> Result<(pado_core::registry::NewMcp, Vec<String>), String> {
+        let server = self.mcp.iter().find(|m| m.id == id).ok_or("그 서버가 목록에 없어요")?;
+        let p = pado_core::market::pinned(server).ok_or("버전을 고정한 패키지가 아니에요")?;
+        let new = pado_core::market::at_version(server, &p, to)?;
+        let (_, checked, lines) = pado_core::registry::check_new(vec![], vec![new])?;
+        Ok((checked.into_iter().next().ok_or("등록할 명령이 없어요")?, lines))
+    }
+    /// Registers the newer version and then takes the old entry off, its secrets carried over.
+    /// **Called after the system's own dialog showed the new command** (`Editor::mcp_update_dialog`).
+    pub fn update_mcp(&mut self, id: &str, new: pado_core::registry::NewMcp) -> Result<(), String> {
+        let (agents, mcp, _) = pado_core::registry::check_new(vec![], vec![new])?;
+        pado_core::registry::add_confirmed(&*self.host, agents, mcp)?;
+        self.mcp = pado_core::registry::remove(&*self.host, id)?.mcp;
+        if let McpUpdates::Found(list, _) = &mut self.mcp_updates {
+            list.retain(|u| u.id != id);
+        }
+        Ok(())
+    }
     /// Looks for MCP servers in the official registry. Nothing is registered by this.
     pub fn search_mcp(&mut self, query: &str) -> Result<(), String> {
         let query = query.trim().to_string();
@@ -2016,6 +2082,11 @@ impl Workspace {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(Ok((newer, note))) = self.mcp_updates_rx.as_ref().map(|rx| rx.try_recv()) {
+            self.mcp_updates_rx = None;
+            self.mcp_updates = McpUpdates::Found(newer, note);
+            changed = true;
+        }
         // A search of the MCP registry: has it come.
         if let Some(came) = self.mcp_rx.as_ref().map(|rx| rx.try_recv()) {
             use std::sync::mpsc::TryRecvError;

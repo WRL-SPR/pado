@@ -1,6 +1,6 @@
 //! GPUI workbench views, using the same backend that the compatibility shell calls. How they
 //! look is `ui.rs`: the old shell's ink and ivory.
-use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, SkillStage, View}};
+use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, McpUpdates, SkillStage, View}};
 use gpui::{div, prelude::*, px, *};
 
 /// A button of the rail: a drawing, with its name shown when the pointer rests on it.
@@ -561,8 +561,6 @@ impl Editor {
         .detach();
         true
     }
-    /// Taking a server off the list also removes the secret values kept for it, which do not come
-    /// back, so the user is asked in the system's own dialog first.
     /// A removed profile and its secrets do not come back, so the user is asked in the system's
     /// own dialog first.
     pub fn remove_profile_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -586,6 +584,37 @@ impl Editor {
         })
         .detach();
     }
+    /// A newer version is another program for every agent run to start, so it is registered like
+    /// any server: the exact command in the system's own dialog, and only on the user's yes.
+    pub fn mcp_update_dialog(&mut self, id: &str, to: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        let (new, lines) = match w.mcp_update_plan(id, to) {
+            Ok(plan) => plan,
+            Err(error) => {
+                w.error = error;
+                cx.notify();
+                return;
+            }
+        };
+        let detail = format!("{}\n\n등록하면 에이전트를 시작할 때마다 이 명령이 실행돼요. 지금 등록된 이전 버전은 목록에서 지우고, 저장해 둔 비밀값은 새 등록으로 옮겨요. 직접 고른 서버가 아니라면 취소하세요.", lines.join("\n"));
+        let id = id.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "이 MCP 서버를 새 버전으로 바꿀까요?", Some(&detail), &["바꾸기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.update_mcp(&id, new) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    /// Taking a server off the list also removes the secret values kept for it, which do not come
+    /// back, so the user is asked in the system's own dialog first.
     pub fn remove_mcp_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server) = self.workspace.as_ref().and_then(|w| w.mcp.iter().find(|m| m.id == id)) else { return };
         let after = if server.secrets.is_empty() { "목록에서 지워요. 다시 쓰려면 다시 등록해야 해요.".to_string() } else { format!("목록에서 지우고, 이 서버에 저장해 둔 비밀값({})도 자격 증명 관리자에서 지워요. 되돌릴 수 없어요.", server.secrets.join(", ")) };
@@ -885,6 +914,11 @@ impl Editor {
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
         let searching_skill = w.searching_skill;
         let (searching_mcp, mcp_needs) = (w.searching_mcp, w.mcp_needs.clone());
+        let mcp_updates = match &w.mcp_updates {
+            McpUpdates::Idle => McpUpdates::Idle,
+            McpUpdates::Checking => McpUpdates::Checking,
+            McpUpdates::Found(list, note) => McpUpdates::Found(list.clone(), note.clone()),
+        };
         let mcp_search = match &w.mcp_search {
             McpSearch::Idle => McpSearch::Idle,
             McpSearch::Loading(text) => McpSearch::Loading(text.clone()),
@@ -1147,6 +1181,12 @@ impl Editor {
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     })))
+                    .child(ui::secondary("native-mcp-updates", "업데이트 확인").tooltip(ui::tip("버전을 고정해 등록한 npx·uvx 서버에 새 버전이 있는지 npm과 PyPI에 물어요. 아무것도 바꾸지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.check_mcp_updates();
+                        }
+                        cx.notify();
+                    })))
                     .child(ui::secondary("native-mcp-search", "레지스트리에서 찾기").tooltip(ui::tip("공식 MCP 레지스트리에서 찾아요. 찾은 서버는 등록 줄로 채워 드리고, 등록은 확인 창을 거쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if let Some(w) = this.workspace.as_mut() {
                             w.input = Some(ai::Prompt::default());
@@ -1163,6 +1203,28 @@ impl Editor {
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     }))))
+                    .children(match mcp_updates {
+                        McpUpdates::Idle => None,
+                        McpUpdates::Checking => Some(ui::card().child(div().text_size(px(12.5)).child("새 버전을 확인하는 중…"))),
+                        McpUpdates::Found(list, note) => Some(ui::card()
+                            .gap(px(7.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).line_height(px(19.)).child(note))
+                                .child(ui::secondary("native-mcp-updates-close", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.mcp_updates = McpUpdates::Idle;
+                                    }
+                                    cx.notify();
+                                }))))
+                            .children(list.into_iter().enumerate().map(|(i, u)| {
+                                let (id, to) = (u.id.clone(), u.to.clone());
+                                div().flex().items_center().gap(px(8.)).pt(px(7.)).border_t_1().border_color(c(p.line))
+                                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                                        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(u.name.clone()))
+                                        .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("{} · {} → {}", u.package, u.from, u.to))))
+                                    .child(ui::secondary(("native-mcp-update", i), "새 버전으로").tooltip(ui::tip("확인 창에 새 명령이 나와요. 승인해야 바뀌어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.mcp_update_dialog(&id, &to, window, cx))))
+                            }))),
+                    })
                     .when(!mcp_needs.is_empty(), |v| v.child(ui::card().gap(px(5.)).border_color(c(p.warn_line))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("아래 칸의 줄에 더 적어야 하는 것"))
                         .children(mcp_needs.into_iter().map(|line| div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(line)))))

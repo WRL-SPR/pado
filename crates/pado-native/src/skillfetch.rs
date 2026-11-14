@@ -108,6 +108,28 @@ pub fn registry(query: &str) -> Result<Vec<pado_core::market::Offer>, String> {
     Ok(pado_core::market::offers(&serde_json::from_slice(&bytes).map_err(|_| "MCP 레지스트리 응답을 읽지 못했어요".to_string())?))
 }
 
+/// The newest released version of the package a registered server runs (npm or PyPI). Under
+/// `PADO_SKILL_HOST` the stand-in is asked instead (`/npm/…`, `/pypi/…`).
+pub fn latest(p: &pado_core::market::Pinned) -> Result<String, String> {
+    let real = pado_core::market::latest_address(p);
+    let at = match std::env::var("PADO_SKILL_HOST") {
+        Ok(_) if hosts().0.starts_with("http://") => real.replace("https://registry.npmjs.org", &format!("{}/npm", hosts().0.trim_end_matches("/api"))).replace("https://pypi.org/pypi", &format!("{}/pypi", hosts().0.trim_end_matches("/api"))),
+        _ => real,
+    };
+    let at = reqwest::Url::parse(&at).map_err(|_| "주소가 올바르지 않아요".to_string())?;
+    let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| "패키지 저장소에 연결하지 못했어요".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("패키지를 찾지 못했어요 ({})", response.status().as_u16()));
+    }
+    let mut bytes = Vec::new();
+    response.take(MAX_JSON + 1).read_to_end(&mut bytes).map_err(|_| "응답을 읽지 못했어요".to_string())?;
+    if bytes.len() as u64 > MAX_JSON {
+        return Err("응답이 너무 커요".into());
+    }
+    let answer = serde_json::from_slice(&bytes).map_err(|_| "응답을 읽지 못했어요".to_string())?;
+    pado_core::market::latest_in(p, &answer).ok_or_else(|| "최신 버전을 알 수 없어요".to_string())
+}
+
 /// Repositories tagged as agent skills that match the words, most starred first.
 pub fn search(query: &str) -> Result<Vec<skills::Hit>, String> {
     let (api, _) = hosts();
