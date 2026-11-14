@@ -189,6 +189,16 @@ impl Default for Board {
 }
 
 impl Board {
+    /// Removing a card also releases its dependants; running work is never removed.
+    /// Cleanup uses only the approved done ids, so work finished later is kept.
+    pub fn remove_items(&mut self, ids: &[String], done_only: bool) -> usize {
+        let removed: std::collections::HashSet<String> = self.items.iter()
+            .filter(|i| ids.contains(&i.id) && if done_only { i.status == Status::Done } else { i.status != Status::Doing })
+            .map(|i| i.id.clone()).collect();
+        self.items.retain(|i| !removed.contains(&i.id));
+        for item in &mut self.items { item.after.retain(|id| !removed.contains(id)); }
+        removed.len()
+    }
     pub fn item(&self, id: &str) -> Option<&Item> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -288,6 +298,22 @@ impl Flow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn removing_approved_done_cards_keeps_work_reviews_and_later_finished_cards() {
+        let mut b = Board { items: vec![
+            Item { id: "done".into(), status: Status::Done, ..Default::default() },
+            Item { id: "later".into(), status: Status::Done, ..Default::default() },
+            Item { id: "todo".into(), after: vec!["done".into(), "later".into()], ..Default::default() },
+            Item { id: "doing".into(), status: Status::Doing, ..Default::default() },
+            Item { id: "review".into(), status: Status::Review, ..Default::default() },
+        ], holds: vec![7], reviews: vec![Review::default()], ..Default::default() };
+        assert_eq!(b.remove_items(&["done".into(), "todo".into(), "review".into(), "doing".into()], true), 1);
+        assert_eq!(b.item("todo").unwrap().after, ["later"]);
+        assert!(b.item("review").is_some() && b.item("doing").is_some() && b.item("later").is_some());
+        assert_eq!((b.holds.clone(), b.reviews.len()), (vec![7], 1));
+        assert_eq!(b.remove_items(&["doing".into(), "review".into()], false), 1);
+        assert!(b.item("doing").is_some());
+    }
     #[test]
     fn reads_the_files_the_tauri_app_writes() {
         let board: Board = serde_json::from_str(

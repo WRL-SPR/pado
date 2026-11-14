@@ -607,6 +607,18 @@ mod tests {
     }
 
     #[test]
+    fn card_removal_uses_the_shared_rule_and_preserves_board_history() {
+        let b = Board { items: vec![
+            Item { id: "done".into(), title: "끝난 일".into(), status: "done".into(), ..Default::default() },
+            Item { id: "todo".into(), title: "다음 일".into(), status: "todo".into(), after: vec!["done".into()], ..Default::default() },
+        ], holds: vec![1], reviews: vec![Review::default()], ..Default::default() };
+        let next = without_items(b, &["done".into(), "todo".into()], true).unwrap();
+        assert_eq!(next.items.len(), 1);
+        assert!(next.items[0].after.is_empty());
+        assert_eq!((next.holds, next.reviews.len()), (vec![1], 1));
+    }
+
+    #[test]
     fn accepts_a_plain_board_and_reads_old_files() {
         assert!(
             check(&board(vec![
@@ -769,4 +781,13 @@ mod tests {
         }
         assert!(commit_paths(&[]).is_err());
     }
+}
+
+/// Shared card removal for both shells. It never touches tasks, snapshots or project files.
+pub fn without_items(board: Board, ids: &[String], done_only: bool) -> Result<Board, String> {
+    check(&board)?;
+    if ids.len() > MAX_ITEMS { return Err("한 번에 정리할 일은 200개까지예요".into()); }
+    let mut shared: pado_board::Board = serde_json::from_value(serde_json::to_value(board).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    shared.remove_items(ids, done_only);
+    serde_json::from_value(serde_json::to_value(shared).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
 }

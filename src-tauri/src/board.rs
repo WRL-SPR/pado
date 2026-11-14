@@ -71,3 +71,8 @@ pub async fn board_commit(
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[tauri::command]
+pub fn board_without_items(board: Board, ids: Vec<String>) -> Result<Board, String> {
+    pado_core::board::without_items(board, &ids, false)
+}

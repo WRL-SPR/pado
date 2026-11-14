@@ -121,13 +121,26 @@ export class WorkBoard {
     return null;
   }
 
-  remove(id: string) {
-    const it = this.item(id);
-    if (!it) return;
-    this.unhook(it.session, id);
-    // Items that waited for it stop waiting, rather than wait forever.
-    void this.save({ ...this.state.board, items: this.state.board.items.filter((i) => i.id !== id).map((i) => (i.after.includes(id) ? { ...i, after: i.after.filter((a) => a !== id) } : i)) });
-    this.log(`지움: ${it.title}`);
+  async remove(id: string) {
+    // A rule reply computed for an older board must not overwrite a worker's new result.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = this.state.board;
+      const it = before.items.find((i) => i.id === id);
+      if (!it) return;
+      try {
+        const next = await boardApi.withoutItems(before, [id]);
+        if (this.state.board !== before) continue;
+        if (next.items.some((i) => i.id === id)) {
+          this.say("error", "진행 중인 일은 먼저 멈춰 주세요.");
+          return;
+        }
+        this.unhook(it.session, id);
+        await this.save(next);
+        this.log(`지움: ${it.title}`);
+        return;
+      } catch (e) { this.say("error", `지우지 못했어요: ${e}`); return; }
+    }
+    this.say("error", "작업판이 바뀌고 있어요. 잠시 뒤 다시 지워 주세요.");
   }
 
   /**

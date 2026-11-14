@@ -451,6 +451,7 @@ export const worktree = {
 
 /** The folder's work board and its progress log; see src-tauri/src/board.rs. */
 export const boardApi = {
+  withoutItems: (board: Board, ids: string[]) => invoke<Board>("board_without_items", { board, ids }),
   load: (root: string) => invoke<{ board: Board; flow: Flow; progress: string[] }>("board_load", { root }),
   /** A flow that checks less shows a native confirmation first; null when declined. */
   setFlow: (root: string, flow: Flow) => invoke<Flow | null>("board_flow_set", { root, flow }),

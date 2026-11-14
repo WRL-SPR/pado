@@ -150,6 +150,7 @@ pub fn run() {
             profiles::profiles_remove,
             board::board_load,
             board::board_save,
+            board::board_without_items,
             board::board_flow_set,
             board::board_progress,
             board::board_commits,

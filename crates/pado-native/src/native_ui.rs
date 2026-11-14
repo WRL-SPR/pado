@@ -383,6 +383,24 @@ impl Editor {
         })
         .detach();
     }
+    pub fn clear_done_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_ref() else { return };
+        let Some(root) = w.root.clone() else { return };
+        let ids: Vec<String> = w.board.items.iter().filter(|i| i.status == "done").map(|i| i.id.clone()).collect();
+        if ids.is_empty() { return; }
+        let detail = format!("끝난 일 {}개의 작업판 카드와 그 카드를 기다리던 연결만 지워요. 진행 중·확인 대기·막힌 일은 남아요.\n\n대화, 파일, 커밋, 체크포인트와 최근 검토 기록은 지우지 않아요. 지운 카드는 되돌릴 수 없어요.\n\n폴더: {}", ids.len(), root.display());
+        let answer = window.prompt(PromptLevel::Warning, "끝난 일의 작업판 기록을 정리할까요?", Some(&detail), &["정리하기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.clear_done(&root, &ids) { w.error = e; }
+                    }
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
     pub fn workspace_submit(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(w) = self.workspace.as_mut() else {
             return false;
@@ -465,6 +483,8 @@ impl Editor {
         let writable = w.writable;
         let profile_label = w.profiles.iter().find(|p| p.id == w.profile).map(|p|p.name.clone()).unwrap_or_else(|| if w.profile.is_empty() { "없음".into() } else { "찾을 수 없음".into() });
         let profiles = w.profiles.iter().map(|p|(p.id.clone(),p.name.clone())).collect::<std::collections::HashMap<_,_>>();
+        let done_count = w.board.items.iter().filter(|i| i.status == "done").count();
+        let board_full = w.board.items.len() >= 200;
         let goal_mode = w.goal_mode;
         let planning = w.planning.is_some();
         let plan_problems = w.plan_problems.clone();
@@ -585,6 +605,8 @@ impl Editor {
             })
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
+                    .when(board_full, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child(if done_count > 0 { "작업판이 200개로 꽉 찼어요. 끝난 일을 정리하면 새 일을 적을 수 있어요." } else { "작업판이 200개로 꽉 찼어요. 정리할 끝난 일이 없으니 기존 일을 먼저 마쳐 주세요." })))
+                    .when(done_count > 0, |v| v.child(div().flex().child(ui::secondary("native-clear-done", format!("끝난 일 {done_count}개 정리")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clear_done_dialog(window, cx))))))
                     .child(div().flex().gap(px(6.))
                         .child(ui::segment("native-board-item", "할 일 적기", !goal_mode).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.goal_mode = false; } cx.notify(); })))
                         .child(ui::segment("native-board-goal", "목표 쪼개기", goal_mode).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -594,7 +616,17 @@ impl Editor {
                         .child(ui::secondary("native-plan-refresh", "계획 검사").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.check_plan(None) { w.error = e; } } cx.notify(); }))))
                     .when(goal_mode, |v| v.child(ui::muted(format!("{}에게 해도 지도를 붙여 읽기 전용으로 계획을 청해요. 만든 일은 '결정했어요'를 눌러야 시작해요.", agent))))
                     .when(planning, |v| v.child(ui::muted("계획을 기다리는 중이에요… 작업 탭에서 대화를 보거나 중지할 수 있어요.")))
-                    .children(plan_problems.into_iter().enumerate().map(|(n, problem)| {
+                    // An item with no range is one line for all of them, and the rest stop at five cards:
+                    // a full board would otherwise bury its items under two hundred warnings.
+                    .when(plan_problems.iter().filter(|problem| problem["kind"] == "norange").count() > 0, |v| {
+                        let unranged = plan_problems.iter().filter(|problem| problem["kind"] == "norange").count();
+                        v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(format!("범위가 없는 일 {unranged}개는 다른 일과 겹치는지 알 수 없어요. 카드의 '범위 적기'로 정해요.")))
+                    })
+                    .when(plan_problems.iter().filter(|problem| problem["kind"] != "norange").count() > 5, |v| {
+                        let more = plan_problems.iter().filter(|problem| problem["kind"] != "norange").count() - 5;
+                        v.child(ui::muted(format!("계획 문제가 {more}개 더 있어요. 아래 것부터 풀면 이어서 보여요.")).text_size(px(12.)))
+                    })
+                    .children(plan_problems.into_iter().enumerate().filter(|(_, problem)| problem["kind"] != "norange").take(5).map(|(n, problem)| {
                         div().flex().flex_col().gap(px(6.)).px(px(12.)).py(px(10.)).rounded(px(ui::RADIUS)).border_1().border_color(c(p.warn_line)).bg(c(p.sunken))
                             .child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(problem["text"].as_str().unwrap_or("").to_string()))
                             .when(!problem["contract"].is_null(), |v| v.child(ui::secondary(("native-contract", n), "선언을 먼저 정하는 일 만들기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.add_contract(n) { w.error = e; } } cx.notify(); }))))

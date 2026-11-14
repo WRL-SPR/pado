@@ -774,6 +774,16 @@ impl Workspace {
             host.emit("native-profiles", json!({"profiles":result.as_ref().ok(),"error":result.as_ref().err()}));
         });
     }
+    /// Only after the user approved these ids in the system dialog.
+    pub fn clear_done(&mut self, root: &Path, ids: &[String]) -> Result<(), String> {
+        if self.root.as_deref() != Some(root) { return Err("폴더가 바뀌었어요. 정리하지 않았어요".into()); }
+        let next = board::without_items(self.board.clone(), ids, true)?;
+        let previous = std::mem::replace(&mut self.board, next);
+        if let Err(error) = self.save_board() { self.board = previous; return Err(error); }
+        self.error.clear();
+        self.together = None;
+        Ok(())
+    }
     pub fn cycle_profile(&mut self, item: Option<&str>) -> Result<(), String> {
         let current = item.and_then(|id| self.board.items.iter().find(|i| i.id == id)).map(|i|i.profile.as_str()).unwrap_or(&self.profile);
         let next = if current.is_empty() { self.profiles.first().map(|p|p.id.clone()).unwrap_or_default() } else {

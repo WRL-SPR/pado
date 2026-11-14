@@ -3792,6 +3792,7 @@ name = "pado-core"
 version = "0.1.0"
 dependencies = [
  "keyring",
+ "pado-board",
  "portable-pty",
  "serde",
  "serde_json",
