@@ -15,13 +15,15 @@ const SKIP: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".nex
 
 pub struct Finder {
     pub prompt: ai::Prompt,
+    pub content: Option<crate::search::Search>,
     /// Paths under the folder, with `/` between the parts.
     pub files: Vec<String>,
     /// The listing still on its way from another thread.
-    pub job: Option<Receiver<Vec<String>>>,
+    pub job: Option<Receiver<(Vec<String>, bool)>>,
     /// The matches for `ranked_for`, best first, and the one the keys are on.
     pub hits: Vec<usize>,
     pub at: usize,
+    pub truncated: bool,
     ranked_for: Option<String>,
 }
 
@@ -31,16 +33,37 @@ impl Finder {
         let (tx, rx) = std::sync::mpsc::channel();
         let root = root.to_path_buf();
         std::thread::spawn(move || {
-            let _ = tx.send(files(&root));
+            let _ = tx.send(listing(&root, None));
         });
-        Finder { prompt: ai::Prompt::default(), files: vec![], job: Some(rx), hits: vec![], at: 0, ranked_for: None }
+        Finder { prompt: ai::Prompt::default(), content: None, files: vec![], job: Some(rx), hits: vec![], at: 0, truncated: false, ranked_for: None }
+    }
+    pub fn content(source: crate::search::Source, query: &str) -> Finder {
+        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), files: vec![], job: None, hits: vec![], at: 0, truncated: false, ranked_for: None };
+        finder.prompt.replace(None, query, None, false);
+        finder.prompt.selection = 0..finder.prompt.text.encode_utf16().count();
+        finder
     }
     /// Takes the listing if it has arrived. True when something changed.
     pub fn poll(&mut self) -> bool {
+        if self.content.is_some() {
+            self.refresh();
+            let content = self.content.as_mut().unwrap();
+            let changed = content.poll();
+            if changed {
+                self.files = content.results.hits.iter().map(|h| {
+                    let path = match &content.source { crate::search::Source::Folder(root) => h.path.strip_prefix(root).unwrap_or(&h.path), _ => std::path::Path::new(h.path.file_name().unwrap_or_default()) };
+                    format!("{}:{}:{}  {}", path.display(), h.found.line+1, h.found.column+1, h.found.preview)
+                }).collect();
+                self.hits = (0..self.files.len()).collect();
+                self.at = 0;
+            }
+            return changed;
+        }
         let Some(job) = &self.job else { return false };
         match job.try_recv() {
-            Ok(files) => {
+            Ok((files, truncated)) => {
                 self.files = files;
+                self.truncated = truncated;
                 self.job = None;
                 self.ranked_for = None;
                 true
@@ -54,6 +77,16 @@ impl Finder {
     }
     /// Brings the matches up to date with what is typed.
     pub fn refresh(&mut self) {
+        if let Some(content) = self.content.as_mut() {
+            if self.prompt.marked.is_none() && self.ranked_for.as_deref() != Some(&self.prompt.text) {
+                content.query(&self.prompt.text);
+                self.files.clear();
+                self.hits.clear();
+                self.at = 0;
+                self.ranked_for = Some(self.prompt.text.clone());
+            }
+            return;
+        }
         if self.ranked_for.as_deref() != Some(self.prompt.text.as_str()) {
             self.hits = rank(&self.files, &self.prompt.text, SHOWN);
             self.at = 0;
@@ -71,32 +104,45 @@ impl Finder {
 }
 
 /// The files under `root`, nearest the top first, at most `LIMIT`. Links are not followed.
-pub fn files(root: &Path) -> Vec<String> {
+#[cfg(test)]
+pub fn files(root: &Path) -> Vec<String> { listing(root, None).0 }
+
+/// At most LIMIT directory entries and three seconds, including empty directories.
+/// Links are skipped and cancellation also interrupts directory listing.
+pub fn listing(root: &Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> (Vec<String>, bool) {
+    use std::sync::atomic::Ordering;
+    let began = std::time::Instant::now();
+    let stopped = || began.elapsed() > std::time::Duration::from_secs(3) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let mut out = vec![];
     let mut folders = std::collections::VecDeque::from([(root.to_path_buf(), String::new())]);
+    let mut count = 0;
+    let mut partial = false;
     while let Some((folder, prefix)) = folders.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
+        if stopped() { return (out, true); }
+        let Ok(entries) = std::fs::read_dir(&folder) else { partial = true; continue };
+        let mut sorted = vec![];
         for entry in entries {
+            let Ok(entry) = entry else { partial = true; continue };
+            if stopped() { return (out, true); }
+            if count >= LIMIT { break; }
+            count += 1;
+            sorted.push(entry);
+        }
+        sorted.sort_by_key(|e| e.file_name());
+        for entry in sorted {
+            if stopped() { return (out, true); }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_symlink() {
-                continue;
-            }
+            let Ok(kind) = entry.file_type() else { partial = true; continue };
+            if kind.is_symlink() { continue; }
             if kind.is_dir() {
-                if !SKIP.contains(&name.as_str()) {
-                    folders.push_back((entry.path(), format!("{prefix}{name}/")));
-                }
-            } else {
+                if !SKIP.contains(&name.as_str()) { folders.push_back((entry.path(), format!("{prefix}{name}/"))); }
+            } else if kind.is_file() {
                 out.push(format!("{prefix}{name}"));
-                if out.len() >= LIMIT {
-                    return out;
-                }
             }
         }
+        if count >= LIMIT { return (out, true); }
     }
-    out
+    (out, partial)
 }
 
 /// How well `path` answers `query`, lower being better; None when it doesn't.
@@ -145,6 +191,28 @@ pub fn rank(files: &[String], query: &str, limit: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_results_survive_refresh_and_a_changed_query_replaces_them() {
+        let source = crate::search::Source::Buffer { path: "notes.txt".into(), text: ropey::Rope::from_str("한글🙂 한글\r\nnext"), epoch: 1, revision: 0 };
+        let mut finder = Finder::content(source, "한글");
+        let wait = |finder: &mut Finder| {
+            for _ in 0..200 {
+                finder.poll();
+                if !finder.content.as_ref().unwrap().waiting() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("search did not finish");
+        };
+        wait(&mut finder);
+        assert_eq!(finder.hits.len(), 2);
+        finder.refresh();
+        assert_eq!(finder.hits.len(), 2);
+        finder.prompt.replace(Some(0..2), "next", None, false);
+        wait(&mut finder);
+        assert_eq!(finder.hits.len(), 1);
+        assert!(finder.files[0].contains("notes.txt:2:1"));
+    }
 
     #[test]
     fn a_few_letters_find_the_file_and_its_own_name_counts_most() {

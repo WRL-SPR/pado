@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
 mod finder;
+mod search;
 mod git_info;
 mod workspace;
 mod native_ui;
@@ -38,7 +39,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious,
     ]
 );
 
@@ -111,6 +112,8 @@ struct Editor {
     sidebar: bool,
     /// The box that opens a file by a few letters of its name, while it is up.
     finder: Option<finder::Finder>,
+    last_find: String,
+    search_next: Option<bool>,
     /// When each open file was last written on disk, as Pado last read or saved it: a file that
     /// has changed since (an agent, a terminal) is read again. Only open files are in here.
     on_disk: HashMap<PathBuf, std::time::SystemTime>,
@@ -205,6 +208,8 @@ impl Editor {
             tree: None,
             sidebar: true,
             finder: None,
+            last_find: String::new(),
+            search_next: None,
             on_disk: HashMap::new(),
             finder_focus: cx.focus_handle(),
             finder_bounds: None,
@@ -478,7 +483,24 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
-        if self.finder.as_mut().is_some_and(|f| f.poll()) { cx.notify(); }
+        if self.finder.as_mut().is_some_and(|f| f.poll()) {
+            if let Some(back) = self.search_next {
+                if let Some(f) = self.finder.as_mut().filter(|f| f.content.as_ref().is_some_and(|s| !s.waiting())) {
+                    if let Some(content) = &f.content {
+                        f.at = if back {
+                            content.results.hits.iter().rposition(|h| h.found.range.start < self.anchor.min(self.head)).unwrap_or(content.results.hits.len().saturating_sub(1))
+                        } else {
+                            content.results.hits.iter().position(|h| h.found.range.start >= self.anchor.max(self.head)).unwrap_or(0)
+                        };
+                    }
+                    self.search_next = None;
+                    // No Window is needed for selection; focus returns on the next explicit action.
+                    self.apply_search_hit(cx);
+                    self.finder = None;
+                }
+            }
+            cx.notify();
+        }
         // The wave that shows an agent at work moves with this tick, and only while one works.
         if self.workspace.as_ref().is_some_and(|w| !w.busy.is_empty() || w.measuring || w.checking_together) { cx.notify(); }
         if let Some(job) = &self.syntax_job {
@@ -1233,6 +1255,77 @@ impl Editor {
         }
         cx.notify();
     }
+    fn find_text(&mut self, _: &FindText, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_text_search(false, window, cx);
+    }
+    fn find_folder(&mut self, _: &FindFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_text_search(true, window, cx);
+    }
+    fn open_text_search(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let source = if folder {
+            let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else { self.note = "폴더를 먼저 열어 주세요".into(); return cx.notify() };
+            search::Source::Folder(root)
+        } else {
+            let Some(path) = self.path.clone() else { self.note = "파일을 먼저 열어 주세요".into(); return cx.notify() };
+            search::Source::Buffer { path, text: self.text().clone(), epoch: self.document_epoch, revision: self.buffer.revision() }
+        };
+        let selected = if self.selection().len() <= 2000 { self.selected_text().filter(|s| !s.contains(['\r', '\n']) && s.len() <= 8192) } else { None };
+        let query = selected.unwrap_or_else(|| self.last_find.clone());
+        if let Some(w) = self.workspace.as_mut() { w.typing = false; }
+        self.search_next = None;
+        self.finder = Some(finder::Finder::content(source, &query));
+        window.focus(&self.finder_focus);
+        cx.notify();
+    }
+    fn find_next(&mut self, _: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_text(false, window, cx);
+    }
+    fn find_previous(&mut self, _: &FindPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_text(true, window, cx);
+    }
+    fn next_text(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.last_find.is_empty() { return self.find_text(&FindText, window, cx); }
+        self.open_text_search(false, window, cx);
+        if let Some(f) = self.finder.as_mut() {
+            f.prompt.replace(Some(0..f.prompt.text.encode_utf16().count()), &self.last_find, None, false);
+            self.search_next = Some(back);
+        }
+        // The result returns to the editor without leaving focus on a vanished search box.
+        window.focus(&self.focus);
+    }
+    fn apply_search_hit(&mut self, cx: &mut Context<Self>) {
+        let Some(finder) = &self.finder else { return };
+        let Some(content) = &finder.content else { return };
+        let query = finder.prompt.text.clone();
+        self.last_find = query.clone();
+        let Some(hit) = content.results.hits.get(finder.at).cloned() else {
+            self.note = if content.results.error.is_empty() { "맞는 내용이 없어요".into() } else { content.results.error.clone().into() };
+            return cx.notify();
+        };
+        if let search::Source::Folder(root) = &content.source {
+            if self.tree.as_ref().is_none_or(|tree| tree.root() != root) {
+                self.note = "폴더가 바뀌었어요. 다시 찾아 주세요".into(); return cx.notify();
+            }
+        }
+        if let search::Source::Buffer { path, epoch, revision, .. } = &content.source {
+            if self.path.as_ref() != Some(path) || self.document_epoch != *epoch || self.buffer.revision() != *revision {
+                self.note = "파일이 바뀌었어요. 다시 찾아 주세요".into(); return cx.notify();
+            }
+        }
+        if self.path.as_ref() != Some(&hit.path) { self.load(hit.path.clone(), cx); }
+        if self.path.as_ref() != Some(&hit.path) || hit.found.range.end > self.text().len_chars() || self.text().slice(hit.found.range.clone()).to_string() != query {
+            self.note = "검색 뒤 파일 내용이 달라졌어요. 다시 찾아 주세요".into(); return cx.notify();
+        }
+        self.invalidate_ai();
+        self.more.clear();
+        self.anchor = hit.found.range.start;
+        self.head = hit.found.range.end;
+        self.marked = None;
+        self.goal_col = None;
+        self.scroll = (hit.found.line as f32 - (self.rows as f32 / 3.).floor()).max(0.);
+        self.note = format!("{}:{} · F3 다음 · Shift+F3 이전", file_name(&hit.path), hit.found.line+1).into();
+        cx.notify();
+    }
     /// Ctrl+P: the box that opens a file by a few letters of its name.
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else {
@@ -1240,11 +1333,13 @@ impl Editor {
             return cx.notify();
         };
         if let Some(w) = self.workspace.as_mut() { w.typing = false; }
+        self.search_next = None;
         self.finder = Some(finder::Finder::open(&root));
         window.focus(&self.finder_focus);
         cx.notify();
     }
     fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_next = None;
         self.finder = None;
         self.finder_bounds = None;
         window.focus(&self.focus);
@@ -1252,6 +1347,12 @@ impl Editor {
     }
     /// Opens the file the box's keys are on.
     fn finder_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finder.as_ref().is_some_and(|f| f.prompt.marked.is_some()) { return; }
+        if self.finder.as_ref().is_some_and(|f| f.content.as_ref().is_some_and(|s| s.waiting())) { return; }
+        if self.finder.as_ref().is_some_and(|f| f.content.is_some()) {
+            self.apply_search_hit(cx);
+            return self.close_finder(window, cx);
+        }
         let picked = self.finder.as_ref().and_then(|f| f.chosen().map(String::from));
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
         self.close_finder(window, cx);
@@ -1715,6 +1816,8 @@ impl Render for Editor {
                 .child(ui::kbd("Ctrl P"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(ui::secondary("find-in-file", "파일 안").tooltip(ui::tip("파일 안 찾기 (Ctrl+F)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.find_text(&FindText, window, cx))))
+            .child(ui::secondary("find-in-folder", "폴더 내용").tooltip(ui::tip("폴더 전체 찾기 (Ctrl+Shift+F)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.find_folder(&FindFolder, window, cx))))
             .child(div().flex().gap(px(2.)).pr(px(8.))
                 .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
                 .child(ui::icon_button("toggle-panel", "panel-right", 16., panel_open).tooltip(ui::tip("작업 패널 보기/숨기기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -1737,7 +1840,11 @@ impl Render for Editor {
         };
         let (left_gap, right_gap) = (has_side.then(|| splitter(1)), has_panel.then(|| splitter(2)));
         let shortcut = |what: &'static str, keys: &[&'static str]| div().flex().items_center().gap(px(18.)).child(div().w(px(120.)).flex().justify_end().child(what)).child(div().w(px(120.)).flex().gap(px(4.)).children(keys.iter().map(|k| ui::kbd(k))));
-        div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open)).on_action(cx.listener(Self::focus_agent))
+        div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open))
+        .on_action(cx.listener(Self::find_text))
+        .on_action(cx.listener(Self::find_folder))
+        .on_action(cx.listener(Self::find_next))
+        .on_action(cx.listener(Self::find_previous)).on_action(cx.listener(Self::focus_agent))
         // A gap between panels being dragged: the pointer may be anywhere in the window meanwhile.
         .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
             match this.resizing {
@@ -1963,6 +2070,10 @@ fn main() {
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
             KeyBinding::new("ctrl-q", Quit, None),
             KeyBinding::new("ctrl-p", QuickOpen, None),
+            KeyBinding::new("ctrl-f", FindText, None),
+            KeyBinding::new("ctrl-shift-f", FindFolder, None),
+            KeyBinding::new("f3", FindNext, Some("Editor")),
+            KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
             KeyBinding::new("ctrl-l", FocusAgent, None),
             KeyBinding::new("up", Up, Some("Finder")),
             KeyBinding::new("down", Down, Some("Finder")),

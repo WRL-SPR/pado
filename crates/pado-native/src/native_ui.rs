@@ -1230,9 +1230,19 @@ impl Editor {
         finder.refresh();
         let p = pal();
         let typed = finder.prompt.text.clone();
-        let reading = finder.job.is_some();
-        let full = finder.files.len() >= crate::finder::LIMIT;
-        let rows: Vec<(usize, String, bool)> = finder.hits.iter().enumerate().map(|(i, hit)| (i, finder.files[*hit].clone(), i == finder.at)).collect();
+        let content = finder.content.is_some();
+        let folder_search = finder.content.as_ref().is_some_and(|s| s.folder());
+        let reading = finder.job.is_some() || finder.content.as_ref().is_some_and(|s| s.waiting());
+        let count = finder.hits.len();
+        let detail = finder.content.as_ref().map(|s| {
+            if !s.results.error.is_empty() { return s.results.error.clone(); }
+            format!("{}곳{} · 글자 그대로 · 대소문자 구분{}{}",
+                count, if s.results.limited { " 이상 (한도에 닿아 일부만 찾았어요)" } else { "" },
+                if folder_search { " · 디스크 기준" } else { " · 미저장 내용 포함" },
+                if s.results.skipped > 0 { format!(" · 읽지 않은 파일 {}개", s.results.skipped) } else { String::new() })
+        });
+        let full = !content && finder.truncated;
+        let rows: Vec<(usize, String, bool)> = finder.hits.iter().enumerate().skip(if content { finder.at / crate::finder::SHOWN * crate::finder::SHOWN } else { 0 }).take(crate::finder::SHOWN).map(|(i, hit)| (i, finder.files[*hit].clone(), i == finder.at)).collect();
         let entity = cx.entity();
         let focus = self.finder_focus.clone();
         Some(
@@ -1295,14 +1305,14 @@ impl Editor {
                                     .size_full(),
                                 )
                                 .child(ui::icon("search", 16., p.fg3))
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if typed.is_empty() { p.fg4 } else { p.fg })).child(if typed.is_empty() { "▏파일 이름 몇 글자".to_string() } else { format!("{typed}▏") }))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if typed.is_empty() { p.fg4 } else { p.fg })).child(if typed.is_empty() { if content { if folder_search { "▏폴더 전체에서 찾을 내용".to_string() } else { "▏파일 안에서 찾을 내용".to_string() } } else { "▏파일 이름 몇 글자".to_string() } } else { format!("{typed}▏") }))
                                 .child(ui::kbd("Esc")),
                         )
                         .child(
                             div().p(px(6.)).flex().flex_col()
-                                .when(rows.is_empty(), |v| v.child(div().p(px(8.)).text_color(c(p.fg3)).child(if reading { "파일을 읽는 중이에요…" } else { "맞는 파일이 없어요." })))
+                                .when(rows.is_empty(), |v| v.child(div().p(px(8.)).text_color(c(p.fg3)).child(if reading { "찾는 중이에요…" } else if content { "맞는 내용이 없어요." } else { "맞는 파일이 없어요." })))
                                 .children(rows.into_iter().map(|(i, path, on)| {
-                                    let (folder, name) = match path.rsplit_once('/') {
+                                    let (folder, name) = match path.rsplit_once('/').filter(|_| !content) {
                                         Some((folder, name)) => (folder.to_string(), name.to_string()),
                                         None => (String::new(), path.clone()),
                                     };
@@ -1319,8 +1329,8 @@ impl Editor {
                                         .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
                                         .cursor(CursorStyle::PointingHand)
                                         .child(ui::file_icon(&name))
-                                        .child(div().flex_none().whitespace_nowrap().child(name))
-                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder))
+                                        .child(div().min_w(px(0.)).when(content, |v| v.flex_1().overflow_hidden().text_ellipsis()).when(!content, |v| v.flex_none()).whitespace_nowrap().child(name))
+                                        .when(!content, |v| v.child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder)))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                             if let Some(f) = this.finder.as_mut() {
                                                 f.at = i;
@@ -1329,7 +1339,8 @@ impl Editor {
                                             this.finder_pick(window, cx);
                                         }))
                                 }))
-                                .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(format!("파일이 많아서 앞의 {}개 안에서만 찾아요.", crate::finder::LIMIT)))),
+                                .when_some(detail, |v, detail| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(detail).child("↑↓ 결과 이동 · Enter 열기 · Esc 닫기")))
+                                .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(format!("목록을 일부만 읽었어요 (항목 {}개·3초까지).", crate::finder::LIMIT)))),
                         ),
                 ),
         )
