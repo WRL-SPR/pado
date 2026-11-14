@@ -45,6 +45,8 @@ pub struct Workspace {
     pub typing: bool,
     /// The board item whose range is being written in the box, by id.
     pub ranging: Option<String>,
+    /// The waiting board item being sent back, by id: the box holds what is wrong with it.
+    pub returning: Option<String>,
     /// The folder's test command as the user confirmed it, and what Pado would suggest.
     pub tests: pado_core::testrun::Info,
     pub agent: String,
@@ -227,6 +229,24 @@ pub fn parse_range(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The record of one look the user took at a waiting item: how long it had waited, how often
+/// Pado had sent it back first, what its report flagged, and whether the user sent it back. The
+/// board keeps the newest of these; they are what shows whether looking gets quicker and whether
+/// the report points at real trouble.
+pub fn review_record(item: &pado_board::Item, flow: &pado_board::Flow, commit: bool, sent_back: bool, now: u64) -> board::Review {
+    let since = if item.waiting > 0 { item.waiting } else { item.updated };
+    board::Review {
+        at: now,
+        waited: now.saturating_sub(since) / 1000,
+        bounces: item.bounces,
+        flags: pado_board::review::flags_of(item, flow, commit).iter().filter_map(|look| serde_json::to_value(look).ok()?.as_str().map(String::from)).collect(),
+        sent_back,
+    }
+}
+
+/// A week, in milliseconds: how far back the board's numbers look.
+pub const WEEK: u64 = 7 * 24 * 3600 * 1000;
+
 /// One board type as the other: the two crates keep the same fields under the same names.
 fn recast<A: serde::Serialize, B: serde::de::DeserializeOwned>(value: &A) -> Result<B, String> {
     serde_json::from_value(serde_json::to_value(value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
@@ -283,6 +303,7 @@ impl Workspace {
             index: Arc::new(pado_index::service::Service::start()?),
             runs: HashMap::new(),
             ranging: None,
+            returning: None,
             tests: Default::default(),
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
@@ -664,7 +685,9 @@ impl Workspace {
                 .count()
                 >= f.review_limit as usize
         {
-            return Err("검토 줄이 찼어요. 먼저 결과를 확인해 주세요".into());
+            self.note_hold();
+            let _ = self.save_board();
+            return Err(format!("확인을 기다리는 일이 {}개예요. 먼저 그것들을 확인해 주세요.", f.review_limit));
         }
         // What Pado read of the code beforehand goes with the item, so the worker starts from the
         // right files instead of searching for them: its range's outlines, or with no range the
@@ -700,22 +723,107 @@ impl Workspace {
         self.selected = Some(session);
         self.request_review();
     }
+    /// Keeps the record of a look the user took, the newest two hundred of them.
+    fn note_review(&mut self, id: &str, sent_back: bool) {
+        let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
+        let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return };
+        self.board.reviews.push(review_record(&item, &flow, self.board.commit, sent_back, now()));
+        let extra = self.board.reviews.len().saturating_sub(pado_board::REVIEW_KEEP);
+        self.board.reviews.drain(..extra);
+    }
+    /// The review queue's limit held new work back: counted, at most once a minute.
+    fn note_hold(&mut self) {
+        let now = now();
+        if now.saturating_sub(self.board.holds.last().copied().unwrap_or(0)) < 60_000 {
+            return;
+        }
+        self.board.holds.push(now);
+        let extra = self.board.holds.len().saturating_sub(pado_board::REVIEW_KEEP);
+        self.board.holds.drain(..extra);
+    }
+    /// The week's numbers, for the board: None when there is nothing to say yet.
+    pub fn tally(&self) -> Option<pado_board::review::Tally> {
+        let board = recast::<_, pado_board::Board>(&self.board).ok()?;
+        let tally = pado_board::review::tally(&board.reviews, &board.holds, now().saturating_sub(WEEK));
+        (tally.reviews > 0 || tally.holds > 0).then_some(tally)
+    }
     pub fn approve(&mut self, id: &str) -> Result<(), String> {
-        let item = self
-            .board
-            .items
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or("할 일이 없어요")?;
-        if item.status != "review" {
+        if self.board.items.iter().find(|i| i.id == id).ok_or("할 일이 없어요")?.status != "review" {
             return Err("확인 대기 중인 일만 완료할 수 있어요".into());
         }
+        self.note_review(id, false);
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
         item.status = "done".into();
-        item.reason = "사용자가 직접 검토해 완료".into();
+        item.reason = String::new();
+        item.checked = if item.checked.is_empty() { "사용자가 확인".into() } else { format!("{}, 사용자가 확인", item.checked) };
+        item.stopped = String::new();
+        item.signals.clear();
         item.waiting = 0;
         item.updated = now();
         self.save_board()?;
         self.commit_item(id);
+        self.hand_next();
+        Ok(())
+    }
+    /// The user looked and it isn't right: back to the session that did it, with what is wrong.
+    pub fn send_back(&mut self, id: &str, why: &str) -> Result<(), String> {
+        let why = why.trim();
+        if why.is_empty() {
+            return Err("무엇이 잘못됐는지 적어 주세요".into());
+        }
+        let item = self.board.items.iter().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        if item.status != "review" {
+            return Err("확인을 기다리는 일만 돌려보낼 수 있어요".into());
+        }
+        let session = item.session.clone();
+        if !self.tasks.iter().any(|t| t["id"] == session.as_str()) {
+            return Err("이 일을 맡았던 작업이 없어요".into());
+        }
+        if self.busy.contains_key(&session) {
+            return Err("그 작업의 에이전트가 아직 일하는 중이에요".into());
+        }
+        let text = format!("{} 사용자가 확인했는데 아직 끝나지 않았어요: {}\n고친 뒤 마지막 줄에 `결과: `를 다시 적어 주세요.", pado_board::rules::tag(id), why.chars().take(2000).collect::<String>());
+        self.note_review(id, true);
+        self.selected = Some(session);
+        self.send(text)?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        item.status = "doing".into();
+        item.reason = String::new();
+        item.bounces = 0;
+        if item.stopped.is_empty() {
+            item.stopped = "manual".into();
+        }
+        item.waiting = 0;
+        item.updated = now();
+        self.save_board()
+    }
+    /// The flow's "다음 일 자동": when an item closes, the next ready one is handed out without
+    /// being asked. Not past the review queue's limit, and never an item that clashes with work
+    /// in progress. Here the next item gets a session of its own.
+    fn hand_next(&mut self) {
+        if !self.flow.auto_next || !self.busy.is_empty() {
+            return;
+        }
+        let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) else { return };
+        let Some(next) = pado_board::rules::next_for(&board, None).map(|i| (i.id.clone(), i.title.clone())) else { return };
+        if pado_board::review::queue_full(&board, &flow) {
+            self.note_hold();
+            self.error = format!("확인을 기다리는 일이 {}개라서 다음 일 '{}'을(를) 자동으로 넘기지 않았어요. 확인한 뒤에 넘겨 주세요.", flow.review_limit, next.1);
+            let _ = self.save_board();
+            return;
+        }
+        if let Err(error) = self.assign(&next.0) {
+            self.error = format!("다음 일 '{}'을(를) 넘기지 못했어요. {error}", next.1);
+        }
+    }
+    /// Whether the next ready item is handed out when one closes. Turning it on has Pado do more
+    /// on its own: `confirmed` says the user has just agreed to that in the system's own dialog.
+    pub fn set_auto_next(&mut self, on: bool, confirmed: bool) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let mut flow = board::board_load(&*self.host, &self.places, root.clone())?.flow;
+        flow.auto_next = on;
+        let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
+        self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
         Ok(())
     }
     /// Commits a finished item's own files as one commit, when the folder's board asks for it.
@@ -923,8 +1031,12 @@ impl Workspace {
                         host.emit("native-settled", again);
                     });
                 }
+                let closed = !done.is_empty();
                 for id in done {
                     self.commit_item(&id);
+                }
+                if closed {
+                    self.hand_next();
                 }
                 // Work that didn't pass goes back to the session that did it, with only what failed.
                 let task = id.to_string();
@@ -1327,6 +1439,23 @@ mod tests {
         let plain = Item { tests: false, ..it.clone() };
         let (plain, _) = settle(&plain, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), None, &files, &[], 7);
         assert!(plain.status == Status::Review && plain.stopped == Some(Stage::Manual) && !plain.ran.contains(&Stage::Tests));
+    }
+    #[test]
+    fn a_look_the_user_took_is_recorded_with_what_the_report_flagged() {
+        use pado_board::{Flow, Item, Stage, Status};
+        let waiting = Item { id: "a".into(), status: Status::Review, manual: "직접 확인".into(), waiting: 10_000, updated: 5_000, bounces: 1, changed: vec!["src/a.ts".into()], signals: vec!["주의: CI 설정이 바뀌었어요".into()], ran: vec![Stage::Danger], stopped: Some(Stage::Manual), ..Default::default() };
+        let record = review_record(&waiting, &Flow::default(), false, true, 70_000);
+        // A minute of waiting, sent back once by Pado, flagged for a signal and for having been sent back.
+        assert_eq!((record.at, record.waited, record.bounces, record.sent_back), (70_000, 60, 1, true));
+        assert_eq!(record.flags, ["signal", "bounced"]);
+        // A clean item flags nothing; one that never noted when it began waiting counts from its last change.
+        let clean = Item { waiting: 0, bounces: 0, signals: vec![], ..waiting.clone() };
+        let record = review_record(&clean, &Flow::default(), false, false, 65_000);
+        assert!(record.flags.is_empty() && record.waited == 60 && !record.sent_back);
+        // The board's own type reads it back as the rules' type, for the week's numbers.
+        let read: pado_board::Review = recast(&review_record(&waiting, &Flow::default(), false, true, 70_000)).unwrap();
+        let tally = pado_board::review::tally(&[read], &[69_000], 0);
+        assert_eq!((tally.reviews, tally.sent_back, tally.flagged, tally.flagged_sent_back, tally.wait_median, tally.holds), (1, 1, 1, 1, 60, 1));
     }
     #[test]
     fn a_range_is_paths_inside_the_folder_and_nothing_else() {

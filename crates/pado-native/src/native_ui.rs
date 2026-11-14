@@ -157,6 +157,7 @@ impl Editor {
                                 if let Some(w) = this.workspace.as_mut() {
                                     w.input = None;
                                     w.ranging = None;
+                                    w.returning = None;
                                     w.typing = false;
                                     w.open = !(w.open && w.view == view);
                                     w.view = view;
@@ -179,6 +180,7 @@ impl Editor {
                     if let Some(w) = this.workspace.as_mut() {
                         w.input = None;
                         w.ranging = None;
+                        w.returning = None;
                         w.typing = false;
                         // Like the other rail buttons: a second press puts the panel away.
                         w.open = !(w.open && w.view == View::Settings);
@@ -255,6 +257,37 @@ impl Editor {
         .detach();
         true
     }
+    /// Whether the next ready item goes out by itself when one closes. Turning it off just
+    /// happens. Turning it on has Pado do more unasked, so the user is asked in the system's own
+    /// dialog first.
+    pub fn choose_auto_next(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        if w.flow.auto_next == on {
+            return;
+        }
+        if !on {
+            if let Err(e) = w.set_auto_next(false, false) {
+                w.error = e;
+            }
+            return cx.notify();
+        }
+        let folder = w.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+        let detail = format!("- 일이 끝나면 묻지 않고 다음 일을 에이전트에게 넘겨요\n\n폴더: {folder}");
+        let answer = window.prompt(PromptLevel::Warning, "이 폴더의 작업판 흐름을 이렇게 바꿀까요?", Some(&detail), &["바꾸기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.set_auto_next(true, true) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     /// Who reads a finished item's diff. Asking for a reader, or another one, checks more and just
     /// happens. Asking for none checks less, so the user is asked in the system's own dialog first.
     pub fn choose_reviewer(&mut self, reviewer: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,9 +332,10 @@ impl Editor {
             return false;
         };
         let result = match w.view {
-            View::Board => match w.ranging.clone() {
-                Some(id) => w.set_range(&id, &input.text).map(|()| w.ranging = None),
-                None => w.add_board(input.text.clone()),
+            View::Board => match (w.ranging.clone(), w.returning.clone()) {
+                (Some(id), _) => w.set_range(&id, &input.text).map(|()| w.ranging = None),
+                (_, Some(id)) => w.send_back(&id, &input.text).map(|()| w.returning = None),
+                _ => w.add_board(input.text.clone()),
             },
             View::Chart => {
                 w.query_chart(input.text.clone());
@@ -345,7 +379,11 @@ impl Editor {
         let ranging = w.ranging.clone().filter(|_| w.view == View::Board);
         let tests = w.tests.clone();
         let (commits, reviewer) = (w.board.commit, w.flow.cross_review.clone());
-        let ranging_title = ranging.as_ref().and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| i.title.chars().take(24).collect::<String>());
+        let returning = w.returning.clone().filter(|_| w.view == View::Board && ranging.is_none());
+        // Which item the box is about, and what it is being asked.
+        let ranging_title = ranging.as_ref().or(returning.as_ref()).and_then(|id| w.board.items.iter().find(|i| i.id == *id)).map(|i| format!("'{}'{}", i.title.chars().take(24).collect::<String>(), if ranging.is_some() { "의 범위" } else { "을(를) 돌려보내기" }));
+        let tally = w.tally().filter(|_| view == View::Board);
+        let auto_next = w.flow.auto_next;
         // What to look at first about each item that waits or is stuck.
         let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
         let error = w.error.clone();
@@ -469,6 +507,25 @@ impl Editor {
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
                     .when(board.is_empty(), |v| v.child(ui::muted("할 일이 없어요. 아래에 적으면 여기에 쌓여요.").py(px(8.))))
+                    // Whether looking takes less time, and whether the report points at real trouble.
+                    .when_some(tally, |v, t| {
+                        let span = |seconds: u64| if seconds < 90 { format!("{seconds}초") } else if seconds < 5400 { format!("{}분", (seconds + 30) / 60) } else { format!("{}시간", (seconds + 1800) / 3600) };
+                        let mut lines = vec![format!("최근 7일: 확인 {}번", t.reviews)];
+                        if t.reviews > 0 {
+                            lines.push(format!("기다린 시간 가운데값 {}, 가장 길게 {}", span(t.wait_median), span(t.wait_longest)));
+                            lines.push(format!("내가 돌려보낸 것 {}번 · 그 전에 Pado가 돌려보낸 것 {}번", t.sent_back, t.bounces));
+                        }
+                        if t.flagged > 0 {
+                            lines.push(format!("볼 곳을 짚은 {}번 가운데 {}번을 돌려보냈어요", t.flagged, t.flagged_sent_back));
+                        }
+                        if t.clean > 0 {
+                            lines.push(format!("볼 곳이 없다던 {}번 가운데 {}번을 돌려보냈어요", t.clean, t.clean_sent_back));
+                        }
+                        if t.holds > 0 {
+                            lines.push(format!("검토 줄 한도에 닿아 새 일이 멈춘 것 {}번", t.holds));
+                        }
+                        v.child(div().px(px(10.)).py(px(7.)).rounded(px(8.)).bg(c(p.raised)).text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(lines.join(" · ")))
+                    })
                     .children(board.into_iter().enumerate().map(|(i, item)| {
                         let id = item.id.clone();
                         let id2 = id.clone();
@@ -478,6 +535,7 @@ impl Editor {
                         let range_text = range.clone().unwrap_or_default();
                         let being_ranged = ranging.as_deref() == Some(item.id.as_str());
                         let id5 = id.clone();
+                        let id6 = id.clone();
                         let needs_tests = item.tests;
                         let (look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
                         let has_work = !item.session.is_empty() && item.status != "todo";
@@ -533,6 +591,17 @@ impl Editor {
                                                     w.error = e;
                                                 }
                                             }
+                                            cx.notify();
+                                        }))))
+                                        .when(waiting && has_work, |v| v.child(ui::secondary(("native-return", i), "돌려보내기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.ranging = None;
+                                    w.returning = None;
+                                                w.returning = Some(id6.clone());
+                                                w.input = Some(ai::Prompt::chat());
+                                                w.typing = true;
+                                            }
+                                            window.focus(&this.native_input_focus);
                                             cx.notify();
                                         }))))
                                         .when(waiting, |v| v.child(ui::primary(("native-approve", i), "확인했어요, 끝내기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -634,6 +703,11 @@ impl Editor {
                                 cx.notify();
                             })))))
                     .child(div().flex().items_center().gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child("끝나면 다음 일을 묻지 않고 넘기기"))
+                        .child(ui::segmented()
+                            .child(ui::segment("native-next-off", "끔", !auto_next).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.choose_auto_next(false, window, cx))))
+                            .child(ui::segment("native-next-on", "켬", auto_next).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.choose_auto_next(true, window, cx))))))
+                    .child(div().flex().items_center().gap(px(10.))
                         .child(div().flex_1().min_w(px(0.)).child("다른 회사 에이전트의 교차 검토"))
                         .child(ui::segmented().children([("", "끔"), ("claude", "Claude"), ("codex", "Codex")].into_iter().enumerate().map(|(i, (id, label))| {
                             ui::segment(("native-reviewer", i), label, reviewer == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_reviewer(id, window, cx)))
@@ -734,7 +808,7 @@ impl Editor {
                     if let Some(w) = this.workspace.as_mut() {
                         w.typing = false;
                         // Leaving the box while writing a range, or a test command, gives it up.
-                        if w.ranging.take().is_some() || w.view == View::Settings {
+                        if w.ranging.take().is_some() | w.returning.take().is_some() || w.view == View::Settings {
                             w.input = None;
                         }
                     }
@@ -771,7 +845,7 @@ impl Editor {
                 .when(
                     matches!(view, View::Tasks | View::Board | View::Chart) || (view == View::Settings && editing),
                     |panel| {
-                        panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("'{title}'의 범위"))))
+                        panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title)))
                         .child(
                             div()
                                 .id("native-prompt")
@@ -809,6 +883,7 @@ impl Editor {
                                     Some(text) => format!("{}{}", text, if editing { "▏" } else { "" }),
                                     None => match view {
                                         View::Board if ranging.is_some() => "건드릴 파일·폴더 (예: src/store.ts, src/ui)".to_string(),
+                                        View::Board if returning.is_some() => "무엇이 아직 잘못됐는지".to_string(),
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
@@ -820,6 +895,7 @@ impl Editor {
                                         // What the keys do here.
                                         .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match view {
                                             View::Board if ranging.is_some() => "Enter 범위 정하기 · 비우고 Enter 범위 없음 · Esc 그만두기",
+                                            View::Board if returning.is_some() => "Enter 돌려보내기 · Shift+Enter 줄바꿈 · Esc 그만두기",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Settings => "Enter 확인 창 열기 · Esc 그만두기",
