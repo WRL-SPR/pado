@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ArrowUp, ExternalLink, Pencil, Plus, Square, Trash2, X } from "lucide-react";
 import { library, profiles as profileApi, worktree, type Procedure, type SessionProfile } from "../lib/ipc";
 import { createSession, detectAgents, type AgentInfo } from "./agents";
-import { rolePreamble, seedRoles } from "./roles";
+import { seedRoles } from "./roles";
 import { cliOptions, type AgentSession, type SessionOption, type TokenCount } from "./session";
 import { rememberedOptions } from "./prefs";
 import { phaseOf, type Task, type TaskStore } from "./tasks";
@@ -53,10 +53,12 @@ function nowLine(s: AgentSession["state"]) {
  * should be told when it can't.
  */
 export async function startSession(store: TaskStore, p: SessionProfile, agents: AgentInfo[], text: string, title?: string): Promise<Task> {
+  const prepared = await profileApi.prepare(p.id);
+  p = prepared.profile;
   const agent = agents.find((a) => a.id === p.agent);
   if (!agent || agent.status !== "ready") throw `${agent?.label ?? p.agent}을(를) 지금 쓸 수 없어요. 에이전트 연결 화면에서 확인해 주세요.`;
   // The role first: a copy made before a failure here would be left behind.
-  const role = p.role ? { name: p.role, preamble: rolePreamble(p.role, (await library.read(p.role)).skill_md) } : undefined;
+  const role = p.role ? { name: p.role, preamble: prepared.role } : undefined;
   let cwd = store.root;
   let copy: { path: string; base: string } | undefined;
   if (p.place === "copy") {
@@ -65,6 +67,7 @@ export async function startSession(store: TaskStore, p: SessionProfile, agents: 
     cwd = c.cwd.replace(/\//g, "\\");
   }
   const session = createSession(agent, cwd, p.mode);
+  if (agent.kind !== "acp") session.setMode(prepared.mode);
   session.useProfile({ id: p.id, name: p.name }, p.options);
   if (role) session.setRole(role);
   return store.create(session, text, copy, { title });

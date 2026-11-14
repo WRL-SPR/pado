@@ -463,6 +463,8 @@ impl Editor {
         let chart = w.chart.clone();
         let review = w.review.clone();
         let writable = w.writable;
+        let profile_label = w.profiles.iter().find(|p| p.id == w.profile).map(|p|p.name.clone()).unwrap_or_else(|| if w.profile.is_empty() { "없음".into() } else { "찾을 수 없음".into() });
+        let profiles = w.profiles.iter().map(|p|(p.id.clone(),p.name.clone())).collect::<std::collections::HashMap<_,_>>();
         let goal_mode = w.goal_mode;
         let planning = w.planning.is_some();
         let plan_problems = w.plan_problems.clone();
@@ -557,6 +559,10 @@ impl Editor {
                                 }))),
                         ),
                 )
+                .child(div().flex().gap(px(6.)).items_center()
+                    .child(ui::secondary("native-profile", format!("새 작업 프로필: {profile_label}")).tooltip(ui::tip("누르면 다음 프로필 · 프로필의 작업 방식이 위 설정보다 우선해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(None) { w.error = e; } } cx.notify(); })))
+                    .child(ui::secondary("native-profile-reload", "목록 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.refresh_profiles(); } cx.notify(); }))))
+                .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필 편집은 호환 화면에서 해요.")))
                 .when(!tasks.is_empty(), |v| v.child(self.task_tabs(tasks, selected, cx)))
                 .when(talk.is_none(), |v| {
                     v.child(
@@ -656,6 +662,8 @@ impl Editor {
                         let being_ranged = ranging.as_deref() == Some(item.id.as_str());
                         let id5 = id.clone();
                         let id6 = id.clone();
+                        let profile_id = id.clone();
+                        let profile_name = if item.profile.is_empty() { "없음".to_string() } else { profiles.get(&item.profile).cloned().unwrap_or_else(|| "찾을 수 없음".into()) };
                         let decide_id = id.clone();
                         let decision = item.decision;
                         let needs_tests = item.tests;
@@ -712,6 +720,7 @@ impl Editor {
                                             }
                                             cx.notify();
                                         }))))
+                                        .when(todo, |v| v.child(ui::secondary(("native-item-profile", i), format!("프로필: {profile_name}")).tooltip(ui::tip("누르면 다음 프로필")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(Some(&profile_id)) { w.error = e; } } cx.notify(); }))))
                                         .when(todo && decision, |v| v.child(ui::secondary(("native-decide", i), "결정했어요").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.decide(&decide_id) { w.error = e; } } cx.notify(); }))))
                                         .when(todo && !decision, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             if let Some(w) = this.workspace.as_mut() {

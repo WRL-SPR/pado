@@ -85,7 +85,7 @@ export function NewTaskView({ store, onOpenTask, onManageAgents, compact = false
   const withRole = async (session: AgentSession) => {
     if (roleName) {
       const { skill_md } = await library.read(roleName);
-      session.setRole({ name: roleName, preamble: rolePreamble(roleName, skill_md) });
+      session.setRole({ name: roleName, preamble: await rolePreamble(roleName, skill_md) });
     }
     return session;
   };

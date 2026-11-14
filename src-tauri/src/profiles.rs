@@ -26,3 +26,12 @@ pub async fn profiles_save(app: AppHandle, profile: Profile) -> Result<Option<Ve
 pub fn profiles_remove(app: AppHandle, id: String) -> Result<Vec<Profile>, String> {
     pado_core::profiles::remove(&TauriHost(app), &id)
 }
+
+#[tauri::command]
+pub async fn profiles_prepare(app: AppHandle, id: String) -> Result<pado_core::profiles::Prepared, String> {
+    tauri::async_runtime::spawn_blocking(move || pado_core::profiles::prepare(&TauriHost(app), &id)).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn profiles_role_preamble(name: String, md: String) -> Result<String, String> {
+    pado_core::profiles::role_preamble(&name, &md)
+}

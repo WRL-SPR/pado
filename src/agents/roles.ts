@@ -1,7 +1,7 @@
 // Roles (engine 4): how an agent works on a task, kept in the procedure library as SKILL.md with
 // `pado-kind: role`. A task can have one; its text goes in front of the first message, which every
 // agent understands the same way.
-import { library } from "../lib/ipc";
+import { library, profiles } from "../lib/ipc";
 import { getState, setState } from "../lib/state";
 
 const role = (name: string, description: string, body: string) =>
@@ -78,5 +78,5 @@ export const body = (md: string) => md.replace(/^---[\s\S]*?\n---\s*/, "").trim(
 
 /** The text sent in front of a task's first message for a role. */
 export function rolePreamble(name: string, md: string) {
-  return `[역할: ${name}] 이 작업 동안 아래 역할대로 일해 주세요. (Pado 절차 라이브러리의 역할이에요.)\n\n${body(md)}\n\n---\n\n`;
+  return profiles.rolePreamble(name, md);
 }

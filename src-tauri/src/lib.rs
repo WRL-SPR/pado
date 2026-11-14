@@ -144,6 +144,8 @@ pub fn run() {
             space::space_close,
             blame::git_blame,
             profiles::profiles_get,
+            profiles::profiles_prepare,
+            profiles::profiles_role_preamble,
             profiles::profiles_save,
             profiles::profiles_remove,
             board::board_load,

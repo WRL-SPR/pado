@@ -162,6 +162,8 @@ export interface SessionProfile {
 
 /** Session profiles; see src-tauri/src/profiles.rs. Changed variables are confirmed in a native dialog. */
 export const profiles = {
+  prepare: (id: string) => invoke<{ profile: SessionProfile; mode: string; role: string }>("profiles_prepare", { id }),
+  rolePreamble: (name: string, md: string) => invoke<string>("profiles_role_preamble", { name, md }),
   list: () => invoke<SessionProfile[]>("profiles_get"),
   /** Null when the user declined the variables. */
   save: (profile: SessionProfile) => invoke<SessionProfile[] | null>("profiles_save", { profile }),

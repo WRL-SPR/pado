@@ -61,6 +61,9 @@ pub struct Workspace {
     /// What the last clean-up did, in a line.
     pub cleaned: String,
     pub agent: String,
+    pub profile: String,
+    profiles_loading: bool,
+    pub profiles: Vec<pado_core::profiles::Profile>,
     pub writable: bool,
     pub tasks: Vec<Value>,
     pub selected: Option<String>,
@@ -104,6 +107,14 @@ impl Host for Confirmed<'_> {
     }
 }
 /// The same stop the old board's planStop presents, before starting a worker.
+fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
+    if !["claude", "codex"].contains(&profile.agent.as_str()) { return Err("이 프로필은 ACP 연결이 필요해요. 네이티브에서 아직 시작하지 않았어요".into()); }
+    if profile.place != "folder" { return Err("이 프로필은 작업 복사본이 필요해요. 복사본의 실행·합치기는 네이티브로 아직 옮기지 않았어요".into()); }
+    if profile.options.iter().any(|(key,value)| !value.is_empty() && key != "model" && !(profile.agent == "codex" && key == "effort")) {
+        return Err("이 프로필에 네이티브가 아직 적용하지 못하는 옵션이 있어요. 건너뛰지 않고 멈췄어요".into());
+    }
+    Ok(())
+}
 fn plan_stop(problems: &[pado_board::plan::Problem], id: &str) -> Option<String> {
     problems.iter().find(|p| p.blocks_start && p.items.iter().any(|i| i == id)).map(|p| p.text.clone())
 }
@@ -327,6 +338,9 @@ impl Workspace {
             input: None,
             typing: false,
             agent: "codex".into(),
+            profile: String::new(),
+            profiles_loading: false,
+            profiles: vec![],
             writable: false,
             tasks: vec![],
             selected: None,
@@ -417,8 +431,10 @@ impl Workspace {
                     .map(|id| json!([id, agent::on_path(id).is_some()]))
                     .collect::<Vec<_>>();
                 let tests = pado_core::testrun::info(&*host, &root_text);
+                let (mut profiles, profiles_error) = match pado_core::profiles::load_checked(&*host) { Ok(list) => (list, None), Err(error) => (vec![], Some(error)) };
+                for p in &mut profiles { p.env.clear(); }
                 Ok(
-                    json!({"root":root_text,"tasks":tasks,"board":loaded.board,"flow":loaded.flow,"installed":installed,"tests":tests}),
+                    json!({"root":root_text,"tasks":tasks,"board":loaded.board,"flow":loaded.flow,"installed":installed,"tests":tests,"profiles":profiles,"profiles_error":profiles_error}),
                 )
             })();
             host.emit(
@@ -462,8 +478,15 @@ impl Workspace {
             if self.tasks.len() >= 200 {
                 return Err("작업이 200개예요. 기존 작업을 정리해 주세요".into());
             }
+            let profile = if self.profile.is_empty() { None } else {
+                let profile = self.profiles.iter().find(|p| p.id == self.profile).ok_or("세션 프로필을 찾지 못했어요. 폴더를 다시 열어 주세요")?;
+                native_profile(profile)?;
+                Some(profile)
+            };
+            let profile_mode = profile.map(|p| pado_core::profiles::cli_mode(&p.agent, &p.mode)).transpose()?;
+            let kind = profile.map(|p| p.agent.as_str()).unwrap_or(&self.agent);
             let id = format!("native-{}-{}", std::process::id(), now());
-            self.tasks.insert(0,json!({"v":1,"id":id,"title":prompt.chars().take(28).collect::<String>(),"createdAt":now(),"agent":{"kind":self.agent,"cwd":root},"state":{"items":[],"status":"idle","mode":if self.writable{"workspace-write"}else{"read-only"},"changes":[],"log":[]}}));
+            self.tasks.insert(0,json!({"v":1,"id":id,"title":prompt.chars().take(28).collect::<String>(),"createdAt":now(),"agent":{"kind":kind,"cwd":root},"state":{"items":[],"status":"idle","profile":profile.map(|p|json!({"id":p.id,"name":p.name})),"mode":profile_mode.unwrap_or_else(|| if self.writable{"workspace-write".into()}else{"read-only".into()}),"changes":[],"log":[]}}));
             self.selected = Some(id);
         }
         let id = self.selected.clone().unwrap();
@@ -487,6 +510,7 @@ impl Workspace {
         append(task, text_item(&prompt, "user"));
         task["state"]["status"] = json!("starting");
         let resume = task["state"]["sessionId"].as_str().map(str::to_string);
+        let profile_id = task["state"]["profile"]["id"].as_str().map(str::to_string);
         let initial_task = task.clone();
         let run = format!("{}-{}", id, now());
         self.busy.insert(id.clone(), run.clone());
@@ -498,6 +522,12 @@ impl Workspace {
         let writable = self.writable;
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
+                let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
+                if let Some(p) = &prepared {
+                    native_profile(&p.profile)?;
+                    if p.profile.agent != kind { return Err("프로필의 에이전트가 바뀌었어요. 새 작업으로 시작해 주세요".into()); }
+                }
+                let first_env = profile_id.as_ref().map(|id| pado_core::profiles::env_of(&*host, id)).transpose()?.unwrap_or_default();
                 let snapshot = pado_core::checkpoint::take(&*host, &root)?;
                 if cancelled.load(Ordering::Relaxed) {
                     return Err("시작 전에 중지됐어요".into());
@@ -513,7 +543,10 @@ impl Workspace {
                 } else {
                     "read-only"
                 };
-                let mut args = agent::cli_args(&kind, Some(mode), resume.as_deref(), None, None)?;
+                let mode = prepared.as_ref().map(|p| p.mode.as_str()).unwrap_or(mode);
+                let options = prepared.as_ref().map(|p| &p.profile.options);
+                let mut args = agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)), options.and_then(|o|o.get("effort").map(String::as_str)))?;
+                let prompt = if resume.is_none() { format!("{}{}", prepared.as_ref().map(|p|p.role.as_str()).unwrap_or(""), prompt) } else { prompt };
                 let capability = index.client_env(Path::new(&root))?;
                 let exe = std::env::current_exe()
                     .map_err(|e| e.to_string())?
@@ -556,7 +589,7 @@ impl Workspace {
                         program,
                         args,
                         env,
-                        first_env: vec![],
+                        first_env,
                         cwd: root.clone(),
                         mcp: None,
                     },
@@ -732,6 +765,26 @@ impl Workspace {
         item.decision = false;
         self.save_board()
     }
+    pub fn refresh_profiles(&mut self) {
+        if self.profiles_loading { return; }
+        self.profiles_loading = true;
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let result = pado_core::profiles::load_checked(&*host).map(|mut list| { for p in &mut list { p.env.clear(); } list });
+            host.emit("native-profiles", json!({"profiles":result.as_ref().ok(),"error":result.as_ref().err()}));
+        });
+    }
+    pub fn cycle_profile(&mut self, item: Option<&str>) -> Result<(), String> {
+        let current = item.and_then(|id| self.board.items.iter().find(|i| i.id == id)).map(|i|i.profile.as_str()).unwrap_or(&self.profile);
+        let next = if current.is_empty() { self.profiles.first().map(|p|p.id.clone()).unwrap_or_default() } else {
+            self.profiles.iter().position(|p|p.id == current).and_then(|n|self.profiles.get(n+1)).map(|p|p.id.clone()).unwrap_or_default()
+        };
+        if let Some(id) = item {
+            let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or("시작 전의 일만 프로필을 바꿀 수 있어요")?;
+            item.profile = next;
+            self.save_board()
+        } else { self.profile = next; Ok(()) }
+    }
     pub fn add_board(&mut self, title: String) -> Result<(), String> {
         if self.board.items.len() >= 200 || title.trim().is_empty() {
             return Err("할 일을 확인해 주세요 (최대 200개)".into());
@@ -790,10 +843,9 @@ impl Workspace {
         let f: pado_board::Flow = serde_json::from_value(serde_json::to_value(&self.flow).unwrap())
             .map_err(|e| e.to_string())?;
         let item = b.item(id).ok_or("할 일이 없어요")?;
-        // What this window can't do yet is not skipped quietly: the item says which part stops it.
-        let missing: Vec<&str> = [(!item.profile.is_empty(), "세션 프로필")].into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
-        if !missing.is_empty() {
-            return Err(format!("이 폴더나 이 일에 켜진 {}은(는) 이 창에서 아직 돌지 않아요. 건너뛰지 않으려고 넘기지 않았어요. 호환 화면에서 실행하거나 그 설정을 꺼 주세요.", missing.join(", ")));
+        if !item.profile.is_empty() {
+            let profile = self.profiles.iter().find(|p| p.id == item.profile).ok_or("이 일의 세션 프로필이 없어요. 프로필을 다시 골라 주세요")?;
+            native_profile(profile)?;
         }
         if !pado_board::rules::is_ready(item, &b) {
             return Err("선행 작업이나 결정을 먼저 완료해 주세요".into());
@@ -818,7 +870,10 @@ impl Workspace {
         let prompt = pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code, ..Default::default() }, &f);
         let title: String = item.title.chars().take(28).collect();
         self.selected = None;
-        self.send(prompt)?;
+        let previous = std::mem::replace(&mut self.profile, item.profile.clone());
+        let sent = self.send(prompt);
+        self.profile = previous;
+        sent?;
         // The work is known by what it is for, not by the first words of Pado's own brief.
         if let Some(task) = self.selected.clone().and_then(|id| self.tasks.iter_mut().find(|t| t["id"] == id.as_str())) {
             task["title"] = json!(title);
@@ -1068,6 +1123,12 @@ impl Workspace {
                 break;
             };
             changed = true;
+            if event == "native-profiles" {
+                self.profiles_loading = false;
+                if let Some(error) = p["error"].as_str() { self.error = error.into(); }
+                else { self.profiles = serde_json::from_value(p["profiles"].clone()).unwrap_or_default(); }
+                continue;
+            }
             if event == "native-plan-brief" {
                 if self.planning.as_deref() != p["token"].as_str() || self.root.as_ref().map(|r| json!(r)) != Some(p["root"].clone()) { continue; }
                 self.planning = None;
@@ -1075,8 +1136,10 @@ impl Workspace {
                     let writable = self.writable;
                     let selected = self.selected.take();
                     self.writable = false;
+                    let profile = std::mem::take(&mut self.profile);
                     let result = self.send_bounded(brief.into(), 64 * 1024);
                     self.writable = writable;
+                    self.profile = profile;
                     if result.is_ok() {
                         self.planning = self.selected.clone();
                         if let Some(task) = self.tasks.iter_mut().find(|t| t["id"].as_str() == self.selected.as_deref()) {
@@ -1121,6 +1184,8 @@ impl Workspace {
                 self.tasks.truncate(200);
                 self.board = serde_json::from_value(p["board"].clone()).unwrap_or_default();
                 self.flow = serde_json::from_value(p["flow"].clone()).unwrap_or_default();
+                self.profiles = serde_json::from_value(p["profiles"].clone()).unwrap_or_default();
+                if let Some(error) = p["profiles_error"].as_str() { self.error = error.into(); }
                 self.tests = serde_json::from_value(p["tests"].clone()).unwrap_or_default();
                 self.installed = p["installed"]
                     .as_array()
@@ -1610,6 +1675,16 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsupported_profiles_never_silently_lose_their_place_agent_or_options() {
+        let p = pado_core::profiles::Profile { agent: "codex".into(), place: "folder".into(), mode: "plan-only".into(), ..Default::default() };
+        assert!(native_profile(&p).is_ok());
+        assert!(native_profile(&pado_core::profiles::Profile { place: "copy".into(), ..p.clone() }).is_err());
+        assert!(native_profile(&pado_core::profiles::Profile { agent: "acp".into(), ..p.clone() }).is_err());
+        let mut options = std::collections::BTreeMap::new();
+        options.insert("unknown".into(), "value".into());
+        assert!(native_profile(&pado_core::profiles::Profile { options, ..p }).is_err());
+    }
     #[test]
     fn a_plan_stops_work_on_declarations_still_owned_by_a_running_or_waiting_item() {
         use pado_board::{Board, Item, Status, plan::{check, Facts, Uses}};
