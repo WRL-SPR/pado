@@ -1218,7 +1218,8 @@ impl Editor {
                                 })))
                                 .child(ui::secondary(("native-profile-use", i), if using { "새 작업에 쓰는 중" } else { "새 작업에 쓰기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
-                                        w.profile = if w.profile == use_id { String::new() } else { use_id.clone() };
+                                        let next = if w.profile == use_id { String::new() } else { use_id.clone() };
+                                        w.choose_profile(&next);
                                     }
                                     cx.notify();
                                 }))))

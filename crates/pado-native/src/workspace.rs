@@ -234,6 +234,8 @@ impl Host for Confirmed<'_> {
 }
 /// Where the agent chosen for new tasks is kept between runs (Pado's state file).
 const AGENT_KEY: &str = "pado.native.agent";
+/// Where the profile chosen for new tasks is kept.
+const PROFILE_KEY: &str = "pado.native.profile";
 /// Where the marketplaces to look through are kept (the old page keeps its list under the same key).
 const MARKETS_KEY: &str = "pado.marketSources";
 /// Where the shell chosen for new terminals is kept.
@@ -528,6 +530,7 @@ impl Workspace {
             crate::ai::set_provider(crate::ai::Provider { fim_url: text("pado.ai.fim_url"), edit_url: text("pado.ai.edit_url"), edit_model: text("pado.ai.edit_model") });
         }
         let markets = pado_core::skills::markets(pado_core::appstate::load(&*host).get(MARKETS_KEY));
+        let profile_kept: String = pado_core::appstate::load(&*host).get(PROFILE_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(100).collect();
         let mut this = Self {
             open: true,
             view: View::Tasks,
@@ -535,7 +538,7 @@ impl Workspace {
             input: None,
             typing: false,
             agent,
-            profile: String::new(),
+            profile: profile_kept,
             profiles_loading: false,
             profiles: vec![],
             writable: false,
@@ -1893,7 +1896,14 @@ impl Workspace {
             let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or("시작 전의 일만 프로필을 바꿀 수 있어요")?;
             item.profile = next;
             self.save_board()
-        } else { self.profile = next; Ok(()) }
+        } else { self.choose_profile(&next); Ok(()) }
+    }
+    /// Chooses the profile new tasks start with ("" for none), and keeps the choice for the next run.
+    pub fn choose_profile(&mut self, id: &str) {
+        self.profile = id.to_string();
+        if let Err(error) = pado_core::appstate::set(&*self.host, PROFILE_KEY.into(), if id.is_empty() { Value::Null } else { json!(id) }) {
+            self.error = error;
+        }
     }
     pub fn add_board(&mut self, title: String) -> Result<(), String> {
         if self.board.items.len() >= 200 || title.trim().is_empty() {
@@ -2387,6 +2397,10 @@ impl Workspace {
                 self.board = serde_json::from_value(p["board"].clone()).unwrap_or_default();
                 self.flow = serde_json::from_value(p["flow"].clone()).unwrap_or_default();
                 self.profiles = serde_json::from_value(p["profiles"].clone()).unwrap_or_default();
+                // A profile kept from last time that is no longer there is let go, not left to fail a task.
+                if p["profiles_error"].is_null() && !self.profile.is_empty() && !self.profiles.iter().any(|profile| profile.id == self.profile) {
+                    self.choose_profile("");
+                }
                 if let Some(error) = p["profiles_error"].as_str() { self.error = error.into(); }
                 self.tests = serde_json::from_value(p["tests"].clone()).unwrap_or_default();
                 self.copy_ok = p["copies"].as_bool().unwrap_or(false);
