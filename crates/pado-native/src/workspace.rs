@@ -2406,11 +2406,29 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
 }
 
 /// What was typed to add an MCP server: "이름 = 명령", or "이름 = https://…" for a remote one.
+/// After it, parts set apart by " || " give it variables (headers, for a remote one):
+/// "KEY=value", or "secret KEY=value" for one kept in Credential Manager instead of the list.
 pub fn parse_mcp(line: &str) -> Result<pado_core::registry::NewMcp, String> {
-    let shape = "이름 = 명령 꼴로 적어 주세요 (예: docs = npx -y @acme/docs-mcp)";
-    let (name, what) = line.split_once('=').map(|(n, w)| (n.trim(), w.trim())).filter(|(n, w)| !n.is_empty() && !w.is_empty()).ok_or(shape)?;
+    let shape = "이름 = 명령 꼴로 적어 주세요 (예: docs = npx -y @acme/docs-mcp || LOG=warn || secret API_KEY=…)";
+    let mut parts = line.split(" || ");
+    let (name, what) = parts.next().and_then(|first| first.split_once('=')).map(|(n, w)| (n.trim(), w.trim())).filter(|(n, w)| !n.is_empty() && !w.is_empty()).ok_or(shape)?;
     let remote = what.starts_with("http://") || what.starts_with("https://");
-    Ok(pado_core::registry::NewMcp { name: name.into(), command: if remote { String::new() } else { what.into() }, url: if remote { what.into() } else { String::new() }, ..Default::default() })
+    let (mut named, mut secrets) = (std::collections::BTreeMap::new(), vec![]);
+    for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
+        let (secret, pair) = match part.strip_prefix("secret ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, part),
+        };
+        let (key, value) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).ok_or("변수는 이름=값 꼴로 적어 주세요 (비밀값은 앞에 secret)")?;
+        if named.insert(key.to_string(), value.to_string()).is_some() {
+            return Err(format!("{key}를 두 번 적었어요"));
+        }
+        if secret {
+            secrets.push(key.to_string());
+        }
+    }
+    let (env, headers) = if remote { (Default::default(), named) } else { (named, Default::default()) };
+    Ok(pado_core::registry::NewMcp { name: name.into(), command: if remote { String::new() } else { what.into() }, url: if remote { what.into() } else { String::new() }, env, headers, secrets, ..Default::default() })
 }
 
 #[cfg(test)]
@@ -2463,6 +2481,16 @@ mod mcp_tests {
         let m = super::parse_mcp("far=https://mcp.example.com/mcp").unwrap();
         assert_eq!((m.name.as_str(), m.command.as_str(), m.url.as_str()), ("far", "", "https://mcp.example.com/mcp"));
         assert!(super::parse_mcp("npx -y x").is_err() && super::parse_mcp(" = x").is_err() && super::parse_mcp("x = ").is_err());
+        // Variables after it; a secret one is named apart, so it is kept out of the list.
+        let m = super::parse_mcp("gh = npx -y gh-mcp || LOG=warn || secret GITHUB_TOKEN=abc=def").unwrap();
+        assert_eq!((m.command.as_str(), m.env["LOG"].as_str(), m.env["GITHUB_TOKEN"].as_str(), m.secrets.as_slice()), ("npx -y gh-mcp", "warn", "abc=def", &["GITHUB_TOKEN".to_string()][..]));
+        // For a remote server they are headers.
+        let m = super::parse_mcp("far = https://mcp.example.com || secret Authorization=Bearer x").unwrap();
+        assert!(m.env.is_empty() && m.headers["Authorization"] == "Bearer x" && m.secrets == ["Authorization"]);
+        assert!(super::parse_mcp("a = b || LOG").is_err() && super::parse_mcp("a = b || X=1 || X=2").is_err());
+        // What the confirmation shows names the secret and never its value.
+        let (_, _, lines) = pado_core::registry::check_new(vec![], vec![super::parse_mcp("gh = npx gh || LOG=warn || secret TOKEN=hunter2").unwrap()]).unwrap();
+        assert!(lines[0].contains("TOKEN") && lines[0].contains("자격 증명 관리자") && !lines[0].contains("hunter2") && !lines[0].contains("warn"));
     }
 }
 

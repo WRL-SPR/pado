@@ -903,7 +903,7 @@ impl Editor {
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     }))))
-                    .child(ui::muted("켜고 끈 것은 다음에 시작하는 에이전트부터 적용돼요. 토큰 같은 비밀값이 필요한 서버는 아직 호환 화면에서 등록해요. 거기서 등록한 서버도 여기에 보여요.").text_size(px(12.)))
+                    .child(ui::muted("켜고 끈 것은 다음에 시작하는 에이전트부터 적용돼요. 변수는 명령 뒤에 \" || 이름=값\"으로 붙이고, 토큰 같은 비밀값은 \" || secret 이름=값\"으로 적어요. 비밀값은 목록이 아니라 Windows 자격 증명 관리자에 두고, 에이전트를 시작할 때만 읽어요.").text_size(px(12.)))
                     .child(ui::section("스킬 · 역할 · 흐름"))
                     .child(ui::muted("에이전트가 따를 절차를 Pado에 두고 고쳐요. 저장할 때마다 이전 내용을 버전으로 남겨요(20개까지). \"에이전트에게 보이기\"를 켜면 에이전트들의 스킬 폴더에 사본을 둬요.").text_size(px(12.)))
                     .when(library.is_empty(), |v| v.child(ui::muted("라이브러리가 비어 있어요.")))
@@ -1680,7 +1680,7 @@ impl Editor {
                                         View::Memory => "메모에서 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
-                                        View::Agents => "이름 = 명령 (예: docs = npx -y @acme/docs-mcp)".to_string(),
+                                        View::Agents => "이름 = 명령 || 변수=값 || secret 토큰=값".to_string(),
                                         View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
                                     },
