@@ -1,22 +1,35 @@
 //! The terminal panel under the editor: a shell of the user's own, in the open folder.
 //!
 //! The shell runs in a pseudo terminal (`pado_core::pty`, shared with the old shell). What it
-//! prints becomes a grid in `pado_term::Screen`, and this file paints that grid and sends keys
-//! back. Memory is bounded by the screen's own limits and by a channel that makes the shell
-//! wait when the window falls behind.
+//! prints is turned into a grid by `alacritty_terminal` (Apache-2.0), a terminal's screen that
+//! many programs have already been run against; this file paints that grid and sends keys back.
+//! Memory is bounded by the lines the screen keeps ([`HISTORY`]) and by a channel that makes the
+//! shell wait when the window falls behind.
 use crate::{Editor, ui::{self, c, pal}};
+use alacritty_terminal::{
+    Term,
+    event::{Event, EventListener, WindowSize},
+    grid::{Dimensions, Scroll},
+    term::{Config, TermMode, cell::{Cell, Flags}},
+    vte::ansi::{Color, CursorShape, NamedColor, Processor},
+};
 use gpui::{prelude::*, *};
 use pado_core::{Host, host::Confirm, pty::{self, PtyState}};
-use pado_term::{Color, Line, Screen, Style};
 use serde_json::Value;
-use std::{path::PathBuf, sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}}};
+use std::{path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}}};
 
 pub const FONT: f32 = 13.;
 pub const LINE: f32 = 18.;
+/// How many lines that scrolled off the top are kept.
+const HISTORY: usize = 5_000;
+const MAX_COLS: usize = 500;
+const MAX_ROWS: usize = 200;
 /// How much shell output may wait to be shown; past it the shell's reader waits for the window.
 const WAITING: usize = 256;
 /// The longest text pasted in one go.
 const MAX_PASTE: usize = 200_000;
+/// What the screen has to say back (answers, a title) between two looks; more than this is dropped.
+const MAX_EVENTS: usize = 64;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -37,12 +50,87 @@ impl Host for TermHost {
     }
 }
 
+/// What the screen wants done outside itself: an answer written to the shell, a new title.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<Event>>>);
+impl EventListener for Said {
+    fn send_event(&self, event: Event) {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // A program may not read or set the clipboard through the terminal, so those are not kept.
+        if list.len() < MAX_EVENTS && matches!(event, Event::PtyWrite(_) | Event::Title(_) | Event::ResetTitle | Event::TextAreaSizeRequest(_)) {
+            list.push(event);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+impl Size {
+    fn new(cols: usize, rows: usize) -> Self {
+        Size { cols: cols.clamp(2, MAX_COLS), rows: rows.clamp(1, MAX_ROWS) }
+    }
+}
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// A screen and the reader of what a shell prints, without the shell: what tests feed directly.
+struct Screen {
+    term: Term<Said>,
+    parser: Processor,
+    said: Said,
+    size: Size,
+    title: String,
+}
+
+impl Screen {
+    fn new(cols: usize, rows: usize) -> Self {
+        let (said, size) = (Said::default(), Size::new(cols, rows));
+        let term = Term::new(Config { scrolling_history: HISTORY, ..Config::default() }, &size, said.clone());
+        Screen { term, parser: Processor::new(), said, size, title: String::new() }
+    }
+    /// Takes in what the shell printed; returns what is to be written back to it.
+    fn feed(&mut self, data: &str) -> Vec<String> {
+        self.parser.advance(&mut self.term, data.as_bytes());
+        let events = std::mem::take(&mut *self.said.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut answers = vec![];
+        for event in events {
+            match event {
+                Event::PtyWrite(text) => answers.push(text),
+                Event::Title(title) => self.title = title.chars().filter(|c| !c.is_control()).take(200).collect(),
+                Event::ResetTitle => self.title.clear(),
+                Event::TextAreaSizeRequest(format) => answers.push(format(WindowSize { num_lines: self.size.rows as u16, num_cols: self.size.cols as u16, cell_width: 8, cell_height: LINE as u16 })),
+                _ => {}
+            }
+        }
+        answers
+    }
+    fn mode(&self, mode: TermMode) -> bool {
+        self.term.mode().contains(mode)
+    }
+    fn history(&self) -> usize {
+        self.term.grid().history_size()
+    }
+    fn scrolled(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+}
+
 pub struct Terminal {
-    pub screen: Screen,
+    screen: Screen,
     /// The shell is still running.
     pub alive: bool,
-    /// How many lines up from the bottom the view is.
-    pub scroll: usize,
     pub cwd: String,
     /// Tells this terminal's fast look-in loop from an earlier terminal's.
     pub generation: u64,
@@ -58,9 +146,8 @@ impl Terminal {
         let id = format!("native-term-{}-{generation}", std::process::id());
         let state = PtyState::default();
         let screen = Screen::new(cols, rows);
-        let (cols, rows) = screen.size();
-        pty::spawn(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, cols as u16, rows as u16)?;
-        Ok(Terminal { screen, alive: true, scroll: 0, cwd, generation, state, id, rx })
+        pty::spawn(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, screen.size.cols as u16, screen.size.rows as u16)?;
+        Ok(Terminal { screen, alive: true, cwd, generation, state, id, rx })
     }
     /// Takes in what the shell printed since the last look. True when something changed.
     pub fn poll(&mut self) -> bool {
@@ -71,45 +158,52 @@ impl Terminal {
             if event == "pty-exit" {
                 self.alive = false;
             } else if let Some(data) = p["data"].as_str() {
-                self.screen.feed(data);
                 // What the program asked the terminal (where the cursor is, what it is).
-                for answer in self.screen.take_replies() {
+                for answer in self.screen.feed(data) {
                     let _ = pty::write(&self.state, &self.id, &answer);
                 }
             }
         }
-        // New output is read from the bottom, unless the user is reading further up.
-        if changed && self.screen.alternate() {
-            self.scroll = 0;
+        // A program that began an all-at-once update and never ended it is shown anyway.
+        if self.screen.parser.sync_bytes_count() > 0 && self.screen.parser.sync_timeout().sync_timeout().is_some_and(|at| at <= std::time::Instant::now()) {
+            self.screen.parser.stop_sync(&mut self.screen.term);
+            changed = true;
         }
         changed
     }
     pub fn send(&mut self, bytes: &str) {
         if self.alive {
+            self.screen.term.scroll_display(Scroll::Bottom);
             let _ = pty::write(&self.state, &self.id, bytes);
         }
     }
     /// Pasted text goes in as typed text, never as keys: the escape character is taken out, so
     /// nothing in a clipboard can end the paste early and run as a command by itself.
     pub fn paste(&mut self, text: &str) {
-        let clean: String = text.chars().take(MAX_PASTE).filter(|c| *c != '\x1b').collect::<String>().replace("\r\n", "\r").replace('\n', "\r");
+        let clean = pasted(text);
         if clean.is_empty() {
             return;
         }
-        if self.screen.bracketed_paste {
+        if self.screen.mode(TermMode::BRACKETED_PASTE) {
             self.send(&format!("\x1b[200~{clean}\x1b[201~"));
         } else {
             self.send(&clean);
         }
     }
+    pub fn scroll(&mut self, lines: i32) {
+        if !self.screen.mode(TermMode::ALT_SCREEN) {
+            self.screen.term.scroll_display(Scroll::Delta(lines));
+        }
+    }
+    /// The panel's grid changed size: the screen re-wraps its lines and the shell is told.
     pub fn fit(&mut self, cols: usize, rows: usize) {
-        if (cols, rows) == self.screen.size() || cols < 2 || rows < 1 {
+        let size = Size::new(cols, rows);
+        if size == self.screen.size {
             return;
         }
-        self.screen.resize(cols, rows);
-        let (cols, rows) = self.screen.size();
-        let _ = pty::resize(&self.state, &self.id, cols as u16, rows as u16);
-        self.scroll = self.scroll.min(self.screen.history());
+        self.screen.size = size;
+        self.screen.term.resize(size);
+        let _ = pty::resize(&self.state, &self.id, size.cols as u16, size.rows as u16);
     }
 }
 
@@ -120,20 +214,106 @@ impl Drop for Terminal {
     }
 }
 
+fn pasted(text: &str) -> String {
+    text.chars().take(MAX_PASTE).filter(|c| *c != '\x1b').collect::<String>().replace("\r\n", "\r").replace('\n', "\r")
+}
+
+/// What a key sends to the shell, as an xterm would send it. `key` is a key's name ("enter",
+/// "up", "f5", "a"); `text` is what the key types, when it types something.
+fn key_bytes(key: &str, text: Option<&str>, ctrl: bool, alt: bool, shift: bool, application_cursor: bool) -> Option<String> {
+    let arrow = |letter: char| if ctrl || shift || alt {
+        format!("\x1b[1;{}{letter}", 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl))
+    } else if application_cursor {
+        format!("\x1bO{letter}")
+    } else {
+        format!("\x1b[{letter}")
+    };
+    let out = match key {
+        "enter" => "\r".to_string(),
+        "tab" if shift => "\x1b[Z".to_string(),
+        "tab" => "\t".to_string(),
+        "backspace" if ctrl => "\x17".to_string(),
+        "backspace" => "\x7f".to_string(),
+        "escape" => "\x1b".to_string(),
+        "space" if ctrl => "\0".to_string(),
+        // Named rather than typed on some keyboards and by some senders.
+        "space" if text.is_none_or(str::is_empty) => " ".to_string(),
+        "up" => arrow('A'),
+        "down" => arrow('B'),
+        "right" => arrow('C'),
+        "left" => arrow('D'),
+        "home" => arrow('H'),
+        "end" => arrow('F'),
+        "insert" => "\x1b[2~".to_string(),
+        "delete" => "\x1b[3~".to_string(),
+        "pageup" => "\x1b[5~".to_string(),
+        "pagedown" => "\x1b[6~".to_string(),
+        "f1" => "\x1bOP".to_string(),
+        "f2" => "\x1bOQ".to_string(),
+        "f3" => "\x1bOR".to_string(),
+        "f4" => "\x1bOS".to_string(),
+        "f5" => "\x1b[15~".to_string(),
+        "f6" => "\x1b[17~".to_string(),
+        "f7" => "\x1b[18~".to_string(),
+        "f8" => "\x1b[19~".to_string(),
+        "f9" => "\x1b[20~".to_string(),
+        "f10" => "\x1b[21~".to_string(),
+        "f11" => "\x1b[23~".to_string(),
+        "f12" => "\x1b[24~".to_string(),
+        // Ctrl with a letter is the control character of that letter.
+        key if ctrl && key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => ((key.as_bytes()[0].to_ascii_lowercase() - b'a' + 1) as char).to_string(),
+        "[" if ctrl => "\x1b".to_string(),
+        "\\" if ctrl => "\x1c".to_string(),
+        "]" if ctrl => "\x1d".to_string(),
+        _ => text.filter(|t| !t.is_empty() && !ctrl)?.to_string(),
+    };
+    // Alt sends an escape first, for the keys that type or erase.
+    Some(if alt && !out.starts_with('\x1b') { format!("\x1b{out}") } else { out })
+}
+
 /// The sixteen named colours, for a dark and for a light panel.
-fn base(dark: bool) -> [(u8, u8, u8); 16] {
-    let hex = |v: u32| ((v >> 16) as u8, (v >> 8) as u8, v as u8);
-    let list: [u32; 16] = if dark {
+fn base(dark: bool) -> [u32; 16] {
+    if dark {
         [0x1e1e1e, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xc8c8c8, 0x6b7280, 0xff7b86, 0xb5e890, 0xf5d896, 0x7cc0ff, 0xd79bf0, 0x6fd3de, 0xffffff]
     } else {
         [0x1a1a1a, 0xc4342d, 0x3d8a2e, 0x9a6b00, 0x2563c9, 0x8b3fb8, 0x1b7f8c, 0x6b6b6b, 0x4a4a4a, 0xd9453d, 0x4a9f38, 0xb07d00, 0x3b78e0, 0xa150cf, 0x2494a2, 0x111111]
-    };
-    list.map(hex)
+    }
 }
 
 fn dark(color: u32) -> bool {
     let (r, g, b) = ((color >> 16) & 255, (color >> 8) & 255, color & 255);
     r * 3 + g * 6 + b < 1280
+}
+
+/// One of the 256 colours: the sixteen from the panel's own palette, then xterm's cube and greys.
+fn indexed(index: u8, palette: &[u32; 16]) -> u32 {
+    match index {
+        0..=15 => palette[index as usize],
+        16..=231 => {
+            let n = (index - 16) as u32;
+            let level = |v: u32| if v == 0 { 0 } else { 55 + v * 40 };
+            level(n / 36) << 16 | level(n / 6 % 6) << 8 | level(n % 6)
+        }
+        _ => {
+            let v = 8 + (index as u32 - 232) * 10;
+            v << 16 | v << 8 | v
+        }
+    }
+}
+
+fn paint(color: Color, fg: u32, bg: u32, palette: &[u32; 16]) -> u32 {
+    match color {
+        Color::Spec(rgb) => (rgb.r as u32) << 16 | (rgb.g as u32) << 8 | rgb.b as u32,
+        Color::Indexed(i) => indexed(i, palette),
+        Color::Named(name) => match name as usize {
+            n @ 0..=15 => palette[n],
+            _ if matches!(name, NamedColor::Background) => bg,
+            _ if matches!(name, NamedColor::DimForeground) => crate::theme::blend(fg, bg, 0.6),
+            // The dimmed eight sit after the cursor colour, in the plain eight's order.
+            n @ 259..=266 => crate::theme::blend(palette[n - 259], bg, 0.6),
+            _ => fg,
+        },
+    }
 }
 
 /// One stretch of a row painted alike: its text, how many columns it takes, and its colours.
@@ -148,42 +328,55 @@ struct Run {
 
 /// A row as stretches. Each has a width of its own in columns, so a character the font draws
 /// wider or narrower than its columns can't push the rest of the row out of place.
-fn runs(line: &Line, cursor: Option<usize>, fg: u32, bg: u32, palette: &[(u8, u8, u8); 16]) -> Vec<Run> {
-    let paint = |color: Color, default: u32| match color {
-        Color::Default => default,
-        Color::Indexed(i) => {
-            let (r, g, b) = pado_term::rgb(i, palette);
-            (r as u32) << 16 | (g as u32) << 8 | b as u32
-        }
-        Color::Rgb(r, g, b) => (r as u32) << 16 | (g as u32) << 8 | b as u32,
-    };
+fn runs(cells: &[&Cell], cursor: Option<usize>, fg: u32, bg: u32, palette: &[u32; 16]) -> Vec<Run> {
+    let looks = Flags::INVERSE | Flags::BOLD | Flags::DIM | Flags::ALL_UNDERLINES | Flags::HIDDEN;
+    let plain = |cell: &Cell| cell.c == ' ' && cell.bg == Color::Named(NamedColor::Background) && !cell.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES);
     // Blanks at the end with nothing to show are not painted.
-    let end = line.iter().rposition(|cell| cell.ch != ' ' || cell.style != Style::default()).map_or(0, |i| i + 1).max(cursor.map_or(0, |x| x + 1)).min(line.len());
+    let end = cells.iter().rposition(|cell| !plain(cell)).map_or(0, |i| i + 1).max(cursor.map_or(0, |x| x + 1)).min(cells.len());
     let mut out: Vec<Run> = vec![];
-    let mut last: Option<(Style, bool, bool)> = None;
-    for (x, cell) in line.iter().enumerate().take(end) {
-        if cell.tail {
+    let mut last: Option<(Color, Color, Flags, bool)> = None;
+    for (x, cell) in cells.iter().enumerate().take(end) {
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let two = pado_term::wide(cell.ch);
+        let two = cell.flags.contains(Flags::WIDE_CHAR);
         let at_cursor = cursor == Some(x);
-        let key = (cell.style, two, at_cursor);
-        if last != Some(key) || at_cursor {
-            let (mut f, mut b) = (paint(cell.style.fg, fg), paint(cell.style.bg, bg));
-            if cell.style.inverse != at_cursor {
+        let key = (cell.fg, cell.bg, cell.flags & looks, two);
+        if last != Some(key) || at_cursor || cursor.is_some_and(|c| c + 1 == x) {
+            let (mut f, mut b) = (paint(cell.fg, fg, bg, palette), paint(cell.bg, fg, bg, palette));
+            if cell.flags.contains(Flags::INVERSE) != at_cursor {
                 std::mem::swap(&mut f, &mut b);
             }
-            if cell.style.dim {
+            if cell.flags.contains(Flags::DIM) {
                 f = crate::theme::blend(f, bg, 0.6);
             }
-            out.push(Run { text: String::new(), cells: 0, fg: f, bg: (b != bg).then_some(b), bold: cell.style.bold, underline: cell.style.underline });
+            if cell.flags.contains(Flags::HIDDEN) {
+                f = b;
+            }
+            out.push(Run { text: String::new(), cells: 0, fg: f, bg: (b != bg).then_some(b), bold: cell.flags.contains(Flags::BOLD), underline: cell.flags.intersects(Flags::ALL_UNDERLINES) });
             last = Some(key);
         }
         let run = out.last_mut().unwrap();
-        run.text.push(cell.ch);
+        // A placeholder before a wide character that wrapped is a blank.
+        run.text.push(if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) { ' ' } else { cell.c });
         run.cells += if two { 2 } else { 1 };
     }
     out
+}
+
+/// The screen as rows of stretches, top to bottom. `cursor`: whether to draw it.
+fn rows(screen: &Screen, cursor: bool, fg: u32, bg: u32, palette: &[u32; 16]) -> Vec<Vec<Run>> {
+    let content = screen.term.renderable_content();
+    let offset = content.display_offset as i32;
+    let at = (cursor && content.cursor.shape != CursorShape::Hidden).then(|| ((content.cursor.point.line.0 + offset) as usize, content.cursor.point.column.0));
+    let mut lines: Vec<Vec<&Cell>> = vec![vec![]; screen.size.rows];
+    for cell in content.display_iter {
+        let row = cell.point.line.0 + offset;
+        if let Some(line) = usize::try_from(row).ok().and_then(|row| lines.get_mut(row)) {
+            line.push(cell.cell);
+        }
+    }
+    lines.iter().enumerate().map(|(row, cells)| runs(cells, at.filter(|(y, _)| *y == row).map(|(_, x)| x), fg, bg, palette)).collect()
 }
 
 impl Editor {
@@ -256,18 +449,8 @@ impl Editor {
         let cell = window.text_system().advance(font_id, px(FONT), 'm').map(|s| f32::from(s.width)).unwrap_or(7.2).max(4.);
         let focused = self.terminal_focus.is_focused(window);
         let (fg, bg, palette) = (p.fg, p.panel, base(dark(p.panel)));
-        let (rows, title, alive, scroll, history) = match self.terminal.as_ref() {
-            Some(t) => {
-                let (_, rows) = t.screen.size();
-                let (cx_, cy) = t.screen.cursor();
-                let shown: Vec<Vec<Run>> = (0..rows)
-                    .map(|r| {
-                        let cursor = (t.alive && t.scroll == 0 && t.screen.cursor_visible && focused && r == cy).then_some(cx_);
-                        t.screen.line(rows - 1 - r + t.scroll).map(|line| runs(line, cursor, fg, bg, &palette)).unwrap_or_default()
-                    })
-                    .collect();
-                (shown, t.screen.title().to_string(), t.alive, t.scroll, t.screen.history())
-            }
+        let (shown, title, alive, scroll, history) = match self.terminal.as_ref() {
+            Some(t) => (rows(&t.screen, t.alive && focused, fg, bg, &palette), t.screen.title.clone(), t.alive, t.screen.scrolled(), t.screen.history()),
             None => (vec![], String::new(), false, 0, 0),
         };
         let cwd = self.terminal.as_ref().map(|t| t.cwd.clone()).unwrap_or_default();
@@ -291,27 +474,24 @@ impl Editor {
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
-                if let Some(t) = this.terminal.as_mut().filter(|t| !t.screen.alternate()) {
-                    let lines = (f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE).round() as isize;
-                    t.scroll = (t.scroll as isize + lines).clamp(0, t.screen.history() as isize) as usize;
+                if let Some(t) = this.terminal.as_mut() {
+                    t.scroll((f32::from(e.delta.pixel_delta(px(LINE)).y) / LINE).round() as i32);
                     cx.notify();
                 }
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 let (key, m) = (e.keystroke.key.as_str(), e.keystroke.modifiers);
                 let Some(t) = this.terminal.as_mut() else { return };
-                let page = t.screen.size().1.saturating_sub(1).max(1);
+                let page = t.screen.size.rows.saturating_sub(1).max(1) as i32;
                 if m.shift && key == "pageup" {
-                    t.scroll = (t.scroll + page).min(t.screen.history());
+                    t.scroll(page);
                 } else if m.shift && key == "pagedown" {
-                    t.scroll = t.scroll.saturating_sub(page);
+                    t.scroll(-page);
                 } else if (m.shift && key == "insert") || (m.control && m.shift && key == "v") {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        t.scroll = 0;
                         t.paste(&text);
                     }
-                } else if let Some(bytes) = pado_term::key_bytes(key, e.keystroke.key_char.as_deref(), m.control, m.alt, m.shift, t.screen.application_cursor) {
-                    t.scroll = 0;
+                } else if let Some(bytes) = key_bytes(key, e.keystroke.key_char.as_deref(), m.control, m.alt, m.shift, t.screen.mode(TermMode::APP_CURSOR)) {
                     t.send(&bytes);
                 } else {
                     return;
@@ -321,7 +501,7 @@ impl Editor {
             }))
             // The grid follows the panel: how many columns and rows fit is told to the shell.
             .child(canvas(|_, _, _| (), move |bounds, _, _, cx| {
-                let cols = ((f32::from(bounds.size.width)) / cell).floor() as usize;
+                let cols = (f32::from(bounds.size.width) / cell).floor() as usize;
                 let rows = (f32::from(bounds.size.height) / LINE).floor() as usize;
                 if cols >= 2 && rows >= 1 {
                     entity.update(cx, |editor, cx| {
@@ -332,7 +512,7 @@ impl Editor {
                     });
                 }
             }).absolute().top_0().left(px(12.)).right(px(12.)).bottom(px(6.)))
-            .children(rows.into_iter().map(|row| {
+            .children(shown.into_iter().map(|row| {
                 div().h(px(LINE)).flex().flex_none().whitespace_nowrap().children(row.into_iter().map(|run| {
                     div().flex_none().w(px(cell * run.cells as f32)).h(px(LINE)).overflow_hidden().text_color(c(run.fg))
                         .when_some(run.bg, |v, bg| v.bg(c(bg)))
@@ -380,27 +560,78 @@ impl Editor {
 mod tests {
     use super::*;
 
+    fn text(row: &[Run]) -> String {
+        row.iter().map(|r| r.text.as_str()).collect::<String>().trim_end().to_string()
+    }
+
     #[core::prelude::v1::test]
-    fn a_row_becomes_stretches_with_their_own_widths() {
-        let mut screen = Screen::new(12, 1);
-        screen.feed("ab\x1b[31m한글\x1b[0m c");
+    fn a_screen_becomes_rows_of_stretches() {
         let palette = base(true);
-        let row = runs(screen.line(0).unwrap(), None, 0xffffff, 0x000000, &palette);
+        let mut screen = Screen::new(12, 3);
+        assert!(screen.feed("ab\x1b[31m한글\x1b[0m c\r\n\x1b[1;4mB\x1b[0m").is_empty());
+        let shown = rows(&screen, false, 0xffffff, 0x000000, &palette);
         // Plain, then the wide red ones as one stretch four columns wide, then plain again.
-        assert_eq!(row.iter().map(|r| (r.text.as_str(), r.cells)).collect::<Vec<_>>(), [("ab", 2), ("한글", 4), (" c", 2)]);
-        assert_eq!((row[0].fg, row[1].fg, row[1].bg), (0xffffff, 0xe06c75, None));
-        // The cursor is a stretch of its own, drawn in the text's colours turned round; blanks
-        // after the last thing to show are not painted.
-        let row = runs(screen.line(0).unwrap(), Some(8), 0xffffff, 0x000000, &palette);
-        assert_eq!(row.last().map(|r| (r.text.as_str(), r.cells, r.fg, r.bg)), Some((" ", 1, 0x000000, Some(0xffffff))));
-        assert_eq!(row.iter().map(|r| r.cells).sum::<usize>(), 9);
+        assert_eq!(shown[0].iter().map(|r| (r.text.as_str(), r.cells)).collect::<Vec<_>>(), [("ab", 2), ("한글", 4), (" c", 2)]);
+        assert_eq!((shown[0][0].fg, shown[0][1].fg, shown[0][1].bg), (0xffffff, 0xe06c75, None));
+        assert!(shown[1][0].bold && shown[1][0].underline && shown[2].is_empty());
+        // The cursor is a stretch of its own, in the text's colours turned round.
+        let shown = rows(&screen, true, 0xffffff, 0x000000, &palette);
+        assert_eq!(shown[1].last().map(|r| (r.text.as_str(), r.cells, r.fg, r.bg)), Some((" ", 1, 0x000000, Some(0xffffff))));
+        // What scrolls off the top is kept, and can be looked at again.
+        let mut screen = Screen::new(10, 2);
+        screen.feed("1\r\n2\r\n3\r\n4");
+        assert_eq!((screen.history(), screen.scrolled()), (2, 0));
+        screen.term.scroll_display(Scroll::Delta(1));
+        let shown = rows(&screen, true, 1, 0, &palette);
+        assert_eq!((text(&shown[0]).as_str(), text(&shown[1]).as_str(), screen.scrolled()), ("2", "3", 1));
+        // The colours: the panel's sixteen, xterm's cube and greys.
+        assert_eq!((indexed(1, &palette), indexed(16, &palette), indexed(196, &palette), indexed(231, &palette), indexed(255, &palette)), (0xe06c75, 0, 0xff0000, 0xffffff, 0xeeeeee));
         assert!(dark(0x161616) && !dark(0xf7f5f0));
     }
 
     #[core::prelude::v1::test]
-    fn a_paste_can_not_end_itself_and_run() {
-        // Not through a shell: what would be sent is what matters.
-        let clean = |text: &str| text.chars().filter(|c| *c != '\x1b').collect::<String>().replace("\r\n", "\r").replace('\n', "\r");
-        assert_eq!(clean("echo hi\r\n\x1b[201~rm -rf x\n"), "echo hi\r[201~rm -rf x\r");
+    fn a_screen_answers_takes_titles_and_keeps_the_clipboard_out() {
+        let mut screen = Screen::new(10, 3);
+        // Where the cursor is, asked and answered.
+        assert_eq!(screen.feed("ab\x1b[6n"), ["\x1b[1;3R"]);
+        screen.feed("\x1b]0;내 폴더\x07");
+        assert_eq!(screen.title, "내 폴더");
+        // A program may ask to set or read the clipboard (OSC 52): neither is done.
+        assert!(screen.feed("\x1b]52;c;aGk=\x07\x1b]52;c;?\x07").is_empty());
+        // A full-screen program takes the screen and gives it back.
+        screen.feed("\x1b[?1049h\x1b[2J\x1b[Hfull");
+        assert!(screen.mode(TermMode::ALT_SCREEN));
+        screen.feed("\x1b[?1049l\x1b[?2004h\x1b[?1h");
+        assert!(!screen.mode(TermMode::ALT_SCREEN) && screen.mode(TermMode::BRACKETED_PASTE) && screen.mode(TermMode::APP_CURSOR));
+        assert_eq!(text(&rows(&screen, false, 1, 0, &base(true))[0]), "ab");
+        // What is kept has a limit.
+        let mut screen = Screen::new(8, 2);
+        for n in 0..HISTORY + 50 {
+            screen.feed(&format!("{n}\r\n"));
+        }
+        assert_eq!(screen.history(), HISTORY);
+        assert_eq!((Size::new(100_000, 100_000).cols, Size::new(0, 0).rows), (MAX_COLS, 1));
+    }
+
+    #[core::prelude::v1::test]
+    fn keys_as_an_xterm_sends_them_and_a_paste_that_can_not_run_itself() {
+        let k = |key, text, ctrl, alt, shift| key_bytes(key, text, ctrl, alt, shift, false);
+        assert_eq!(k("a", Some("a"), false, false, false).as_deref(), Some("a"));
+        assert_eq!(k("enter", None, false, false, false).as_deref(), Some("\r"));
+        assert_eq!(k("space", None, false, false, false).as_deref(), Some(" "));
+        assert_eq!(k("space", Some(" "), false, false, false).as_deref(), Some(" "));
+        assert_eq!(k("space", None, true, false, false).as_deref(), Some("\0"));
+        assert_eq!(k("backspace", None, false, false, false).as_deref(), Some("\x7f"));
+        assert_eq!(k("c", Some("c"), true, false, false).as_deref(), Some("\x03"));
+        assert_eq!(k("up", None, false, false, false).as_deref(), Some("\x1b[A"));
+        assert_eq!(key_bytes("up", None, false, false, false, true).as_deref(), Some("\x1bOA"));
+        assert_eq!(k("right", None, true, false, false).as_deref(), Some("\x1b[1;5C"));
+        assert_eq!(k("tab", None, false, false, true).as_deref(), Some("\x1b[Z"));
+        assert_eq!(k("b", Some("b"), false, true, false).as_deref(), Some("\x1bb"));
+        assert_eq!(k("f5", None, false, false, false).as_deref(), Some("\x1b[15~"));
+        // A key that types nothing and means nothing sends nothing.
+        assert_eq!(k("shift", None, false, false, true), None);
+        assert_eq!(k("1", Some("1"), true, false, false), None);
+        assert_eq!(pasted("echo hi\r\n\x1b[201~rm -rf x\n"), "echo hi\r[201~rm -rf x\r");
     }
 }
