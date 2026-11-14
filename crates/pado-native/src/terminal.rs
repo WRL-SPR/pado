@@ -144,13 +144,13 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    pub fn start(data: PathBuf, cwd: String, cols: usize, rows: usize) -> Result<Self, String> {
+    pub fn start(data: PathBuf, cwd: String, cols: usize, rows: usize, shell: Option<&str>) -> Result<Self, String> {
         let (tx, rx) = sync_channel(WAITING);
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let id = format!("native-term-{}-{generation}", std::process::id());
         let state = PtyState::default();
         let screen = Screen::new(cols, rows);
-        pty::spawn(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, screen.size.cols as u16, screen.size.rows as u16)?;
+        pty::spawn_in(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, screen.size.cols as u16, screen.size.rows as u16, shell)?;
         Ok(Terminal { screen, alive: true, cwd, generation, state, id, rx })
     }
     /// A terminal with no shell behind it: its screen can be fed and chosen from.
@@ -457,7 +457,8 @@ impl Editor {
             return;
         }
         let (cols, rows) = self.terminal_size;
-        match Terminal::start(data, self.terminal_cwd(), cols, rows) {
+        let shell = self.workspace.as_ref().map(|w| w.shell.clone()).filter(|s| !s.is_empty());
+        match Terminal::start(data, self.terminal_cwd(), cols, rows, shell.as_deref()) {
             Ok(terminal) => {
                 let generation = terminal.generation;
                 self.terminals.push(terminal);

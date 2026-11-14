@@ -114,6 +114,8 @@ pub struct Workspace {
     pub naming_skill: bool,
     /// What the name being taken is for: a role rather than a skill.
     pub naming_role: bool,
+    /// The shell new terminals start (an id from `pado_core::pty::shells`); "" is the default.
+    pub shell: String,
     /// The models each agent reached over ACP has said it offers (id, name). Not kept between runs.
     pub agent_models: HashMap<String, Vec<(String, String)>>,
     /// The model chosen for an agent, by the agent's own id. None leaves the agent's choice.
@@ -222,6 +224,8 @@ impl Host for Confirmed<'_> {
 }
 /// Where the agent chosen for new tasks is kept between runs (Pado's state file).
 const AGENT_KEY: &str = "pado.native.agent";
+/// Where the shell chosen for new terminals is kept.
+const SHELL_KEY: &str = "pado.native.shell";
 /// Where the model chosen for an agent is kept (the agent's id follows).
 const MODEL_KEY: &str = "pado.native.model.";
 /// The same stop the old board's planStop presents, before starting a worker.
@@ -504,6 +508,7 @@ impl Workspace {
         // The agent chosen last time, when it is still one Pado knows.
         let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
         let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| crate::acp::program(kind).is_some()).collect();
+        let shell: String = pado_core::appstate::load(&*host).get(SHELL_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(20).collect();
         let mut this = Self {
             open: true,
             view: View::Tasks,
@@ -544,6 +549,7 @@ impl Workspace {
             library: vec![],
             naming_skill: false,
             naming_role: false,
+            shell,
             agent_models: HashMap::new(),
             agent_model: models_kept,
             models_reading: false,
@@ -1661,6 +1667,13 @@ impl Workspace {
             let result = pado_core::profiles::load_checked(&*host).map(|mut list| { for p in &mut list { p.env.iter_mut().for_each(|v| v.value.clear()); } list });
             host.emit("native-profiles", json!({"profiles":result.as_ref().ok(),"error":result.as_ref().err()}));
         });
+    }
+    /// Chooses the shell new terminals start, and keeps the choice for the next run.
+    pub fn choose_shell(&mut self, id: &str) {
+        self.shell = id.to_string();
+        if let Err(error) = pado_core::appstate::set(&*self.host, SHELL_KEY.into(), json!(id)) {
+            self.error = error;
+        }
     }
     /// Chooses the agent new tasks start with, and keeps the choice for the next run.
     pub fn choose_agent(&mut self, kind: &str) {

@@ -25,6 +25,50 @@ pub struct PtyState {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
 }
 
+/// A shell a terminal can start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shell {
+    /// "pwsh", "powershell", "cmd", "bash", or "default" where there is only the user's own.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub program: String,
+}
+
+/// The shells found on this computer, the one a terminal starts with by default first.
+pub fn shells() -> Vec<Shell> {
+    if !cfg!(windows) {
+        return vec![Shell { id: "default", name: "셸", program: default_shell() }];
+    }
+    let mut found = Vec::new();
+    if which("pwsh.exe") {
+        found.push(Shell { id: "pwsh", name: "PowerShell 7", program: "pwsh.exe".into() });
+    }
+    found.push(Shell { id: "powershell", name: "Windows PowerShell", program: "powershell.exe".into() });
+    found.push(Shell { id: "cmd", name: "명령 프롬프트", program: std::env::var("COMSPEC").ok().filter(|c| std::path::Path::new(c).is_file()).unwrap_or_else(|| "cmd.exe".into()) });
+    // Git's own bash, where Git for Windows puts it. (The "bash.exe" in System32 is WSL's launcher.)
+    let git_bash = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(|var| std::env::var_os(var)).map(std::path::PathBuf::from).flat_map(|base| [base.join("Git").join("bin").join("bash.exe"), base.join("Programs").join("Git").join("bin").join("bash.exe")]).find(|p| p.is_file());
+    if let Some(bash) = git_bash {
+        found.push(Shell { id: "bash", name: "Git Bash", program: bash.to_string_lossy().into_owned() });
+    }
+    found
+}
+
+/// What a shell is started with: nothing extra to sit at a prompt, or to run `command` and then
+/// stay open.
+fn shell_args(id: &str, command: Option<&str>) -> Vec<String> {
+    let own = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    match (id, command) {
+        ("pwsh" | "powershell", None) => own(&["-NoLogo"]),
+        ("pwsh" | "powershell", Some(c)) => own(&["-NoLogo", "-NoExit", "-Command", c]),
+        ("cmd", None) => vec![],
+        ("cmd", Some(c)) => own(&["/K", c]),
+        ("bash", None) => own(&["--login", "-i"]),
+        ("bash", Some(c)) => own(&["--login", "-i", "-c", &format!("{c}; exec bash --login -i")]),
+        (_, None) => vec![],
+        (_, Some(c)) => own(&["-c", &format!("{c}; exec \"$SHELL\"")]),
+    }
+}
+
 fn default_shell() -> String {
     if cfg!(windows) {
         if which("pwsh.exe") {
@@ -66,19 +110,24 @@ fn allow_interrupt() {
 /// the shell runs it and stays open afterwards, so commands resolve the same way they do
 /// in the user's own terminal (including `.cmd` shims on Windows).
 pub fn spawn(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16) -> Result<(), String> {
+    spawn_in(host, state, id, cwd, command, cols, rows, None)
+}
+
+/// [`spawn`], in the shell the user chose (an id from [`shells`]). One that is not there, or none
+/// chosen, is the default shell.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_in(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16, shell: Option<&str>) -> Result<(), String> {
     let pair = native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
 
-    let shell = default_shell();
-    let mut cmd = CommandBuilder::new(&shell);
-    if cfg!(windows) {
-        cmd.arg("-NoLogo");
-        if let Some(c) = &command {
-            cmd.args(["-NoExit", "-Command", c]);
-        }
-    } else if let Some(c) = &command {
-        cmd.args(["-c", &format!("{c}; exec {shell}")]);
+    let known = shells();
+    let shell = shell.and_then(|wanted| known.iter().find(|s| s.id == wanted)).or(known.first()).cloned().ok_or("쓸 수 있는 셸이 없어요")?;
+    let mut cmd = CommandBuilder::new(&shell.program);
+    cmd.args(shell_args(shell.id, command.as_deref()));
+    if shell.id == "bash" {
+        // A login shell goes to the home folder unless told it was started where it should be.
+        cmd.env("CHERE_INVOKING", "1");
     }
     if let Some(dir) = &cwd {
         cmd.cwd(dir);
@@ -177,4 +226,27 @@ pub fn kill(state: &PtyState, id: &str) {
         let _ = crate::proc::hidden_command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
     }
     let _ = s.child.kill();
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn shells_are_listed_and_started_the_way_each_expects() {
+        let found = shells();
+        assert!(!found.is_empty());
+        if cfg!(windows) {
+            assert!(found.iter().any(|s| s.id == "powershell") && found.iter().any(|s| s.id == "cmd"));
+            assert!(matches!(found[0].id, "pwsh" | "powershell"));
+            // WSL's launcher is never taken for Git Bash.
+            assert!(found.iter().filter(|s| s.id == "bash").all(|s| !s.program.to_lowercase().contains("system32")));
+        }
+        assert_eq!(shell_args("powershell", None), ["-NoLogo"]);
+        assert_eq!(shell_args("pwsh", Some("claude")), ["-NoLogo", "-NoExit", "-Command", "claude"]);
+        assert!(shell_args("cmd", None).is_empty());
+        assert_eq!(shell_args("cmd", Some("dir")), ["/K", "dir"]);
+        assert_eq!(shell_args("bash", None), ["--login", "-i"]);
+        assert_eq!(shell_args("bash", Some("ls"))[2..], ["-c".to_string(), "ls; exec bash --login -i".to_string()]);
+    }
 }

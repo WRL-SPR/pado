@@ -910,6 +910,7 @@ impl Editor {
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
+        let shell_now = w.shell.clone();
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
         let searching_skill = w.searching_skill;
@@ -2022,6 +2023,22 @@ impl Editor {
                                 }))),
                         ),
                     )
+                    .child(ui::section("터미널"))
+                    .child({
+                        let shells = pado_core::pty::shells();
+                        let chosen = shells.iter().find(|s| s.id == shell_now).or(shells.first()).map(|s| s.id).unwrap_or("");
+                        div().flex().flex_col().gap(px(6.))
+                            // Up to four names: they wrap rather than run off the panel.
+                            .child(div().flex().flex_wrap().gap(px(5.)).children(shells.into_iter().enumerate().map(|(i, s)| {
+                                ui::segment(("native-shell", i), s.name, s.id == chosen).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.choose_shell(s.id);
+                                    }
+                                    cx.notify();
+                                }))
+                            })))
+                            .child(ui::muted("새로 여는 터미널부터 이 셸로 시작해요. 열려 있는 터미널은 그대로예요.").text_size(px(12.)))
+                    })
                     .child(ui::section("줄 안 제안"))
                     .child(div().flex().items_start().gap(px(8.)).child(ui::dot(if ai::configured(false) { p.ok } else { p.fg4 }).mt(px(7.))).child(div().flex_1().min_w(px(0.)).child(if ai::configured(false) { "제공자가 정해져 있어요. 치다가 멈추면 제안이 떠요." } else { "꺼져 있어요. 지금은 환경 변수(PADO_FIM_URL)로 제공자를 정해요." })))
                     .child(ui::section("테스트 명령"))
@@ -2120,7 +2137,7 @@ impl Editor {
                         .when(storage.as_ref().is_some_and(|(_, plan)| !plan.is_empty()), |v| v.child(ui::secondary("native-storage-clean", "정리하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clean_storage(window, cx)))))
                         .child(if measuring { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() }))
                     .child(ui::section("그 밖의 설정"))
-                    .child(ui::muted("확장과 터미널 설정은 아직 호환 화면에 있어요. MCP 서버와 스킬은 에이전트 연결에 있어요."))
+                    .child(ui::muted("확장은 아직 호환 화면에 있어요. MCP 서버와 스킬은 에이전트 연결에 있어요."))
             })
             // The verification gate: a browser action an agent is held at until the user answers.
             .children(gate_asks.into_iter().enumerate().map(|(i, (report, title))| {
