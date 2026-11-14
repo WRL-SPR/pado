@@ -194,6 +194,8 @@ impl Host for Confirmed<'_> {
         self.0.emit(event, payload)
     }
 }
+/// Where the agent chosen for new tasks is kept between runs (Pado's state file).
+const AGENT_KEY: &str = "pado.native.agent";
 /// The same stop the old board's planStop presents, before starting a worker.
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
     let acp = crate::acp::program(&profile.agent).is_some();
@@ -471,13 +473,15 @@ impl Workspace {
             .ok_or("앱 데이터 폴더를 찾지 못했어요")?
             .join("dev.pado.app");
         let host = Arc::new(NativeHost { data, tx });
+        // The agent chosen last time, when it is still one Pado knows.
+        let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
         let mut this = Self {
             open: true,
             view: View::Tasks,
             root: None,
             input: None,
             typing: false,
-            agent: "codex".into(),
+            agent,
             profile: String::new(),
             profiles_loading: false,
             profiles: vec![],
@@ -1574,6 +1578,13 @@ impl Workspace {
             host.emit("native-profiles", json!({"profiles":result.as_ref().ok(),"error":result.as_ref().err()}));
         });
     }
+    /// Chooses the agent new tasks start with, and keeps the choice for the next run.
+    pub fn choose_agent(&mut self, kind: &str) {
+        self.agent = kind.to_string();
+        if let Err(error) = pado_core::appstate::set(&*self.host, AGENT_KEY.into(), json!(kind)) {
+            self.error = error;
+        }
+    }
     fn took_profiles(&mut self, mut list: Vec<pado_core::profiles::Profile>) {
         for p in &mut list {
             p.env.iter_mut().for_each(|v| v.value.clear());
@@ -2534,11 +2545,15 @@ impl Workspace {
                 }
                 // An ACP turn that ended properly had its process ended by us: not a failure.
                 let finished = self.acp.remove(run).is_some_and(|turn| turn.done);
+                let said = task["state"]["status"] == "error";
                 let failed = event == "native-failed"
                     || (p["code"].as_i64().is_some_and(|n| n != 0) && !finished)
-                    || task["state"]["status"] == "error";
+                    || said;
                 task["state"]["status"] = json!(if failed { "error" } else { "idle" });
-                if failed {
+                // What went wrong is already on screen when the turn itself said it: the process
+                // ending after that adds nothing, unless it has words of its own.
+                let nothing_more = said && !stopped && [&p["error"], &p["stderr"]].iter().all(|text| text.as_str().is_none_or(|t| t.trim().is_empty()));
+                if failed && !nothing_more {
                     append(
                         task,
                         text_item(

@@ -873,6 +873,8 @@ impl Editor {
         // What to look at first about each item that waits or is stuck.
         let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
         let error = w.error.clone();
+        // The agents view is long: what went wrong is also said by the box that was just used.
+        let error_near = if w.view == View::Agents { w.error.clone() } else { String::new() };
         let input = w.input.as_ref().map(|p| p.text.clone());
         let root = w.root.clone();
         let installed = w.installed.clone();
@@ -1008,7 +1010,7 @@ impl Editor {
                             .child(if !ready { div().text_size(px(12.)).text_color(c(p.err)).child("설치가 필요해요") } else if on { ui::pill("지금 쓰는 에이전트", p.fg) } else { div().text_size(px(12.)).text_color(c(p.fg3)).child("설치됨") })
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
-                                    w.agent = name.clone();
+                                    w.choose_agent(&name);
                                     w.selected = None;
                                     w.view = View::Tasks;
                                 }
@@ -2189,7 +2191,8 @@ impl Editor {
                 .when(
                     matches!(view, View::Tasks | View::Board | View::Chart | View::Memory) || (matches!(view, View::Settings | View::Agents) && editing),
                     |panel| {
-                        panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title)))
+                        panel.when(!error_near.is_empty(), |panel| panel.child(div().mx(px(10.)).mb(px(6.)).px(px(10.)).py(px(7.)).rounded(px(8.)).bg(c(p.err_bg)).border_1().border_color(c(p.err_line)).text_size(px(12.)).line_height(px(18.)).text_color(c(p.err)).child(error_near.clone())))
+                        .when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title)))
                         .child(
                             div()
                                 .id("native-prompt")
