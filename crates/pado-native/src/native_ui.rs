@@ -519,6 +519,34 @@ impl Editor {
         })
         .detach();
     }
+    /// Deleting a task's copy just happens when everything in it was brought in. When it still
+    /// holds changes, those are lost, so the user is asked in the system's own dialog first.
+    pub fn remove_copy_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        let waiting = w.copy_waiting(id);
+        if waiting.is_empty() {
+            if let Err(e) = w.remove_copy(id) {
+                w.error = e;
+            }
+            return cx.notify();
+        }
+        let detail = format!("가져오지 않은 변경이 {}개 파일에 있어요:\n{}{}\n\n복사본을 지우면 이 변경은 사라지고 되돌릴 수 없어요. 대화는 남아요.", waiting.len(), waiting.iter().take(10).map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"), if waiting.len() > 10 { "\n- …" } else { "" });
+        let id = id.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "가져오지 않은 변경이 있는 복사본을 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.remove_copy(&id) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn clear_done_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.as_ref() else { return };
         let Some(root) = w.root.clone() else { return };
@@ -619,6 +647,9 @@ impl Editor {
         let chart = w.chart.clone();
         let review = w.review.clone();
         let writable = w.writable;
+        let (copy_new, copy_ok) = (w.copy_new, w.copy_ok);
+        // The selected task's copy: (task, state, what the last bringing-in said, whether that was a problem).
+        let copy = w.active().and_then(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["state"].as_str()?.to_string(), t["worktree"]["result"]["text"].as_str().unwrap_or("").to_string(), t["worktree"]["result"]["tone"] == "error")));
         let profile_label = w.profiles.iter().find(|p| p.id == w.profile).map(|p|p.name.clone()).unwrap_or_else(|| if w.profile.is_empty() { "없음".into() } else { "찾을 수 없음".into() });
         let profiles = w.profiles.iter().map(|p|(p.id.clone(),p.name.clone())).collect::<std::collections::HashMap<_,_>>();
         let done_count = w.board.items.iter().filter(|i| i.status == "done").count();
@@ -820,7 +851,35 @@ impl Editor {
                     .child(ui::secondary("native-profile", format!("새 작업 프로필: {profile_label}")).tooltip(ui::tip("누르면 다음 프로필 · 프로필의 작업 방식이 위 설정보다 우선해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(None) { w.error = e; } } cx.notify(); })))
                     .child(ui::secondary("native-profile-reload", "목록 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.refresh_profiles(); } cx.notify(); }))))
                 .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필 편집은 호환 화면에서 해요.")))
+                .when(copy_ok, |v| v.child(div().flex().items_center().gap(px(10.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("새 작업이 일하는 곳"))
+                    .child(ui::segmented()
+                        .child(ui::segment("native-place-folder", "이 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
+                        .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); }))))))
                 .when(!tasks.is_empty(), |v| v.child(self.task_tabs(tasks, selected, cx)))
+                .when_some(copy, |v, (id, state, said, problem)| {
+                    let (bring, gone) = (id.clone(), id);
+                    v.child(ui::card().gap(px(7.))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(ui::icon("git-compare-arrows", 14., p.fg3))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(match state.as_str() {
+                                "removed" => "복사본을 지웠어요. 대화는 그대로 볼 수 있어요.",
+                                "new" => "시작하면 따로 복사본을 만들어 거기서 일해요.",
+                                "applying" => "원래 폴더로 가져오는 중이에요…",
+                                _ => "이 작업은 따로 복사본에서 일해요. 열린 폴더는 가져올 때까지 그대로예요.",
+                            })))
+                        .when(!said.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(if problem { p.warn } else { p.ok })).child(said)))
+                        .when(state == "open", |v| v.child(div().flex().items_center().gap(px(6.))
+                            .child(ui::secondary("native-copy-apply", "원래 폴더로 가져오기").tooltip(ui::tip("복사본에서 바뀐 것을 열린 폴더에 커밋 없이 가져와요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.apply_copy(&bring) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            })))
+                            .child(ui::secondary("native-copy-remove", "복사본 지우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_copy_dialog(&gone, window, cx)))))))
+                })
                 .when(talk.is_none(), |v| {
                     v.child(
                         div().py(px(14.)).flex().flex_col().gap(px(4.))

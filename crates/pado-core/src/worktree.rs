@@ -14,6 +14,10 @@ use crate::Host;
 use crate::folders::{folder_key, legacy_folder_key};
 use crate::proc::hidden_command;
 
+/// How many copies one folder may have at a time. Each is a checkout of the whole repository, so
+/// past this a new one is refused until a finished task's copy is brought in or deleted.
+pub const MAX_COPIES: usize = 12;
+
 /// Names temporary merge folders apart when several applies run at once.
 static MERGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -123,8 +127,12 @@ pub fn create(host: &dyn Host, root: &str, name: &str) -> Result<Worktree, Strin
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(format!("잘못된 작업 공간 이름: {name}"));
     }
+    let copies = host.data_dir()?.join("worktrees").join(folder_key(root));
+    if std::fs::read_dir(&copies).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).count() >= MAX_COPIES {
+        return Err(format!("이 폴더의 작업 복사본이 {MAX_COPIES}개예요. 끝난 작업의 복사본을 가져오거나 지워 주세요"));
+    }
     let base = ok(git(root, &["rev-parse", "HEAD"], None)?)?;
-    let dir = host.data_dir()?.join("worktrees").join(folder_key(root)).join(name);
+    let dir = copies.join(name);
     let path = dir.to_string_lossy().into_owned();
     // The open folder may be a subfolder of the repository.
     let prefix = ok(git(root, &["rev-parse", "--show-prefix"], None)?)?;
@@ -279,6 +287,13 @@ mod tests {
         assert!(supported(&root));
 
         assert!(create(&host, &root, "../x").is_err(), "a name can't leave the copies folder");
+        // A folder's copies stop at their limit.
+        let slots = host.0.join("worktrees").join(folder_key(&root));
+        for n in 0..MAX_COPIES {
+            std::fs::create_dir_all(slots.join(format!("full-{n}"))).unwrap();
+        }
+        assert!(create(&host, &root, "t-0").unwrap_err().contains("복사본"));
+        std::fs::remove_dir_all(&slots).unwrap();
         let copy = create(&host, &root, "t-1").unwrap();
         assert!(crate::places::in_copies(&host, &copy.path));
         let work = Path::new(&copy.cwd);

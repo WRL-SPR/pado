@@ -66,6 +66,10 @@ pub struct Workspace {
     pub library: Vec<pado_core::library::Procedure>,
     /// The agents panel's box is taking a new skill's name (rather than an MCP server).
     pub naming_skill: bool,
+    /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
+    pub copy_new: bool,
+    /// The open folder is a git repository with a commit, so a task can have a copy.
+    pub copy_ok: bool,
     pub agent: String,
     pub profile: String,
     profiles_loading: bool,
@@ -115,7 +119,6 @@ impl Host for Confirmed<'_> {
 /// The same stop the old board's planStop presents, before starting a worker.
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
     if !["claude", "codex"].contains(&profile.agent.as_str()) { return Err("이 프로필은 ACP 연결이 필요해요. 네이티브에서 아직 시작하지 않았어요".into()); }
-    if profile.place != "folder" { return Err("이 프로필은 작업 복사본이 필요해요. 복사본의 실행·합치기는 네이티브로 아직 옮기지 않았어요".into()); }
     if profile.options.iter().any(|(key,value)| !value.is_empty() && key != "model" && !(profile.agent == "codex" && key == "effort")) {
         return Err("이 프로필에 네이티브가 아직 적용하지 못하는 옵션이 있어요. 건너뛰지 않고 멈췄어요".into());
     }
@@ -130,6 +133,18 @@ fn planned_items(answer: &str, existing: usize, at: u64) -> Result<Vec<board::It
     if existing + drafts.len() > 200 { return Err("작업판은 200개까지예요. 계획을 추가하지 않았어요".into()); }
     let ids: Vec<String> = (0..drafts.len()).map(|n| format!("plan-{at}-{n}")).collect();
     Ok(drafts.into_iter().enumerate().map(|(n, d)| board::Item { id: ids[n].clone(), title: d.title, goal: d.goal, files: d.files, after: d.after.into_iter().map(|n| ids[n-1].clone()).collect(), tests: d.tests, output: d.output, decision: true, status: "todo".into(), updated: at, ..Default::default() }).collect())
+}
+/// Where a task's agent works: the open folder, or the task's own copy while it has one.
+fn task_place(host: &dyn Host, task: &Value, root: &str) -> Result<String, String> {
+    let cwd = task["agent"]["cwd"].as_str().unwrap_or(root);
+    if pado_lsp::same_file(Path::new(cwd), Path::new(root)) {
+        return Ok(root.into());
+    }
+    match task["worktree"]["state"].as_str() {
+        Some("open" | "applying") if places::in_copies(host, cwd) && Path::new(cwd).is_dir() => Ok(cwd.into()),
+        Some("removed") => Err("이 작업의 복사본은 지웠어요. 대화는 볼 수 있지만 이어서 일하지는 못해요".into()),
+        _ => Err("이 작업은 다른 폴더에서 한 일이에요. 그 폴더를 열어 이어가 주세요".into()),
+    }
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -376,6 +391,8 @@ impl Workspace {
             mcp: vec![],
             library: vec![],
             naming_skill: false,
+            copy_new: false,
+            copy_ok: false,
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -445,7 +462,7 @@ impl Workspace {
                 let (mut profiles, profiles_error) = match pado_core::profiles::load_checked(&*host) { Ok(list) => (list, None), Err(error) => (vec![], Some(error)) };
                 for p in &mut profiles { p.env.clear(); }
                 Ok(
-                    json!({"root":root_text,"tasks":tasks,"board":loaded.board,"flow":loaded.flow,"installed":installed,"tests":tests,"profiles":profiles,"profiles_error":profiles_error}),
+                    json!({"root":root_text,"tasks":tasks,"board":loaded.board,"flow":loaded.flow,"installed":installed,"tests":tests,"profiles":profiles,"profiles_error":profiles_error,"copies":pado_core::worktree::supported(&root_text)}),
                 )
             })();
             host.emit(
@@ -466,9 +483,11 @@ impl Workspace {
             .is_some_and(|id| self.busy.contains_key(id))
     }
     pub fn send(&mut self, prompt: String) -> Result<(), String> {
-        self.send_bounded(prompt, 16000)
+        self.send_bounded(prompt, 16000, true)
     }
-    fn send_bounded(&mut self, prompt: String, limit: usize) -> Result<(), String> {
+    /// `may_copy`: a new task may get a copy of its own. Not for the board's hand-offs, whose
+    /// results are judged in the open folder.
+    fn send_bounded(&mut self, prompt: String, limit: usize, may_copy: bool) -> Result<(), String> {
         if prompt.trim().is_empty() || prompt.len() > limit {
             return Err(format!("요청을 {limit}바이트 안으로 적어 주세요"));
         }
@@ -496,8 +515,16 @@ impl Workspace {
             };
             let profile_mode = profile.map(|p| pado_core::profiles::cli_mode(&p.agent, &p.mode)).transpose()?;
             let kind = profile.map(|p| p.agent.as_str()).unwrap_or(&self.agent);
+            let copy = may_copy && profile.map(|p| p.place == "copy").unwrap_or(self.copy_new);
+            if copy && !self.copy_ok {
+                return Err("따로 복사본은 커밋이 있는 git 저장소에서만 만들 수 있어요".into());
+            }
             let id = format!("native-{}-{}", std::process::id(), now());
             self.tasks.insert(0,json!({"v":1,"id":id,"title":prompt.chars().take(28).collect::<String>(),"createdAt":now(),"agent":{"kind":kind,"cwd":root},"state":{"items":[],"status":"idle","profile":profile.map(|p|json!({"id":p.id,"name":p.name})),"mode":profile_mode.unwrap_or_else(|| if self.writable{"workspace-write".into()}else{"read-only".into()}),"changes":[],"log":[]}}));
+            // Made when the run starts, off this thread (it checks out the whole repository).
+            if copy {
+                self.tasks[0]["worktree"] = json!({"state": "new"});
+            }
             self.selected = Some(id);
         }
         let id = self.selected.clone().unwrap();
@@ -506,7 +533,8 @@ impl Workspace {
             .as_str()
             .unwrap_or("codex")
             .to_string();
-        if task["agent"]["cwd"].as_str().is_some_and(|cwd|!pado_lsp::same_file(Path::new(cwd),Path::new(&root))){return Err("복사본에 있는 작업은 호환 모드에서 이어가 주세요. 다른 폴더에서 재개하지 않았어요".into());}
+        let place = task_place(&*self.host, task, &root)?;
+        let new_copy = task["worktree"]["state"] == "new";
         if !["claude", "codex"].contains(&kind.as_str()) {
             return Err(
                 "이 ACP 작업의 네이티브 연결은 아직 준비 중이에요. 기존 기록은 보존돼요".into(),
@@ -539,11 +567,19 @@ impl Workspace {
                     if p.profile.agent != kind { return Err("프로필의 에이전트가 바뀌었어요. 새 작업으로 시작해 주세요".into()); }
                 }
                 let first_env = profile_id.as_ref().map(|id| pado_core::profiles::env_of(&*host, id)).transpose()?.unwrap_or_default();
-                let snapshot = pado_core::checkpoint::take(&*host, &root)?;
+                let mut task = initial_task;
+                let mut place = place;
+                if new_copy {
+                    let made = pado_core::worktree::create(&*host, &root, &format!("t-{:x}", now()))?;
+                    task["worktree"] = json!({"path": made.path, "base": made.base, "state": "open", "applied": 0});
+                    task["agent"]["cwd"] = json!(made.cwd);
+                    host.emit("native-copy", json!({"task": task["id"], "worktree": task["worktree"], "cwd": made.cwd}));
+                    place = made.cwd;
+                }
+                let snapshot = pado_core::checkpoint::take(&*host, &place)?;
                 if cancelled.load(Ordering::Relaxed) {
                     return Err("시작 전에 중지됐어요".into());
                 }
-                let mut task = initial_task;
                 task["state"]["nativeSnapshot"] = json!(snapshot);
                 save(&*host, &root, &task)?;
                 host.emit("native-snapshot", json!({"run":run,"snapshot":snapshot}));
@@ -606,7 +642,7 @@ impl Workspace {
                         args,
                         env,
                         first_env,
-                        cwd: root.clone(),
+                        cwd: place.clone(),
                         mcp: None,
                     },
                 )?;
@@ -639,9 +675,75 @@ impl Workspace {
             agent::kill(&self.state, run);
         }
     }
+    /// A task's copy: (the open folder, the copy, where the next apply starts, where its agent works).
+    fn copy_of(&self, id: &str) -> Result<(String, String, String, String), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        let task = self.tasks.iter().find(|t| t["id"] == id).ok_or("작업을 찾지 못했어요")?;
+        let w = &task["worktree"];
+        let (Some(path), Some(base)) = (w["path"].as_str(), w["base"].as_str()) else { return Err("이 작업에는 복사본이 없어요".into()) };
+        // Applying reads it and removing deletes it, so only ever one of the tasks' own copies.
+        if w["state"] != "open" || !places::in_copies(&*self.host, path) {
+            return Err("이 작업의 복사본을 쓸 수 없어요".into());
+        }
+        Ok((root, path.into(), base.into(), task["agent"]["cwd"].as_str().unwrap_or(path).into()))
+    }
+    fn patch_copy(&mut self, id: &str, patch: Value) {
+        let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) else { return };
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            task["worktree"][key.as_str()] = value.clone();
+        }
+        let task = task.clone();
+        if let Some(root) = self.root.as_ref() {
+            if let Err(error) = save(&*self.host, &root.to_string_lossy(), &task) {
+                self.error = error;
+            }
+        }
+    }
+    /// Brings what the task changed in its copy into the open folder, uncommitted. A file the
+    /// folder changed meanwhile is merged; one that can't be gets conflict marks and is named.
+    pub fn apply_copy(&mut self, id: &str) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        let (root, path, base, _) = self.copy_of(id)?;
+        self.patch_copy(id, json!({"state": "applying", "result": null}));
+        let (host, id) = (self.host.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let payload = match pado_core::worktree::apply(&root, &path, &base) {
+                Ok(done) => json!({"task": id, "files": done.files, "conflicts": done.conflicts, "base": done.base}),
+                Err(error) => json!({"task": id, "error": error}),
+            };
+            host.emit("native-copy-applied", payload);
+        });
+        Ok(())
+    }
+    /// The files deleting the task's copy would lose: changed there and not brought in since.
+    pub fn copy_waiting(&self, id: &str) -> Vec<String> {
+        match self.copy_of(id) {
+            // If the copy can't be read, say there is something rather than lose it silently.
+            Ok((_, path, ..)) => pado_core::worktree::unapplied(&path).unwrap_or_else(|_| vec!["(확인하지 못함)".into()]),
+            Err(_) => vec![],
+        }
+    }
+    /// Deletes the task's copy; its conversation stays. **When the copy holds changes that were
+    /// not brought in, the caller has asked in the system's own dialog first**
+    /// (`Editor::remove_copy_dialog`).
+    pub fn remove_copy(&mut self, id: &str) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        let (root, path, _, cwd) = self.copy_of(id)?;
+        pado_core::worktree::remove_copy(&*self.host, &root, &path, Some(&cwd))?;
+        self.patch_copy(id, json!({"state": "removed", "result": null}));
+        Ok(())
+    }
     pub fn remove_task(&mut self, id: &str) -> Result<(), String> {
         if self.busy.contains_key(id) {
             return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        if self.tasks.iter().any(|t| t["id"] == id && matches!(t["worktree"]["state"].as_str(), Some("open" | "applying"))) {
+            return Err("이 작업의 복사본이 남아 있어요. 먼저 가져오거나 복사본을 지워 주세요".into());
         }
         let root = self
             .root
@@ -660,8 +762,16 @@ impl Workspace {
         let Some(task) = self.active() else { return };
         let task_id = task["id"].clone();
         let snapshot = task["state"]["nativeSnapshot"].as_str().map(str::to_string);
-        let Some(root) = self.root.clone() else {
+        let Some(open) = self.root.clone() else {
             return;
+        };
+        // A task in a copy of its own is reviewed there: that is where its changes are.
+        let root = match task_place(&*self.host, task, &open.to_string_lossy()) {
+            Ok(place) => PathBuf::from(place),
+            Err(error) => {
+                self.error = error;
+                return;
+            }
         };
         let host = self.host.clone();
         self.view = View::Review;
@@ -938,6 +1048,7 @@ impl Workspace {
         if !item.profile.is_empty() {
             let profile = self.profiles.iter().find(|p| p.id == item.profile).ok_or("이 일의 세션 프로필이 없어요. 프로필을 다시 골라 주세요")?;
             native_profile(profile)?;
+            if profile.place != "folder" { return Err("이 프로필은 작업 복사본에서 일해요. 작업판에서 넘기는 일은 아직 열린 폴더에서만 해요".into()); }
         }
         if !pado_board::rules::is_ready(item, &b) {
             return Err("선행 작업이나 결정을 먼저 완료해 주세요".into());
@@ -1229,7 +1340,7 @@ impl Workspace {
                     let selected = self.selected.take();
                     self.writable = false;
                     let profile = std::mem::take(&mut self.profile);
-                    let result = self.send_bounded(brief.into(), 64 * 1024);
+                    let result = self.send_bounded(brief.into(), 64 * 1024, false);
                     self.writable = writable;
                     self.profile = profile;
                     if result.is_ok() {
@@ -1279,6 +1390,12 @@ impl Workspace {
                 self.profiles = serde_json::from_value(p["profiles"].clone()).unwrap_or_default();
                 if let Some(error) = p["profiles_error"].as_str() { self.error = error.into(); }
                 self.tests = serde_json::from_value(p["tests"].clone()).unwrap_or_default();
+                self.copy_ok = p["copies"].as_bool().unwrap_or(false);
+                self.copy_new &= self.copy_ok;
+                // An apply that was running when the app closed did not finish.
+                for task in self.tasks.iter_mut().filter(|t| t["worktree"]["state"] == "applying") {
+                    task["worktree"]["state"] = json!("open");
+                }
                 self.installed = p["installed"]
                     .as_array()
                     .into_iter()
@@ -1466,6 +1583,33 @@ impl Workspace {
                 if let Err(error) = self.save_board() {
                     self.error = error;
                 }
+                continue;
+            }
+            if event == "native-copy" {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    task["worktree"] = p["worktree"].clone();
+                    task["agent"]["cwd"] = p["cwd"].clone();
+                }
+                continue;
+            }
+            if event == "native-copy-applied" {
+                let Some(id) = p["task"].as_str().map(str::to_string) else { continue };
+                let patch = match p["error"].as_str() {
+                    Some(error) => json!({"state": "open", "result": {"tone": "error", "text": format!("가져오지 못했어요: {error}")}}),
+                    None => {
+                        let (files, conflicts) = (p["files"].as_array().map_or(0, Vec::len), p["conflicts"].as_array().cloned().unwrap_or_default());
+                        let result = if files == 0 {
+                            json!({"tone": "info", "text": "가져올 변경이 없어요."})
+                        } else if !conflicts.is_empty() {
+                            json!({"tone": "error", "text": format!("{files}개 파일을 가져왔어요. 폴더에서도 바뀐 {}개 파일에 충돌 표시가 생겼으니 확인해 주세요: {}", conflicts.len(), conflicts.iter().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", "))})
+                        } else {
+                            json!({"tone": "info", "text": format!("{files}개 파일을 원래 폴더에 가져왔어요. 커밋은 하지 않았어요.")})
+                        };
+                        let applied = self.tasks.iter().find(|t| t["id"] == *id).and_then(|t| t["worktree"]["applied"].as_u64()).unwrap_or(0) + u64::from(files > 0);
+                        json!({"state": "open", "base": p["base"], "result": result, "applied": applied})
+                    }
+                };
+                self.patch_copy(&id, patch);
                 continue;
             }
             if event == "native-snapshot" {
@@ -1791,7 +1935,7 @@ mod tests {
     fn unsupported_profiles_never_silently_lose_their_place_agent_or_options() {
         let p = pado_core::profiles::Profile { agent: "codex".into(), place: "folder".into(), mode: "plan-only".into(), ..Default::default() };
         assert!(native_profile(&p).is_ok());
-        assert!(native_profile(&pado_core::profiles::Profile { place: "copy".into(), ..p.clone() }).is_err());
+        assert!(native_profile(&pado_core::profiles::Profile { place: "copy".into(), ..p.clone() }).is_ok());
         assert!(native_profile(&pado_core::profiles::Profile { agent: "acp".into(), ..p.clone() }).is_err());
         let mut options = std::collections::BTreeMap::new();
         options.insert("unknown".into(), "value".into());
