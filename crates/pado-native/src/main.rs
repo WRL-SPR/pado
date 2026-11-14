@@ -2264,7 +2264,7 @@ impl Render for Editor {
                     .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
                     .cursor(CursorStyle::PointingHand)
                     .child(if busy { ui::wave(16., 11.).into_any_element() } else { ui::dot(p.fg4).into_any_element() })
-                    .child(format!("{name} · {}{}", if writable { "수정 허용" } else { "읽기 전용" }, if busy { " · 일하는 중" } else { "" }))
+                    .child(format!("{} · {}{}", crate::acp::label(&name), if writable { "수정 허용" } else { "읽기 전용" }, if busy { " · 일하는 중" } else { "" }))
                     .tooltip(ui::tip("에이전트에게 요청 (Ctrl+L)"))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx))))),
         )

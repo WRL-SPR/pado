@@ -165,6 +165,8 @@ pub struct Workspace {
     pub flow_secrets: Vec<String>,
     /// The flow about to run goes to a light browser nobody watches, not the task's window.
     pub flow_unwatched: bool,
+    /// The line being typed registers an ACP agent ("label = command").
+    pub adding_agent: bool,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -294,6 +296,22 @@ const MARKETS_KEY: &str = "pado.marketSources";
 const SHELL_KEY: &str = "pado.native.shell";
 /// Where the model chosen for an agent is kept (the agent's id follows).
 const MODEL_KEY: &str = "pado.native.model.";
+/// Every agent the app can start and whether its program is there: the two with a CLI of their
+/// own, the ones reached over ACP, then the ACP agents the user registered.
+fn installed_agents() -> Vec<(String, bool)> {
+    let acp = crate::acp::AGENTS.iter().map(|(id, _, _)| id.to_string()).chain(crate::acp::custom_ids());
+    ["codex", "claude"].into_iter().map(|id| (id.to_string(), agent::on_path(id).is_some())).chain(acp.map(|id| {
+        let ready = crate::acp::program(&id).is_some_and(|(program, _)| agent_exe(&program).is_some());
+        (id, ready)
+    })).collect()
+}
+/// An agent's program as it can be started: a path the user wrote that is a file, or a name on PATH.
+fn agent_exe(program: &str) -> Option<String> {
+    if program.contains(['/', '\\']) {
+        return Path::new(program).is_file().then(|| program.to_string());
+    }
+    agent::on_path(program)
+}
 /// The same stop the old board's planStop presents, before starting a worker.
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
     let acp = crate::acp::program(&profile.agent).is_some();
@@ -631,6 +649,7 @@ impl Workspace {
             flow_input: None,
             flow_secrets: vec![],
             flow_unwatched: false,
+            adding_agent: false,
             flow_run: None,
             ai_field: None,
             shell,
@@ -680,7 +699,9 @@ impl Workspace {
             plan_stamp: String::new(),
             plan_pending: false,
         };
-        this.mcp = pado_core::registry::load(&*this.host).mcp;
+        let registered = pado_core::registry::load(&*this.host);
+        crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
+        this.mcp = registered.mcp;
         this.reload_library();
         // What task browsers fetched for themselves is cleared as the app starts: it comes back
         // when wanted and nothing else is touched (`storage::clear_rebuildable`).
@@ -732,11 +753,7 @@ impl Workspace {
                     .collect::<Vec<_>>();
                 let loaded = board::board_load(&*host, &places, root_text.clone())?;
                 // The two with a CLI of their own, then the ones reached over ACP.
-                let installed = [("codex", "codex"), ("claude", "claude")]
-                    .into_iter()
-                    .chain(crate::acp::AGENTS.iter().map(|(id, program, _)| (*id, *program)))
-                    .map(|(id, program)| json!([id, agent::on_path(program).is_some()]))
-                    .collect::<Vec<_>>();
+                let installed = installed_agents().into_iter().map(|(id, ready)| json!([id, ready])).collect::<Vec<_>>();
                 let tests = pado_core::testrun::info(&*host, &root_text);
                 let (mut profiles, profiles_error) = match pado_core::profiles::load_checked(&*host) { Ok(list) => (list, None), Err(error) => (vec![], Some(error)) };
                 for p in &mut profiles { p.env.iter_mut().for_each(|v| v.value.clear()); }
@@ -888,8 +905,8 @@ impl Workspace {
                 let options = prepared.as_ref().map(|p| &p.profile.options);
                 // An agent that speaks ACP is started bare; the conversation itself says the rest.
                 let acp = crate::acp::program(&kind);
-                let mut args = match acp {
-                    Some((_, args)) => args.iter().map(|a| a.to_string()).collect(),
+                let mut args = match &acp {
+                    Some((_, args)) => args.clone(),
                     None => agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)), options.and_then(|o|o.get("effort").map(String::as_str)))?,
                 };
                 let prompt = if resume.is_none() { format!("{}{}", prepared.as_ref().map(|p|p.role.as_str()).unwrap_or(""), prompt) } else { prompt };
@@ -959,8 +976,11 @@ impl Workspace {
                     std::fs::write(&config, json!({"mcpServers": servers}).to_string()).map_err(|e| e.to_string())?;
                     args.extend(["--mcp-config".into(), config.to_string_lossy().to_string()]);
                 }
-                let program = agent::on_path(acp.map_or(kind.as_str(), |(program, _)| program))
-                    .ok_or(format!("{kind} CLI를 먼저 설치하고 로그인해 주세요"))?;
+                let program = match &acp {
+                    Some((program, _)) => agent_exe(program),
+                    None => agent::on_path(kind.as_str()),
+                }
+                .ok_or(format!("{} CLI를 먼저 설치하고 로그인해 주세요", crate::acp::label(&kind)))?;
                 // The turn's state is in place before the agent's first line can arrive.
                 if acp.is_some() {
                     host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty()).or(own_model.as_ref().filter(|_| prepared.is_none()))}));
@@ -1789,6 +1809,34 @@ impl Workspace {
         self.mcp = pado_core::registry::add_confirmed(&*self.host, agents, mcp)?.mcp;
         Ok(())
     }
+    /// Registers an ACP agent of the user's own: a command that speaks ACP on its standard input
+    /// and output. **The caller has already had the user confirm the exact command in the
+    /// system's own dialog** (`Editor::mcp_submit`): it is run whenever a task is given to it.
+    pub fn add_agent(&mut self, new: pado_core::registry::NewAgent) -> Result<(), String> {
+        let (agents, mcp, _) = pado_core::registry::check_new(vec![new], vec![])?;
+        let registered = pado_core::registry::add_confirmed(&*self.host, agents, mcp)?;
+        self.sync_agents(registered.custom);
+        Ok(())
+    }
+    /// Takes a registered agent off the list. Its tasks stay and can be read; they can't go on.
+    pub fn remove_agent(&mut self, id: &str) -> Result<(), String> {
+        if !crate::acp::custom_ids().iter().any(|known| known == id) {
+            return Err("직접 등록한 에이전트만 지울 수 있어요".into());
+        }
+        if self.tasks.iter().any(|t| t["agent"]["kind"] == id && t["id"].as_str().is_some_and(|task| self.busy.contains_key(task))) {
+            return Err("이 에이전트가 일하는 중이에요. 먼저 멈춰 주세요".into());
+        }
+        let registered = pado_core::registry::remove(&*self.host, id)?;
+        self.sync_agents(registered.custom);
+        if self.agent == id {
+            self.choose_agent("codex");
+        }
+        Ok(())
+    }
+    fn sync_agents(&mut self, custom: Vec<pado_core::registry::CustomAgent>) {
+        crate::acp::set_custom(custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
+        self.installed = installed_agents();
+    }
     /// Off: still listed, no longer handed to agents. Runs nothing new, so nothing is asked.
     pub fn set_mcp(&mut self, id: &str, on: bool) -> Result<(), String> {
         self.mcp = pado_core::registry::set_enabled(&*self.host, id, on)?.mcp;
@@ -1924,7 +1972,7 @@ impl Workspace {
     /// nothing is asked of it, and the program is ended. Up to 20 seconds.
     pub fn read_agent_models(&mut self, kind: &str) -> Result<(), String> {
         let (program, args) = crate::acp::program(kind).ok_or("이 에이전트는 모델 목록을 알려 주지 않아요")?;
-        let exe = agent::on_path(program).ok_or(format!("{kind} CLI를 먼저 설치하고 로그인해 주세요"))?;
+        let exe = agent_exe(&program).ok_or(format!("{} CLI를 먼저 설치하고 로그인해 주세요", crate::acp::label(kind)))?;
         let cwd = self.root.clone().unwrap_or_else(std::env::temp_dir);
         let (host, kind) = (self.host.clone(), kind.to_string());
         self.models_reading = true;

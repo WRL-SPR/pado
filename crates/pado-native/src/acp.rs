@@ -14,8 +14,33 @@ use serde_json::{Value, json};
 /// The agents reached this way, by their id in Pado, with the program that speaks ACP.
 pub const AGENTS: [(&str, &str, &[&str]); 1] = [("antigravity", "agy", &["acp"])];
 
-pub fn program(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
-    AGENTS.iter().find(|(id, _, _)| *id == kind).map(|(_, program, args)| (*program, *args))
+/// The ACP agents the user registered (`pado_core::registry`), as (id, label, command line).
+/// Kept here so the rules that only have an agent's id can tell it speaks ACP.
+static CUSTOM: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_custom(list: Vec<(String, String, String)>) {
+    *CUSTOM.lock().unwrap_or_else(|e| e.into_inner()) = list;
+}
+
+/// The registered ones' ids, in the order they were added.
+pub fn custom_ids() -> Vec<String> {
+    CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, _, _)| id.clone()).collect()
+}
+
+/// The program that speaks ACP for this agent and its arguments: a built-in one, or the command
+/// the user registered.
+pub fn program(kind: &str) -> Option<(String, Vec<String>)> {
+    if let Some((_, program, args)) = AGENTS.iter().find(|(id, _, _)| *id == kind) {
+        return Some((program.to_string(), args.iter().map(|a| a.to_string()).collect()));
+    }
+    let line = CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, _, _)| id == kind).map(|(_, _, line)| line.clone())?;
+    let mut parts = pado_core::registry::split_command(&line).into_iter();
+    Some((parts.next()?, parts.collect()))
+}
+
+/// What the agent is called on screen: the label the user gave a registered one, else its id.
+pub fn label(kind: &str) -> String {
+    CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, _, _)| id == kind).map(|(_, label, _)| label.clone()).unwrap_or_else(|| kind.to_string())
 }
 
 #[derive(PartialEq, Debug)]
@@ -385,7 +410,14 @@ mod tests {
         // An agent that lists no models is asked anyway, with no mode to set first.
         let mut run = start("deep");
         assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}})))["method"], "session/set_model");
-        assert_eq!(program("antigravity"), Some(("agy", &["acp"][..])));
+        assert_eq!(program("antigravity"), Some(("agy".to_string(), vec!["acp".to_string()])));
         assert_eq!(program("claude"), None);
+        // One the user registered: its command line, split as typed; gone once it is removed.
+        assert_eq!(program("custom-1"), None);
+        set_custom(vec![("custom-1".into(), "My agent".into(), "\"C:\\tools\\my agent.exe\" acp --quiet".into())]);
+        assert_eq!(program("custom-1"), Some(("C:\\tools\\my agent.exe".to_string(), vec!["acp".to_string(), "--quiet".to_string()])));
+        assert_eq!((label("custom-1"), label("antigravity"), custom_ids()), ("My agent".to_string(), "antigravity".to_string(), vec!["custom-1".to_string()]));
+        set_custom(vec![]);
+        assert_eq!(program("custom-1"), None);
     }
 }

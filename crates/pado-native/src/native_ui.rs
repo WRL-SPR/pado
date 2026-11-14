@@ -461,6 +461,41 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // An ACP agent of the user's own: "label = command". Asked about in the system's own
+        // dialog, with the exact command, before it is registered.
+        if w.adding_agent {
+            let checked = input.text.split_once('=').map(|(label, command)| pado_core::registry::NewAgent { label: label.trim().to_string(), command: command.trim().to_string() }).ok_or_else(|| "이름 = 명령 꼴로 적어 주세요 (예: OpenCode = opencode acp)".to_string()).and_then(|new| pado_core::registry::check_new(vec![new.clone()], vec![]).map(|(_, _, lines)| (new, lines)));
+            let (new, lines) = match checked {
+                Ok(found) => found,
+                Err(error) => {
+                    w.error = error;
+                    cx.notify();
+                    return true;
+                }
+            };
+            let detail = format!("{}\n\n등록하면 이 에이전트에게 작업을 넘길 때마다 이 명령이 실행돼요. ACP로 말하는 프로그램이어야 해요. 직접 고른 명령이 아니라면 취소하세요.", lines.join("\n"));
+            let answer = window.prompt(PromptLevel::Warning, "이 에이전트를 Pado에 등록할까요?", Some(&detail), &["등록하기", "취소"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            match w.add_agent(new) {
+                                Ok(()) => {
+                                    w.input = None;
+                                    w.typing = false;
+                                    w.adding_agent = false;
+                                    w.error.clear();
+                                }
+                                Err(error) => w.error = error,
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return true;
+        }
         // Words to look for MCP servers with. The box stays, to look again.
         if w.searching_mcp {
             match w.search_mcp(&input.text.clone()) {
@@ -1020,7 +1055,7 @@ impl Editor {
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
         let (naming_flow, flow_input, flow_run) = (w.naming_flow, w.flow_input.clone(), w.flow_run.clone());
-        let (recording_flow, flow_unwatched) = (w.recording_flow, w.flow_unwatched);
+        let (recording_flow, flow_unwatched, adding_agent) = (w.recording_flow, w.flow_unwatched, w.adding_agent);
         let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
@@ -1066,6 +1101,8 @@ impl Editor {
         let planning = w.planning.is_some();
         let plan_problems = w.plan_problems.clone();
         let agent = w.agent.clone();
+        // What it is called on screen: a registered agent's label rather than its id.
+        let agent_name = crate::acp::label(&agent);
         // The chosen agent's models, when it is one that says what it offers.
         let acp_agent = crate::acp::program(&w.agent).is_some();
         let (agent_models, agent_model, models_reading) = (w.agent_models.get(&w.agent).cloned().unwrap_or_default(), w.agent_model.get(&w.agent).cloned().unwrap_or_default(), w.models_reading);
@@ -1105,7 +1142,7 @@ impl Editor {
                         .child(ui::secondary("native-note-add", "새 메모").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_note = true;
                                 w.error.clear();
                             }
@@ -1151,6 +1188,8 @@ impl Editor {
                     .children(installed.into_iter().enumerate().map(|(i, (id, ready))| {
                         let name = id.clone();
                         let on = agent == id;
+                        let own = id.starts_with("custom-");
+                        let (shown, drop_id) = (crate::acp::label(&id), id.clone());
                         ui::card()
                             .id(("native-agent", i))
                             .flex_row()
@@ -1160,9 +1199,20 @@ impl Editor {
                             .hover(move |s| s.border_color(c(if on { p.fg4 } else { p.line_strong })))
                             .cursor(CursorStyle::PointingHand)
                             .child(ui::dot(if ready { p.ok } else { p.err }))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(id))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(shown))
+                            .when(own, |v| v.child(ui::pill("직접 등록 · ACP", p.fg3)))
                             .child(div().flex_1())
-                            .child(if !ready { div().text_size(px(12.)).text_color(c(p.err)).child("설치가 필요해요") } else if on { ui::pill("지금 쓰는 에이전트", p.fg) } else { div().text_size(px(12.)).text_color(c(p.fg3)).child("설치됨") })
+                            .child(if !ready { div().text_size(px(12.)).text_color(c(p.err)).child(if own { "명령을 찾지 못했어요" } else { "설치가 필요해요" }) } else if on { ui::pill("지금 쓰는 에이전트", p.fg) } else { div().text_size(px(12.)).text_color(c(p.fg3)).child("설치됨") })
+                            .when(own, |v| v.child(ui::secondary(("native-agent-drop", i), "지우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    match w.remove_agent(&drop_id) {
+                                        Ok(()) => w.error.clear(),
+                                        Err(error) => w.error = error,
+                                    }
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     w.choose_agent(&name);
@@ -1172,13 +1222,26 @@ impl Editor {
                                 cx.notify();
                             }))
                     }))
+                    .child(div().flex().items_center().gap(px(6.))
+                        .child(ui::secondary("native-agent-add", "ACP 에이전트 더하기").tooltip(ui::tip("ACP로 말하는 다른 에이전트를 명령으로 등록해요 (예: OpenCode = opencode acp). 등록 전에 확인 창을 거쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
+                                w.flow_input = None;
+                                w.adding_agent = true;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        }))))
                     .when(acp_agent, |v| {
                         let (kind_none, kind_read) = (agent.clone(), agent.clone());
                         let named = agent_models.iter().find(|(id, _)| *id == agent_model).map(|(_, name)| name.clone());
                         v.child(ui::card()
                             .gap(px(7.))
                             .child(div().flex().items_center().gap(px(8.))
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).line_height(px(19.)).child(if agent_model.is_empty() { format!("{agent}의 모델: 에이전트가 고르는 대로") } else { format!("{agent}의 모델: {}", named.unwrap_or_else(|| agent_model.clone())) }))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).line_height(px(19.)).child(if agent_model.is_empty() { format!("{agent_name}의 모델: 에이전트가 고르는 대로") } else { format!("{agent_name}의 모델: {}", named.unwrap_or_else(|| agent_model.clone())) }))
                                 .child(ui::secondary("native-models-read", if models_reading { "읽는 중…" } else if agent_models.is_empty() { "모델 목록 읽기" } else { "다시 읽기" }).tooltip(ui::tip("에이전트를 잠깐 띄워 어떤 모델이 있는지만 물어요. 요청은 보내지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         if !w.models_reading {
@@ -1276,7 +1339,7 @@ impl Editor {
                     .child(div().flex().child(ui::secondary("native-profile-add", "새 프로필").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if let Some(w) = this.workspace.as_mut() {
                             w.input = Some(ai::Prompt::default());
-                            w.typing = true;
+                            w.typing = true; w.adding_agent = false;
                             w.naming_skill = false;
                             w.fetching_skill = false;
                             w.packing = false;
@@ -1327,7 +1390,7 @@ impl Editor {
                         if let Some(w) = this.workspace.as_mut() {
                             w.input = Some(ai::Prompt::default());
                             w.mcp_needs.clear();
-                            w.typing = true;
+                            w.typing = true; w.adding_agent = false;
                             w.naming_skill = false;
                             w.fetching_skill = false;
                             w.packing = false;
@@ -1351,7 +1414,7 @@ impl Editor {
                         if let Some(w) = this.workspace.as_mut() {
                             w.input = Some(ai::Prompt::default());
                             w.mcp_needs.clear();
-                            w.typing = true;
+                            w.typing = true; w.adding_agent = false;
                             w.naming_skill = false;
                             w.fetching_skill = false;
                             w.packing = false;
@@ -1423,7 +1486,7 @@ impl Editor {
                                                 let mut input = ai::Prompt::default();
                                                 input.replace(None, &line, None, false);
                                                 w.input = Some(input);
-                                                w.typing = true;
+                                                w.typing = true; w.adding_agent = false;
                                                 // The box now takes a server to register, whatever it was taking.
                                                 (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
                                                 w.mcp_needs = needs.clone();
@@ -1512,7 +1575,7 @@ impl Editor {
                                             line.replace(None, &first, None, false);
                                             w.flow_secrets = secrets;
                                             w.input = Some(line);
-                                            w.typing = true;
+                                            w.typing = true; w.adding_agent = false;
                                             (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
                                             w.flow_input = Some(runs.clone());
                                             w.flow_unwatched = false;
@@ -1528,7 +1591,7 @@ impl Editor {
                                             line.replace(None, &first, None, false);
                                             w.flow_secrets = secrets;
                                             w.input = Some(line);
-                                            w.typing = true;
+                                            w.typing = true; w.adding_agent = false;
                                             (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
                                             w.flow_input = Some(runs.clone());
                                             w.flow_unwatched = true;
@@ -1560,7 +1623,7 @@ impl Editor {
                         .child(ui::secondary("native-skill-add", "새 스킬").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_skill = true;
                                 w.naming_role = false;
                                 w.naming_flow = false;
@@ -1580,7 +1643,7 @@ impl Editor {
                         .child(ui::secondary("native-role-add", "새 역할").tooltip(ui::tip("에이전트에게 맡길 역할을 적어 둬요. 세션 프로필에서 골라 써요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_skill = true;
                                 w.naming_role = true;
                                 w.naming_flow = false;
@@ -1600,7 +1663,7 @@ impl Editor {
                         .child(ui::secondary("native-flow-add", "새 흐름").tooltip(ui::tip("브라우저에서 할 일을 flow.js로 적어 두고, 에이전트 없이 돌려요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_skill = true;
                                 w.naming_role = false;
                                 w.naming_flow = true;
@@ -1620,7 +1683,7 @@ impl Editor {
                         .child(ui::secondary("native-flow-record", "작업 동작을 흐름으로").tooltip(ui::tip("지금 보는 작업에서 에이전트가 브라우저로 한 동작을 flow.js 초안으로 저장해요. 비밀 칸에 넣은 값은 남기지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_skill = true;
                                 w.naming_role = false;
                                 w.naming_flow = true;
@@ -1640,7 +1703,7 @@ impl Editor {
                         .child(ui::secondary("native-skill-fetch", "GitHub에서 가져오기").tooltip(ui::tip("받아서 검사하고 보여 드려요. 확인하기 전에는 아무것도 저장하지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_skill = false;
                                 w.fetching_skill = true;
                                 w.packing = false;
@@ -1657,7 +1720,7 @@ impl Editor {
                         .child(ui::secondary("native-skill-search", "찾아보기").tooltip(ui::tip("Pado 추천과, GitHub에서 agent-skills 주제를 단 저장소를 찾아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.naming_skill = false;
                                 w.fetching_skill = false;
                                 w.packing = false;
@@ -1803,7 +1866,7 @@ impl Editor {
                                 .child(ui::secondary("native-market-add", "출처 더하기").tooltip(ui::tip("marketplace.json이 있는 GitHub 저장소를 출처로 더해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         w.input = Some(ai::Prompt::default());
-                                        w.typing = true;
+                                        w.typing = true; w.adding_agent = false;
                                         (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
                                         w.adding_market = true;
                                         w.flow_input = None;
@@ -1910,7 +1973,7 @@ impl Editor {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.selected = None;
                                 w.input = Some(ai::Prompt::chat());
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                             }
                             window.focus(&this.native_input_focus);
                             cx.notify();
@@ -2058,7 +2121,7 @@ impl Editor {
                     v.child(
                         div().py(px(14.)).flex().flex_col().gap(px(4.))
                             .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 할까요?"))
-                            .child(ui::muted(format!("아래에 적으면 {agent}에게 새 작업으로 넘겨요. 에이전트는 {}", if writable { "파일을 고칠 수 있어요." } else { "읽기만 해요. 고치게 하려면 수정 허용을 골라요." }))),
+                            .child(ui::muted(format!("아래에 적으면 {agent_name}에게 새 작업으로 넘겨요. 에이전트는 {}", if writable { "파일을 고칠 수 있어요." } else { "읽기만 해요. 고치게 하려면 수정 허용을 골라요." }))),
                     )
                 })
                 .when_some(talk.filter(|_| !overview), |v, talk| {
@@ -2071,7 +2134,7 @@ impl Editor {
                     })))
                 })
                 // Something is happening even when nothing has been said yet.
-                .when(working && !overview, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::wave(40., 18.)).child(format!("{agent}가 일하는 중이에요…"))))
+                .when(working && !overview, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::wave(40., 18.)).child(format!("{agent_name}가 일하는 중이에요…"))))
             })
             .when(view == View::Board, |v| {
                 v.child(ui::muted("끝났는지는 에이전트가 정하지 않아요. 직접 보고 끝내요."))
@@ -2080,7 +2143,7 @@ impl Editor {
                     .child(div().flex().gap(px(6.))
                         .child(ui::segment("native-board-item", "할 일 적기", !goal_mode).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.goal_mode = false; } cx.notify(); })))
                         .child(ui::segment("native-board-goal", "목표 쪼개기", goal_mode).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                            if let Some(w) = this.workspace.as_mut() { w.goal_mode = true; w.ranging = None; w.returning = None; w.input = Some(ai::Prompt::default()); w.typing = true; }
+                            if let Some(w) = this.workspace.as_mut() { w.goal_mode = true; w.ranging = None; w.returning = None; w.input = Some(ai::Prompt::default()); w.typing = true; w.adding_agent = false; }
                             window.focus(&this.native_input_focus); cx.notify();
                         })))
                         .child(ui::secondary("native-plan-refresh", "계획 검사").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.check_plan(None) { w.error = e; } } cx.notify(); }))))
@@ -2209,7 +2272,7 @@ impl Editor {
                                                 let mut prompt = ai::Prompt::default();
                                                 prompt.replace(None, &range_text, None, false);
                                                 w.input = Some(prompt);
-                                                w.typing = true;
+                                                w.typing = true; w.adding_agent = false;
                                             }
                                             window.focus(&this.native_input_focus);
                                             cx.notify();
@@ -2238,7 +2301,7 @@ impl Editor {
                                     w.returning = None;
                                                 w.returning = Some(id6.clone());
                                                 w.input = Some(ai::Prompt::chat());
-                                                w.typing = true;
+                                                w.typing = true; w.adding_agent = false;
                                             }
                                             window.focus(&this.native_input_focus);
                                             cx.notify();
@@ -2315,7 +2378,7 @@ impl Editor {
                                 let mut prompt = ai::Prompt::default();
                                 prompt.replace(None, &start, None, false);
                                 w.input = Some(prompt);
-                                w.typing = true;
+                                w.typing = true; w.adding_agent = false;
                                 w.ai_field = Some(field);
                                 w.error.clear();
                             }
@@ -2347,7 +2410,7 @@ impl Editor {
                                     let mut prompt = ai::Prompt::default();
                                     prompt.replace(None, &start, None, false);
                                     w.input = Some(prompt);
-                                    w.typing = true;
+                                    w.typing = true; w.adding_agent = false;
                                     w.ai_field = None;
                                 }
                                 window.focus(&this.native_input_focus);
@@ -2693,6 +2756,7 @@ impl Editor {
                                         View::Settings if ai_field == Some("edit") => "지시 편집 주소 (chat-completions의 전체 주소)".to_string(),
                                         View::Settings if ai_field == Some("model") => "지시 편집 모델 이름".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
+                                        View::Agents if adding_agent => "이름 = ACP로 말하는 명령 (예: OpenCode = opencode acp)".to_string(),
                                         View::Agents if flow_input.is_some() => "입력값 (예: url=https://example.com || 이름=값)".to_string(),
                                         View::Agents if naming_skill && naming_flow && recording_flow => "흐름 이름 (영문) || 무엇을 하는 흐름인지".to_string(),
                                         View::Agents if naming_skill && naming_flow => "새 흐름 이름 (영문, 숫자, -, _)".to_string(),
@@ -2752,7 +2816,7 @@ impl Editor {
                                                     cx.listener(|this, _, window, cx| {
                                                         if let Some(w) = this.workspace.as_mut() {
                                                             if w.input.is_some() {
-                                                                w.typing = true;
+                                                                w.typing = true; w.adding_agent = false;
                                                             }
                                                         }
                                                         if !this.settings_submit(window, cx) {
@@ -2767,7 +2831,7 @@ impl Editor {
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
-                                            w.typing = true;
+                                            w.typing = true; w.adding_agent = false;
                                             if w.view == View::Tasks {
                                                 w.input.get_or_insert_with(ai::Prompt::chat);
                                             } else {
