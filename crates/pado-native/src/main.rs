@@ -138,6 +138,10 @@ struct Editor {
     find_ignore_case: bool,
     find_word: bool,
     find_regex: bool,
+    /// What a folder-wide replacement is waiting on a second press for: the search as it was then.
+    folder_armed: Option<String>,
+    /// The last folder-wide replacement, to take back.
+    folder_undo: Option<Vec<search::Rewritten>>,
     search_next: Option<bool>,
     /// When each open file was last written on disk, as Pado last read or saved it: a file that
     /// has changed since (an agent, a terminal) is read again. Only open files are in here.
@@ -247,6 +251,8 @@ impl Editor {
             find_ignore_case: false,
             find_word: false,
             find_regex: false,
+            folder_armed: None,
+            folder_undo: None,
             search_next: None,
             on_disk: HashMap::new(),
             finder_focus: cx.focus_handle(),
@@ -1422,6 +1428,72 @@ impl Editor {
         let source = search::Source::Buffer { path, text: self.text().clone(), epoch: self.document_epoch, revision: self.buffer.revision() };
         if let Some(f) = self.finder.as_mut() {
             f.rescan(source);
+        }
+        cx.notify();
+    }
+    /// What a folder-wide replacement would do, as one string: the second press counts only while
+    /// this is still what the first press saw.
+    pub(crate) fn folder_replace_stamp(&self) -> Option<String> {
+        let finder = self.finder.as_ref()?;
+        let content = finder.content.as_ref().filter(|c| c.folder() && !c.waiting())?;
+        Some(format!("{}\u{0}{}\u{0}{:?}\u{0}{}", finder.prompt.text, finder.replace.text, content.how(), content.results.hits.len()))
+    }
+    pub(crate) fn folder_replace_armed(&self) -> bool {
+        self.folder_armed.is_some() && self.folder_armed == self.folder_replace_stamp()
+    }
+    /// Replaces every match found in the folder's files on disk. The first press only says what
+    /// it will do; the second, with nothing changed in between, does it. What the files held is
+    /// kept so it can be taken back ([`Self::undo_folder_replace`]).
+    pub(crate) fn replace_in_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(stamp) = self.folder_replace_stamp() else {
+            self.note = "찾는 중이에요. 끝나면 바꿔 주세요".into();
+            return cx.notify();
+        };
+        let Some((root, hits, query, with, how, limited)) = self.finder.as_ref().and_then(|f| {
+            let content = f.content.as_ref()?;
+            let search::Source::Folder(root) = &content.source else { return None };
+            Some((root.clone(), content.results.hits.clone(), f.prompt.text.clone(), f.replace.text.clone(), content.how(), content.results.limited))
+        }) else { return };
+        if hits.is_empty() {
+            self.note = "바꿀 곳이 없어요".into();
+            return cx.notify();
+        }
+        if self.tree.as_ref().is_none_or(|tree| tree.root() != root.as_path()) {
+            self.note = "폴더가 바뀌었어요. 다시 찾아 주세요".into();
+            return cx.notify();
+        }
+        if !self.folder_replace_armed() {
+            self.folder_armed = Some(stamp);
+            return cx.notify();
+        }
+        self.folder_armed = None;
+        let open = self.tabs.paths().to_vec();
+        match search::replace_in_folder(&root, &hits, &query, &with, how, &open) {
+            Ok(out) => {
+                let places: usize = out.done.iter().map(|f| f.places).sum();
+                let left = if out.skipped.is_empty() { String::new() } else { format!(" · 그대로 둔 파일 {}개 ({})", out.skipped.len(), out.skipped[0].1) };
+                self.note = format!("파일 {}개에서 {places}곳을 바꿨어요{}{left} · 찾기 상자에서 되돌릴 수 있어요", out.done.len(), if limited { " (한도까지만)" } else { "" }).into();
+                if !out.done.is_empty() {
+                    self.folder_undo = Some(out.done);
+                }
+                self.last_find = query;
+                if let Some(f) = self.finder.as_mut() {
+                    f.rescan(search::Source::Folder(root));
+                }
+            }
+            Err(error) => self.note = error.into(),
+        }
+        cx.notify();
+    }
+    /// Takes the last folder-wide replacement back, in the files that still hold what it wrote.
+    pub(crate) fn undo_folder_replace(&mut self, cx: &mut Context<Self>) {
+        let Some(done) = self.folder_undo.take() else { return };
+        let (back, left) = search::undo_folder(&done);
+        self.note = format!("파일 {back}개를 바꾸기 전으로 돌렸어요{}", if left > 0 { format!(" · 그 뒤에 바뀐 {left}개는 그대로 뒀어요") } else { String::new() }).into();
+        if let Some((root, f)) = self.tree.as_ref().map(|t| t.root().to_path_buf()).zip(self.finder.as_mut()) {
+            if f.content.as_ref().is_some_and(|c| c.folder()) {
+                f.rescan(search::Source::Folder(root));
+            }
         }
         cx.notify();
     }

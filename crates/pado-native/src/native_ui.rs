@@ -2523,8 +2523,9 @@ impl Editor {
     }
     /// The box that opens a file by a few letters of its name, over everything else.
     pub fn render_finder(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        self.finder.as_mut()?.refresh();
+        let (folder_armed, folder_can_undo) = (self.folder_replace_armed(), self.folder_undo.is_some());
         let finder = self.finder.as_mut()?;
-        finder.refresh();
         let p = pal();
         let typed = finder.prompt.text.clone();
         let content = finder.content.is_some();
@@ -2532,6 +2533,7 @@ impl Editor {
         let (whole_word, as_regex) = finder.content.as_ref().map(|s| (s.word, s.regex)).unwrap_or_default();
         let (with_replace, replacing, replacement) = (finder.with_replace, finder.replacing, finder.replace.text.clone());
         let folder_search = finder.content.as_ref().is_some_and(|s| s.folder());
+        let folder_files = if folder_search { finder.content.as_ref().map_or(0, |s| s.results.hits.iter().map(|h| &h.path).collect::<std::collections::HashSet<_>>().len()) } else { 0 };
         let reading = finder.job.is_some() || finder.content.as_ref().is_some_and(|s| s.waiting());
         let count = finder.hits.len();
         let detail = finder.content.as_ref().map(|s| {
@@ -2614,18 +2616,24 @@ impl Editor {
                                 .when(content, |v| v.child(ui::segment("finder-case", "Aa", !ignore_case).tooltip(ui::tip("대소문자 구분 (Alt+C)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_case(&crate::ToggleCase, window, cx); }))))
                                 .when(content, |v| v.child(ui::segment("finder-word", "낱말", whole_word).tooltip(ui::tip("낱말 단위로만 (Alt+W)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_word(&crate::ToggleWord, window, cx); }))))
                                 .when(content, |v| v.child(ui::segment("finder-regex", ".*", as_regex).tooltip(ui::tip("정규식으로 읽기 (Alt+R) · 바꿀 글에 ${1}, ${2}로 묶음을 쓸 수 있어요 ($ 자체는 $$)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_regex(&crate::ToggleRegex, window, cx); }))))
-                                .when(content && !folder_search && !with_replace, |v| v.child(ui::secondary("finder-replace-open", "바꾸기").tooltip(ui::tip("찾아서 바꾸기 (Ctrl+H)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); if let Some(f) = this.finder.as_mut() { f.with_replace = true; f.replacing = true; } cx.notify(); }))))
+                                .when(content && !with_replace, |v| v.child(ui::secondary("finder-replace-open", "바꾸기").tooltip(ui::tip("찾아서 바꾸기 (Ctrl+H)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); if let Some(f) = this.finder.as_mut() { f.with_replace = true; f.replacing = true; } cx.notify(); }))))
                                 .child(ui::kbd("Esc")),
                         )
-                        // What each match becomes: only in the open file, where one undo takes it back.
-                        .when(content && !folder_search && with_replace, |v| v.child(
+                        // What each match becomes. In the open file one undo takes it back; in the
+                        // folder it is written to disk, on a second press, and can be taken back here.
+                        .when(content && with_replace, |v| v.child(
                             div().h(px(42.)).flex_none().flex().items_center().gap(px(10.)).px(px(14.)).border_b_1().border_color(c(p.line))
                                 .child(ui::icon("arrow-up", 16., p.fg3).with_transformation(Transformation::rotate(gpui::percentage(0.25))))
                                 .child(div().id("finder-replacement").flex_1().min_w(px(0.)).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if replacement.is_empty() { p.fg4 } else { p.fg }))
                                     .child(if replacement.is_empty() { format!("{}바꿀 글 (비우면 지워요)", if replacing { "▏" } else { "" }) } else { format!("{replacement}{}", if replacing { "▏" } else { "" }) })
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(f) = this.finder.as_mut() { f.replacing = true; } cx.notify(); })))
-                                .child(ui::secondary("finder-replace-one", "바꾸기").tooltip(ui::tip("고른 곳 하나 (바꿀 글 칸에서 Enter)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.replace_hits(false, cx); })))
-                                .child(ui::secondary("finder-replace-all", format!("모두 바꾸기 ({count}곳)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.replace_hits(true, cx); }))),
+                                .when(!folder_search, |v| v
+                                    .child(ui::secondary("finder-replace-one", "바꾸기").tooltip(ui::tip("고른 곳 하나 (바꿀 글 칸에서 Enter)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.replace_hits(false, cx); })))
+                                    .child(ui::secondary("finder-replace-all", format!("모두 바꾸기 ({count}곳)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.replace_hits(true, cx); }))))
+                                .when(folder_search && folder_can_undo, |v| v.child(ui::secondary("finder-folder-undo", "방금 것 되돌리기").tooltip(ui::tip("마지막 폴더 바꾸기를 되돌려요. 그 뒤에 바뀐 파일은 그대로 둬요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.undo_folder_replace(cx); }))))
+                                .when(folder_search, |v| v.child(if folder_armed { ui::primary("finder-folder-replace", format!("한 번 더: 파일 {folder_files}개를 바꿔요")) } else { ui::secondary("finder-folder-replace", format!("폴더에서 모두 바꾸기 ({count}곳)")) }
+                                    .tooltip(ui::tip("디스크의 파일을 바꿔요. 탭에 열린 파일과, 찾은 뒤 달라진 파일은 건너뛰어요"))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.replace_in_folder(cx); })))),
                         ))
                         .child(
                             div().p(px(6.)).flex().flex_col()

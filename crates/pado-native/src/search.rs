@@ -143,9 +143,160 @@ fn run(source: &Source, query: &str, how: pado_editor::search::How, cancel: &Ato
     out
 }
 
+/// The most a folder-wide replacement may hold of the files it changes: what they held is kept
+/// (in memory, until the next one) so that it can be taken back.
+pub const REPLACE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A file a folder-wide replacement changed: what it held, and what it holds now.
+pub struct Rewritten {
+    pub path: PathBuf,
+    pub before: String,
+    pub after: String,
+    pub places: usize,
+}
+#[derive(Default)]
+pub struct FolderReplace {
+    pub done: Vec<Rewritten>,
+    /// The files left as they were, with why.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// Writes whole, then moves into place, so a file is never left half written.
+fn write_whole(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let mut name = path.file_name().ok_or("파일 이름이 없어요")?.to_os_string();
+    name.push(".pado-tmp");
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Puts the replacement over every match found, in the files on disk. Each file is read again
+/// first: one whose matches are no longer what was found is left alone, as is one open in a tab
+/// (its text in the editor may differ; the editor's own replace is for those). Nothing is written
+/// until every file has been worked out, and nothing at all when what would change is more than
+/// [`REPLACE_BYTES`].
+pub fn replace_in_folder(root: &std::path::Path, hits: &[Hit], query: &str, with: &str, how: pado_editor::search::How, open: &[PathBuf]) -> Result<FolderReplace, String> {
+    if with.contains(['\r', '\n']) {
+        return Err("바꿀 글에 줄바꿈은 넣을 수 없어요".into());
+    }
+    let mut files: Vec<(&PathBuf, Vec<std::ops::Range<usize>>)> = Vec::new();
+    for hit in hits {
+        match files.iter_mut().find(|(path, _)| *path == &hit.path) {
+            Some((_, ranges)) => ranges.push(hit.found.range.clone()),
+            None => files.push((&hit.path, vec![hit.found.range.clone()])),
+        }
+    }
+    let mut out = FolderReplace::default();
+    let mut held = 0;
+    for (path, mut ranges) in files {
+        let mut skip = |why: &str| out.skipped.push((path.clone(), why.to_string()));
+        if open.contains(path) {
+            skip("탭에 열려 있어요 (파일 안 찾아 바꾸기를 써 주세요)");
+            continue;
+        }
+        let fine = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= FILE_BYTES);
+        if !fine || !pado_core::places::inside(root, path) {
+            skip("읽을 수 없는 파일이에요");
+            continue;
+        }
+        let Ok(before) = std::fs::read(path).map_err(|_| ()).and_then(|bytes| String::from_utf8(bytes).map_err(|_| ())) else {
+            skip("읽을 수 없는 파일이에요");
+            continue;
+        };
+        let text = Rope::from_str(&before);
+        ranges.sort_by_key(|r| r.start);
+        let still = ranges.windows(2).all(|w| w[0].end <= w[1].start) && ranges.iter().all(|r| r.end <= text.len_chars() && pado_editor::search::same_how(&text.slice(r.clone()).to_string(), query, how));
+        if !still {
+            skip("찾은 뒤 내용이 달라졌어요");
+            continue;
+        }
+        let mut after = String::with_capacity(before.len());
+        let mut at = 0;
+        for r in &ranges {
+            let (from, to) = (text.char_to_byte(r.start), text.char_to_byte(r.end));
+            after.push_str(&before[at..from]);
+            after.push_str(&pado_editor::search::replacement(&before[from..to], query, with, how));
+            at = to;
+        }
+        after.push_str(&before[at..]);
+        if after == before {
+            continue;
+        }
+        held += before.len() + after.len();
+        if held > REPLACE_BYTES {
+            return Err("한 번에 바꾸기에는 파일이 너무 많아요. 찾는 말을 좁혀 주세요. 아무것도 바꾸지 않았어요".into());
+        }
+        out.done.push(Rewritten { path: path.clone(), before, after, places: ranges.len() });
+    }
+    // Only now is anything written. A file that can't be written is left out, as it was.
+    let mut written = Vec::new();
+    for file in out.done {
+        match write_whole(&file.path, &file.after) {
+            Ok(()) => written.push(file),
+            Err(error) => out.skipped.push((file.path.clone(), format!("쓰지 못했어요: {error}"))),
+        }
+    }
+    out.done = written;
+    Ok(out)
+}
+
+/// Takes a folder-wide replacement back: each file that still holds exactly what the replacement
+/// wrote gets what it held before. One changed since is left alone. Returns (put back, left).
+pub fn undo_folder(done: &[Rewritten]) -> (usize, usize) {
+    let mut back = 0;
+    for file in done {
+        let same = std::fs::read_to_string(&file.path).is_ok_and(|now| now == file.after);
+        if same && write_whole(&file.path, &file.before).is_ok() {
+            back += 1;
+        }
+    }
+    (back, done.len() - back)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_wide_replacement_is_checked_written_whole_and_taken_back() {
+        let root = std::env::temp_dir().join(format!("pado-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = root.join("src").join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (a, b, open, stale) = (file("a.ts", "let total = sum(1);\r\nsum(2); // 합\r\n"), file("b.ts", "sum(3)\n"), file("open.ts", "sum(4)\n"), file("stale.ts", "sum(5)\n"));
+        let how = pado_editor::search::How { regex: true, ..Default::default() };
+        let cancel = AtomicBool::new(false);
+        let found = run(&Source::Folder(root.clone()), r"sum\((\d)\)", how, &cancel);
+        assert_eq!(found.hits.len(), 5);
+        // One file changes after it was searched, and one is open in a tab.
+        std::fs::write(&stale, "other\n").unwrap();
+        let out = replace_in_folder(&root, &found.hits, r"sum\((\d)\)", "add(${1}, 0)", how, &[open.clone()]).unwrap();
+        assert_eq!(out.done.iter().map(|f| (f.path.clone(), f.places)).collect::<Vec<_>>(), [(a.clone(), 2), (b.clone(), 1)]);
+        assert_eq!(out.skipped.len(), 2);
+        // Line endings and everything around the matches stay as they were.
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let total = add(1, 0);\r\nadd(2, 0); // 합\r\n");
+        assert_eq!((std::fs::read_to_string(&b).unwrap(), std::fs::read_to_string(&open).unwrap(), std::fs::read_to_string(&stale).unwrap()), ("add(3, 0)\n".to_string(), "sum(4)\n".to_string(), "other\n".to_string()));
+        assert!(std::fs::read_dir(root.join("src")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".pado-tmp")));
+        // Taking it back leaves alone a file changed since.
+        std::fs::write(&b, "add(3, 0) // edited\n").unwrap();
+        assert_eq!(undo_folder(&out.done), (1, 1));
+        assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("let total = sum(1);\r\nsum(2); // 합\r\n".to_string(), "add(3, 0) // edited\n".to_string()));
+        // A line break can't be put in, and a file outside the folder is not touched.
+        assert!(replace_in_folder(&root, &found.hits, "x", "a\nb", how, &[]).is_err());
+        let outside = std::env::temp_dir().join(format!("pado-replace-out-{}.txt", std::process::id()));
+        std::fs::write(&outside, "sum(9)\n").unwrap();
+        let hit = Hit { path: outside.clone(), found: Match { range: 0..6, line: 0, column: 0, preview: String::new() } };
+        let none = replace_in_folder(&root, &[hit], r"sum\((\d)\)", "x", how, &[]).unwrap();
+        assert!(none.done.is_empty() && none.skipped.len() == 1 && std::fs::read_to_string(&outside).unwrap() == "sum(9)\n");
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn folder_search_skips_binary_large_and_generated_files_and_bounds_matches() {
         let root = std::env::temp_dir().join(format!("pado-search-{}", std::process::id()));
