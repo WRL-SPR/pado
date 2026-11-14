@@ -95,6 +95,10 @@ struct Editor {
     /// How many columns and rows fit the panel as last drawn.
     terminal_size: (usize, usize),
     terminal_height: f32,
+    /// What an input method is composing in the terminal, not yet sent to the shell.
+    terminal_marked: String,
+    /// Where the terminal's cursor is in the window, for the input method's own window.
+    terminal_caret: Option<Bounds<Pixels>>,
     document_epoch: u64,
     syntax_job: Option<Receiver<(PathBuf, u64, u64, Option<Syntax>)>>,
     syntax_requested: Option<(PathBuf, u64, u64)>,
@@ -201,6 +205,8 @@ impl Editor {
             terminal_focus: cx.focus_handle(),
             terminal_size: (100, 12),
             terminal_height: 260.,
+            terminal_marked: String::new(),
+            terminal_caret: None,
             document_epoch: 0,
             syntax_job: None,
             syntax_requested: None,
@@ -1550,30 +1556,60 @@ impl Editor {
     }
 }
 
+impl Editor {
+    /// Typed and composed text goes to the terminal: its panel has the keyboard.
+    fn in_terminal(&self, window: &Window) -> bool {
+        self.terminal_open && self.terminal.is_some() && self.terminal_focus.is_focused(window)
+    }
+}
+
 impl EntityInputHandler for Editor {
-    fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+    fn text_for_range(&mut self, range: Range<usize>, actual: &mut Option<Range<usize>>, window: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        if self.in_terminal(window) {
+            let units = self.terminal_marked.encode_utf16().count();
+            *actual = Some(0..units);
+            return Some(self.terminal_marked.clone());
+        }
         if let Some(p) = self.workspace_input() { *actual = Some(range.clone()); return Some(p.read(range)); }
         let r = self.from_utf16(&range);
         actual.replace(self.to_utf16(&r));
         Some(self.text().slice(r).to_string())
     }
 
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+    fn selected_text_range(&mut self, _: bool, window: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        if self.in_terminal(window) {
+            let units = self.terminal_marked.encode_utf16().count();
+            return Some(UTF16Selection { range: units..units, reversed: false });
+        }
         if let Some(p) = self.workspace_input() { return Some(UTF16Selection { range: p.selection.clone(), reversed: false }); }
         Some(UTF16Selection { range: self.to_utf16(&self.selection()), reversed: self.head < self.anchor })
     }
 
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.in_terminal(window) {
+            return Some(0..self.terminal_marked.encode_utf16().count()).filter(|r| !r.is_empty());
+        }
         if let Some(p) = self.workspace_input() { return p.marked.clone(); }
         self.marked.as_ref().map(|r| self.to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if self.in_terminal(window) {
+            return self.terminal_marked.clear();
+        }
         if let Some(p) = self.workspace_input_mut() { p.marked = None; return; }
         self.marked = None;
     }
 
-    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, _: &mut Window, cx: &mut Context<Self>) {
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Text that is finished (typed, or composed and committed) is sent to the shell as it is.
+        if self.in_terminal(window) {
+            self.terminal_marked.clear();
+            if let Some(terminal) = self.terminal.as_mut().filter(|_| !new.is_empty()) {
+                terminal.send(new);
+            }
+            return cx.notify();
+        }
         if let Some(p) = self.workspace_input_mut() { p.replace(range, new, None, false); return cx.notify(); }
         // Plain typing goes to every cursor; what an input method is still composing goes to one.
         if range.is_none() && self.marked.is_none() {
@@ -1583,7 +1619,12 @@ impl EntityInputHandler for Editor {
         self.edit(r, new, cx);
     }
 
-    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
+    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, new: &str, selected: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        // Text still being composed is shown at the cursor and not sent yet.
+        if self.in_terminal(window) {
+            self.terminal_marked = new.chars().take(200).collect();
+            return cx.notify();
+        }
         if let Some(p) = self.workspace_input_mut() { p.replace(range, new, selected, true); return cx.notify(); }
         let r = range.map(|r| self.from_utf16(&r)).or(self.marked.clone()).unwrap_or(self.selection());
         let start = r.start;
@@ -1601,7 +1642,10 @@ impl EntityInputHandler for Editor {
         }
     }
 
-    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if self.in_terminal(window) {
+            return self.terminal_caret;
+        }
         if self.finder.is_some() { return self.finder_bounds; }
         if self.workspace.as_ref().is_some_and(|w| w.typing) { return self.native_input_bounds; }
         let bounds = self.bounds?;

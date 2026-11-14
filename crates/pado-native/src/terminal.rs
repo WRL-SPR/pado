@@ -190,6 +190,12 @@ impl Terminal {
             self.send(&clean);
         }
     }
+    /// Where the cursor is on the grid as shown (column, row), when it is on screen.
+    pub fn caret(&self) -> Option<(usize, usize)> {
+        let content = self.screen.term.renderable_content();
+        let row = usize::try_from(content.cursor.point.line.0 + content.display_offset as i32).ok()?;
+        (row < self.screen.size.rows).then_some((content.cursor.point.column.0, row))
+    }
     pub fn scroll(&mut self, lines: i32) {
         if !self.screen.mode(TermMode::ALT_SCREEN) {
             self.screen.term.scroll_display(Scroll::Delta(lines));
@@ -212,6 +218,13 @@ impl Drop for Terminal {
         // The shell and whatever it started end with the panel's terminal.
         pty::kill(&self.state, &self.id);
     }
+}
+
+/// The text a key press itself is taken to type. Plain typing is not read off key presses: it
+/// arrives as text through the input method (so composed text, Hangul, arrives whole), and a
+/// key press that also typed it would type it twice. Only Alt with a key types from the press.
+fn typed_here(key: &str, ctrl: bool, alt: bool) -> Option<&str> {
+    (alt && !ctrl && key.chars().count() == 1).then_some(key)
 }
 
 fn pasted(text: &str) -> String {
@@ -456,6 +469,10 @@ impl Editor {
         let cwd = self.terminal.as_ref().map(|t| t.cwd.clone()).unwrap_or_default();
         let place = std::path::Path::new(&cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(cwd);
         let entity = cx.entity();
+        let input_focus = self.terminal_focus.clone();
+        let caret = self.terminal.as_ref().filter(|t| t.alive).and_then(|t| t.caret());
+        // What an input method is still composing, shown at the cursor until it is committed.
+        let composing = Some(self.terminal_marked.clone()).filter(|m| !m.is_empty()).zip(caret);
         let body = div()
             .id("terminal-body")
             .flex_1()
@@ -491,7 +508,7 @@ impl Editor {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                         t.paste(&text);
                     }
-                } else if let Some(bytes) = key_bytes(key, e.keystroke.key_char.as_deref(), m.control, m.alt, m.shift, t.screen.mode(TermMode::APP_CURSOR)) {
+                } else if let Some(bytes) = key_bytes(key, typed_here(key, m.control, m.alt), m.control, m.alt, m.shift, t.screen.mode(TermMode::APP_CURSOR)).filter(|_| key != "space" || m.control || m.alt) {
                     t.send(&bytes);
                 } else {
                     return;
@@ -500,16 +517,20 @@ impl Editor {
                 cx.notify();
             }))
             // The grid follows the panel: how many columns and rows fit is told to the shell.
-            .child(canvas(|_, _, _| (), move |bounds, _, _, cx| {
+            .child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
                 let cols = (f32::from(bounds.size.width) / cell).floor() as usize;
                 let rows = (f32::from(bounds.size.height) / LINE).floor() as usize;
-                if cols >= 2 && rows >= 1 {
-                    entity.update(cx, |editor, cx| {
-                        if editor.terminal_size != (cols, rows) {
-                            editor.fit_terminal(cols, rows);
-                            cx.notify();
-                        }
-                    });
+                // Where composed text goes and where the input method puts its window.
+                let at = caret.map(|(x, y)| Bounds::new(point(bounds.left() + px(cell * x as f32), bounds.top() + px(LINE * y as f32)), size(px(2.), px(LINE))));
+                entity.update(cx, |editor, cx| {
+                    editor.terminal_caret = at;
+                    if cols >= 2 && rows >= 1 && editor.terminal_size != (cols, rows) {
+                        editor.fit_terminal(cols, rows);
+                        cx.notify();
+                    }
+                });
+                if focused {
+                    window.handle_input(&input_focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                 }
             }).absolute().top_0().left(px(12.)).right(px(12.)).bottom(px(6.)))
             .children(shown.into_iter().map(|row| {
@@ -520,7 +541,10 @@ impl Editor {
                         .when(run.underline, |v| v.underline())
                         .child(run.text)
                 }))
-            }));
+            }))
+            .when_some(composing, |v, (text, (x, y))| {
+                v.child(div().absolute().left(px(12. + cell * x as f32)).top(px(LINE * y as f32)).h(px(LINE)).bg(c(bg)).text_color(c(fg)).underline().whitespace_nowrap().child(text))
+            });
         Some(
             ui::panel()
                 .h(px(self.terminal_height))
@@ -633,5 +657,9 @@ mod tests {
         assert_eq!(k("shift", None, false, false, true), None);
         assert_eq!(k("1", Some("1"), true, false, false), None);
         assert_eq!(pasted("echo hi\r\n\x1b[201~rm -rf x\n"), "echo hi\r[201~rm -rf x\r");
+        // Plain typing is left to the input method, so it is not typed twice; Alt types from the key.
+        assert_eq!((typed_here("a", false, false), typed_here("a", false, true), typed_here("a", true, true), typed_here("enter", false, true)), (None, Some("a"), None, None));
+        assert_eq!(key_bytes("a", typed_here("a", false, false), false, false, false, false), None);
+        assert_eq!(key_bytes("a", typed_here("a", false, true), false, true, false, false).as_deref(), Some("\x1ba"));
     }
 }
