@@ -880,6 +880,7 @@ impl Editor {
         let installed = w.installed.clone();
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
+        let naming_role = w.naming_role;
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
         let searching_skill = w.searching_skill;
@@ -1296,6 +1297,23 @@ impl Editor {
                                 w.input = Some(ai::Prompt::default());
                                 w.typing = true;
                                 w.naming_skill = true;
+                                w.naming_role = false;
+                                w.fetching_skill = false;
+                                w.packing = false;
+                                w.naming_profile = false;
+                                w.searching_skill = false;
+                                w.searching_mcp = false;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-role-add", "새 역할").tooltip(ui::tip("에이전트에게 맡길 역할을 적어 둬요. 세션 프로필에서 골라 써요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_skill = true;
+                                w.naming_role = true;
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
@@ -2237,6 +2255,7 @@ impl Editor {
                                         View::Memory if naming_note => "새 메모의 제목".to_string(),
                                         View::Memory => "메모에서 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
+                                        View::Agents if naming_skill && naming_role => "새 역할 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),

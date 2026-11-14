@@ -96,6 +96,8 @@ pub struct Workspace {
     pub library: Vec<pado_core::library::Procedure>,
     /// The agents panel's box is taking a new skill's name (rather than an MCP server).
     pub naming_skill: bool,
+    /// What the name being taken is for: a role rather than a skill.
+    pub naming_role: bool,
     /// The agents panel's box is taking a GitHub address to fetch a skill from.
     pub fetching_skill: bool,
     pub skill_stage: SkillStage,
@@ -514,6 +516,7 @@ impl Workspace {
             mcp: vec![],
             library: vec![],
             naming_skill: false,
+            naming_role: false,
             fetching_skill: false,
             skill_stage: SkillStage::Idle,
             skill_note: String::new(),
@@ -1288,7 +1291,8 @@ impl Workspace {
         if pado_core::library::valid_name(name) && root.join(name).exists() {
             return Err("같은 이름이 이미 있어요".into());
         }
-        pado_core::library::save(&root, &roots, name, &pado_core::library::template(name), None)?;
+        let first = if self.naming_role { pado_core::library::role_template(name) } else { pado_core::library::template(name) };
+        pado_core::library::save(&root, &roots, name, &first, None)?;
         self.reload_library();
         Ok(root.join(name).join("SKILL.md"))
     }

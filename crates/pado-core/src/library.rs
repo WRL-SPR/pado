@@ -479,6 +479,12 @@ pub fn template(name: &str) -> String {
     format!("---\nname: {name}\ndescription: 언제 이 스킬을 쓰는지 한두 문장으로 적어요\n---\n\n# {name}\n\n에이전트가 따를 절차를 여기에 적어요.\n")
 }
 
+/// A first SKILL.md for a new role of this name: what an agent is told it is for one task
+/// (a session profile names it).
+pub fn role_template(name: &str) -> String {
+    format!("---\nname: {name}\ndescription: 이 역할이 하는 일을 한 문장으로 적어요\npado-kind: role\n---\n\n# {name}\n\n이 작업에서 당신은 …예요.\n\n- 할 것\n- 하지 않을 것\n")
+}
+
 /// The procedure a file belongs to, when it is a library procedure's own SKILL.md or flow.js.
 pub fn owner(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
@@ -621,6 +627,16 @@ mod tests {
         assert!(agents.join("rev/scripts/run.sh").is_file() && !agents.join("rev/extra.md").exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&agents);
+    }
+
+    #[test]
+    fn a_new_role_is_a_role() {
+        let root = temp("role");
+        save_in(&root, "reviewer", &role_template("reviewer"), None).unwrap();
+        save_in(&root, "plain", &template("plain"), None).unwrap();
+        let kinds: Vec<(String, String)> = list_in(&root, &[]).into_iter().map(|p| (p.name, p.kind)).collect();
+        assert_eq!(kinds, [("reviewer".to_string(), "role".to_string()), ("plain".to_string(), "skill".to_string())]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
