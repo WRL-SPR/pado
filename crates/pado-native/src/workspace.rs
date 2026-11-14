@@ -171,6 +171,9 @@ pub struct Workspace {
     /// The memory notes, newest first, each with only the start of its text (the list is for
     /// finding one; the whole note is read when it is opened).
     pub notes: Vec<pado_core::memory::Note>,
+    /// The key the open folder's project notes carry (what the memory tool goes by), as it was
+    /// when the notes were last read. Empty with no folder open.
+    pub note_project: String,
     /// What the notes are being searched for.
     pub note_query: String,
     /// The memory panel's box is taking a new note's title (rather than a search).
@@ -588,6 +591,7 @@ impl Workspace {
             gate: Default::default(),
             browser: false,
             browsers: Default::default(),
+            note_project: String::new(),
             notes: vec![],
             note_query: String::new(),
             naming_note: false,
@@ -1235,6 +1239,7 @@ impl Workspace {
     }
     /// Reads the memory notes again. Only the start of each text is kept in the list.
     pub fn reload_notes(&mut self) {
+        self.note_project = self.root.as_ref().map(|root| pado_core::testrun::project_key(&root.to_string_lossy())).unwrap_or_default();
         match pado_core::memory::dir(&*self.host) {
             Ok(dir) => {
                 self.notes = pado_core::memory::list(&dir).into_iter().map(|mut n| {

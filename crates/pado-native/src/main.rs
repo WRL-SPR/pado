@@ -588,6 +588,15 @@ impl Editor {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        // Turned off in settings: a suggestion already on screen goes too.
+        if !ai::configured(false) && self.suggestion.as_ref().is_some_and(|s| !s.editing) {
+            self.suggestion = None;
+            // The status line's word about it goes with it.
+            if self.note.starts_with("AI 제안") {
+                self.note = "".into();
+            }
+            cx.notify();
+        }
         if ai::configured(false) && self.ai_prompt.is_none() && self.ai_job.is_none() && self.marked.is_none() && self.more.is_empty() && self.selection().is_empty()
             && self.ai_changed.elapsed() >= Duration::from_millis(350) && self.ai_stamp().is_some() && self.ai_requested != self.ai_stamp() {
             self.start_ai(None, cx);

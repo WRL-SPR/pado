@@ -917,6 +917,7 @@ impl Editor {
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
         let (gate_policy, browser_tool) = (w.gate_policy(), w.browser);
+        let note_project = w.note_project.clone();
         let (notes, note_total, note_query, naming_note, memory_tool) = (if view == View::Memory { w.shown_notes() } else { vec![] }, w.notes.len(), w.note_query.clone(), w.naming_note, w.memory_tool);
         let asking = w.asking();
         let tasks = w
@@ -1028,7 +1029,7 @@ impl Editor {
             .when(loading, |v| v.child(ui::muted("읽는 중…")))
             .when(!error.is_empty(), |v| v.child(div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(c(p.err_bg)).border_1().border_color(c(p.err_line)).text_size(px(12.5)).text_color(c(p.err)).child(error)))
             .when(view == View::Memory, |v| {
-                v.child(ui::muted("에이전트와 내가 남겨 둔 메모예요: 프로젝트, 사이트, 작업에 대한 것과 일반 메모. 이 컴퓨터에만 있고, 에이전트는 찾고 읽고 저장만 해요. 지우는 것은 나만 해요.").text_size(px(12.)))
+                v.child(ui::muted("에이전트와 내가 남겨 둔 메모예요: 프로젝트, 사이트, 작업에 대한 것과 일반 메모. 이 컴퓨터에만 있고, 에이전트는 찾고 읽고 저장만 해요. 지우는 것은 나만 해요. \"다른 프로젝트\" 메모는 여기서 일하는 에이전트에게 보이지 않아요.").text_size(px(12.)))
                     .child(div().flex().items_center().gap(px(10.))
                         .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("에이전트의 기억 도구"))
                         .child(ui::segmented()
@@ -1056,7 +1057,10 @@ impl Editor {
                     .when(notes.is_empty(), |v| v.child(ui::muted(if note_total == 0 { "아직 메모가 없어요." } else { "찾는 메모가 없어요. 비우고 Enter를 누르면 모두 보여요." })))
                     .children(notes.into_iter().enumerate().map(|(i, n)| {
                         let (open, gone) = (n.id.clone(), n.id.clone());
-                        let kind = match n.kind.as_str() { "project" => "프로젝트", "site" => "사이트", "task" => "작업", _ => "메모" };
+                        // A project note belongs to one project: the memory tool shows it to agents working
+                        // in that project only, so one of another project is marked as such.
+                        let elsewhere = n.kind == "project" && !note_project.is_empty() && n.key != note_project;
+                        let kind = match n.kind.as_str() { "project" if elsewhere => "다른 프로젝트", "project" => "이 프로젝트", "site" => "사이트", "task" => "작업", _ => "메모" };
                         let about = [n.key.chars().take(60).collect::<String>(), if n.source == "user" { "내가 씀".to_string() } else { n.source.chars().take(20).collect() }, pado_core::gate::date(n.updated)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                         let start: String = n.text.lines().filter(|l| !l.trim().is_empty()).take(2).collect::<Vec<_>>().join(" ").chars().take(160).collect();
                         ui::card()
