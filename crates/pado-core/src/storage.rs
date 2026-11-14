@@ -5,8 +5,12 @@
 //! they write. The ones here grow by whole folders and files that outlive what they were for:
 //! a task's browser profile after the task, a gate log from months ago, a snapshot of a folder
 //! as it was a hundred turns back. This module measures them, says what a clean-up would remove
-//! and why, and removes exactly that. Nothing here runs by itself: a shell shows the plan and
-//! the user says yes.
+//! and why, and removes exactly that.
+//!
+//! One part runs by itself, when a shell starts ([`clear_rebuildable`]): what a task's browser
+//! downloaded or built for itself and fetches again. Nothing is lost by it. Everything else here
+//! can take something that doesn't come back (a task's logins, an old snapshot), so a shell
+//! shows the plan and the user says yes (decided 2026-11-14).
 use crate::Host;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -199,6 +203,33 @@ pub fn plan(host: &dyn Host, now: SystemTime) -> Result<Vec<Removal>, String> {
     Ok(out)
 }
 
+/// Clears, in every task's browser profile, what the browser fetches again, and nothing else: the
+/// profiles, their logins and the user's own profile are left as they are. This is the one
+/// clean-up that needs no asking, and shells run it once as they start, off the UI thread. A
+/// browser that is open keeps what it holds; the rest goes and comes back when it is wanted.
+pub fn clear_rebuildable(host: &dyn Host) -> Result<Cleaned, String> {
+    let base = host.data_dir()?;
+    let mut done = Cleaned::default();
+    for entry in std::fs::read_dir(base.join("browser")).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_dir() || OWN_PROFILES.contains(&name.as_str()) {
+            continue;
+        }
+        let dirs = rebuildable(&entry.path());
+        let before: u64 = dirs.iter().map(|dir| measure(dir).0).sum();
+        if before < WORTH_CLEARING {
+            continue;
+        }
+        for dir in &dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let freed = before.saturating_sub(dirs.iter().map(|dir| measure(dir).0).sum());
+        done.removed += usize::from(freed > 0);
+        done.bytes += freed;
+    }
+    Ok(done)
+}
+
 /// What a clean-up did.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Cleaned {
@@ -294,6 +325,24 @@ mod tests {
         assert_eq!(parts[0].name, "browser");
         assert_eq!(parts.iter().find(|p| p.name == "browser").map(|p| (p.bytes, p.files)), Some((1500 + 5 * 1024 * 1024, 6)));
 
+        // What clears itself at start-up: only what a task's browser fetches again. Tried on a copy
+        // of the folder, so the rest of this test still sees it untouched.
+        {
+            let copy = DirHost(base.with_extension("auto"));
+            let _ = std::fs::remove_dir_all(&copy.0);
+            write(&copy.0.join("browser/t1/profile/EBWebView/Default/Cookies"), 300);
+            write(&copy.0.join("browser/t1/profile/EBWebView/WidevineCdm/x.dll"), 2 * 1024 * 1024);
+            write(&copy.0.join("browser/t2/profile/EBWebView/GrShaderCache/data"), 10);
+            write(&copy.0.join("browser/personal/profile/EBWebView/WidevineCdm/x.dll"), 2 * 1024 * 1024);
+            write(&copy.0.join("gate-log/2020-01-01.jsonl"), 40);
+            let auto = clear_rebuildable(&copy).unwrap();
+            assert_eq!((auto.removed, auto.bytes), (1, 2 * 1024 * 1024));
+            assert!(copy.0.join("browser/t1/profile/EBWebView/Default/Cookies").is_file() && !copy.0.join("browser/t1/profile/EBWebView/WidevineCdm").exists());
+            // Too little to bother with, the user's own profile, and everything that isn't a browser's own: left.
+            assert!(copy.0.join("browser/t2/profile/EBWebView/GrShaderCache/data").is_file() && copy.0.join("browser/personal/profile/EBWebView/WidevineCdm/x.dll").is_file() && copy.0.join("gate-log/2020-01-01.jsonl").is_file());
+            assert_eq!(clear_rebuildable(&copy).unwrap(), Cleaned::default());
+            let _ = std::fs::remove_dir_all(&copy.0);
+        }
         // Today nothing is old enough. What the live task's browser fetched for itself may go, and a
         // folder holds more snapshots than it keeps. The user's own profile isn't looked into.
         let today = plan(&host, SystemTime::now()).unwrap();

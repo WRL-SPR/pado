@@ -342,6 +342,16 @@ impl Workspace {
             permissions: VecDeque::new(),
             chart_version: 0,
         };
+        // What task browsers fetched for themselves is cleared as the app starts: it comes back
+        // when wanted and nothing else is touched (`storage::clear_rebuildable`).
+        let host = this.host.clone();
+        std::thread::spawn(move || {
+            if let Ok(done) = pado_core::storage::clear_rebuildable(&*host) {
+                if done.bytes > 0 {
+                    host.emit("native-storage-auto", json!({"bytes": done.bytes, "profiles": done.removed}));
+                }
+            }
+        });
         if let Some(root) = root {
             this.set_root(root)?;
         }
@@ -1013,6 +1023,10 @@ impl Workspace {
                 if p["id"].as_str() == self.selected.as_deref() {
                     self.review = p["text"].as_str().unwrap_or("").into();
                 }
+                continue;
+            }
+            if event == "native-storage-auto" {
+                self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
                 continue;
             }
             if event == "native-storage" {

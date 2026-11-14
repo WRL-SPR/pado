@@ -49,6 +49,15 @@ pub fn run() {
         .manage(lite::Lites::default())
         .manage(login::Logins::default())
         .manage(gate::Gate::default())
+        .setup(|app| {
+            // What task browsers fetched for themselves is cleared as the app starts: it comes
+            // back when wanted and nothing else is touched (pado-core, storage::clear_rebuildable).
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = pado_core::storage::clear_rebuildable(&host::TauriHost(handle));
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             fs::read_dir,
             fs::stat,
