@@ -85,13 +85,14 @@ fn text_item(text: &str, kind: &str) -> Value {
 /// to its range, and whether any test reaches what it changed.
 ///
 /// `files` are the folder's changes since the turn began, `untested` those among them no test
-/// takes from or names, and `tests` how the project's confirmed test command went. The cross
-/// review and the danger check don't run in this window yet, so nothing closes on its own here:
-/// the item waits for the user, and its report names the checks that did not run.
+/// takes from or names, `tests` how the project's confirmed test command went, and `check` what
+/// the look at the changed text found (None when the files couldn't be read, so no look was
+/// taken). An item closes on its own only when every check its flow has for it really ran; the
+/// report names the ones that did not.
 ///
 /// The second value is what to send back to the worker when its work didn't pass (failing tests,
 /// a result too long); the item then stays with it.
-pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_board::Flow, answer: &str, tests: &pado_board::rules::Tests, files: &[String], untested: &[String], now: u64) -> (pado_board::Item, Option<String>) {
+pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_board::Flow, answer: &str, tests: &pado_board::rules::Tests, check: Option<&[pado_board::scoring::Finding]>, files: &[String], untested: &[String], now: u64) -> (pado_board::Item, Option<String>) {
     use pado_board::{Stage, Status, rules::{self, Reply, Tests, Verdict}};
     let mut out = item.clone();
     for file in rules::own_changes(item, board, files) {
@@ -124,13 +125,21 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
             if out.tests && matches!(tests, Tests::Pass { .. }) {
                 out.ran.push(Stage::Tests);
             }
-            let judged = rules::judge(&out, reply.as_ref(), tests, &[], flow, &[]);
+            // What the look at the changed text found: dangers hold the item, the rest is read on its report.
+            let found = check.unwrap_or(&[]);
+            let danger: Vec<String> = found.iter().filter(|f| f.level == pado_board::scoring::Level::Danger && f.rule != "tests" && !f.rule.starts_with("review-")).map(|f| f.text.clone()).collect();
+            if check.is_some() {
+                out.ran.push(Stage::Danger);
+            }
+            out.signals = pado_board::review::signals_of(found);
+            let judged = rules::judge(&out, reply.as_ref(), tests, &danger, flow, &[]);
             let seen = out.clone();
             let outside = pado_board::review::outside(&seen);
             let bare: Vec<&str> = untested.iter().map(String::as_str).filter(|f| seen.changed.iter().any(|c| c == f)).collect();
             if !bare.is_empty() {
                 let shown = if bare.len() > 5 { format!("{} 외 {}개", bare[..5].join(", "), bare.len() - 5) } else { bare.join(", ") };
                 out.signals.push(format!("주의: 바뀐 코드를 다루는 테스트를 찾지 못했어요: {shown}"));
+                out.signals.truncate(10);
             }
             rules::hold_untested(rules::hold_outside(judged, &outside), &seen, &bare)
         }
@@ -151,7 +160,16 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
             return (out, Some(text));
         }
         Verdict::Review { result, reason, checked, at } => wait(&mut out, at, result, reason, checked),
-        Verdict::Done { result, checked } => wait(&mut out, Stage::Danger, result, "위험 신호 검사가 이 창에서는 아직 돌지 않아요. 변경을 직접 확인해 주세요.".into(), checked),
+        // Nothing asked for a person and every check ran: the item is done.
+        Verdict::Done { result, checked } if check.is_some() => {
+            out.status = Status::Done;
+            out.stopped = None;
+            out.result = result.chars().take(600).collect();
+            out.reason = String::new();
+            out.checked = checked;
+            out.waiting = 0;
+        }
+        Verdict::Done { result, checked } => wait(&mut out, Stage::Danger, result, "바뀐 파일을 읽지 못해 위험 신호 검사를 하지 못했어요. 변경을 직접 확인해 주세요.".into(), checked),
     }
     (out, None)
 }
@@ -743,11 +761,22 @@ impl Workspace {
                         _ => Tests::None,
                     }
                 };
+                // None when the look could not be taken (the files' start wasn't known).
+                let check: Option<Vec<pado_board::scoring::Finding>> = p["check"].as_array().map(|list| {
+                    list.iter().filter_map(|f| {
+                        let level = match f["level"].as_str()? {
+                            "danger" => pado_board::scoring::Level::Danger,
+                            "warn" => pado_board::scoring::Level::Warn,
+                            _ => pado_board::scoring::Level::Info,
+                        };
+                        Some(pado_board::scoring::Finding { level, rule: f["rule"].as_str()?.into(), text: f["text"].as_str()?.into() })
+                    }).collect()
+                });
                 let mut back: Vec<(String, String)> = vec![];
                 let answer = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str().map(String::from))).unwrap_or_default();
                 if let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) {
                     for item in board.items.iter().filter(|i| i.session == id && i.status == pado_board::Status::Doing) {
-                        let (mut settled, bounce) = settle(item, &board, &flow, &answer, &tests, &files, &untested, now());
+                        let (mut settled, bounce) = settle(item, &board, &flow, &answer, &tests, check.as_deref(), &files, &untested, now());
                         if let Some(text) = bounce {
                             back.push((item.id.clone(), text));
                         }
@@ -922,7 +951,7 @@ impl Workspace {
                                 }
                             };
                             let changed = match snapshot {
-                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &root_text, &snapshot).map(|c| c.into_iter().map(|c| c.path).take(500).collect::<Vec<_>>()),
+                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &root_text, &snapshot).map(|c| c.into_iter().take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()),
                                 None => Err("이 작업에는 시작할 때의 기록이 없어요".into()),
                             };
                             let before_tree = snapshot_for_read.clone();
@@ -930,6 +959,21 @@ impl Workspace {
                                 Ok(files) => (files, None),
                                 Err(error) => (vec![], Some(error)),
                             };
+                            // The look at the changed text: each file as it was and as it is. Without
+                            // the folder's start there is nothing to compare, and no look is claimed.
+                            let check = match (&before_tree, &error) {
+                                (Some(tree), None) => {
+                                    let looked: Vec<pado_board::check::Changed> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).map(|(path, status)| pado_board::check::Changed {
+                                        path: path.clone(),
+                                        before: if status == "A" { None } else { pado_core::checkpoint::read(&*host, &root_text, tree, path).ok().flatten() },
+                                        after: if status == "D" { None } else { std::fs::read_to_string(root.join(path)).ok().map(|t| t.chars().take(400_000).collect()) },
+                                    }).collect();
+                                    let found: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", _ => "info" }, "rule": f.rule, "text": f.text})).collect();
+                                    json!(found)
+                                }
+                                _ => Value::Null,
+                            };
+                            let changed: Vec<String> = changed.into_iter().map(|(path, _)| path).collect();
                             // Each changed file as it was when the work began, to see what was reshaped.
                             let mut breaches = vec![];
                             if let (Some(mut board), Some(tree)) = (board, before_tree) {
@@ -946,7 +990,7 @@ impl Workspace {
                             }
                             let look: Vec<String> = changed.iter().take(60).cloned().collect();
                             let untested = index.with_index(&root, |i| i.untested(&look).unwrap_or_default().into_iter().map(String::from).collect::<Vec<_>>()).unwrap_or_default();
-                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "breaches": breaches, "tests": tests, "error": error}));
+                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "breaches": breaches, "tests": tests, "check": check, "error": error}));
                         });
                     }
                 }
@@ -1075,7 +1119,7 @@ mod tests {
         let files = vec!["src/store.ts".to_string(), "src/reset.ts".to_string()];
         // Said it is done, stayed in its range: waits for the look its item asked for.
         let it = item(&["src"]);
-        let settle = |item: &Item, board: &Board, flow: &Flow, answer: &str, files: &[String], untested: &[String], now: u64| super::settle(item, board, flow, answer, &pado_board::rules::Tests::None, files, untested, now).0;
+        let settle = |item: &Item, board: &Board, flow: &Flow, answer: &str, files: &[String], untested: &[String], now: u64| super::settle(item, board, flow, answer, &pado_board::rules::Tests::None, None, files, untested, now).0;
         let done = settle(&it, &board(&it), &flow, "고쳤어요.\n결과: load가 빈 목록을 돌려주던 것을 고침", &files, &[], 7);
         assert_eq!((done.status, done.stopped, done.waiting), (Status::Review, Some(Stage::Manual), 7));
         assert!(done.result.contains("고침") && done.reason.contains("직접 확인") && done.changed == files);
@@ -1101,7 +1145,15 @@ mod tests {
         let it = Item { manual: String::new(), ..item(&[]) };
         let free = settle(&it, &board(&it), &flow, "결과: 고침", &files, &[], 7);
         assert_eq!(free.status, Status::Review);
-        assert!(free.reason.contains("위험 신호 검사"));
+        assert!(free.reason.contains("위험 신호 검사를 하지 못했어요"));
+        // With the look taken and nothing found, that same item is done, and says what ran.
+        let (closed, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&[]), &files, &[], 7);
+        assert_eq!((closed.status, closed.waiting, closed.ran.clone()), (Status::Done, 0, vec![Stage::Danger]));
+        // A secret in the changed text holds it for a person, whatever else passed.
+        let secret = [pado_board::scoring::Finding { level: pado_board::scoring::Level::Danger, rule: "secret".into(), text: "비밀값처럼 보이는 글이 코드에 들어갔어요: config.ts:2 (API 키)".into() }, pado_board::scoring::Finding { level: pado_board::scoring::Level::Warn, rule: "ci".into(), text: "CI 설정이 바뀌었어요: ci.yml".into() }];
+        let (held, _) = super::settle(&it, &board(&it), &flow, "결과: 고침", &pado_board::rules::Tests::None, Some(&secret), &files, &[], 7);
+        assert_eq!((held.status, held.stopped), (Status::Review, Some(Stage::Danger)));
+        assert!(held.reason.contains("위험 신호") && held.signals[0].starts_with("위험:") && held.signals[1].starts_with("주의: CI"));
         // Both crates read the item the same way.
         let core: pado_core::board::Item = recast(&done).unwrap();
         assert_eq!((core.status.as_str(), core.stopped.as_str(), core.changed.len()), ("review", "manual", 2));
@@ -1114,24 +1166,24 @@ mod tests {
         let flow = Flow::default();
         let files = vec!["src/store.ts".to_string()];
         // Passed: counted as a check that ran, and the item goes on to the look it asked for.
-        let (passed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Pass { command: "npm test".into(), seconds: 3 }, &files, &[], 7);
-        assert!(back.is_none() && passed.status == Status::Review && passed.ran == [Stage::Tests] && passed.checked.contains("테스트 통과 (npm test, 3초)"));
+        let (passed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Pass { command: "npm test".into(), seconds: 3 }, Some(&[]), &files, &[], 7);
+        assert!(back.is_none() && passed.status == Status::Review && passed.ran == [Stage::Tests, Stage::Danger] && passed.checked.contains("테스트 통과 (npm test, 3초)"));
         // Failed: back to the worker with the end of the output; the item stays with it.
-        let (failed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "expected 3 got 4".into() }, &files, &[], 7);
+        let (failed, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "expected 3 got 4".into() }, Some(&[]), &files, &[], 7);
         assert_eq!((failed.status, failed.bounces, failed.stopped), (Status::Doing, 1, Some(Stage::Tests)));
         let text = back.unwrap();
-        assert!(text.contains("expected 3 got 4") && text.contains(&pado_board::rules::tag("a")) && failed.reason.contains("1/2") && failed.ran.is_empty());
+        assert!(text.contains("expected 3 got 4") && text.contains(&pado_board::rules::tag("a")) && failed.reason.contains("1/2") && !failed.ran.contains(&Stage::Tests));
         // Sent back as often as the flow allows and still failing: a person looks.
         let tired = Item { bounces: flow.bounce_limit, ..it.clone() };
-        let (stuck, back) = settle(&tired, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, &files, &[], 7);
+        let (stuck, back) = settle(&tired, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), &files, &[], 7);
         assert!(back.is_none() && stuck.status == Status::Blocked && stuck.reason.contains("통과하지 못했어요"));
         // No command was confirmed: the item says nobody checked, and waits.
-        let (none, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::None, &files, &[], 7);
-        assert!(back.is_none() && none.status == Status::Review && none.stopped == Some(Stage::Tests) && none.reason.contains("테스트 명령이 없어서") && none.ran.is_empty());
+        let (none, back) = settle(&it, &board, &flow, "결과: 고침", &Tests::None, Some(&[]), &files, &[], 7);
+        assert!(back.is_none() && none.status == Status::Review && none.stopped == Some(Stage::Tests) && none.reason.contains("테스트 명령이 없어서") && !none.ran.contains(&Stage::Tests));
         // An item that didn't ask for tests is not held to them even if some ran.
         let plain = Item { tests: false, ..it.clone() };
-        let (plain, _) = settle(&plain, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, &files, &[], 7);
-        assert!(plain.status == Status::Review && plain.stopped == Some(Stage::Manual) && plain.ran.is_empty());
+        let (plain, _) = settle(&plain, &board, &flow, "결과: 고침", &Tests::Fail { command: "npm test".into(), output: "x".into() }, Some(&[]), &files, &[], 7);
+        assert!(plain.status == Status::Review && plain.stopped == Some(Stage::Manual) && !plain.ran.contains(&Stage::Tests));
     }
     #[test]
     fn a_range_is_paths_inside_the_folder_and_nothing_else() {

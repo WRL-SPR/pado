@@ -9,6 +9,7 @@
 //! a change to both.
 use serde::{Deserialize, Serialize};
 
+pub mod check;
 pub mod plan;
 pub mod review;
 pub mod rules;
