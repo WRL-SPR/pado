@@ -261,6 +261,8 @@ pub struct Hit {
     pub dir: Option<String>,
     pub stars: Option<u64>,
     pub license: Option<String>,
+    /// Where it was found: "Pado 추천", a marketplace (owner/name), or "" for GitHub's search.
+    pub from: String,
 }
 
 /// Pado's suggestions that match what is looked for (all of them, for nothing).
@@ -269,7 +271,7 @@ pub fn picks(query: &str) -> Vec<Hit> {
     PICKS
         .iter()
         .filter(|p| q.is_empty() || format!("{} {} {}", p.title, p.why, p.name).to_lowercase().contains(&q))
-        .map(|p| Hit { title: p.title.into(), about: p.why.into(), repo: p.repo.into(), dir: Some(p.dir.into()), stars: None, license: None })
+        .map(|p| Hit { title: p.title.into(), about: p.why.into(), repo: p.repo.into(), dir: Some(p.dir.into()), stars: None, license: None, from: "Pado 추천".into() })
         .collect()
 }
 
@@ -294,15 +296,113 @@ pub fn hits(answer: &serde_json::Value) -> Vec<Hit> {
                 dir: None,
                 stars: r["stargazers_count"].as_u64(),
                 license: r["license"]["spdx_id"].as_str().filter(|l| *l != "NOASSERTION").map(|l| l.chars().take(40).collect()),
+                from: String::new(),
             })
         })
         .take(20)
         .collect()
 }
 
+// ------------------------------------------------------------------------------- Marketplaces
+
+/// The marketplaces looked through when none have been chosen: Anthropic's skills, and Pado's pack.
+pub const MARKETS: [&str; 2] = ["anthropics/skills", "WRL-SPR/pado-skills"];
+/// How many marketplaces may be kept, and how many of one's skills are read.
+pub const MAX_MARKETS: usize = 20;
+pub const MAX_MARKET_SKILLS: usize = 300;
+/// Where a marketplace says what it holds (the Claude Code plugin format).
+pub const MARKET_FILE: &str = ".claude-plugin/marketplace.json";
+
+/// A path as a marketplace writes it ("./plugins/x/"), as the repository has it ("plugins/x").
+fn tidy(path: &str) -> String {
+    path.trim().trim_start_matches("./").trim_matches('/').to_string()
+}
+
+/// The skills a marketplace lists, from its `marketplace.json` and the repository's files at the
+/// same commit. A plugin kept in another repository is given as that repository, to look through;
+/// the others as the skill folders that are really there.
+pub fn market_skills(repo: &str, files: &[TreeFile], manifest: &serde_json::Value) -> Vec<Hit> {
+    let has = |path: &str| files.iter().any(|f| f.path == path);
+    let short = |text: &str, most: usize| text.chars().take(most).collect::<String>();
+    let mut out = Vec::new();
+    for plugin in manifest["plugins"].as_array().into_iter().flatten() {
+        let name = short(plugin["name"].as_str().unwrap_or(""), 80);
+        let about = short(plugin["description"].as_str().unwrap_or(""), 300);
+        if plugin["source"].is_object() {
+            let other = plugin["source"]["repo"].as_str().filter(|_| plugin["source"]["source"] == "github");
+            if let Some(other) = other.filter(|o| parse_github(o).is_ok_and(|a| a.reference.is_none() && a.repo == **o)) {
+                out.push(Hit { title: name.clone(), about: about.clone(), repo: other.into(), dir: None, stars: None, license: None, from: repo.into() });
+            }
+            continue;
+        }
+        let base = tidy(plugin["source"].as_str().unwrap_or(""));
+        let under = |rest: &str| if base.is_empty() { tidy(rest) } else { format!("{base}/{}", tidy(rest)) };
+        let listed: Vec<String> = match plugin["skills"].as_array() {
+            Some(skills) => skills.iter().filter_map(|s| s.as_str()).map(under).collect(),
+            None => {
+                let prefix = under("skills/");
+                files.iter().filter_map(|f| f.path.strip_prefix(&format!("{prefix}/"))?.strip_suffix("/SKILL.md").filter(|name| !name.contains('/')).map(|name| format!("{prefix}/{name}"))).collect()
+            }
+        };
+        for dir in listed.into_iter().filter(|d| safe_path(d) && has(&format!("{d}/SKILL.md"))) {
+            let title = dir.rsplit('/').next().unwrap_or(&dir).to_string();
+            out.push(Hit { title, about: [name.as_str(), about.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "), repo: repo.into(), dir: Some(dir), stars: None, license: None, from: repo.into() });
+        }
+    }
+    out.truncate(MAX_MARKET_SKILLS);
+    out
+}
+
+/// Whether what was found answers the words looked for (anything answers none).
+pub fn answers(hit: &Hit, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || format!("{} {}", hit.title, hit.about).to_lowercase().contains(&q)
+}
+
+/// The marketplaces to keep, from what was kept before: plain owner/name each, none twice, at
+/// most [`MAX_MARKETS`]. Nothing kept yet gives the two to start with.
+pub fn markets(kept: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(list) = kept.and_then(|v| v.as_array()) else { return MARKETS.iter().map(|m| m.to_string()).collect() };
+    let mut out: Vec<String> = Vec::new();
+    for repo in list.iter().filter_map(|v| v.as_str()) {
+        if parse_github(repo).is_ok_and(|a| a.reference.is_none() && a.repo == repo) && !out.iter().any(|o| o.eq_ignore_ascii_case(repo)) && out.len() < MAX_MARKETS {
+            out.push(repo.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marketplace_lists_the_skills_that_are_there() {
+        let file = |path: &str| TreeFile { path: path.into(), size: 1 };
+        let files = vec![file("plugins/docs/skills/write/SKILL.md"), file("plugins/docs/skills/write/extra.md"), file("plugins/docs/skills/deep/inner/SKILL.md"), file("skills/pdf/SKILL.md"), file("skills/xlsx/SKILL.md")];
+        let manifest = serde_json::json!({"plugins": [
+            {"name": "docs", "description": "문서", "source": "./plugins/docs"},
+            {"name": "office", "source": "./", "skills": ["./skills/pdf", "./skills/missing", "../outside"]},
+            {"name": "elsewhere", "description": "다른 저장소", "source": {"source": "github", "repo": "o/other"}},
+            {"name": "odd", "source": {"source": "git", "url": "https://example.com/x.git"}},
+            {"name": "bad", "source": {"source": "github", "repo": "../x"}},
+        ]});
+        let found = market_skills("m/market", &files, &manifest);
+        assert_eq!(found.iter().map(|h| (h.title.as_str(), h.repo.as_str(), h.dir.as_deref(), h.from.as_str())).collect::<Vec<_>>(), [
+            ("write", "m/market", Some("plugins/docs/skills/write"), "m/market"),
+            ("pdf", "m/market", Some("skills/pdf"), "m/market"),
+            ("elsewhere", "o/other", None, "m/market"),
+        ]);
+        assert_eq!(found[0].about, "docs · 문서");
+        assert!(answers(&found[0], "") && answers(&found[0], "문서") && answers(&found[1], "PDF") && !answers(&found[1], "문서"));
+        assert!(market_skills("m/market", &files, &serde_json::json!({})).is_empty());
+        // The list kept: plain names only, none twice, bounded; nothing kept gives the two to start with.
+        assert_eq!(markets(None), MARKETS);
+        assert_eq!(markets(Some(&serde_json::json!(["a/b", "A/B", "https://example.com/x", "c/d", 3]))), ["a/b", "c/d"]);
+        assert_eq!(markets(Some(&serde_json::json!([]))).len(), 0);
+        let many: Vec<String> = (0..MAX_MARKETS + 5).map(|i| format!("o/r{i}")).collect();
+        assert_eq!(markets(Some(&serde_json::json!(many))).len(), MAX_MARKETS);
+    }
 
     #[test]
     fn looks_among_the_suggestions_and_reads_a_search() {
@@ -318,7 +418,7 @@ mod tests {
         ]});
         let found = hits(&answer);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0], Hit { title: "o/skills".into(), about: "설명".into(), repo: "o/skills".into(), dir: None, stars: Some(12), license: Some("MIT".into()) });
+        assert_eq!(found[0], Hit { title: "o/skills".into(), about: "설명".into(), repo: "o/skills".into(), dir: None, stars: Some(12), license: Some("MIT".into()), from: String::new() });
         assert_eq!((found[1].about.as_str(), found[1].license.as_deref()), ("", None));
         assert!(hits(&serde_json::json!({})).is_empty());
     }

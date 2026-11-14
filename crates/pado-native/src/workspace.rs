@@ -140,6 +140,10 @@ pub struct Workspace {
     pub naming_profile: bool,
     /// The agents panel's box is taking words to look for skills with.
     pub searching_skill: bool,
+    /// The marketplaces looked through for skills (owner/name), and whether the agents panel's box
+    /// is taking one more.
+    pub markets: Vec<String>,
+    pub adding_market: bool,
     /// The agents panel's box is taking words to look for MCP servers with.
     pub searching_mcp: bool,
     pub mcp_search: McpSearch,
@@ -230,6 +234,8 @@ impl Host for Confirmed<'_> {
 }
 /// Where the agent chosen for new tasks is kept between runs (Pado's state file).
 const AGENT_KEY: &str = "pado.native.agent";
+/// Where the marketplaces to look through are kept (the old page keeps its list under the same key).
+const MARKETS_KEY: &str = "pado.marketSources";
 /// Where the shell chosen for new terminals is kept.
 const SHELL_KEY: &str = "pado.native.shell";
 /// Where the model chosen for an agent is kept (the agent's id follows).
@@ -521,6 +527,7 @@ impl Workspace {
             let text = |key: &str| kept.get(key).and_then(|v| v.as_str()).unwrap_or("").chars().take(2000).collect::<String>();
             crate::ai::set_provider(crate::ai::Provider { fim_url: text("pado.ai.fim_url"), edit_url: text("pado.ai.edit_url"), edit_model: text("pado.ai.edit_model") });
         }
+        let markets = pado_core::skills::markets(pado_core::appstate::load(&*host).get(MARKETS_KEY));
         let mut this = Self {
             open: true,
             view: View::Tasks,
@@ -575,6 +582,8 @@ impl Workspace {
             packing: false,
             naming_profile: false,
             searching_skill: false,
+            markets,
+            adding_market: false,
             searching_mcp: false,
             mcp_search: McpSearch::Idle,
             mcp_rx: None,
@@ -1529,19 +1538,67 @@ impl Workspace {
     }
     /// Looks for skills: Pado's suggestions that match, then GitHub repositories tagged as agent
     /// skills. With no words, the suggestions alone, without asking GitHub.
-    pub fn search_skills(&mut self, query: &str) {
+    pub fn search_skills(&mut self, query: &str, with_markets: bool) {
         let query = query.trim().to_string();
         self.skill_note.clear();
-        if query.is_empty() {
+        if query.is_empty() && !with_markets {
             self.skill_rx = None;
             self.skill_stage = SkillStage::Results(pado_core::skills::picks(""));
             return;
         }
-        self.skill_work(format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()), move || {
+        let markets = self.markets.clone();
+        let host = self.host.clone();
+        self.skill_work(if query.is_empty() { "마켓플레이스를 읽는 중…".to_string() } else { format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()) }, move || {
             let mut found = pado_core::skills::picks(&query);
-            found.extend(crate::skillfetch::search(&query)?);
+            // A marketplace that can't be read doesn't hide the others; it is said in a line.
+            let mut missed = Vec::new();
+            for repo in &markets {
+                match crate::skillfetch::marketplace(repo) {
+                    Ok(listed) => found.extend(listed.into_iter().filter(|hit| pado_core::skills::answers(hit, &query))),
+                    Err(error) => missed.push(format!("{repo} ({error})")),
+                }
+            }
+            if !query.is_empty() {
+                match crate::skillfetch::search(&query) {
+                    Ok(repos) => found.extend(repos),
+                    Err(error) => missed.push(format!("GitHub 검색 ({error})")),
+                }
+            }
+            if !missed.is_empty() {
+                host.emit("native-skill-note", json!({"note": format!("읽지 못한 곳: {}", missed.join(", "))}));
+            }
             Ok(SkillStage::Results(found))
         });
+    }
+    fn keep_markets(&mut self) -> Result<(), String> {
+        pado_core::appstate::set(&*self.host, MARKETS_KEY.into(), json!(self.markets))
+    }
+    /// Adds a marketplace by its GitHub address, once it has been read and lists something.
+    pub fn add_market(&mut self, address: &str) -> Result<(), String> {
+        let repo = pado_core::skills::parse_github(address)?.repo;
+        if self.markets.iter().any(|m| m.eq_ignore_ascii_case(&repo)) {
+            return Err("이미 있는 출처예요".into());
+        }
+        if self.markets.len() >= pado_core::skills::MAX_MARKETS {
+            return Err(format!("출처는 {}곳까지 둬요. 쓰지 않는 것을 빼 주세요", pado_core::skills::MAX_MARKETS));
+        }
+        self.skill_note.clear();
+        let host = self.host.clone();
+        self.skill_work(format!("{repo}을(를) 읽는 중…"), move || {
+            let listed = crate::skillfetch::marketplace(&repo)?;
+            if listed.is_empty() {
+                return Err("이 저장소의 marketplace.json에서 스킬을 찾지 못했어요.".into());
+            }
+            host.emit("native-market-added", json!({"repo": repo}));
+            Ok(SkillStage::Results(listed))
+        });
+        Ok(())
+    }
+    pub fn remove_market(&mut self, repo: &str) {
+        self.markets.retain(|m| m != repo);
+        if let Err(error) = self.keep_markets() {
+            self.error = error;
+        }
     }
     /// Opens something found: a suggestion is fetched and checked; a repository is looked through.
     pub fn open_hit(&mut self, hit: pado_core::skills::Hit) -> Result<(), String> {
@@ -2530,6 +2587,19 @@ impl Workspace {
                 continue;
             }
             if event == "gate-done" {
+                continue;
+            }
+            if event == "native-skill-note" {
+                self.skill_note = p["note"].as_str().unwrap_or("").chars().take(600).collect();
+                continue;
+            }
+            if event == "native-market-added" {
+                if let Some(repo) = p["repo"].as_str().filter(|r| !self.markets.iter().any(|m| m.eq_ignore_ascii_case(r))) {
+                    self.markets.push(repo.to_string());
+                    if let Err(error) = self.keep_markets() {
+                        self.error = error;
+                    }
+                }
                 continue;
             }
             if event == "native-models" {

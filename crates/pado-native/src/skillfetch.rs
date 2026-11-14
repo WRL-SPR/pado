@@ -138,6 +138,21 @@ pub fn search(query: &str) -> Result<Vec<skills::Hit>, String> {
     Ok(skills::hits(&json(&client()?, at, MAX_JSON)?))
 }
 
+/// The skills one marketplace lists, at its repository's current commit.
+pub fn marketplace(repo: &str) -> Result<Vec<skills::Hit>, String> {
+    let client = client()?;
+    let (_, raw) = hosts();
+    let (owner, name) = repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
+    let (commit, files) = tree(&client, repo, None)?;
+    if !files.iter().any(|f| f.path == skills::MARKET_FILE) {
+        return Err(format!("{repo}에 {}이 없어요.", skills::MARKET_FILE));
+    }
+    let mut parts = vec![owner, name, commit.as_str()];
+    parts.extend(skills::MARKET_FILE.split('/'));
+    let manifest = serde_json::from_slice(&get(&client, url(&raw, &parts)?, 1024 * 1024)?).map_err(|_| format!("{repo}의 marketplace.json을 읽지 못했어요"))?;
+    Ok(skills::market_skills(repo, &files, &manifest))
+}
+
 /// Fetches one skill into memory and checks it. Nothing is written.
 pub fn review(found: &Found) -> Result<Candidate, String> {
     let client = client()?;

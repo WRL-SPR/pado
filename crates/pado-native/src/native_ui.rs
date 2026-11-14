@@ -471,8 +471,22 @@ impl Editor {
             return true;
         }
         // Words to look for skills with. The box stays, to look again.
+        // One more marketplace: read first, kept once it lists something.
+        if w.adding_market {
+            match w.add_market(&input.text.clone()) {
+                Ok(()) => {
+                    w.input = None;
+                    w.typing = false;
+                    w.adding_market = false;
+                    w.error.clear();
+                }
+                Err(error) => w.error = error,
+            }
+            cx.notify();
+            return true;
+        }
         if w.searching_skill {
-            w.search_skills(&input.text.clone());
+            w.search_skills(&input.text.clone(), true);
             w.error.clear();
             cx.notify();
             return true;
@@ -496,6 +510,7 @@ impl Editor {
                         w.naming_profile = false;
                         w.searching_skill = false;
                         w.searching_mcp = false;
+                        w.adding_market = false;
                         w.error.clear();
                     }
                     Err(error) => w.error = error,
@@ -517,6 +532,7 @@ impl Editor {
                                     w.naming_profile = false;
                                     w.searching_skill = false;
                                     w.searching_mcp = false;
+                                    w.adding_market = false;
                                     w.error.clear();
                                 }
                                 Err(error) => w.error = error,
@@ -961,6 +977,7 @@ impl Editor {
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
         let searching_skill = w.searching_skill;
+        let (markets, adding_market) = (w.markets.clone(), w.adding_market);
         let (searching_mcp, mcp_needs) = (w.searching_mcp, w.mcp_needs.clone());
         let mcp_updates = match &w.mcp_updates {
             McpUpdates::Idle => McpUpdates::Idle,
@@ -1216,6 +1233,7 @@ impl Editor {
                             w.naming_profile = true;
                             w.searching_skill = false;
                             w.searching_mcp = false;
+                            w.adding_market = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1265,6 +1283,7 @@ impl Editor {
                             w.naming_profile = false;
                             w.searching_skill = false;
                             w.searching_mcp = false;
+                            w.adding_market = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1287,6 +1306,7 @@ impl Editor {
                             w.naming_profile = false;
                             w.searching_skill = false;
                             w.searching_mcp = true;
+                            w.adding_market = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1454,6 +1474,7 @@ impl Editor {
                                 w.naming_profile = false;
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
+                                w.adding_market = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1470,6 +1491,7 @@ impl Editor {
                                 w.naming_profile = false;
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
+                                w.adding_market = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1485,6 +1507,7 @@ impl Editor {
                                 w.naming_profile = false;
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
+                                w.adding_market = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1500,8 +1523,9 @@ impl Editor {
                                 w.naming_profile = false;
                                 w.searching_skill = true;
                                 w.searching_mcp = false;
+                                w.adding_market = false;
                                 w.error.clear();
-                                w.search_skills("");
+                                w.search_skills("", false);
                             }
                             window.focus(&this.native_input_focus);
                             cx.notify();
@@ -1521,6 +1545,7 @@ impl Editor {
                                 w.naming_profile = false;
                                 w.searching_skill = false;
                                 w.searching_mcp = false;
+                                w.adding_market = false;
                                 w.error.clear();
                                 w.input = w.packing.then(ai::Prompt::default);
                                 w.typing = w.packing;
@@ -1595,9 +1620,39 @@ impl Editor {
                                     }
                                     cx.notify();
                                 }))))
-                            .child(ui::muted("Pado 추천과, GitHub에서 agent-skills 주제를 단 저장소예요. 어느 것이든 받아서 검사한 뒤에 보여 드리고, 확인하기 전에는 저장하지 않아요.").text_size(px(12.)))
+                            .child(ui::muted("Pado 추천, 마켓플레이스 출처의 스킬, GitHub에서 agent-skills 주제를 단 저장소예요. 어느 것이든 받아서 검사한 뒤에 보여 드리고, 확인하기 전에는 저장하지 않아요.").text_size(px(12.)))
+                            .child(div().flex().flex_wrap().items_center().gap(px(5.))
+                                .child(div().text_size(px(11.5)).text_color(c(p.fg3)).child("출처"))
+                                .children(markets.iter().enumerate().map(|(i, repo)| {
+                                    let gone = repo.clone();
+                                    div().flex().items_center().gap(px(2.)).pl(px(8.)).rounded(px(999.)).border_1().border_color(c(p.line)).text_size(px(11.5)).text_color(c(p.fg2))
+                                        .child(repo.clone())
+                                        .child(ui::icon_button(("native-market-remove", i), "x", 12., false).tooltip(ui::tip("이 출처를 빼요. 가져온 스킬은 그대로예요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.remove_market(&gone);
+                                            }
+                                            cx.notify();
+                                        })))
+                                }))
+                                .child(ui::secondary("native-market-read", "출처의 스킬 보기").tooltip(ui::tip("출처마다 GitHub에 물어 그 안의 스킬을 모두 보여요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.search_skills("", true);
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::secondary("native-market-add", "출처 더하기").tooltip(ui::tip("marketplace.json이 있는 GitHub 저장소를 출처로 더해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.input = Some(ai::Prompt::default());
+                                        w.typing = true;
+                                        (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
+                                        w.adding_market = true;
+                                        w.error.clear();
+                                    }
+                                    window.focus(&this.native_input_focus);
+                                    cx.notify();
+                                }))))
                             .children(found.into_iter().enumerate().map(|(i, hit)| {
-                                let about = [if hit.dir.is_some() { "Pado 추천".to_string() } else { String::new() }, hit.stars.map(|n| format!("★ {n}")).unwrap_or_default(), hit.license.clone().unwrap_or_default(), if hit.dir.is_some() { hit.repo.clone() } else { String::new() }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                                let about = [hit.from.clone(), hit.stars.map(|n| format!("★ {n}")).unwrap_or_default(), hit.license.clone().unwrap_or_default(), if hit.repo != hit.from { hit.repo.clone() } else { String::new() }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
                                 let (title, text, pick) = (hit.title.clone(), hit.about.clone(), hit.dir.is_some());
                                 div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
                                     .child(div().flex().items_center().gap(px(8.))
@@ -1685,7 +1740,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("마켓플레이스 출처, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("마켓플레이스의 MCP 서버, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -2454,6 +2509,7 @@ impl Editor {
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),
+                                        View::Agents if adding_market => "마켓플레이스 저장소 (예: owner/repo)".to_string(),
                                         View::Agents if searching_skill => "스킬 찾기 (예: code review)".to_string(),
                                         View::Agents if searching_mcp => "MCP 서버 찾기 (예: github, postgres)".to_string(),
                                         View::Agents if naming_profile => "이름 = codex || model=… || 변수=값 || secret 토큰=값".to_string(),
@@ -2476,7 +2532,8 @@ impl Editor {
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
-                                            View::Agents if searching_skill => "Enter GitHub에서 찾기 · 비우고 Enter Pado 추천만 · Esc 그만두기",
+                                            View::Agents if adding_market => "Enter 읽어 보고 더하기 · Esc 그만두기",
+                                            View::Agents if searching_skill => "Enter 출처와 GitHub에서 찾기 · 비우고 Enter 출처의 모든 스킬 · Esc 그만두기",
                                             View::Agents if searching_mcp => "Enter 레지스트리에서 찾기 · 아무것도 등록하지 않아요 · Esc 그만두기",
                                             View::Agents if naming_profile => "Enter 저장 · 환경 변수가 있으면 확인 창을 거쳐요 · Esc 그만두기",
                                             View::Settings if ai_field.is_some() => "Enter 저장 · 이 컴퓨터 밖의 주소는 확인 창을 거쳐요 · 비우고 Enter 끄기 · Esc 그만두기",
