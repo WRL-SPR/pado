@@ -24,6 +24,35 @@ pub fn skill_inspect(files: Vec<(String, String)>, license: Option<String>) -> V
     pado_core::skills::inspect(&files, license.as_deref())
 }
 
+/// The rules for a skill from GitHub, shared with the native app (pado-core, `skills`): the page
+/// does the fetching and asks here what an address means, which folders are skills, and which
+/// files may be taken (the limits, and names that could not be written safely).
+#[tauri::command]
+pub fn skill_parse(address: String) -> Result<pado_core::skills::Address, String> {
+    pado_core::skills::parse_github(&address)
+}
+
+fn tree(files: Vec<(String, u64)>) -> Vec<pado_core::skills::TreeFile> {
+    files.into_iter().map(|(path, size)| pado_core::skills::TreeFile { path, size }).collect()
+}
+
+#[tauri::command]
+pub fn skill_find(repo: String, commit: String, files: Vec<(String, u64)>, under: String) -> Vec<pado_core::skills::Found> {
+    pado_core::skills::find(&repo, &commit, &tree(files), &under)
+}
+
+/// The files to fetch for one skill: (path in the repository, path in the skill).
+#[tauri::command]
+pub fn skill_plan(found: pado_core::skills::Found, files: Vec<(String, u64)>) -> Result<Vec<(String, String)>, String> {
+    pado_core::skills::plan(&found, &tree(files))
+}
+
+/// Pado's suggested skills.
+#[tauri::command]
+pub fn skill_picks() -> Vec<pado_core::skills::Pick> {
+    pado_core::skills::PICKS.to_vec()
+}
+
 /// Removes one Pado-installed skill from every skill folder. Folders without Pado's marker
 /// (installed by hand or by another tool) are left alone.
 #[tauri::command]

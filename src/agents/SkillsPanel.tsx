@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Info, OctagonAlert, RefreshCw, Trash2 } from "lucide-react";
 import {
-  findSkills, installSkill, listSkills, RECOMMENDED, removeSkill, resolveRecommended, review,
-  type Candidate, type Check, type FoundSkill, type InstalledSkill,
+  findSkills, installSkill, listSkills, recommended, removeSkill, resolveRecommended, review,
+  type Candidate, type Check, type FoundSkill, type InstalledSkill, type Recommended,
 } from "./skills";
 import { setCodemapEnabled } from "./codemap";
 import { checkSkillUpdate, type SkillUpdate } from "./updates";
@@ -24,6 +24,12 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
   const [stage, setStage] = useState<Stage>({ kind: "idle" });
   const [address, setAddress] = useState(initialAddress ?? "");
   const [done, setDone] = useState("");
+
+  // Pado's suggestions come from the backend (one list, shared with the native app).
+  const [picks, setPicks] = useState<Recommended[]>([]);
+  useEffect(() => {
+    void recommended().then(setPicks, () => {});
+  }, []);
 
   const refresh = useCallback(async () => setInstalled(await listSkills()), []);
   useEffect(() => {
@@ -68,7 +74,7 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
     try {
       setStage({ kind: "loading", text: "추천 스킬의 최신 버전을 확인하는 중…" });
       const found: FoundSkill[] = [];
-      for (const r of RECOMMENDED) found.push(await resolveRecommended(r));
+      for (const r of await recommended()) found.push(await resolveRecommended(r));
       await reviewAll(found, true);
     } catch (e) {
       fail(e);
@@ -143,7 +149,7 @@ export function SkillsPanel({ root, initialAddress }: { root: string | null; ini
         <ul>
           <li><b>해도</b> <span className="muted">· 코드 지도예요. 에이전트가 grep 대신 항로와 정의, 쓰는 곳을 물어요 (MCP, Pado가 직접 만든 것)</span></li>
           <li><b>영향 범위</b> <span className="muted">· 변경 검토에서 바뀐 함수를 부르는 곳을 보여 줘요 (Pado 기본 제공)</span></li>
-          {RECOMMENDED.map((r) => (
+          {picks.map((r) => (
             <li key={r.found.name}>
               <b>{r.title}</b> <span className="muted">· {r.why}</span>
               {installedNames.has(r.found.name) && <span className="skills-tag">설치됨</span>}

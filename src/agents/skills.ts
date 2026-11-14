@@ -7,8 +7,6 @@ import { fs, skillDirs } from "../lib/ipc";
 /** Which agents read each folder from skillDirs.roots(), in the same order. */
 const ROOT_AGENTS = [["Codex", "OpenCode"], ["Claude Code", "OpenCode"], ["Antigravity"]];
 const MARKER = ".pado-skill.json";
-const MAX_FILES = 200;
-const MAX_BYTES = 2_000_000;
 
 export interface Check {
   level: "ok" | "info" | "warn" | "danger";
@@ -131,12 +129,12 @@ export async function getJson(url: string) {
   return res.json();
 }
 
-/** github.com/owner/repo[/tree/ref/path], or owner/repo. */
-export function parseGithub(input: string) {
-  const s = input.trim().replace(/^https?:\/\//, "").replace(/^github\.com\//, "").replace(/\.git$/, "").replace(/\/+$/, "");
-  const m = /^([\w.-]+)\/([\w.-]+)(?:\/(?:tree|blob)\/([^/]+)(?:\/(.*))?)?$/.exec(s);
-  if (!m) throw new Error("GitHub 주소 모양이 아니에요. 예: github.com/owner/repo");
-  return { repo: `${m[1]}/${m[2]}`, ref: m[3], path: (m[4] ?? "").replace(/\/SKILL\.md$/i, "") };
+/** github.com/owner/repo[/tree/ref/path], or owner/repo. The reading is pado-core's (`skills::parse_github`). */
+export async function parseGithub(input: string) {
+  const a = await skillDirs.parse(input).catch((e) => {
+    throw new Error(String(e));
+  });
+  return { repo: a.repo, ref: a.reference ?? undefined, path: a.path };
 }
 
 type TreeItem = { path: string; type: string; sha: string; size?: number };
@@ -155,33 +153,26 @@ export async function tree(repo: string, ref?: string) {
   return value;
 }
 
-/** The skills (folders with a SKILL.md) under a GitHub address. */
+const sized = (items: TreeItem[]): [string, number][] => items.filter((i) => i.type === "blob").map((i) => [i.path, i.size ?? 0]);
+
+/** The skills (folders with a SKILL.md) under a GitHub address. Which folders count is pado-core's rule. */
 export async function findSkills(input: string): Promise<FoundSkill[]> {
-  const { repo, ref, path } = parseGithub(input);
+  const { repo, ref, path } = await parseGithub(input);
   const { commit, items } = await tree(repo, ref);
-  const under = path ? `${path}/` : "";
-  return items
-    .filter((i) => i.type === "blob" && /(^|\/)SKILL\.md$/.test(i.path) && i.path.startsWith(under))
-    // Copies kept for other tools (".openclaw/skills/...") would be duplicates.
-    .filter((i) => !i.path.split("/").some((part) => part.startsWith(".")))
-    .map((i) => {
-      const dir = i.path.replace(/\/?SKILL\.md$/, "");
-      return { repo, commit, dir, name: dir.split("/").pop() || repo.split("/")[1] };
-    });
+  return skillDirs.find(repo, commit, sized(items), path);
 }
 
 /** Downloads one skill into memory and checks it. Nothing is written. */
 export async function review(found: FoundSkill): Promise<Candidate> {
   const { items } = await tree(found.repo, found.commit);
   const prefix = found.dir ? `${found.dir}/` : "";
-  const blobs = items.filter((i) => i.type === "blob" && i.path.startsWith(prefix));
-  if (blobs.length > MAX_FILES) throw new Error(`파일이 너무 많아요 (${blobs.length}개). 스킬 폴더 주소를 정확히 넣어 주세요.`);
-  // Git allows `\` and `:` in file names; on Windows they would turn a name like `..\..\x` into a
-  // path out of the skill folder. Such a skill is refused rather than written.
-  const unsafe = blobs.map((b) => b.path.slice(prefix.length)).filter((p) => /[\\:]/.test(p) || p.split("/").some((part) => part === ".." || part === "." || !part));
-  if (unsafe.length) throw new Error(`설치할 수 없는 파일 이름이 있어요: ${unsafe.slice(0, 3).join(", ")}`);
-  const total = blobs.reduce((n, b) => n + (b.size ?? 0), 0);
-  if (total > MAX_BYTES) throw new Error(`스킬이 너무 커요 (${(total / 1e6).toFixed(1)}MB).`);
+  // Which files, the limits (count and size) and the refusal of names that could leave the
+  // skill folder on Windows are pado-core's (`skills::plan`), the same as the native app's.
+  const planned = await skillDirs.plan(found, sized(items)).catch((e) => {
+    throw new Error(String(e));
+  });
+  const sizes = new Map(items.map((i) => [i.path, i.size ?? 0]));
+  const blobs = planned.map(([path]) => ({ path, size: sizes.get(path) ?? 0 }));
 
   const contents = new Map<string, Uint8Array>();
   for (const b of blobs) {
@@ -236,24 +227,10 @@ export interface Recommended {
   why: string;
 }
 
-/** Pado's recommended skills; the pack also turns on the code map and change impact. */
-export const RECOMMENDED: Recommended[] = [
-  {
-    found: { repo: "DietrichGebert/ponytail", dir: "skills/ponytail", name: "ponytail" },
-    title: "최소 수정 (Ponytail)",
-    why: "있는 코드와 표준 기능을 먼저 쓰고, 꼭 필요한 만큼만 짜게 해요",
-  },
-  {
-    found: { repo: "DietrichGebert/ponytail", dir: "skills/ponytail-review", name: "ponytail-review" },
-    title: "군더더기 검토 (Ponytail Review)",
-    why: "바뀐 코드에서 줄일 수 있는 부분을 찾아 줘요",
-  },
-  {
-    found: { repo: "cloudflare/security-audit-skill", dir: "skills/security-audit", name: "security-audit" },
-    title: "보안 점검 (Cloudflare)",
-    why: "정찰, 탐색, 반박 검증, 보고서 순서로 보안 문제를 찾아요",
-  },
-];
+let picksP: Promise<Recommended[]> | null = null;
+/** Pado's recommended skills (the list is pado-core's, shared with the native app); the pack also turns on the code map and change impact. */
+export const recommended = (): Promise<Recommended[]> =>
+  (picksP ??= skillDirs.picks().then((list) => list.map((p) => ({ found: { repo: p.repo, dir: p.dir, name: p.name }, title: p.title, why: p.why }))));
 
 /** A recommended skill at the latest commit of its repository's default branch. */
 export async function resolveRecommended(r: Recommended): Promise<FoundSkill> {

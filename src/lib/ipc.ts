@@ -67,6 +67,15 @@ export const extensions = {
 export const skillDirs = {
   roots: () => invoke<string[]>("skill_roots"),
   remove: (name: string) => invoke<void>("skill_remove", { name }),
+  /** What a GitHub address means; throws when it isn't one. Shared with the native app (pado-core). */
+  parse: (address: string) => invoke<{ repo: string; reference: string | null; path: string }>("skill_parse", { address }),
+  /** The skills (folders with a SKILL.md) among a commit's files, given as [path, size]. */
+  find: (repo: string, commit: string, files: [string, number][], under: string) =>
+    invoke<{ repo: string; commit: string; dir: string; name: string }[]>("skill_find", { repo, commit, files, under }),
+  /** The files to fetch for one skill ([path in the repository, path in the skill]); throws when it is too big or a name is unsafe. */
+  plan: (found: { repo: string; commit: string; dir: string; name: string }, files: [string, number][]) => invoke<[string, string][]>("skill_plan", { found, files }),
+  /** Pado's suggested skills. */
+  picks: () => invoke<{ repo: string; dir: string; name: string; title: string; why: string }[]>("skill_picks"),
   /** The skill check, shared with the native app (pado-core). A binary's text is left empty. */
   inspect: (files: [string, string][], license?: string) =>
     invoke<{ level: "ok" | "info" | "warn" | "danger"; text: string }[]>("skill_inspect", { files, license: license ?? null }),

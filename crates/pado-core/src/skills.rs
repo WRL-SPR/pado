@@ -8,7 +8,7 @@
 //! The check looks for the usual warning signs (scripts, a download piped to a shell, words that
 //! tell the agent to hide things, characters that can't be seen). It does not find everything.
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 /// The most files a skill may have.
@@ -98,7 +98,7 @@ pub fn inspect(files: &[(String, String)], license: Option<&str>) -> Vec<Check> 
 // ------------------------------------------------------------------------------- Where it is
 
 /// A GitHub address: the repository, and a branch or commit and a folder when it names them.
-#[derive(Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq)]
 pub struct Address {
     /// owner/name
     pub repo: String,
@@ -140,7 +140,7 @@ pub struct TreeFile {
 }
 
 /// A skill found in a repository: the folder its SKILL.md is in.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Found {
     pub repo: String,
     pub commit: String,
@@ -233,6 +233,7 @@ pub fn candidate(found: &Found, files: Vec<(String, Vec<u8>)>, repo_license: Opt
 // ------------------------------------------------------------------------------- Looking for one
 
 /// A skill Pado suggests: where it is and why.
+#[derive(Serialize, Clone)]
 pub struct Pick {
     pub repo: &'static str,
     pub dir: &'static str,

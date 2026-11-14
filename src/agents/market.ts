@@ -3,7 +3,7 @@
 // through the skills panel's download-and-check flow; MCP servers get an install plan built from
 // the registry's data, pinned to an exact version, which the user confirms in Pado's own dialog.
 import { getState, setState } from "../lib/state";
-import { RECOMMENDED, parseGithub, tree } from "./skills";
+import { parseGithub, recommended, tree } from "./skills";
 
 export type MarketSource = "registry" | "github" | "pado" | "market";
 
@@ -153,9 +153,9 @@ async function searchGithubSkills(query: string): Promise<MarketItem[]> {
 
 // ---------------------------------------------------------------------------- Pado's picks
 
-function padoPicks(query: string): MarketItem[] {
+async function padoPicks(query: string): Promise<MarketItem[]> {
   const q = query.trim().toLowerCase();
-  return RECOMMENDED.filter((r) => !q || `${r.title} ${r.why} ${r.found.name}`.toLowerCase().includes(q)).map((r) => ({
+  return (await recommended()).filter((r) => !q || `${r.title} ${r.why} ${r.found.name}`.toLowerCase().includes(q)).map((r) => ({
     kind: "skill",
     source: "pado",
     id: r.found.name,
@@ -185,7 +185,7 @@ export const marketSources = () => {
 
 /** Adds a marketplace by its GitHub address; checks that it has a marketplace.json first. */
 export async function addMarketSource(address: string) {
-  const { repo } = parseGithub(address);
+  const { repo } = await parseGithub(address);
   if (marketSources().some((r) => r.toLowerCase() === repo.toLowerCase())) return repo;
   const items = await loadMarketplace(repo);
   if (!items.length) throw new Error("이 저장소의 marketplace.json에서 스킬이나 MCP를 찾지 못했어요.");
@@ -332,7 +332,7 @@ export async function searchMarket(query: string, kind: "all" | "skill" | "mcp")
   // GitHub allows ten searches a minute without signing in, so the same search isn't repeated soon.
   if (hit && Date.now() - hit.at < 5 * 60_000) return hit.result;
   const jobs: [MarketSource, Promise<MarketItem[]>][] = [];
-  if (kind !== "mcp") jobs.push(["pado", Promise.resolve(padoPicks(query))]);
+  if (kind !== "mcp") jobs.push(["pado", padoPicks(query)]);
   jobs.push(["market", searchMarketplaces(query, kind)]);
   if (kind !== "skill" && query.trim()) jobs.push(["registry", searchRegistry(query.trim())]);
   if (kind !== "mcp" && query.trim()) jobs.push(["github", searchGithubSkills(query.trim())]);
