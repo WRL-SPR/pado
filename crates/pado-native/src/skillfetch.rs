@@ -87,6 +87,14 @@ pub fn find(address: &str) -> Result<Vec<Found>, String> {
     Ok(skills::find(&at.repo, &commit, &files, &at.path))
 }
 
+/// Repositories tagged as agent skills that match the words, most starred first.
+pub fn search(query: &str) -> Result<Vec<skills::Hit>, String> {
+    let (api, _) = hosts();
+    let mut at = url(&api, &["search", "repositories"])?;
+    at.query_pairs_mut().append_pair("q", &skills::search_terms(query)).append_pair("sort", "stars").append_pair("per_page", "20");
+    Ok(skills::hits(&json(&client()?, at, MAX_JSON)?))
+}
+
 /// Fetches one skill into memory and checks it. Nothing is written.
 pub fn review(found: &Found) -> Result<Candidate, String> {
     let client = client()?;

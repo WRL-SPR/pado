@@ -230,9 +230,97 @@ pub fn candidate(found: &Found, files: Vec<(String, Vec<u8>)>, repo_license: Opt
     })
 }
 
+// ------------------------------------------------------------------------------- Looking for one
+
+/// A skill Pado suggests: where it is and why.
+pub struct Pick {
+    pub repo: &'static str,
+    pub dir: &'static str,
+    pub name: &'static str,
+    pub title: &'static str,
+    pub why: &'static str,
+}
+
+/// Pado's suggestions. They are fetched and checked like any other skill.
+pub const PICKS: [Pick; 3] = [
+    Pick { repo: "DietrichGebert/ponytail", dir: "skills/ponytail", name: "ponytail", title: "최소 수정 (Ponytail)", why: "있는 코드와 표준 기능을 먼저 쓰고, 꼭 필요한 만큼만 짜게 해요" },
+    Pick { repo: "DietrichGebert/ponytail", dir: "skills/ponytail-review", name: "ponytail-review", title: "군더더기 검토 (Ponytail Review)", why: "바뀐 코드에서 줄일 수 있는 부분을 찾아 줘요" },
+    Pick { repo: "cloudflare/security-audit-skill", dir: "skills/security-audit", name: "security-audit", title: "보안 점검 (Cloudflare)", why: "정찰, 탐색, 반박 검증, 보고서 순서로 보안 문제를 찾아요" },
+];
+
+/// Something found while looking for skills: one of Pado's suggestions (a folder), or a
+/// repository that may hold several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub title: String,
+    pub about: String,
+    /// owner/name
+    pub repo: String,
+    /// The skill's folder, for a suggestion; None for a repository to look through.
+    pub dir: Option<String>,
+    pub stars: Option<u64>,
+    pub license: Option<String>,
+}
+
+/// Pado's suggestions that match what is looked for (all of them, for nothing).
+pub fn picks(query: &str) -> Vec<Hit> {
+    let q = query.trim().to_lowercase();
+    PICKS
+        .iter()
+        .filter(|p| q.is_empty() || format!("{} {} {}", p.title, p.why, p.name).to_lowercase().contains(&q))
+        .map(|p| Hit { title: p.title.into(), about: p.why.into(), repo: p.repo.into(), dir: Some(p.dir.into()), stars: None, license: None })
+        .collect()
+}
+
+/// What GitHub's repository search is asked: the words, among repositories tagged as agent skills.
+pub fn search_terms(query: &str) -> String {
+    format!("{} topic:agent-skills", query.trim().chars().take(100).collect::<String>())
+}
+
+/// The repositories in GitHub's answer to a search, at most 20. One whose name isn't a plain
+/// owner/name is left out.
+pub fn hits(answer: &serde_json::Value) -> Vec<Hit> {
+    answer["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let repo = r["full_name"].as_str().filter(|n| parse_github(n).is_ok_and(|a| a.reference.is_none() && a.repo == *n))?;
+            Some(Hit {
+                title: repo.into(),
+                about: r["description"].as_str().unwrap_or("").chars().take(300).collect(),
+                repo: repo.into(),
+                dir: None,
+                stars: r["stargazers_count"].as_u64(),
+                license: r["license"]["spdx_id"].as_str().filter(|l| *l != "NOASSERTION").map(|l| l.chars().take(40).collect()),
+            })
+        })
+        .take(20)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_among_the_suggestions_and_reads_a_search() {
+        assert_eq!(picks("").len(), PICKS.len());
+        assert_eq!(picks("보안").iter().map(|h| h.repo.as_str()).collect::<Vec<_>>(), ["cloudflare/security-audit-skill"]);
+        assert!(picks("없는 말").is_empty());
+        assert_eq!(search_terms("  code review "), "code review topic:agent-skills");
+        let answer = serde_json::json!({"items": [
+            {"full_name": "o/skills", "description": "설명", "stargazers_count": 12, "license": {"spdx_id": "MIT"}},
+            {"full_name": "o/none", "description": null, "license": {"spdx_id": "NOASSERTION"}},
+            {"full_name": "../x"},
+            {"description": "이름 없음"},
+        ]});
+        let found = hits(&answer);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], Hit { title: "o/skills".into(), about: "설명".into(), repo: "o/skills".into(), dir: None, stars: Some(12), license: Some("MIT".into()) });
+        assert_eq!((found[1].about.as_str(), found[1].license.as_deref()), ("", None));
+        assert!(hits(&serde_json::json!({})).is_empty());
+    }
 
     fn levels(files: &[(&str, &str)], license: Option<&str>) -> Vec<(String, String)> {
         let files: Vec<(String, String)> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();

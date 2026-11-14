@@ -416,6 +416,13 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // Words to look for skills with. The box stays, to look again.
+        if w.searching_skill {
+            w.search_skills(&input.text.clone());
+            w.error.clear();
+            cx.notify();
+            return true;
+        }
         // A new session profile. Its variables reach every program the agent runs, so one with
         // variables is kept only after the system's own dialog has shown them.
         if w.naming_profile {
@@ -433,6 +440,7 @@ impl Editor {
                         w.input = None;
                         w.typing = false;
                         w.naming_profile = false;
+                        w.searching_skill = false;
                         w.error.clear();
                     }
                     Err(error) => w.error = error,
@@ -452,6 +460,7 @@ impl Editor {
                                     w.input = None;
                                     w.typing = false;
                                     w.naming_profile = false;
+                                    w.searching_skill = false;
                                     w.error.clear();
                                 }
                                 Err(error) => w.error = error,
@@ -860,6 +869,7 @@ impl Editor {
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
+        let searching_skill = w.searching_skill;
         let (naming_profile, profile_cards, profile_now) = (w.naming_profile, w.profiles.clone(), w.profile.clone());
         let next_roles: Vec<String> = w.profiles.iter().map(|p| w.next_role(&p.role)).collect();
         let (skill_diff, skill_compare) = (w.skill_diff.clone(), w.skill_compare.clone());
@@ -871,6 +881,7 @@ impl Editor {
             SkillStage::Choose(found) => SkillStage::Choose(found.clone()),
             SkillStage::Review(c) => SkillStage::Review(c.clone()),
             SkillStage::Done(_) => SkillStage::Idle,
+            SkillStage::Results(found) => SkillStage::Results(found.clone()),
         };
         let chart = w.chart.clone();
         let review = w.review.clone();
@@ -1060,6 +1071,7 @@ impl Editor {
                             w.fetching_skill = false;
                             w.packing = false;
                             w.naming_profile = true;
+                            w.searching_skill = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1106,6 +1118,7 @@ impl Editor {
                             w.fetching_skill = false;
                             w.packing = false;
                             w.naming_profile = false;
+                            w.searching_skill = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1198,6 +1211,7 @@ impl Editor {
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
+                                w.searching_skill = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1211,7 +1225,23 @@ impl Editor {
                                 w.fetching_skill = true;
                                 w.packing = false;
                                 w.naming_profile = false;
+                                w.searching_skill = false;
                                 w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-skill-search", "찾아보기").tooltip(ui::tip("Pado 추천과, GitHub에서 agent-skills 주제를 단 저장소를 찾아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_skill = false;
+                                w.fetching_skill = false;
+                                w.packing = false;
+                                w.naming_profile = false;
+                                w.searching_skill = true;
+                                w.error.clear();
+                                w.search_skills("");
                             }
                             window.focus(&this.native_input_focus);
                             cx.notify();
@@ -1229,6 +1259,7 @@ impl Editor {
                                 w.naming_skill = false;
                                 w.fetching_skill = false;
                                 w.naming_profile = false;
+                                w.searching_skill = false;
                                 w.error.clear();
                                 w.input = w.packing.then(ai::Prompt::default);
                                 w.typing = w.packing;
@@ -1293,6 +1324,34 @@ impl Editor {
                                     }
                                     cx.notify();
                                 }))))),
+                        SkillStage::Results(found) => Some(ui::card()
+                            .gap(px(9.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { "찾은 것이 없어요.".to_string() } else { format!("찾은 것 {}개", found.len()) }))
+                                .child(ui::secondary("native-skill-drop", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.drop_skill();
+                                    }
+                                    cx.notify();
+                                }))))
+                            .child(ui::muted("Pado 추천과, GitHub에서 agent-skills 주제를 단 저장소예요. 어느 것이든 받아서 검사한 뒤에 보여 드리고, 확인하기 전에는 저장하지 않아요.").text_size(px(12.)))
+                            .children(found.into_iter().enumerate().map(|(i, hit)| {
+                                let about = [if hit.dir.is_some() { "Pado 추천".to_string() } else { String::new() }, hit.stars.map(|n| format!("★ {n}")).unwrap_or_default(), hit.license.clone().unwrap_or_default(), if hit.dir.is_some() { hit.repo.clone() } else { String::new() }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                                let (title, text, pick) = (hit.title.clone(), hit.about.clone(), hit.dir.is_some());
+                                div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
+                                    .child(div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                                        .child(ui::secondary(("native-skill-hit", i), if pick { "받아서 검사" } else { "스킬 보기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                if let Err(e) = w.open_hit(hit.clone()) {
+                                                    w.error = e;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))))
+                                    .when(!about.is_empty(), |v| v.child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(about)))
+                                    .when(!text.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(text)))
+                            }))),
                         SkillStage::Choose(found) => {
                             let more = found.len().saturating_sub(30);
                             Some(ui::card()
@@ -1365,7 +1424,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("찾아보기(마켓플레이스), 추천 세트, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("MCP 서버 찾아보기(레지스트리), 마켓플레이스 출처, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -2088,6 +2147,7 @@ impl Editor {
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),
+                                        View::Agents if searching_skill => "스킬 찾기 (예: code review)".to_string(),
                                         View::Agents if naming_profile => "이름 = codex || model=… || 변수=값 || secret 토큰=값".to_string(),
                                         View::Agents => "이름 = 명령 || 변수=값 || secret 토큰=값".to_string(),
                                         View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
@@ -2108,6 +2168,7 @@ impl Editor {
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
+                                            View::Agents if searching_skill => "Enter GitHub에서 찾기 · 비우고 Enter Pado 추천만 · Esc 그만두기",
                                             View::Agents if naming_profile => "Enter 저장 · 환경 변수가 있으면 확인 창을 거쳐요 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",

@@ -38,6 +38,8 @@ pub enum SkillStage {
     Review(Box<pado_core::skills::Candidate>),
     /// Nothing to show after all; what to say instead.
     Done(String),
+    /// What looking for skills found: Pado's suggestions, then repositories.
+    Results(Vec<pado_core::skills::Hit>),
 }
 /// An earlier version of a procedure set against what it holds now.
 #[derive(Clone)]
@@ -101,6 +103,8 @@ pub struct Workspace {
     pub packing: bool,
     /// The agents panel's box is taking a new session profile.
     pub naming_profile: bool,
+    /// The agents panel's box is taking words to look for skills with.
+    pub searching_skill: bool,
     pub pack_picked: Vec<String>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
@@ -502,6 +506,7 @@ impl Workspace {
             skill_compare: None,
             packing: false,
             naming_profile: false,
+            searching_skill: false,
             pack_picked: vec![],
             copy_new: false,
             copy_ok: false,
@@ -1364,6 +1369,32 @@ impl Workspace {
                 1 => crate::skillfetch::review(&found[0]).map(|c| SkillStage::Review(Box::new(c))),
                 _ => Ok(SkillStage::Choose(found)),
             }
+        });
+        Ok(())
+    }
+    /// Looks for skills: Pado's suggestions that match, then GitHub repositories tagged as agent
+    /// skills. With no words, the suggestions alone, without asking GitHub.
+    pub fn search_skills(&mut self, query: &str) {
+        let query = query.trim().to_string();
+        self.skill_note.clear();
+        if query.is_empty() {
+            self.skill_rx = None;
+            self.skill_stage = SkillStage::Results(pado_core::skills::picks(""));
+            return;
+        }
+        self.skill_work(format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()), move || {
+            let mut found = pado_core::skills::picks(&query);
+            found.extend(crate::skillfetch::search(&query)?);
+            Ok(SkillStage::Results(found))
+        });
+    }
+    /// Opens something found: a suggestion is fetched and checked; a repository is looked through.
+    pub fn open_hit(&mut self, hit: pado_core::skills::Hit) -> Result<(), String> {
+        let Some(dir) = hit.dir else { return self.find_skill(&hit.repo) };
+        self.skill_note.clear();
+        self.skill_work(format!("{} 받아서 검사하는 중…", hit.title), move || {
+            let found = crate::skillfetch::find(&hit.repo)?.into_iter().find(|f| f.dir == dir).ok_or("저장소에 이 스킬의 폴더가 이제 없어요.")?;
+            crate::skillfetch::review(&found).map(|c| SkillStage::Review(Box::new(c)))
         });
         Ok(())
     }
