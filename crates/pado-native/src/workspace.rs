@@ -703,16 +703,20 @@ impl Workspace {
     /// Brings what the task changed in its copy into the open folder, uncommitted. A file the
     /// folder changed meanwhile is merged; one that can't be gets conflict marks and is named.
     pub fn apply_copy(&mut self, id: &str) -> Result<(), String> {
+        self.bring_copy(id, None)
+    }
+    /// `item`: the board item this closes, whose commit and copy are dealt with once it is in.
+    fn bring_copy(&mut self, id: &str, item: Option<&str>) -> Result<(), String> {
         if self.busy.contains_key(id) {
             return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
         }
         let (root, path, base, _) = self.copy_of(id)?;
         self.patch_copy(id, json!({"state": "applying", "result": null}));
-        let (host, id) = (self.host.clone(), id.to_string());
+        let (host, id, item) = (self.host.clone(), id.to_string(), item.map(str::to_string));
         std::thread::spawn(move || {
             let payload = match pado_core::worktree::apply(&root, &path, &base) {
-                Ok(done) => json!({"task": id, "files": done.files, "conflicts": done.conflicts, "base": done.base}),
-                Err(error) => json!({"task": id, "error": error}),
+                Ok(done) => json!({"task": id, "item": item, "files": done.files, "conflicts": done.conflicts, "base": done.base}),
+                Err(error) => json!({"task": id, "item": item, "error": error}),
             };
             host.emit("native-copy-applied", payload);
         });
@@ -1048,7 +1052,13 @@ impl Workspace {
         if !item.profile.is_empty() {
             let profile = self.profiles.iter().find(|p| p.id == item.profile).ok_or("이 일의 세션 프로필이 없어요. 프로필을 다시 골라 주세요")?;
             native_profile(profile)?;
-            if profile.place != "folder" { return Err("이 프로필은 작업 복사본에서 일해요. 작업판에서 넘기는 일은 아직 열린 폴더에서만 해요".into()); }
+        }
+        // A copy starts at the folder's latest commit. Work the board closed without committing
+        // would be missing from the next item's copy, so the board's items go to copies only
+        // while it commits what it closes.
+        let in_copy = if item.profile.is_empty() { self.copy_new } else { self.profiles.iter().any(|p| p.id == item.profile && p.place == "copy") };
+        if in_copy && !self.board.commit {
+            return Err("작업판의 일을 따로 복사본에서 하려면 설정에서 \"끝나면 그 일의 파일만 커밋\"을 켜 주세요. 복사본은 최근 커밋에서 시작해서, 커밋하지 않은 앞선 일의 결과를 보지 못해요.".into());
         }
         if !pado_board::rules::is_ready(item, &b) {
             return Err("선행 작업이나 결정을 먼저 완료해 주세요".into());
@@ -1204,8 +1214,9 @@ impl Workspace {
         item.waiting = 0;
         item.updated = now();
         self.save_board()?;
-        self.commit_item(id);
-        self.hand_next();
+        if !self.close_item(id) {
+            self.hand_next();
+        }
         Ok(())
     }
     /// The user looked and it isn't right: back to the session that did it, with what is wrong.
@@ -1268,6 +1279,34 @@ impl Workspace {
         let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
         self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
         Ok(())
+    }
+    /// What follows an item's closing. Work done in the open folder is committed (when the board
+    /// asks for it). Work done in a copy is brought into the folder first, and the rest follows
+    /// when that has happened: true then.
+    fn close_item(&mut self, id: &str) -> bool {
+        let session = self.board.items.iter().find(|i| i.id == id).map(|i| i.session.clone()).unwrap_or_default();
+        let in_copy = self.tasks.iter().any(|t| t["id"] == session.as_str() && t["worktree"]["state"] == "open");
+        if in_copy {
+            match self.bring_copy(&session, Some(id)) {
+                Ok(()) => return true,
+                Err(error) => self.copy_trouble(id, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}")),
+            }
+            return true;
+        }
+        self.commit_item(id);
+        false
+    }
+    /// A closed item whose work could not be brought in whole waits for the user again.
+    fn copy_trouble(&mut self, id: &str, why: String) {
+        if let Some(item) = self.board.items.iter_mut().find(|i| i.id == id) {
+            item.status = "review".into();
+            item.reason = why;
+            item.waiting = now();
+            item.updated = now();
+        }
+        if let Err(error) = self.save_board() {
+            self.error = error;
+        }
     }
     /// Commits a finished item's own files as one commit, when the folder's board asks for it.
     /// On another thread: a repository's hooks can take a while. The answer comes back as an event.
@@ -1460,6 +1499,7 @@ impl Workspace {
                 if let Err(error) = self.save_board() {
                     self.error = error;
                 }
+                self.hand_next();
                 continue;
             }
             if event == "native-settled" {
@@ -1558,9 +1598,10 @@ impl Workspace {
                         host.emit("native-settled", again);
                     });
                 }
-                let closed = !done.is_empty();
+                // Work done in a copy comes into the folder first; its commit and the next item follow that.
+                let mut closed = false;
                 for id in done {
-                    self.commit_item(&id);
+                    closed |= !self.close_item(&id);
                 }
                 if !ask_review && self.finished_together() >= 2 {
                     self.check_together(false);
@@ -1610,6 +1651,29 @@ impl Workspace {
                     }
                 };
                 self.patch_copy(&id, patch);
+                // A board item closed on this work: with it in the folder, its files are committed
+                // and the copy, now holding nothing the folder lacks, goes. Trouble bringing it in
+                // puts the item back in front of the user.
+                if let Some(item) = p["item"].as_str().map(str::to_string) {
+                    let conflicts: Vec<&str> = p["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+                    if let Some(error) = p["error"].as_str() {
+                        self.copy_trouble(&item, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {}", error.chars().take(300).collect::<String>()));
+                    } else if !conflicts.is_empty() {
+                        self.copy_trouble(&item, format!("복사본을 가져오다 폴더에서도 바뀐 파일에 충돌 표시가 생겼어요. 폴더에서 고친 뒤 다시 완료해 주세요: {}", conflicts.join(", ")));
+                    } else {
+                        let commits = self.board.commit && self.board.items.iter().any(|i| i.id == item && i.commit.is_empty() && i.changed.iter().any(|f| !f.starts_with('/') && !f.contains(':')));
+                        self.commit_item(&item);
+                        if !self.board.items.iter().any(|i| i.session == id && i.id != item && matches!(i.status.as_str(), "doing" | "review")) {
+                            if let Err(error) = self.remove_copy(&id) {
+                                self.error = error;
+                            }
+                        }
+                        // The next item's copy starts at the latest commit: after this one's, when there is one.
+                        if !commits {
+                            self.hand_next();
+                        }
+                    }
+                }
                 continue;
             }
             if event == "native-snapshot" {
@@ -1738,17 +1802,21 @@ impl Workspace {
                 }
                 if waiting {
                     if let Some(root) = self.root.clone() {
+                        // A task in a copy of its own is judged there: its tests, and what it changed.
+                        let place = task_place(&*self.host, task, &root.to_string_lossy()).map(PathBuf::from).unwrap_or_else(|_| root.clone());
                         let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
                         let board = recast::<_, pado_board::Board>(&self.board).ok();
                         let want_diff = !self.flow.cross_review.is_empty();
                         std::thread::spawn(move || {
                             let root_text = root.to_string_lossy().to_string();
+                            let place_text = place.to_string_lossy().to_string();
+                            let in_copy = place != root;
                             let snapshot_for_read = snapshot.clone();
                             // The command the user confirmed for this project, and no other.
                             let tests = if !run_tests {
                                 json!({"state": "none"})
                             } else {
-                                match pado_core::testrun::run(&*host, &root_text) {
+                                match pado_core::testrun::run(&*host, &place_text) {
                                     Ok(run) if run.timed_out => json!({"state": "timeout", "command": run.command}),
                                     Ok(run) if run.success => json!({"state": "pass", "command": run.command, "seconds": run.seconds}),
                                     Ok(run) => json!({"state": "fail", "command": run.command, "output": run.output}),
@@ -1757,7 +1825,7 @@ impl Workspace {
                                 }
                             };
                             let changed = match snapshot {
-                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &root_text, &snapshot).map(|c| c.into_iter().take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()),
+                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &place_text, &snapshot).map(|c| c.into_iter().take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()),
                                 None => Err("이 작업에는 시작할 때의 기록이 없어요".into()),
                             };
                             let before_tree = snapshot_for_read.clone();
@@ -1772,8 +1840,8 @@ impl Workspace {
                                 (Some(tree), None) => {
                                     let looked: Vec<pado_board::check::Changed> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).map(|(path, status)| pado_board::check::Changed {
                                         path: path.clone(),
-                                        before: if status == "A" { None } else { pado_core::checkpoint::read(&*host, &root_text, tree, path).ok().flatten() },
-                                        after: if status == "D" { None } else { std::fs::read_to_string(root.join(path)).ok().map(|t| t.chars().take(400_000).collect()) },
+                                        before: if status == "A" { None } else { pado_core::checkpoint::read(&*host, &place_text, tree, path).ok().flatten() },
+                                        after: if status == "D" { None } else { std::fs::read_to_string(place.join(path)).ok().map(|t| t.chars().take(400_000).collect()) },
                                     }).collect();
                                     let found: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", _ => "info" }, "rule": f.rule, "text": f.text})).collect();
                                     if want_diff {
@@ -1787,14 +1855,16 @@ impl Workspace {
                             // Each changed file as it was when the work began, to see what was reshaped.
                             let mut breaches = vec![];
                             if let (Some(mut board), Some(tree)) = (board, before_tree) {
-                                let before: Vec<(String, String)> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).filter_map(|path| pado_core::checkpoint::read(&*host, &root_text, &tree, path).ok().flatten().map(|text| (path.clone(), text))).collect();
+                                let before: Vec<(String, String)> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).filter_map(|path| pado_core::checkpoint::read(&*host, &place_text, &tree, path).ok().flatten().map(|text| (path.clone(), text))).collect();
                                 let ids: Vec<String> = board.items.iter().filter(|i| i.session == task_id && i.status == pado_board::Status::Doing).map(|i| i.id.clone()).collect();
                                 for id in ids {
                                     let own: Vec<String> = board.item(&id).map(|item| pado_board::rules::own_changes(item, &board, &changed).into_iter().map(String::from).collect()).unwrap_or_default();
                                     if let Some(item) = board.items.iter_mut().find(|i| i.id == id) {
                                         item.changed = own;
                                     }
-                                    let found = index.with_index(&root, |index| pado_index::board::breaches(index, &root, &board, &id, &before)).unwrap_or_default();
+                                    // The chart reads the open folder, which a copy's work has not reached yet:
+                                    // reshaped declarations are looked for only for work done in the folder.
+                                    let found = if in_copy { vec![] } else { index.with_index(&root, |index| pado_index::board::breaches(index, &root, &board, &id, &before)).unwrap_or_default() };
                                     breaches.extend(found.into_iter().map(|b| json!({"item": id, "text": b.text, "conflict": b.conflict})));
                                 }
                             }
