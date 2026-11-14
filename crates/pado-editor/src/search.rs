@@ -110,6 +110,22 @@ pub fn same_how(found: &str, query: &str, how: How) -> bool {
     pattern(query, how, true).is_ok_and(|p| p.is_match(found))
 }
 
+/// What goes in place of `found`. For a regular expression, `$1`, `${name}` and `$0` in `with`
+/// stand for what its groups took at this place (`$$` is a dollar sign); otherwise, and when the
+/// place no longer matches, `with` goes in as typed.
+pub fn replacement(found: &str, query: &str, with: &str, how: How) -> String {
+    if !how.regex {
+        return with.to_string();
+    }
+    let Some(groups) = pattern(query, how, true).ok().and_then(|p| p.captures(found).map(|c| {
+        let mut out = String::new();
+        c.expand(with, &mut out);
+        out
+    })) else { return with.to_string() };
+    // What a group took is one line's text; a replacement never brings a line break with it.
+    groups.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
 /// Bounded results; cancellation is checked between lines and matches.
 /// An extra result lets callers say that the limit was reached.
 pub fn find(text: &Rope, query: &str, limit: usize, cancel: &AtomicBool) -> Vec<Match> {
@@ -180,6 +196,15 @@ mod tests {
         assert!(same_how("ab99", r"ab\d+", regex) && !same_how("ab", r"ab\d+", regex) && !same_how("xab99", r"ab\d+", regex));
         assert!(same_how("Cat", "cat", How { word: true, ignore_case: true, ..How::default() }) && !same_how("Cat", "cat", word));
         assert!(same_how("c.t", "c.t", How::default()) && !same_how("cat", "c.t", How::default()));
+        // A replacement can use what the groups took, only when it is a regular expression.
+        assert_eq!(replacement("ab12", r"(ab)(\d+)", "$2-$1 $$ $0", regex), "12-ab $ ab12");
+        assert_eq!(replacement("ab12", r"(?P<word>ab)\d+", "${word}!", regex), "ab!");
+        // A group that isn't there puts nothing; a name runs on through letters and digits, so
+        // "$1x" is the group "1x" and braces are needed to follow a number with a letter.
+        assert_eq!(replacement("ab12", r"(ab)(\d+)", "${3}x", regex), "x");
+        assert_eq!((replacement("ab12", r"(ab)(\d+)", "$1x", regex), replacement("ab12", r"(ab)(\d+)", "${1}x", regex)), (String::new(), "abx".to_string()));
+        assert_eq!(replacement("$1", "$1", "$1", How::default()), "$1");
+        assert_eq!(replacement("cat", "cat", "$0s", word), "$0s");
     }
     #[test]
     fn unicode_crlf_limits_cancellation_and_literal_case_are_preserved() {

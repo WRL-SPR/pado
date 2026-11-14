@@ -1402,14 +1402,19 @@ impl Editor {
             return cx.notify();
         }
         let (count, first) = (hits.len(), hits[0].start);
-        let edits: Vec<(Range<usize>, String)> = hits.into_iter().map(|r| (r, with.clone())).collect();
+        // With a regular expression, what its groups took at each place can go into the replacement.
+        let edits: Vec<(Range<usize>, String)> = hits.into_iter().map(|r| {
+            let put = pado_editor::search::replacement(&self.text().slice(r.clone()).to_string(), &query, &with, how);
+            (r, put)
+        }).collect();
+        let first_len = edits[0].1.chars().count();
         self.invalidate_ai();
         self.more.clear();
         let done = self.buffer.edit_many(&edits);
         self.settle(done, 0, cx);
         // One cursor, where the first change was: not one at every place that changed.
         self.more.clear();
-        self.head = (first + with.chars().count()).min(self.text().len_chars());
+        self.head = (first + first_len).min(self.text().len_chars());
         self.anchor = self.head;
         self.last_find = query;
         self.note = format!("{count}곳을 바꿨어요{} · Ctrl+Z로 되돌려요", if all && limited { " (한도까지만. 다시 찾으면 나머지가 나와요)" } else { "" }).into();
