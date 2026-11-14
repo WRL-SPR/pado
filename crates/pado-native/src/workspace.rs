@@ -34,6 +34,7 @@ pub enum View {
     Board,
     Chart,
     Review,
+    Memory,
     Settings,
 }
 
@@ -83,6 +84,15 @@ pub struct Workspace {
     pub browser: bool,
     /// The tasks' browser windows, kept open between an agent's turns.
     pub browsers: pado_core::taskbrowser::Browsers,
+    /// The memory notes, newest first, each with only the start of its text (the list is for
+    /// finding one; the whole note is read when it is opened).
+    pub notes: Vec<pado_core::memory::Note>,
+    /// What the notes are being searched for.
+    pub note_query: String,
+    /// The memory panel's box is taking a new note's title (rather than a search).
+    pub naming_note: bool,
+    /// New runs get the memory tool: agents can search, read and save notes (never delete).
+    pub memory_tool: bool,
     /// The sessions a line typed on the overview goes to.
     pub chosen: Vec<String>,
     pub agent: String,
@@ -414,6 +424,10 @@ impl Workspace {
             gate: Default::default(),
             browser: false,
             browsers: Default::default(),
+            notes: vec![],
+            note_query: String::new(),
+            naming_note: false,
+            memory_tool: false,
             chosen: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
@@ -587,6 +601,7 @@ impl Workspace {
         let (host, state, index) = (self.host.clone(), self.state.clone(), self.index.clone());
         let writable = self.writable;
         let (gate, browser, browsers) = (self.gate.clone(), self.browser, self.browsers.clone());
+        let memory_tool = self.memory_tool;
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
@@ -662,7 +677,14 @@ impl Workspace {
                 } else {
                     None
                 };
-                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(pado_core::registry::enabled(&*host)).collect());
+                // The memory store, when asked for: notes on this project, this task, sites and
+                // general ones. Agents search, read and save; only the user deletes.
+                let memory = if memory_tool {
+                    Some(pado_core::memory::server(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &pado_core::memory::dir(&*host)?, pado_core::testrun::project_key(&root), id.clone(), kind.clone()))
+                } else {
+                    None
+                };
+                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(memory).chain(pado_core::registry::enabled(&*host)).collect());
                 if kind == "codex" {
                     args.pop();
                     let (more, vars) = pado_core::registry::codex_args(servers);
@@ -1026,6 +1048,43 @@ impl Workspace {
                 json!({"id":task_id,"text":result.unwrap_or_else(|e|e)}),
             );
         });
+    }
+    /// Reads the memory notes again. Only the start of each text is kept in the list.
+    pub fn reload_notes(&mut self) {
+        match pado_core::memory::dir(&*self.host) {
+            Ok(dir) => {
+                self.notes = pado_core::memory::list(&dir).into_iter().map(|mut n| {
+                    // Searched whole, shown short.
+                    if n.text.len() > 4000 {
+                        n.text = n.text.chars().take(4000).collect();
+                    }
+                    n
+                }).collect();
+            }
+            Err(error) => self.error = error,
+        }
+    }
+    /// The notes to show: all of them, or the ones matching what was searched for, best first.
+    pub fn shown_notes(&self) -> Vec<pado_core::memory::Note> {
+        let list = if self.note_query.trim().is_empty() { self.notes.clone() } else { pado_core::memory::search(&self.notes, &self.note_query).into_iter().map(|(n, _)| n).collect() };
+        list.into_iter().take(200).collect()
+    }
+    /// Starts a general note of the user's with this title and says where its file is.
+    pub fn new_note(&mut self, title: &str) -> Result<PathBuf, String> {
+        let dir = pado_core::memory::dir(&*self.host)?;
+        let note = pado_core::memory::save(&dir, pado_core::memory::Note { kind: "note".into(), title: title.trim().into(), source: "user".into(), ..Default::default() })?;
+        self.reload_notes();
+        pado_core::memory::path(&dir, &note.id).ok_or_else(|| "메모 파일을 찾지 못했어요".into())
+    }
+    pub fn note_path(&self, id: &str) -> Option<PathBuf> {
+        pado_core::memory::path(&pado_core::memory::dir(&*self.host).ok()?, id)
+    }
+    /// Deletes a note. **Called after the system's own dialog** (`Editor::delete_note_dialog`):
+    /// it does not come back.
+    pub fn delete_note(&mut self, id: &str) -> Result<(), String> {
+        let done = pado_core::memory::delete(&pado_core::memory::dir(&*self.host)?, id);
+        self.reload_notes();
+        done
     }
     /// The gate's questions waiting for the user, oldest first, each with the task it is about.
     pub fn gate_asks(&self) -> Vec<(pado_core::gate::Report, String)> {

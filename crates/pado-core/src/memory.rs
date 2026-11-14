@@ -186,6 +186,44 @@ fn secret_in(text: &str) -> Option<&'static str> {
     text.contains("PRIVATE KEY-----").then_some("개인 키")
 }
 
+/// Where a note's file is.
+pub fn path(dir: &Path, id: &str) -> Option<PathBuf> {
+    valid_id(id).then(|| dir.join(format!("{id}.md")))
+}
+
+/// For a shell whose editor writes a note's file itself: called before the write with the text
+/// about to be written. A note that could not be read back afterwards, or that breaks a limit,
+/// is refused. Returns the note's id, or None for a file that isn't a note.
+pub fn writing(dir: &Path, file: &Path, text: &str) -> Result<Option<String>, String> {
+    let Some(id) = file.strip_prefix(dir).ok().and_then(|rel| rel.to_str()).and_then(|name| name.strip_suffix(".md")).filter(|id| valid_id(id)) else { return Ok(None) };
+    let n = parse(id, text).ok_or("메모는 --- 로 시작하는 머리글(kind, key, title, source, updated)이 있어야 해요")?;
+    if !KINDS.contains(&n.kind.as_str()) {
+        return Err(format!("kind는 {} 중 하나여야 해요", KINDS.join(", ")));
+    }
+    if n.title.trim().is_empty() {
+        return Err("제목이 필요해요".into());
+    }
+    if n.title.chars().count() > MAX_TITLE || n.key.len() > MAX_KEY || n.source.len() > MAX_KEY {
+        return Err(format!("제목은 {MAX_TITLE}자, 키와 출처는 {MAX_KEY}바이트까지예요"));
+    }
+    if n.text.len() > MAX_TEXT {
+        return Err(format!("메모가 너무 길어요 ({MAX_TEXT}바이트까지)"));
+    }
+    Ok(Some(id.to_string()))
+}
+
+/// The memory store as an MCP server for one run: `exe --mcp-memory`, told which project, task
+/// and agent it serves. `exe` is a Pado program that answers `--mcp-memory` with [`server_main`].
+pub fn server(exe: String, dir: &Path, project: String, task: String, agent: String) -> crate::registry::McpServer {
+    let env = [
+        ("PADO_MEMORY_DIR".to_string(), dir.to_string_lossy().into_owned()),
+        ("PADO_MEMORY_PROJECT".to_string(), project),
+        ("PADO_MEMORY_TASK".to_string(), task),
+        ("PADO_MEMORY_AGENT".to_string(), agent),
+    ];
+    crate::registry::McpServer { id: "pado-memory".into(), name: "memory".into(), command: exe, args: vec!["--mcp-memory".into()], env: env.into(), enabled: true, ..Default::default() }
+}
+
 /// Titles of the notes kept about a site (by host), for telling an agent they exist.
 pub fn site_titles(dir: &Path, host: &str) -> Vec<String> {
     list(dir).into_iter().filter(|n| n.kind == "site" && n.key == host).map(|n| n.title).collect()
@@ -403,5 +441,27 @@ mod tests {
         let hits = search(&[n("로그인 흐름", "아이디 입력"), n("기타", "로그인은 오른쪽 위")], "로그인");
         assert_eq!(hits[0].0.title, "로그인 흐름");
         assert!(search(&[n("a", "b")], "없음").is_empty());
+    }
+
+    #[test]
+    fn an_editor_s_own_write_of_a_note_is_checked_first() {
+        let dir = std::env::temp_dir().join(format!("pado-memory-writing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let note = save(&dir, Note { kind: "note".into(), title: "첫 메모".into(), source: "user".into(), text: "본문".into(), ..Default::default() }).unwrap();
+        let file = path(&dir, &note.id).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(writing(&dir, &file, &text.replace("본문", "고친 본문")).unwrap().as_deref(), Some(note.id.as_str()));
+        // Not a note: left to the editor. A name that isn't an id is not a note either.
+        assert_eq!(writing(&dir, &dir.join("sub").join("x.md"), "x").unwrap(), None);
+        assert_eq!(writing(&dir, &dir.join("read me.md"), "x").unwrap(), None);
+        // A note that could not be read back, or of a kind there isn't, or without a title, or too long.
+        assert!(writing(&dir, &file, "머리글 없음").is_err());
+        assert!(writing(&dir, &file, &text.replace("kind: note", "kind: secret")).is_err());
+        assert!(writing(&dir, &file, &text.replace("title: 첫 메모", "title: ")).is_err());
+        assert!(writing(&dir, &file, &format!("{text}{}", "가".repeat(MAX_TEXT))).is_err());
+        assert!(path(&dir, "../x").is_none());
+        let server = server("pado.exe".into(), &dir, "proj".into(), "task-1".into(), "claude".into());
+        assert_eq!((server.args, server.env["PADO_MEMORY_TASK"].as_str(), server.env["PADO_MEMORY_AGENT"].as_str()), (vec!["--mcp-memory".to_string()], "task-1", "claude"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

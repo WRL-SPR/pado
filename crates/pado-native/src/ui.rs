@@ -24,7 +24,7 @@ macro_rules! icons {
 icons!(
     "pado", "files", "sparkles", "layout-dashboard", "waypoints", "git-compare-arrows", "plug", "settings", "folder-open", "folder",
     "chevron-right", "chevron-down", "x", "minus", "square", "copy", "plus", "arrow-up", "search", "panel-left", "panel-right",
-    "refresh-cw", "circle-stop", "check", "terminal",
+    "refresh-cw", "circle-stop", "check", "terminal", "bookmark",
 );
 
 /// The drawings and fonts built into the app: nothing is read from disk at run time.

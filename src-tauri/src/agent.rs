@@ -201,13 +201,7 @@ fn docs_server() -> crate::registry::McpServer {
 /// its task, sites and general ones (memory.rs).
 fn memory_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::McpServer, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
-    let env = [
-        ("PADO_MEMORY_DIR".to_string(), crate::memory::dir(app)?.to_string_lossy().into_owned()),
-        ("PADO_MEMORY_PROJECT".to_string(), crate::gate::project_key(&o.cwd)),
-        ("PADO_MEMORY_TASK".to_string(), o.space.clone().unwrap_or_default()),
-        ("PADO_MEMORY_AGENT".to_string(), o.agent.clone()),
-    ];
-    Ok(crate::registry::McpServer { id: "pado-memory".into(), name: "memory".into(), command: exe, args: vec!["--mcp-memory".into()], env: env.into(), enabled: true, ..Default::default() })
+    Ok(pado_core::memory::server(exe, &crate::memory::dir(app)?, crate::gate::project_key(&o.cwd), o.space.clone().unwrap_or_default(), o.agent.clone()))
 }
 
 /// The registered servers that are on, plus Pado's own (the chart while it is on, the task's

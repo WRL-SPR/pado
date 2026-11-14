@@ -1265,6 +1265,13 @@ impl Editor {
         // A library procedure's own file: its text is checked and what is there is kept as a
         // version first, and Pado's exported copies follow afterwards (`pado_core::library`).
         let library = self.workspace.as_ref().and_then(|w| pado_core::library::dir(&*w.host).ok());
+        // A memory note's own file: one that could not be read back as a note is not written.
+        if let Some(notes) = self.workspace.as_ref().and_then(|w| pado_core::memory::dir(&*w.host).ok()) {
+            if let Err(error) = pado_core::memory::writing(&notes, path, &self.buffer.text().to_string()) {
+                self.note = format!("저장하지 못했어요: {error}").into();
+                return cx.notify();
+            }
+        }
         let procedure = match library.as_ref().map(|root| pado_core::library::writing(root, path, &self.buffer.text().to_string())) {
             Some(Err(error)) => {
                 self.note = format!("저장하지 못했어요: {error}").into();
@@ -2164,6 +2171,8 @@ impl Focusable for Editor {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--mcp-chart") { std::process::exit(pado_index::chart::server_main()); }
+    // The memory store as an agent's tool (pado-core, memory).
+    if std::env::args().nth(1).as_deref() == Some("--mcp-memory") { std::process::exit(pado_core::memory::server_main()); }
     // The verification gate's relay: between an agent and its browser tool (pado-core, gate).
     if std::env::args().nth(1).as_deref() == Some("--mcp-gate") { std::process::exit(pado_core::gate::relay_main()); }
     if matches!(std::env::args().nth(1).as_deref(),Some("--verify-native"|"--verify-agent")) {

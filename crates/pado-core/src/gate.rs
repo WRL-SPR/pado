@@ -128,7 +128,7 @@ fn now_ms() -> u64 {
 }
 
 /// The UTC date of a time, as yyyy-mm-dd (for the log's file name).
-fn date(ms: u64) -> String {
+pub fn date(ms: u64) -> String {
     let days = (ms / 86_400_000) as i64 + 719_468;
     let era = days.div_euclid(146_097);
     let doe = days.rem_euclid(146_097);

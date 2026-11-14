@@ -89,6 +89,7 @@ fn view_title(view: View) -> &'static str {
         View::Chart => "해도",
         View::Review => "변경 검토",
         View::Agents => "에이전트 연결",
+        View::Memory => "기억",
         View::Settings => "설정",
     }
 }
@@ -192,6 +193,7 @@ impl Editor {
                     (View::Chart, "waypoints", "해도"),
                     (View::Review, "git-compare-arrows", "변경 검토"),
                     (View::Agents, "plug", "에이전트 연결"),
+                    (View::Memory, "bookmark", "기억"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -212,6 +214,10 @@ impl Editor {
                                     }
                                     if w.open && view == View::Review {
                                         w.request_review();
+                                    }
+                                    if w.open && view == View::Memory {
+                                        w.naming_note = false;
+                                        w.reload_notes();
                                     }
                                 }
                                 cx.notify();
@@ -603,6 +609,26 @@ impl Editor {
         })
         .detach();
     }
+    /// A deleted note does not come back, so the user is asked in the system's own dialog first.
+    pub fn delete_note_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.workspace.as_ref().and_then(|w| w.notes.iter().find(|n| n.id == id)) else { return };
+        let detail = format!("{}\n\n이 메모를 지워요. 되돌릴 수 없어요.", note.title.chars().take(120).collect::<String>());
+        let id = id.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "이 메모를 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.delete_note(&id) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn clear_done_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.as_ref() else { return };
         let Some(root) = w.root.clone() else { return };
@@ -634,6 +660,7 @@ impl Editor {
         let Some(input) = w.input.take() else {
             return false;
         };
+        let mut opened: Option<std::path::PathBuf> = None;
         let result = match w.view {
             View::Board => match (w.ranging.clone(), w.returning.clone()) {
                 (Some(id), _) => w.set_range(&id, &input.text).map(|()| w.ranging = None),
@@ -643,6 +670,15 @@ impl Editor {
             },
             View::Chart => {
                 w.query_chart(input.text.clone());
+                Ok(())
+            }
+            // A new note's title, or what to look for among the notes.
+            View::Memory if w.naming_note => w.new_note(&input.text).map(|path| {
+                w.naming_note = false;
+                opened = Some(path);
+            }),
+            View::Memory => {
+                w.note_query = input.text.trim().to_string();
                 Ok(())
             }
             View::Tasks if w.overview => w.send_to_sessions(input.text.clone()).map(|said| w.leftover_note = said),
@@ -655,6 +691,10 @@ impl Editor {
             w.typing = false;
             // What went wrong before has been put right.
             w.error.clear();
+        }
+        // A new note is opened to be written.
+        if let Some(path) = opened {
+            self.load(path, cx);
         }
         cx.notify();
         true
@@ -670,6 +710,7 @@ impl Editor {
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
         let (gate_policy, browser_tool) = (w.gate_policy(), w.browser);
+        let (notes, note_total, note_query, naming_note, memory_tool) = (if view == View::Memory { w.shown_notes() } else { vec![] }, w.notes.len(), w.note_query.clone(), w.naming_note, w.memory_tool);
         let asking = w.asking();
         let tasks = w
             .tasks
@@ -744,6 +785,55 @@ impl Editor {
         let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
             .when(loading, |v| v.child(ui::muted("읽는 중…")))
             .when(!error.is_empty(), |v| v.child(div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(c(p.err_bg)).border_1().border_color(c(p.err_line)).text_size(px(12.5)).text_color(c(p.err)).child(error)))
+            .when(view == View::Memory, |v| {
+                v.child(ui::muted("에이전트와 내가 남겨 둔 메모예요: 프로젝트, 사이트, 작업에 대한 것과 일반 메모. 이 컴퓨터에만 있고, 에이전트는 찾고 읽고 저장만 해요. 지우는 것은 나만 해요.").text_size(px(12.)))
+                    .child(div().flex().items_center().gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("에이전트의 기억 도구"))
+                        .child(ui::segmented()
+                            .child(ui::segment("native-memory-off", "끔", !memory_tool).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.memory_tool = false; } cx.notify(); })))
+                            .child(ui::segment("native-memory-on", "켬", memory_tool).tooltip(ui::tip("다음에 시작하는 차례부터 에이전트가 메모를 찾고 저장할 수 있어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.memory_tool = true; } cx.notify(); })))))
+                    .child(div().flex().items_center().gap(px(6.))
+                        .child(ui::secondary("native-note-add", "새 메모").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_note = true;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-note-reload", "다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.reload_notes();
+                            }
+                            cx.notify();
+                        })))
+                        .child(div().flex_1())
+                        .child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(if note_query.is_empty() { format!("메모 {note_total}개") } else { format!("\"{}\" · {}개 / 모두 {note_total}개", note_query.chars().take(20).collect::<String>(), notes.len()) })))
+                    .when(notes.is_empty(), |v| v.child(ui::muted(if note_total == 0 { "아직 메모가 없어요." } else { "찾는 메모가 없어요. 비우고 Enter를 누르면 모두 보여요." })))
+                    .children(notes.into_iter().enumerate().map(|(i, n)| {
+                        let (open, gone) = (n.id.clone(), n.id.clone());
+                        let kind = match n.kind.as_str() { "project" => "프로젝트", "site" => "사이트", "task" => "작업", _ => "메모" };
+                        let about = [n.key.chars().take(60).collect::<String>(), if n.source == "user" { "내가 씀".to_string() } else { n.source.chars().take(20).collect() }, pado_core::gate::date(n.updated)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                        let start: String = n.text.lines().filter(|l| !l.trim().is_empty()).take(2).collect::<Vec<_>>().join(" ").chars().take(160).collect();
+                        ui::card()
+                            .gap(px(5.))
+                            .child(div().flex().items_center().gap(px(7.))
+                                .child(ui::pill(kind, p.fg2))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(n.title.clone()))
+                                .child(ui::secondary(("native-note-open", i), "열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    if let Some(path) = this.workspace.as_ref().and_then(|w| w.note_path(&open)) {
+                                        this.load(path, cx);
+                                        window.focus(&this.focus);
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::icon_button(("native-note-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.delete_note_dialog(&gone, window, cx)))))
+                            .child(div().text_size(px(11.5)).line_height(px(17.)).max_h(px(17.)).overflow_hidden().text_color(c(p.fg3)).child(about))
+                            .when(!start.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(start)))
+                    }))
+            })
             .when(view == View::Agents, |v| {
                 v.child(ui::muted("이미 로그인한 CLI 계정을 그대로 써요. API 키나 Pado 구독은 필요 없어요."))
                     .children(installed.into_iter().enumerate().map(|(i, (id, ready))| {
@@ -983,7 +1073,7 @@ impl Editor {
                                 cx.notify();
                             }))))
                         .child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(c(p.fg2)).child(ui::dot(dot)).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(meta)))
-                        .when(!card.job.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("맡은 일: {}", card.job))))
+                        .when(!card.job.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(18.)).overflow_hidden().text_color(c(p.fg2)).child(format!("맡은 일: {}", card.job))))
                         .child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(if card.now.is_empty() { p.fg4 } else { p.fg })).child(if card.now.is_empty() { "아직 없음".to_string() } else { card.now.clone() }))
                         .child(div().flex().items_center().gap(px(8.)).text_size(px(11.5)).text_color(c(p.fg3))
                             .child(div().flex_1().min_w(px(0.)).child(match card.tokens {
@@ -1542,7 +1632,7 @@ impl Editor {
                 )
                 .child(body)
                 .when(
-                    matches!(view, View::Tasks | View::Board | View::Chart) || (matches!(view, View::Settings | View::Agents) && editing),
+                    matches!(view, View::Tasks | View::Board | View::Chart | View::Memory) || (matches!(view, View::Settings | View::Agents) && editing),
                     |panel| {
                         panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title)))
                         .child(
@@ -1586,6 +1676,8 @@ impl Editor {
                                         View::Board if goal_mode => "쪼갤 목표 적기".to_string(),
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
+                                        View::Memory if naming_note => "새 메모의 제목".to_string(),
+                                        View::Memory => "메모에서 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents => "이름 = 명령 (예: docs = npx -y @acme/docs-mcp)".to_string(),
@@ -1602,6 +1694,8 @@ impl Editor {
                                             View::Board if goal_mode => "Enter 목표 쪼개기 · Esc 편집기로",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
+                                            View::Memory if naming_note => "Enter 만들고 열기 · Esc 그만두기",
+                                            View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
@@ -1619,7 +1713,7 @@ impl Editor {
                                                 .rounded(px(8.))
                                                 .bg(c(if has_text { p.accent } else { p.raised }))
                                                 .cursor(CursorStyle::PointingHand)
-                                                .child(ui::icon(match view { View::Chart => "search", View::Board => "plus", View::Settings | View::Agents => "check", _ => "arrow-up" }, 16., if has_text { p.accent_fg } else { p.fg3 }))
+                                                .child(ui::icon(match view { View::Chart | View::Memory => "search", View::Board => "plus", View::Settings | View::Agents => "check", _ => "arrow-up" }, 16., if has_text { p.accent_fg } else { p.fg3 }))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
