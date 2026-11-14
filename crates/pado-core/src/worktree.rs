@@ -18,6 +18,9 @@ use crate::proc::hidden_command;
 /// past this a new one is refused until a finished task's copy is brought in or deleted.
 pub const MAX_COPIES: usize = 12;
 
+/// A copy this young is never cleaned up as a leftover.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Names temporary merge folders apart when several applies run at once.
 static MERGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -203,6 +206,8 @@ pub fn leftovers(host: &dyn Host, root: &str, owned: &[String]) -> Result<Vec<Wo
                 let cwd = entry.path().join(prefix.trim_end_matches('/')).to_string_lossy().into_owned();
                 kept.push(Worktree { cwd: cwd.trim_end_matches(['\\', '/']).to_string(), path, base });
             }
+            // Just made: another window may be starting a task in it whose record isn't saved yet.
+            _ if entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < FRESH) => {}
             // Clean, or no longer a working copy at all.
             _ => {
                 crate::checkpoint::forget(host, &path);

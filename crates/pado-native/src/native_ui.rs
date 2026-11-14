@@ -547,6 +547,27 @@ impl Editor {
         })
         .detach();
     }
+    /// Throwing away what earlier runs' copies still hold loses that work, so the user is asked in
+    /// the system's own dialog first, with the files in front of them.
+    pub fn drop_leftovers_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_ref() else { return };
+        let files = w.leftover_files();
+        let detail = format!("복사본 {}개에 가져오지 않은 변경이 {}개 파일에 있어요:\n{}{}\n\n버리면 이 변경은 사라지고 되돌릴 수 없어요.", w.leftovers.len(), files.len(), files.iter().take(10).map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"), if files.len() > 10 { "\n- …" } else { "" });
+        let answer = window.prompt(PromptLevel::Warning, "지난 실행이 남긴 복사본을 버릴까요?", Some(&detail), &["버리기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.settle_leftovers(false) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn clear_done_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.as_ref() else { return };
         let Some(root) = w.root.clone() else { return };
@@ -648,6 +669,7 @@ impl Editor {
         let review = w.review.clone();
         let writable = w.writable;
         let (copy_new, copy_ok) = (w.copy_new, w.copy_ok);
+        let (leftovers, leftover_note) = (w.leftovers.len(), w.leftover_note.clone());
         // The selected task's copy: (task, state, what the last bringing-in said, whether that was a problem).
         let copy = w.active().and_then(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["state"].as_str()?.to_string(), t["worktree"]["result"]["text"].as_str().unwrap_or("").to_string(), t["worktree"]["result"]["tone"] == "error")));
         let profile_label = w.profiles.iter().find(|p| p.id == w.profile).map(|p|p.name.clone()).unwrap_or_else(|| if w.profile.is_empty() { "없음".into() } else { "찾을 수 없음".into() });
@@ -851,6 +873,19 @@ impl Editor {
                     .child(ui::secondary("native-profile", format!("새 작업 프로필: {profile_label}")).tooltip(ui::tip("누르면 다음 프로필 · 프로필의 작업 방식이 위 설정보다 우선해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(None) { w.error = e; } } cx.notify(); })))
                     .child(ui::secondary("native-profile-reload", "목록 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.refresh_profiles(); } cx.notify(); }))))
                 .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필 편집은 호환 화면에서 해요.")))
+                .when(leftovers > 0, |v| v.child(ui::card().gap(px(7.)).border_color(c(p.warn_line))
+                    .child(div().text_size(px(12.5)).line_height(px(19.)).child(format!("지난 실행이 남긴 복사본 {leftovers}개에 가져오지 않은 변경이 있어요. 맡았던 작업은 남아 있지 않아요.")))
+                    .child(div().flex().items_center().gap(px(6.))
+                        .child(ui::secondary("native-leftovers-keep", "원래 폴더로 가져오기").tooltip(ui::tip("변경을 열린 폴더에 커밋 없이 가져오고 복사본을 지워요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = w.settle_leftovers(true) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-leftovers-drop", "버리기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.drop_leftovers_dialog(window, cx)))))))
+                .when(leftovers == 0 && !leftover_note.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(leftover_note.clone())))
                 .when(copy_ok, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("새 작업이 일하는 곳"))
                     .child(ui::segmented()

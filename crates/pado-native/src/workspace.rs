@@ -70,6 +70,11 @@ pub struct Workspace {
     pub copy_new: bool,
     /// The open folder is a git repository with a commit, so a task can have a copy.
     pub copy_ok: bool,
+    /// Copies no saved task owns that still hold work not brought in: (copy, where the next
+    /// bringing-in starts). Found when the folder opens; clean ones were removed then.
+    pub leftovers: Vec<(String, String)>,
+    /// What settling the leftovers did.
+    pub leftover_note: String,
     pub agent: String,
     pub profile: String,
     profiles_loading: bool,
@@ -393,6 +398,8 @@ impl Workspace {
             naming_skill: false,
             copy_new: false,
             copy_ok: false,
+            leftovers: vec![],
+            leftover_note: String::new(),
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -461,8 +468,13 @@ impl Workspace {
                 let tests = pado_core::testrun::info(&*host, &root_text);
                 let (mut profiles, profiles_error) = match pado_core::profiles::load_checked(&*host) { Ok(list) => (list, None), Err(error) => (vec![], Some(error)) };
                 for p in &mut profiles { p.env.clear(); }
+                // Copies none of the saved tasks owns: the clean ones go, the rest are shown so
+                // their work can still be kept. Every saved task counts, not only the ones listed.
+                let copies = pado_core::worktree::supported(&root_text);
+                let owned: Vec<String> = tasks.iter().filter(|t| t["worktree"]["state"] != "removed").filter_map(|t| t["worktree"]["path"].as_str().map(String::from)).collect();
+                let leftovers: Vec<Value> = if copies { pado_core::worktree::leftovers(&*host, &root_text, &owned).unwrap_or_default().into_iter().map(|w| json!([w.path, w.base])).collect() } else { vec![] };
                 Ok(
-                    json!({"root":root_text,"tasks":tasks,"board":loaded.board,"flow":loaded.flow,"installed":installed,"tests":tests,"profiles":profiles,"profiles_error":profiles_error,"copies":pado_core::worktree::supported(&root_text)}),
+                    json!({"root":root_text,"tasks":tasks,"board":loaded.board,"flow":loaded.flow,"installed":installed,"tests":tests,"profiles":profiles,"profiles_error":profiles_error,"copies":copies,"leftovers":leftovers}),
                 )
             })();
             host.emit(
@@ -674,6 +686,44 @@ impl Workspace {
             }
             agent::kill(&self.state, run);
         }
+    }
+    /// The files the leftover copies hold that were never brought in.
+    pub fn leftover_files(&self) -> Vec<String> {
+        self.leftovers.iter().filter(|(path, _)| places::in_copies(&*self.host, path)).flat_map(|(path, _)| pado_core::worktree::unapplied(path).unwrap_or_else(|_| vec!["(확인하지 못함)".into()])).collect()
+    }
+    /// Settles the copies earlier runs left behind: their work is brought into the open folder
+    /// (uncommitted) and they go, or with `keep` false they just go. **Throwing work away is done
+    /// only after the system's own dialog** (`Editor::drop_leftovers_dialog`).
+    pub fn settle_leftovers(&mut self, keep: bool) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        let copies = std::mem::take(&mut self.leftovers);
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let (mut files, mut conflicts, mut failed) = (0, vec![], vec![]);
+            for (path, base) in copies {
+                // Removing deletes the folder, so only ever one of the tasks' own copies.
+                if !places::in_copies(&*host, &path) {
+                    continue;
+                }
+                let brought = if keep { pado_core::worktree::apply(&root, &path, &base).map(|done| { files += done.files.len(); conflicts.extend(done.conflicts); }) } else { Ok(()) };
+                // A copy whose work could not be brought in stays, to be tried again.
+                if let Err(error) = brought.and_then(|()| pado_core::worktree::remove_copy(&*host, &root, &path, None)) {
+                    failed.push(error);
+                }
+            }
+            let (text, problem) = if !failed.is_empty() {
+                (format!("일부를 처리하지 못했어요: {}", failed.join(" / ").chars().take(400).collect::<String>()), true)
+            } else if !conflicts.is_empty() {
+                (format!("{files}개 파일을 가져왔어요. 충돌 표시가 생긴 파일을 확인해 주세요: {}", conflicts.iter().take(20).cloned().collect::<Vec<_>>().join(", ")), true)
+            } else if keep {
+                (format!("{files}개 파일을 원래 폴더에 가져왔어요. 커밋은 하지 않았어요."), false)
+            } else {
+                ("지난 복사본을 지웠어요.".to_string(), false)
+            };
+            host.emit("native-leftovers", json!({"root": root, "text": text, "problem": problem, "again": !failed.is_empty()}));
+        });
+        Ok(())
     }
     /// A task's copy: (the open folder, the copy, where the next apply starts, where its agent works).
     fn copy_of(&self, id: &str) -> Result<(String, String, String, String), String> {
@@ -1430,6 +1480,8 @@ impl Workspace {
                 if let Some(error) = p["profiles_error"].as_str() { self.error = error.into(); }
                 self.tests = serde_json::from_value(p["tests"].clone()).unwrap_or_default();
                 self.copy_ok = p["copies"].as_bool().unwrap_or(false);
+                self.leftovers = p["leftovers"].as_array().into_iter().flatten().filter_map(|w| Some((w[0].as_str()?.to_string(), w[1].as_str()?.to_string()))).collect();
+                self.leftover_note.clear();
                 self.copy_new &= self.copy_ok;
                 // An apply that was running when the app closed did not finish.
                 for task in self.tasks.iter_mut().filter(|t| t["worktree"]["state"] == "applying") {
@@ -1623,6 +1675,22 @@ impl Workspace {
                 }
                 if let Err(error) = self.save_board() {
                     self.error = error;
+                }
+                continue;
+            }
+            if event == "native-leftovers" {
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() == p["root"].as_str() {
+                    self.leftover_note = p["text"].as_str().unwrap_or("").into();
+                    if p["problem"] == true {
+                        self.error = self.leftover_note.clone();
+                    }
+                    // Something stayed behind: look again at what is left.
+                    if p["again"] == true {
+                        if let Some(root) = self.root.clone() {
+                            let owned: Vec<String> = self.tasks.iter().filter(|t| t["worktree"]["state"] != "removed").filter_map(|t| t["worktree"]["path"].as_str().map(String::from)).collect();
+                            self.leftovers = pado_core::worktree::leftovers(&*self.host, &root.to_string_lossy(), &owned).unwrap_or_default().into_iter().map(|w| (w.path, w.base)).collect();
+                        }
+                    }
                 }
                 continue;
             }
