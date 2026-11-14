@@ -1005,7 +1005,7 @@ impl Editor {
     }
     fn inline_edit(&mut self, _: &InlineEdit, _: &mut Window, cx: &mut Context<Self>) {
         if self.path.is_none() { return; }
-        if !ai::configured(true) { self.note = "인라인 편집 제공자(PADO_EDIT_URL)를 먼저 설정해 주세요".into(); return cx.notify(); }
+        if !ai::configured(true) { self.note = "지시 편집 제공자를 먼저 정해 주세요 (설정 → 줄 안 제안과 지시 편집)".into(); return cx.notify(); }
         self.invalidate_ai();
         self.ai_prompt = Some(ai::Prompt::default());
         cx.notify();

@@ -289,6 +289,51 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // A provider setting. One on this computer is kept at once; an address elsewhere gets the
+        // code around the cursor, so it is kept only after the system's own dialog.
+        if let Some(field) = w.ai_field {
+            let text = input.text.trim().to_string();
+            let elsewhere = match (field, text.is_empty()) {
+                ("fim" | "edit", false) => match ai::checked_url(&text) {
+                    Ok((_, here)) => !here,
+                    Err(error) => {
+                        w.error = error;
+                        cx.notify();
+                        return true;
+                    }
+                },
+                _ => false,
+            };
+            let keep = move |w: &mut crate::workspace::Workspace| match w.set_ai(field, &text) {
+                Ok(()) => {
+                    w.input = None;
+                    w.typing = false;
+                    w.ai_field = None;
+                    w.error.clear();
+                }
+                Err(error) => w.error = error,
+            };
+            if !elsewhere {
+                keep(w);
+                cx.notify();
+                return true;
+            }
+            let what = if field == "fim" { "치다가 멈출 때마다 커서 앞뒤의 코드가" } else { "지시 편집을 할 때 고른 코드와 그 앞뒤의 코드, 적은 지시가" };
+            let detail = format!("{}\n\n{what} 이 주소로 가요. 이 컴퓨터 밖의 주소예요. 직접 고른 제공자가 아니라면 취소하세요.", input.text.trim());
+            let answer = window.prompt(PromptLevel::Warning, "이 주소를 AI 제공자로 쓸까요?", Some(&detail), &["쓰기", "취소"], cx);
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(0) {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            keep(w);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return true;
+        }
         let command = match pado_core::testrun::checked(&input.text) {
             Ok(command) => command,
             Err(error) => {
@@ -910,6 +955,7 @@ impl Editor {
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
+        let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
@@ -2039,8 +2085,32 @@ impl Editor {
                             })))
                             .child(ui::muted("새로 여는 터미널부터 이 셸로 시작해요. 열려 있는 터미널은 그대로예요.").text_size(px(12.)))
                     })
-                    .child(ui::section("줄 안 제안"))
-                    .child(div().flex().items_start().gap(px(8.)).child(ui::dot(if ai::configured(false) { p.ok } else { p.fg4 }).mt(px(7.))).child(div().flex_1().min_w(px(0.)).child(if ai::configured(false) { "제공자가 정해져 있어요. 치다가 멈추면 제안이 떠요." } else { "꺼져 있어요. 지금은 환경 변수(PADO_FIM_URL)로 제공자를 정해요." })))
+                    .child(ui::section("줄 안 제안과 지시 편집"))
+                    .child({
+                        let chosen = ai::provider();
+                        let row = |on: bool, text: String| div().flex().items_start().gap(px(8.)).child(ui::dot(if on { p.ok } else { p.fg4 }).mt(px(7.))).child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).line_height(px(19.)).child(text));
+                        let said = |editing: bool, url: &str| if ai::from_environment(editing) { "환경 변수로 정해져 있어요 (설정보다 먼저예요)".to_string() } else if url.is_empty() { "꺼져 있어요".to_string() } else { url.chars().take(200).collect() };
+                        let ask = |id: &'static str, label: &'static str, field: &'static str, start: String, cx: &mut Context<Self>| ui::secondary(id, label).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                let mut prompt = ai::Prompt::default();
+                                prompt.replace(None, &start, None, false);
+                                w.input = Some(prompt);
+                                w.typing = true;
+                                w.ai_field = Some(field);
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        }));
+                        div().flex().flex_col().gap(px(7.))
+                            .child(row(ai::configured(false), format!("줄 안 제안: {}", said(false, &chosen.fim_url))))
+                            .child(row(ai::configured(true), format!("지시 편집: {}{}", said(true, &chosen.edit_url), if chosen.edit_model.is_empty() { String::new() } else { format!(" · 모델 {}", chosen.edit_model.chars().take(60).collect::<String>()) })))
+                            .child(div().flex().flex_wrap().gap(px(6.))
+                                .child(ask("native-ai-fim", "줄 안 제안 주소", "fim", chosen.fim_url.clone(), cx))
+                                .child(ask("native-ai-edit", "지시 편집 주소", "edit", chosen.edit_url.clone(), cx))
+                                .child(ask("native-ai-model", "지시 편집 모델", "model", chosen.edit_model.clone(), cx)))
+                            .child(ui::muted("적은 주소로 커서 앞뒤의 코드(줄 안 제안)나 고른 코드와 지시(지시 편집)가 가요. http는 이 컴퓨터(127.0.0.1)의 제공자만, 다른 곳은 https만 돼요. 비우고 Enter를 누르면 꺼요. API 키는 아직 환경 변수(PADO_EDIT_KEY)로만 줘요.").text_size(px(12.)))
+                    })
                     .child(ui::section("테스트 명령"))
                     .child(match (&tests.command, tests.off) {
                         (Some(command), _) => div().flex().items_start().gap(px(8.)).child(ui::dot(p.ok).mt(px(7.))).child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).child(command.clone())),
@@ -2058,6 +2128,7 @@ impl Editor {
                                     prompt.replace(None, &start, None, false);
                                     w.input = Some(prompt);
                                     w.typing = true;
+                                    w.ai_field = None;
                                 }
                                 window.focus(&this.native_input_focus);
                                 cx.notify();
@@ -2371,6 +2442,9 @@ impl Editor {
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
                                         View::Memory if naming_note => "새 메모의 제목".to_string(),
                                         View::Memory => "메모에서 찾기".to_string(),
+                                        View::Settings if ai_field == Some("fim") => "줄 안 제안 주소 (예: http://127.0.0.1:8089/infill)".to_string(),
+                                        View::Settings if ai_field == Some("edit") => "지시 편집 주소 (chat-completions의 전체 주소)".to_string(),
+                                        View::Settings if ai_field == Some("model") => "지시 편집 모델 이름".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if naming_skill && naming_role => "새 역할 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
@@ -2401,6 +2475,7 @@ impl Editor {
                                             View::Agents if searching_skill => "Enter GitHub에서 찾기 · 비우고 Enter Pado 추천만 · Esc 그만두기",
                                             View::Agents if searching_mcp => "Enter 레지스트리에서 찾기 · 아무것도 등록하지 않아요 · Esc 그만두기",
                                             View::Agents if naming_profile => "Enter 저장 · 환경 변수가 있으면 확인 창을 거쳐요 · Esc 그만두기",
+                                            View::Settings if ai_field.is_some() => "Enter 저장 · 이 컴퓨터 밖의 주소는 확인 창을 거쳐요 · 비우고 Enter 끄기 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",

@@ -114,6 +114,9 @@ pub struct Workspace {
     pub naming_skill: bool,
     /// What the name being taken is for: a role rather than a skill.
     pub naming_role: bool,
+    /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
+    /// None when it is taking the test command.
+    pub ai_field: Option<&'static str>,
     /// The shell new terminals start (an id from `pado_core::pty::shells`); "" is the default.
     pub shell: String,
     /// The models each agent reached over ACP has said it offers (id, name). Not kept between runs.
@@ -509,6 +512,12 @@ impl Workspace {
         let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
         let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| crate::acp::program(kind).is_some()).collect();
         let shell: String = pado_core::appstate::load(&*host).get(SHELL_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(20).collect();
+        // The providers chosen in settings, for the editor's suggestions and instructed edits.
+        {
+            let kept = pado_core::appstate::load(&*host);
+            let text = |key: &str| kept.get(key).and_then(|v| v.as_str()).unwrap_or("").chars().take(2000).collect::<String>();
+            crate::ai::set_provider(crate::ai::Provider { fim_url: text("pado.ai.fim_url"), edit_url: text("pado.ai.edit_url"), edit_model: text("pado.ai.edit_model") });
+        }
         let mut this = Self {
             open: true,
             view: View::Tasks,
@@ -549,6 +558,7 @@ impl Workspace {
             library: vec![],
             naming_skill: false,
             naming_role: false,
+            ai_field: None,
             shell,
             agent_models: HashMap::new(),
             agent_model: models_kept,
@@ -1667,6 +1677,27 @@ impl Workspace {
             let result = pado_core::profiles::load_checked(&*host).map(|mut list| { for p in &mut list { p.env.iter_mut().for_each(|v| v.value.clear()); } list });
             host.emit("native-profiles", json!({"profiles":result.as_ref().ok(),"error":result.as_ref().err()}));
         });
+    }
+    /// Keeps one provider setting ("fim", "edit": an address; "model": a name) and puts it to use.
+    /// An empty value turns it off. **An address that is not on this computer is kept only after
+    /// the system's own dialog** (`Editor::settings_submit`): code goes to it.
+    pub fn set_ai(&mut self, field: &str, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        let kept = match field {
+            "fim" | "edit" if !value.is_empty() => crate::ai::checked_url(value)?.0,
+            "model" => value.chars().take(200).collect(),
+            _ => String::new(),
+        };
+        let mut provider = crate::ai::provider();
+        let key = match field {
+            "fim" => { provider.fim_url = kept.clone(); "pado.ai.fim_url" }
+            "edit" => { provider.edit_url = kept.clone(); "pado.ai.edit_url" }
+            "model" => { provider.edit_model = kept.clone(); "pado.ai.edit_model" }
+            _ => return Err("알 수 없는 설정이에요".into()),
+        };
+        pado_core::appstate::set(&*self.host, key.into(), if kept.is_empty() { Value::Null } else { json!(kept) })?;
+        crate::ai::set_provider(provider);
+        Ok(())
     }
     /// Chooses the shell new terminals start, and keeps the choice for the next run.
     pub fn choose_shell(&mut self, id: &str) {
