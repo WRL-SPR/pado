@@ -568,6 +568,41 @@ impl Editor {
         })
         .detach();
     }
+    /// When the gate asks, and whether it blocks danger. Asking more or blocking just happens.
+    /// Asking less, or no longer blocking, turns the gate down: the user is asked in the system's
+    /// own dialog first.
+    pub fn choose_gate_policy(&mut self, ask_at: Option<pado_core::gate::Level>, block: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        use pado_core::gate::{Level, Policy};
+        let Some(w) = self.workspace.as_mut() else { return };
+        let now = w.gate_policy();
+        let next = Policy { ask_at: ask_at.unwrap_or(now.ask_at), block_at: match block { Some(on) => on.then_some(Level::Danger), None => now.block_at } };
+        if !pado_core::gate::loosens(&now, &next) {
+            if let Err(e) = w.set_gate_policy(next, false) {
+                w.error = e;
+            }
+            return cx.notify();
+        }
+        let what = match (next.ask_at, next.block_at) {
+            (_, None) if now.block_at.is_some() => "위험한 동작을 막지 않고 묻기만 하도록",
+            (Level::Danger, _) => "위험한 동작만 묻고 주의할 동작은 묻지 않도록",
+            _ => "검증 관문이 덜 묻도록",
+        };
+        let detail = "에이전트가 브라우저에서 하는 동작을 덜 붙잡게 돼요. 직접 바꾼 것이 아니라면 취소하세요.";
+        let answer = window.prompt(PromptLevel::Warning, &format!("검증 관문을 {what} 바꿀까요?"), Some(detail), &["바꾸기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.set_gate_policy(next, true) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn clear_done_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.as_ref() else { return };
         let Some(root) = w.root.clone() else { return };
@@ -633,6 +668,8 @@ impl Editor {
         let active = w.active().cloned();
         let selected = w.selected.clone();
         let pending = w.pending.clone();
+        let gate_asks = w.gate_asks();
+        let (gate_policy, browser_tool) = (w.gate_policy(), w.browser);
         let asking = w.asking();
         let tasks = w
             .tasks
@@ -890,6 +927,11 @@ impl Editor {
                         })))
                         .child(ui::secondary("native-leftovers-drop", "버리기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.drop_leftovers_dialog(window, cx)))))))
                 .when(leftovers == 0 && !leftover_note.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(leftover_note.clone())))
+                .child(div().flex().items_center().gap(px(10.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("브라우저 도구"))
+                    .child(ui::segmented()
+                        .child(ui::segment("native-browser-off", "끔", !browser_tool).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.browser = false; } cx.notify(); })))
+                        .child(ui::segment("native-browser-on", "켬", browser_tool).tooltip(ui::tip("다음에 시작하는 차례부터 에이전트가 브라우저를 쓸 수 있어요 · 위험한 동작은 관문이 붙잡고 물어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.browser = true; } cx.notify(); })))))
                 .when(copy_ok, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("새 작업이 일하는 곳"))
                     .child(ui::segmented()
@@ -1278,6 +1320,18 @@ impl Editor {
                             ui::segment(("native-reviewer", i), label, reviewer == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_reviewer(id, window, cx)))
                         }))))
                     .child(ui::muted("일을 한 에이전트와 다른 회사의 에이전트가 변경을 읽기만 하고 봐요. 그 에이전트의 사용량을 써요. 꼭 볼 것이 나오면 일이 확인을 기다려요.").text_size(px(12.)))
+                    .child(ui::section("검증 관문"))
+                    .child(ui::muted("에이전트가 브라우저에서 하려는 동작을 보고, 위험하면 붙잡아 두고 물어요. 덜 묻게 바꾸려면 확인 창을 거쳐요.").text_size(px(12.)))
+                    .child(div().flex().items_center().gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child("언제 물을지"))
+                        .child(ui::segmented().children([(pado_core::gate::Level::Info, "바꾸는 동작 모두"), (pado_core::gate::Level::Warn, "주의부터"), (pado_core::gate::Level::Danger, "위험만")].into_iter().enumerate().map(|(i, (level, label))| {
+                            ui::segment(("native-gate-ask", i), label, gate_policy.ask_at == level).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_gate_policy(Some(level), None, window, cx)))
+                        }))))
+                    .child(div().flex().items_center().gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child("위험한 동작은 묻지 않고 막기"))
+                        .child(ui::segmented()
+                            .child(ui::segment("native-gate-block-off", "끔", gate_policy.block_at.is_none()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.choose_gate_policy(None, Some(false), window, cx))))
+                            .child(ui::segment("native-gate-block-on", "켬", gate_policy.block_at.is_some()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.choose_gate_policy(None, Some(true), window, cx))))))
                     .child(ui::section("저장 공간"))
                     .child(match &storage {
                         None => ui::muted("Pado가 디스크에 두는 것과 지워도 되는 것을 볼 수 있어요. 파일을 모두 세어서 잠깐 걸려요.").text_size(px(12.)),
@@ -1303,6 +1357,47 @@ impl Editor {
                     .child(ui::section("그 밖의 설정"))
                     .child(ui::muted("확장과 터미널 설정은 아직 호환 화면에 있어요. MCP 서버와 스킬은 에이전트 연결에 있어요."))
             })
+            // The verification gate: a browser action an agent is held at until the user answers.
+            .children(gate_asks.into_iter().enumerate().map(|(i, (report, title))| {
+                use pado_core::gate::Level;
+                let danger = report.findings.iter().any(|f| f.level == Level::Danger);
+                let (allow, always, deny) = (report.id.clone(), report.id.clone(), report.id.clone());
+                div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(ui::RADIUS)).bg(c(if danger { p.err_bg } else { p.warn_bg })).border_1().border_color(c(if danger { p.err_line } else { p.warn_line }))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(if danger { p.err } else { p.warn })).child("에이전트가 브라우저에서 이 동작을 하려고 해요"))
+                    .child(div().text_size(px(12.)).text_color(c(p.fg2)).child(format!("작업: {title}")))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(report.subject.chars().take(200).collect::<String>()))
+                    .when(!report.place.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(report.place.chars().take(300).collect::<String>())))
+                    .children(report.findings.iter().take(8).map(|f| {
+                        div().flex().items_start().gap(px(6.)).text_size(px(12.)).line_height(px(18.))
+                            .child(ui::dot(match f.level { Level::Danger => p.err, Level::Warn => p.warn, _ => p.fg4 }).mt(px(6.)))
+                            .child(div().flex_1().min_w(px(0.)).child(f.text.chars().take(300).collect::<String>()))
+                    }))
+                    .child(div().flex().flex_wrap().gap(px(6.))
+                        .child(ui::primary(("native-gate-allow", i), "허락").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = w.gate_answer(&allow, true, false) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        })))
+                        .child(ui::secondary(("native-gate-always", i), "이 작업에서 이 사이트는 다시 묻지 않기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = w.gate_answer(&always, true, true) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        })))
+                        .child(ui::secondary(("native-gate-deny", i), "거부").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = w.gate_answer(&deny, false, false) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        }))))
+            }))
             .when_some(pending, |v, request| {
                 v.child(
                     div().flex().flex_col().gap(px(10.)).p(px(12.)).rounded(px(ui::RADIUS)).bg(c(p.warn_bg)).border_1().border_color(c(p.warn_line))

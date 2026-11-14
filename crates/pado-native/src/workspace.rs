@@ -77,6 +77,10 @@ pub struct Workspace {
     pub leftover_note: String,
     /// The tasks view shows every session as a card rather than one conversation.
     pub overview: bool,
+    /// The verification gate: the questions held for the user about agents' browser actions.
+    pub gate: pado_core::gate::Gate,
+    /// New runs get the browser tool, behind the gate.
+    pub browser: bool,
     /// The sessions a line typed on the overview goes to.
     pub chosen: Vec<String>,
     pub agent: String,
@@ -405,6 +409,8 @@ impl Workspace {
             leftovers: vec![],
             leftover_note: String::new(),
             overview: false,
+            gate: Default::default(),
+            browser: false,
             chosen: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
@@ -577,6 +583,7 @@ impl Workspace {
         self.error.clear();
         let (host, state, index) = (self.host.clone(), self.state.clone(), self.index.clone());
         let writable = self.writable;
+        let (gate, browser) = (self.gate.clone(), self.browser);
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
@@ -633,7 +640,21 @@ impl Workspace {
                     given: std::collections::BTreeMap::from_iter(capability).into_iter().collect(),
                     ..Default::default()
                 };
-                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(pado_core::registry::enabled(&*host)).collect());
+                // The browser tool, when asked for: behind the gate's relay, which holds a risky
+                // action until the user answers in the task. Its own browser and profile, per task.
+                let browser = if browser {
+                    let dir = pado_core::space::browser_dir(&*host, Some(&id))?;
+                    let command = match std::env::var("PADO_BROWSER_MCP").ok().map(|line| pado_core::registry::split_command(&line)).filter(|parts| !parts.is_empty()) {
+                        // A browser tool of the user's own choosing (installed locally, say).
+                        Some(parts) => parts,
+                        None => pado_core::gate::playwright(vec!["--browser".into(), "msedge".into(), "--user-data-dir".into(), dir.join("profile").to_string_lossy().into_owned(), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]),
+                    };
+                    let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
+                    Some(pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default()))
+                } else {
+                    None
+                };
+                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(pado_core::registry::enabled(&*host)).collect());
                 if kind == "codex" {
                     args.pop();
                     let (more, vars) = pado_core::registry::codex_args(servers);
@@ -934,6 +955,8 @@ impl Workspace {
             .ok_or("폴더 없음")?
             .to_string_lossy()
             .to_string();
+        // Its questions are answered "no" and what it was told not to ask again is forgotten.
+        pado_core::gate::close_space(&self.gate, id);
         pado_core::taskstore::delete(&*self.host, &root, id)?;
         self.tasks.retain(|t| t["id"] != id);
         if self.selected.as_deref() == Some(id) {
@@ -994,6 +1017,29 @@ impl Workspace {
                 json!({"id":task_id,"text":result.unwrap_or_else(|e|e)}),
             );
         });
+    }
+    /// The gate's questions waiting for the user, oldest first, each with the task it is about.
+    pub fn gate_asks(&self) -> Vec<(pado_core::gate::Report, String)> {
+        pado_core::gate::pending_all(&self.gate).into_iter().map(|report| {
+            let title = self.tasks.iter().find(|t| t["id"].as_str() == report.space.as_deref()).and_then(|t| t["title"].as_str()).unwrap_or("작업").chars().take(40).collect();
+            (report, title)
+        }).collect()
+    }
+    /// The user's answer to one. `remember`: in that task, don't ask again about this on this site.
+    pub fn gate_answer(&mut self, id: &str, allow: bool, remember: bool) -> Result<(), String> {
+        pado_core::gate::answer(&*self.host, &self.gate, id, allow, remember)
+    }
+    pub fn gate_policy(&self) -> pado_core::gate::Policy {
+        pado_core::gate::policy(&*self.host)
+    }
+    /// Changes when the gate asks and whether it blocks danger. Asking more or blocking just
+    /// happens; `confirmed` says the user has just agreed, in the system's own dialog, to a
+    /// change that asks less or no longer blocks.
+    pub fn set_gate_policy(&mut self, next: pado_core::gate::Policy, confirmed: bool) -> Result<(), String> {
+        if pado_core::gate::loosens(&self.gate_policy(), &next) && !confirmed {
+            return Err("확인이 필요한 변경이에요".into());
+        }
+        pado_core::gate::policy_store(&*self.host, &next)
     }
     /// Whose request is waiting for an answer. With several tasks running at once, the card must
     /// say which one is asking: it is not always the one on screen.
@@ -1822,6 +1868,14 @@ impl Workspace {
                 if let Err(error) = self.save_board() {
                     self.error = error;
                 }
+                continue;
+            }
+            // A held browser action is waiting for an answer: the panel comes forward.
+            if event == "gate-ask" {
+                self.open = true;
+                continue;
+            }
+            if event == "gate-done" {
                 continue;
             }
             if event == "native-leftovers" {

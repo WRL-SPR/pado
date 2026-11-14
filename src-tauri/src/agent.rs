@@ -163,7 +163,6 @@ fn launch(app: &AppHandle, agent: &str, o: &StartOptions) -> Result<Launch, Stri
 }
 
 /// The pinned Playwright MCP release (Apache-2.0) that drives the agents' browser.
-const PLAYWRIGHT_MCP: &str = "@playwright/mcp@0.0.83";
 
 /// Where a task space keeps its browser: a profile of its own, never the user's, deleted with the
 /// space (see space.rs).
@@ -178,27 +177,14 @@ fn browser_server(app: &AppHandle, o: &StartOptions) -> Result<crate::registry::
     let space = o.space.as_deref().ok_or("작업 공간 밖에서는 브라우저를 쓸 수 없어요")?;
     let port = crate::browser::ensure(app, space)?;
     let dir = browser_dir(app, Some(space))?;
-    let mut args: Vec<String> = vec!["-y".into(), PLAYWRIGHT_MCP.into(), "--no-webmcp".into()];
-    args.extend(["--cdp-endpoint".into(), format!("http://127.0.0.1:{port}")]);
-    args.extend(["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()]);
-    // Agents start MCP servers without a shell, and npx is a .cmd file on Windows.
-    let (command, args) = if cfg!(windows) { ("cmd".to_string(), ["/c".to_string(), "npx".to_string()].into_iter().chain(args).collect()) } else { ("npx".to_string(), args) };
-    // Behind the verification gate's relay (gate.rs), which holds risky actions until the user
-    // answers in the task. The port and token reach it like secrets: never in a file or command line.
-    let (port, token) = crate::gate::ensure(app)?;
+    let args = vec!["--cdp-endpoint".to_string(), format!("http://127.0.0.1:{port}"), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()];
+    // Behind the verification gate's relay (pado-core, gate), which holds risky actions until the
+    // user answers in the task.
+    let way_in = crate::gate::ensure(app)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
-    let args = ["--mcp-gate".to_string(), "--space".into(), space.to_string(), "--".into(), command].into_iter().chain(args).collect();
-    Ok(crate::registry::McpServer {
-        id: "pado-browser".into(),
-        name: "browser".into(),
-        command: exe,
-        args,
-        enabled: true,
-        given: vec![("PADO_GATE_PORT".into(), port.to_string()), ("PADO_GATE_TOKEN".into(), token)],
-        // With memory on, the relay tells the agent when a site it opens has notes.
-        env: if o.memory { [("PADO_MEMORY_DIR".to_string(), crate::memory::dir(app)?.to_string_lossy().into_owned())].into() } else { Default::default() },
-        ..Default::default()
-    })
+    // With memory on, the relay tells the agent when a site it opens has notes.
+    let env = if o.memory { [("PADO_MEMORY_DIR".to_string(), crate::memory::dir(app)?.to_string_lossy().into_owned())].into() } else { Default::default() };
+    Ok(pado_core::gate::relayed(exe, space, way_in, pado_core::gate::playwright(args), env))
 }
 
 /// Library docs lookup (Context7): current documentation for the libraries in use, so code isn't

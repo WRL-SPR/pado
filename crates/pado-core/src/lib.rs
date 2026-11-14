@@ -11,6 +11,7 @@ pub mod appstate;
 pub mod checkpoint;
 pub mod crossreview;
 pub mod folders;
+pub mod gate;
 pub mod host;
 pub mod library;
 pub mod memory;
