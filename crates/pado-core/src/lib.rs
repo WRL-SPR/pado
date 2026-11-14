@@ -14,6 +14,7 @@ pub mod folders;
 pub mod gate;
 pub mod host;
 pub mod library;
+pub mod market;
 pub mod memory;
 pub mod migrate;
 pub mod places;

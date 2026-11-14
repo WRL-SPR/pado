@@ -1,6 +1,6 @@
 //! GPUI workbench views, using the same backend that the compatibility shell calls. How they
 //! look is `ui.rs`: the old shell's ink and ivory.
-use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{SkillStage, View}};
+use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, SkillStage, View}};
 use gpui::{div, prelude::*, px, *};
 
 /// A button of the rail: a drawing, with its name shown when the pointer rests on it.
@@ -416,6 +416,15 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // Words to look for MCP servers with. The box stays, to look again.
+        if w.searching_mcp {
+            match w.search_mcp(&input.text.clone()) {
+                Ok(()) => w.error.clear(),
+                Err(error) => w.error = error,
+            }
+            cx.notify();
+            return true;
+        }
         // Words to look for skills with. The box stays, to look again.
         if w.searching_skill {
             w.search_skills(&input.text.clone());
@@ -441,6 +450,7 @@ impl Editor {
                         w.typing = false;
                         w.naming_profile = false;
                         w.searching_skill = false;
+                        w.searching_mcp = false;
                         w.error.clear();
                     }
                     Err(error) => w.error = error,
@@ -461,6 +471,7 @@ impl Editor {
                                     w.typing = false;
                                     w.naming_profile = false;
                                     w.searching_skill = false;
+                                    w.searching_mcp = false;
                                     w.error.clear();
                                 }
                                 Err(error) => w.error = error,
@@ -870,6 +881,12 @@ impl Editor {
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
         let (packing, pack_picked) = (w.packing, w.pack_picked.clone());
         let searching_skill = w.searching_skill;
+        let (searching_mcp, mcp_needs) = (w.searching_mcp, w.mcp_needs.clone());
+        let mcp_search = match &w.mcp_search {
+            McpSearch::Idle => McpSearch::Idle,
+            McpSearch::Loading(text) => McpSearch::Loading(text.clone()),
+            McpSearch::Found(found) => McpSearch::Found(found.clone()),
+        };
         let (naming_profile, profile_cards, profile_now) = (w.naming_profile, w.profiles.clone(), w.profile.clone());
         let next_roles: Vec<String> = w.profiles.iter().map(|p| w.next_role(&p.role)).collect();
         let (skill_diff, skill_compare) = (w.skill_diff.clone(), w.skill_compare.clone());
@@ -1072,6 +1089,7 @@ impl Editor {
                             w.packing = false;
                             w.naming_profile = true;
                             w.searching_skill = false;
+                            w.searching_mcp = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
@@ -1110,20 +1128,88 @@ impl Editor {
                                 }))))
                             .child(ui::icon_button(("native-mcp-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_mcp_dialog(&gone, window, cx))))
                     }))
-                    .child(div().flex().child(ui::secondary("native-mcp-add", "MCP 서버 더하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .child(div().flex().flex_wrap().gap(px(6.)).child(ui::secondary("native-mcp-add", "MCP 서버 더하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if let Some(w) = this.workspace.as_mut() {
                             w.input = Some(ai::Prompt::default());
+                            w.mcp_needs.clear();
                             w.typing = true;
                             w.naming_skill = false;
                             w.fetching_skill = false;
                             w.packing = false;
                             w.naming_profile = false;
                             w.searching_skill = false;
+                            w.searching_mcp = false;
+                            w.error.clear();
+                        }
+                        window.focus(&this.native_input_focus);
+                        cx.notify();
+                    })))
+                    .child(ui::secondary("native-mcp-search", "레지스트리에서 찾기").tooltip(ui::tip("공식 MCP 레지스트리에서 찾아요. 찾은 서버는 등록 줄로 채워 드리고, 등록은 확인 창을 거쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.input = Some(ai::Prompt::default());
+                            w.mcp_needs.clear();
+                            w.typing = true;
+                            w.naming_skill = false;
+                            w.fetching_skill = false;
+                            w.packing = false;
+                            w.naming_profile = false;
+                            w.searching_skill = false;
+                            w.searching_mcp = true;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     }))))
+                    .when(!mcp_needs.is_empty(), |v| v.child(ui::card().gap(px(5.)).border_color(c(p.warn_line))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("아래 칸의 줄에 더 적어야 하는 것"))
+                        .children(mcp_needs.into_iter().map(|line| div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(line)))))
+                    .children(match mcp_search {
+                        McpSearch::Idle => None,
+                        McpSearch::Loading(text) => Some(ui::card().child(div().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
+                            .child(ui::secondary("native-mcp-search-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.drop_mcp_search();
+                                }
+                                cx.notify();
+                            }))))),
+                        McpSearch::Found(found) => Some(ui::card()
+                            .gap(px(9.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { "찾은 서버가 없어요.".to_string() } else { format!("찾은 서버 {}개", found.len()) }))
+                                .child(ui::secondary("native-mcp-search-drop", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.drop_mcp_search();
+                                    }
+                                    cx.notify();
+                                }))))
+                            .child(ui::muted("공식 MCP 레지스트리의 목록이에요. Pado가 살펴본 것이 아니에요. \"등록 줄 채우기\"는 정확한 버전에 고정한 명령을 아래 칸에 넣기만 해요: 고쳐서 Enter를 누르면 확인 창에 명령이 그대로 나오고, 거기서 승인해야 등록돼요.").text_size(px(12.)))
+                            .children(found.into_iter().enumerate().map(|(i, offer)| {
+                                let (title, about, id) = (offer.title.clone(), offer.about.clone(), [offer.id.clone(), offer.version.clone()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "));
+                                let (line, needs) = (offer.line.clone(), crate::workspace::Workspace::needs_lines(&offer.needs));
+                                let why = line.clone().err().unwrap_or_default();
+                                div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
+                                    .child(div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                                        .when_some(line.ok(), |v, line| v.child(ui::secondary(("native-mcp-offer", i), "등록 줄 채우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                let mut input = ai::Prompt::default();
+                                                input.replace(None, &line, None, false);
+                                                w.input = Some(input);
+                                                w.typing = true;
+                                                // The box now takes a server to register, whatever it was taking.
+                                                (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
+                                                w.mcp_needs = needs.clone();
+                                                w.error.clear();
+                                            }
+                                            window.focus(&this.native_input_focus);
+                                            cx.notify();
+                                        })))))
+                                    .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(id))
+                                    .when(!about.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(about)))
+                                    .when(!why.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(why)))
+                            }))),
+                    })
                     .child(ui::muted("켜고 끈 것은 다음에 시작하는 에이전트부터 적용돼요. 변수는 명령 뒤에 \" || 이름=값\"으로 붙이고, 토큰 같은 비밀값은 \" || secret 이름=값\"으로 적어요. 비밀값은 목록이 아니라 Windows 자격 증명 관리자에 두고, 에이전트를 시작할 때만 읽어요.").text_size(px(12.)))
                     .child(ui::section("스킬 · 역할 · 흐름"))
                     .child(ui::muted("에이전트가 따를 절차를 Pado에 두고 고쳐요. 저장할 때마다 이전 내용을 버전으로 남겨요(20개까지). \"에이전트에게 보이기\"를 켜면 에이전트들의 스킬 폴더에 사본을 둬요.").text_size(px(12.)))
@@ -1212,6 +1298,7 @@ impl Editor {
                                 w.packing = false;
                                 w.naming_profile = false;
                                 w.searching_skill = false;
+                                w.searching_mcp = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1226,6 +1313,7 @@ impl Editor {
                                 w.packing = false;
                                 w.naming_profile = false;
                                 w.searching_skill = false;
+                                w.searching_mcp = false;
                                 w.error.clear();
                             }
                             window.focus(&this.native_input_focus);
@@ -1240,6 +1328,7 @@ impl Editor {
                                 w.packing = false;
                                 w.naming_profile = false;
                                 w.searching_skill = true;
+                                w.searching_mcp = false;
                                 w.error.clear();
                                 w.search_skills("");
                             }
@@ -1260,6 +1349,7 @@ impl Editor {
                                 w.fetching_skill = false;
                                 w.naming_profile = false;
                                 w.searching_skill = false;
+                                w.searching_mcp = false;
                                 w.error.clear();
                                 w.input = w.packing.then(ai::Prompt::default);
                                 w.typing = w.packing;
@@ -1424,7 +1514,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("MCP 서버 찾아보기(레지스트리), 마켓플레이스 출처, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
+                    .child(ui::muted("마켓플레이스 출처, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -2148,6 +2238,7 @@ impl Editor {
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),
                                         View::Agents if searching_skill => "스킬 찾기 (예: code review)".to_string(),
+                                        View::Agents if searching_mcp => "MCP 서버 찾기 (예: github, postgres)".to_string(),
                                         View::Agents if naming_profile => "이름 = codex || model=… || 변수=값 || secret 토큰=값".to_string(),
                                         View::Agents => "이름 = 명령 || 변수=값 || secret 토큰=값".to_string(),
                                         View::Tasks if overview => "고른 세션에 말하기 · @2 처럼 번호로도".to_string(),
@@ -2169,6 +2260,7 @@ impl Editor {
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
                                             View::Agents if searching_skill => "Enter GitHub에서 찾기 · 비우고 Enter Pado 추천만 · Esc 그만두기",
+                                            View::Agents if searching_mcp => "Enter 레지스트리에서 찾기 · 아무것도 등록하지 않아요 · Esc 그만두기",
                                             View::Agents if naming_profile => "Enter 저장 · 환경 변수가 있으면 확인 창을 거쳐요 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",

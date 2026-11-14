@@ -87,6 +87,27 @@ pub fn find(address: &str) -> Result<Vec<Found>, String> {
     Ok(skills::find(&at.repo, &commit, &files, &at.path))
 }
 
+/// MCP servers in the official registry that match the words, each at its latest version. Under
+/// `PADO_SKILL_HOST` the stand-in is asked instead (`/registry`).
+pub fn registry(query: &str) -> Result<Vec<pado_core::market::Offer>, String> {
+    let at = match std::env::var("PADO_SKILL_HOST") {
+        Ok(_) if hosts().0.starts_with("http://") => format!("{}/registry", hosts().0.trim_end_matches("/api")),
+        _ => pado_core::market::REGISTRY.to_string(),
+    };
+    let mut at = reqwest::Url::parse(&at).map_err(|_| "주소가 올바르지 않아요".to_string())?;
+    at.query_pairs_mut().append_pair("search", &query.trim().chars().take(100).collect::<String>()).append_pair("version", "latest").append_pair("limit", "40");
+    let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| "MCP 레지스트리에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("MCP 레지스트리 응답 오류 ({})", response.status().as_u16()));
+    }
+    let mut bytes = Vec::new();
+    response.take(MAX_JSON + 1).read_to_end(&mut bytes).map_err(|_| "MCP 레지스트리 응답을 읽지 못했어요".to_string())?;
+    if bytes.len() as u64 > MAX_JSON {
+        return Err("MCP 레지스트리 응답이 너무 커요".into());
+    }
+    Ok(pado_core::market::offers(&serde_json::from_slice(&bytes).map_err(|_| "MCP 레지스트리 응답을 읽지 못했어요".to_string())?))
+}
+
 /// Repositories tagged as agent skills that match the words, most starred first.
 pub fn search(query: &str) -> Result<Vec<skills::Hit>, String> {
     let (api, _) = hosts();

@@ -41,6 +41,12 @@ pub enum SkillStage {
     /// What looking for skills found: Pado's suggestions, then repositories.
     Results(Vec<pado_core::skills::Hit>),
 }
+/// Looking for MCP servers in the registry.
+pub enum McpSearch {
+    Idle,
+    Loading(String),
+    Found(Vec<pado_core::market::Offer>),
+}
 /// An earlier version of a procedure set against what it holds now.
 #[derive(Clone)]
 pub struct SkillCompare {
@@ -105,6 +111,12 @@ pub struct Workspace {
     pub naming_profile: bool,
     /// The agents panel's box is taking words to look for skills with.
     pub searching_skill: bool,
+    /// The agents panel's box is taking words to look for MCP servers with.
+    pub searching_mcp: bool,
+    pub mcp_search: McpSearch,
+    mcp_rx: Option<std::sync::mpsc::Receiver<Result<Vec<pado_core::market::Offer>, String>>>,
+    /// What the line just put in the box still needs from the user, for a server found.
+    pub mcp_needs: Vec<String>,
     pub pack_picked: Vec<String>,
     /// New tasks work in a copy of their own (a git worktree) rather than in the open folder.
     pub copy_new: bool,
@@ -507,6 +519,10 @@ impl Workspace {
             packing: false,
             naming_profile: false,
             searching_skill: false,
+            searching_mcp: false,
+            mcp_search: McpSearch::Idle,
+            mcp_rx: None,
+            mcp_needs: vec![],
             pack_picked: vec![],
             copy_new: false,
             copy_ok: false,
@@ -1372,6 +1388,36 @@ impl Workspace {
         });
         Ok(())
     }
+    /// Looks for MCP servers in the official registry. Nothing is registered by this.
+    pub fn search_mcp(&mut self, query: &str) -> Result<(), String> {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return Err("찾을 말을 적어 주세요 (예: github, postgres)".into());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        self.mcp_search = McpSearch::Loading(format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()));
+        std::thread::spawn(move || {
+            let _ = send.send(crate::skillfetch::registry(&query));
+        });
+        self.mcp_rx = Some(receive);
+        Ok(())
+    }
+    pub fn drop_mcp_search(&mut self) {
+        self.mcp_rx = None;
+        self.mcp_search = McpSearch::Idle;
+    }
+    /// What a server found still needs, said so the user can add it to the line.
+    pub fn needs_lines(needs: &[pado_core::market::Need]) -> Vec<String> {
+        needs.iter().map(|n| {
+            let how = match (n.kind, n.secret) {
+                ("arg", _) => format!("명령 끝(\" || \" 앞)에 {}", n.name),
+                ("header", true) | ("env", true) => format!("줄 끝에 \" || secret {}=값\"", n.name),
+                _ => format!("줄 끝에 \" || {}=값\"", n.name),
+            };
+            let about = if n.about.is_empty() { String::new() } else { format!(" · {}", n.about) };
+            format!("{}{how}{about}", if n.required { "꼭: " } else { "필요하면: " })
+        }).collect()
+    }
     /// Looks for skills: Pado's suggestions that match, then GitHub repositories tagged as agent
     /// skills. With no words, the suggestions alone, without asking GitHub.
     pub fn search_skills(&mut self, query: &str) {
@@ -1955,6 +2001,26 @@ impl Workspace {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        // A search of the MCP registry: has it come.
+        if let Some(came) = self.mcp_rx.as_ref().map(|rx| rx.try_recv()) {
+            use std::sync::mpsc::TryRecvError;
+            let done = match came {
+                Ok(done) => Some(done),
+                Err(TryRecvError::Disconnected) => Some(Err("찾다가 멈췄어요. 다시 해 주세요.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(done) = done {
+                self.mcp_rx = None;
+                match done {
+                    Ok(found) => self.mcp_search = McpSearch::Found(found),
+                    Err(error) => {
+                        self.mcp_search = McpSearch::Idle;
+                        self.error = error;
+                    }
+                }
+                changed = true;
+            }
+        }
         // A skill being fetched: has it come.
         if let Some(came) = self.skill_rx.as_ref().map(|rx| rx.try_recv()) {
             use std::sync::mpsc::TryRecvError;
