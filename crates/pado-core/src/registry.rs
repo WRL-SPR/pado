@@ -366,6 +366,21 @@ pub fn claude_config(servers: Vec<(String, McpServer)>) -> (serde_json::Map<Stri
     (config, env)
 }
 
+/// The servers as an ACP conversation takes them (session/new, session/load). These go over the
+/// agent's stdin, so secret values are put in as they are. Remote servers are marked, so they
+/// can be left out for an agent that can't use them.
+pub fn acp_servers(servers: Vec<(String, McpServer)>) -> serde_json::Value {
+    servers
+        .into_iter()
+        .map(|(key, s)| {
+            let mut values = if s.url.is_empty() { s.env.clone() } else { s.headers.clone() };
+            values.extend(s.secret_values());
+            let pairs: Vec<_> = values.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+            if s.url.is_empty() { json!({ "name": key, "command": s.command, "args": s.args, "env": pairs }) } else { json!({ "type": "http", "name": key, "url": s.url, "headers": pairs }) }
+        })
+        .collect()
+}
+
 /// A TOML string for a Codex -c override. Codex runs through a .cmd shim on Windows, where cmd.exe
 /// strips double quotes, so literal (single-quoted) strings are used whenever the value allows it.
 pub fn toml(v: &str) -> String {

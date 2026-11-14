@@ -262,19 +262,7 @@ fn codex_mcp_args(app: &AppHandle, o: &StartOptions) -> (Vec<String>, Vec<(Strin
 /// For ACP session/new and session/load, which go over the agent's stdin, so secret values are put
 /// in as they are. Remote servers are marked so they can be left out for an agent that can't use them.
 fn acp_mcp_servers(app: &AppHandle, o: &StartOptions) -> serde_json::Value {
-    mcp_servers(app, o)
-        .into_iter()
-        .map(|(key, s)| {
-            let mut values = if s.url.is_empty() { s.env.clone() } else { s.headers.clone() };
-            values.extend(s.secret_values());
-            let pairs: Vec<_> = values.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
-            if s.url.is_empty() {
-                json!({ "name": key, "command": s.command, "args": s.args, "env": pairs })
-            } else {
-                json!({ "type": "http", "name": key, "url": s.url, "headers": pairs })
-            }
-        })
-        .collect()
+    pado_core::registry::acp_servers(mcp_servers(app, o))
 }
 
 /// Starts agent `agent` (an id: "claude", "codex", "opencode", a registered custom agent, ...).

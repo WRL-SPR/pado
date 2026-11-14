@@ -860,7 +860,7 @@ impl Editor {
                                 cx.notify();
                             }))
                     }))
-                    .child(ui::muted("로그인은 터미널에서 해요: codex login, claude auth login. 다른 에이전트와 확장은 아직 호환 화면에서만 돼요.").text_size(px(12.)))
+                    .child(ui::muted("로그인은 터미널에서 해요: codex login, claude auth login, agy(Antigravity는 한 번 실행해 로그인). 그 밖의 에이전트와 확장은 아직 호환 화면에서만 돼요.").text_size(px(12.)))
                     .child(ui::section("MCP 서버"))
                     .child(ui::muted("에이전트가 시작할 때 함께 띄우는 도구 서버예요. 켜 둔 서버는 어느 폴더의 작업에든 넘겨요. Pado의 코드 해도는 늘 함께 가요.").text_size(px(12.)))
                     .when(mcp.is_empty(), |v| v.child(ui::muted("등록한 서버가 없어요.")))

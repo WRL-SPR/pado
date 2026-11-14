@@ -5,6 +5,7 @@
 //! Written from gpui's own examples and documentation (Apache-2.0). Zed's `editor` crate (GPL) was
 //! not read.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod acp;
 mod ai;
 mod finder;
 mod search;

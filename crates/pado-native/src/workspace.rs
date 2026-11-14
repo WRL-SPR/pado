@@ -78,6 +78,8 @@ pub struct Workspace {
     pub leftover_note: String,
     /// The tasks view shows every session as a card rather than one conversation.
     pub overview: bool,
+    /// The turns running with an agent that speaks ACP, by run.
+    acp: HashMap<String, crate::acp::Run>,
     /// The verification gate: the questions held for the user about agents' browser actions.
     pub gate: pado_core::gate::Gate,
     /// New runs get the browser tool, behind the gate.
@@ -421,6 +423,7 @@ impl Workspace {
             leftovers: vec![],
             leftover_note: String::new(),
             overview: false,
+            acp: HashMap::new(),
             gate: Default::default(),
             browser: false,
             browsers: Default::default(),
@@ -490,9 +493,11 @@ impl Workspace {
                     .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
                     .collect::<Vec<_>>();
                 let loaded = board::board_load(&*host, &places, root_text.clone())?;
-                let installed = ["codex", "claude"]
+                // The two with a CLI of their own, then the ones reached over ACP.
+                let installed = [("codex", "codex"), ("claude", "claude")]
                     .into_iter()
-                    .map(|id| json!([id, agent::on_path(id).is_some()]))
+                    .chain(crate::acp::AGENTS.iter().map(|(id, program, _)| (*id, *program)))
+                    .map(|(id, program)| json!([id, agent::on_path(program).is_some()]))
                     .collect::<Vec<_>>();
                 let tests = pado_core::testrun::info(&*host, &root_text);
                 let (mut profiles, profiles_error) = match pado_core::profiles::load_checked(&*host) { Ok(list) => (list, None), Err(error) => (vec![], Some(error)) };
@@ -576,9 +581,9 @@ impl Workspace {
             .to_string();
         let place = task_place(&*self.host, task, &root)?;
         let new_copy = task["worktree"]["state"] == "new";
-        if !["claude", "codex"].contains(&kind.as_str()) {
+        if !["claude", "codex"].contains(&kind.as_str()) && crate::acp::program(&kind).is_none() {
             return Err(
-                "이 ACP 작업의 네이티브 연결은 아직 준비 중이에요. 기존 기록은 보존돼요".into(),
+                "이 에이전트의 네이티브 연결은 아직 없어요. 기존 기록은 보존돼요".into(),
             );
         }
         if !task["state"]["changes"]
@@ -635,7 +640,12 @@ impl Workspace {
                 };
                 let mode = prepared.as_ref().map(|p| p.mode.as_str()).unwrap_or(mode);
                 let options = prepared.as_ref().map(|p| &p.profile.options);
-                let mut args = agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)), options.and_then(|o|o.get("effort").map(String::as_str)))?;
+                // An agent that speaks ACP is started bare; the conversation itself says the rest.
+                let acp = crate::acp::program(&kind);
+                let mut args = match acp {
+                    Some((_, args)) => args.iter().map(|a| a.to_string()).collect(),
+                    None => agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)), options.and_then(|o|o.get("effort").map(String::as_str)))?,
+                };
                 let prompt = if resume.is_none() { format!("{}{}", prepared.as_ref().map(|p|p.role.as_str()).unwrap_or(""), prompt) } else { prompt };
                 let capability = index.client_env(Path::new(&root))?;
                 let exe = std::env::current_exe()
@@ -685,7 +695,10 @@ impl Workspace {
                     None
                 };
                 let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(memory).chain(pado_core::registry::enabled(&*host)).collect());
-                if kind == "codex" {
+                let mut acp_servers = None;
+                if acp.is_some() {
+                    acp_servers = Some(pado_core::registry::acp_servers(servers));
+                } else if kind == "codex" {
                     args.pop();
                     let (more, vars) = pado_core::registry::codex_args(servers);
                     args.extend(more);
@@ -700,8 +713,12 @@ impl Workspace {
                     std::fs::write(&config, json!({"mcpServers": servers}).to_string()).map_err(|e| e.to_string())?;
                     args.extend(["--mcp-config".into(), config.to_string_lossy().to_string()]);
                 }
-                let program = agent::on_path(&kind)
+                let program = agent::on_path(acp.map_or(kind.as_str(), |(program, _)| program))
                     .ok_or(format!("{kind} CLI를 먼저 설치하고 로그인해 주세요"))?;
+                // The turn's state is in place before the agent's first line can arrive.
+                if acp.is_some() {
+                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only"}));
+                }
                 agent::start(
                     host.clone(),
                     &state,
@@ -712,14 +729,16 @@ impl Workspace {
                         env,
                         first_env,
                         cwd: place.clone(),
-                        mcp: None,
+                        mcp: acp_servers,
                     },
                 )?;
                 if cancelled.load(Ordering::Relaxed) {
                     agent::kill(&state, &run);
                     return Err("중지됐어요".into());
                 }
-                let message = if kind == "claude" {
+                let message = if acp.is_some() {
+                    crate::acp::initialize()
+                } else if kind == "claude" {
                     json!({"type":"user","message":{"role":"user","content":prompt}}).to_string()
                 } else {
                     prompt
@@ -1130,6 +1149,10 @@ impl Workspace {
         let p = self.pending.take().ok_or("기다리는 권한 요청이 없어요")?;
         self.pending = self.permissions.pop_front();
         let run = p["run"].as_str().ok_or("작업 id 없음")?;
+        // An ACP agent is answered with one of the options it offered.
+        if !p["acp"].is_null() {
+            return agent::send(&self.state, run, crate::acp::answer(&p["request_id"], &p["acp"], allow));
+        }
         let response = if allow {
             json!({"behavior":"allow","updatedInput":p["input"]})
         } else {
@@ -1946,6 +1969,12 @@ impl Workspace {
             if event == "gate-done" {
                 continue;
             }
+            if event == "native-acp" {
+                if let Some(run) = p["run"].as_str() {
+                    self.acp.insert(run.into(), crate::acp::Run::new(p["prompt"].as_str().unwrap_or("").into(), p["resume"].as_str().map(String::from), p["read_only"] == true));
+                }
+                continue;
+            }
             if event == "native-leftovers" {
                 if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() == p["root"].as_str() {
                     self.leftover_note = p["text"].as_str().unwrap_or("").into();
@@ -2037,6 +2066,58 @@ impl Workspace {
                 else {
                     continue;
                 };
+                // An agent that speaks ACP: its line becomes things to do (acp.rs).
+                if let Some(turn) = self.acp.get_mut(run) {
+                    use crate::acp::Step;
+                    for step in crate::acp::step(turn, &message) {
+                        match step {
+                            Step::Send(line) => {
+                                let _ = agent::send(&self.state, run, line);
+                            }
+                            Step::Text(text) => {
+                                // Its words arrive in pieces: they continue the text being shown.
+                                let last = task["state"]["items"].as_array_mut().and_then(|items| items.last_mut()).filter(|last| turn.streaming && last["kind"] == "text");
+                                match last {
+                                    Some(last) => last["text"] = json!(format!("{}{}", last["text"].as_str().unwrap_or(""), text).chars().take(16000).collect::<String>()),
+                                    None => append(task, text_item(&text, "text")),
+                                }
+                                turn.streaming = true;
+                                task["state"]["status"] = json!("running");
+                            }
+                            Step::Tool(text) => {
+                                turn.streaming = false;
+                                append(task, text_item(&format!("· {text}"), "notice"));
+                            }
+                            Step::Ask(mut ask) => {
+                                ask["run"] = json!(run);
+                                if self.permissions.len() >= 32 || ask["input"].to_string().len() > 128 * 1024 {
+                                    let _ = agent::send(&self.state, run, crate::acp::answer(&ask["request_id"], &ask["acp"], false));
+                                } else if self.pending.is_none() {
+                                    self.pending = Some(ask);
+                                } else {
+                                    self.permissions.push_back(ask);
+                                }
+                                task["state"]["status"] = json!("waiting");
+                            }
+                            Step::Session(session) => task["state"]["sessionId"] = json!(session),
+                            Step::Done { stop, usage } => {
+                                add_usage(task, &usage);
+                                match stop.as_str() {
+                                    "refusal" => append(task, text_item("에이전트가 이 요청을 거절했어요.", "notice")),
+                                    "max_tokens" | "max_turn_requests" => append(task, text_item("한도에 닿아 중간에 멈췄어요. 이어서 말하면 계속해요.", "notice")),
+                                    _ => {}
+                                }
+                                // The turn is over; the agent's process is ended, which closes the run.
+                                agent::kill(&self.state, run);
+                            }
+                            Step::Failed(error) => {
+                                task["state"]["status"] = json!("error");
+                                append(task, text_item(&error, "notice"));
+                                agent::kill(&self.state, run);
+                            }
+                        }
+                    }
+                }
                 if matches!(message["type"].as_str(), Some("turn.failed" | "error"))
                     || message["is_error"] == true
                 {
@@ -2086,8 +2167,10 @@ impl Workspace {
                 if self.pending.as_ref().is_some_and(|p| p["run"] == run) {
                     self.pending = self.permissions.pop_front();
                 }
+                // An ACP turn that ended properly had its process ended by us: not a failure.
+                let finished = self.acp.remove(run).is_some_and(|turn| turn.done);
                 let failed = event == "native-failed"
-                    || p["code"].as_i64().is_some_and(|n| n != 0)
+                    || (p["code"].as_i64().is_some_and(|n| n != 0) && !finished)
                     || task["state"]["status"] == "error";
                 task["state"]["status"] = json!(if failed { "error" } else { "idle" });
                 if failed {
@@ -2276,7 +2359,8 @@ pub struct SessionCard {
 fn add_usage(task: &mut Value, usage: &Value) {
     let n = |key: &str| usage[key].as_u64().unwrap_or(0);
     let inside = n("cached_input_tokens");
-    let (input, output, cached) = ((n("input_tokens") + n("cache_creation_input_tokens")).saturating_sub(inside), n("output_tokens"), n("cache_read_input_tokens") + inside);
+    // The CLIs' names, and the ones ACP agents use.
+    let (input, output, cached) = ((n("input_tokens") + n("cache_creation_input_tokens") + n("inputTokens") + n("cachedWriteTokens")).saturating_sub(inside), n("output_tokens") + n("outputTokens") + n("thoughtTokens"), n("cache_read_input_tokens") + n("cachedReadTokens") + inside);
     if input + output + cached == 0 {
         return;
     }

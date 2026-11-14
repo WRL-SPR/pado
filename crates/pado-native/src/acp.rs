@@ -1,0 +1,306 @@
+//! One turn with an agent that speaks ACP (Agent Client Protocol: Antigravity's `agy acp`).
+//! JSON-RPC lines over the agent's stdin and stdout: say who we are, open the conversation (or
+//! reopen the one before), send the request, and take what comes back until the agent says the
+//! turn is over.
+//!
+//! This file is the conversation's rules and nothing else: each line the agent sends becomes a
+//! list of things for the workspace to do ([`step`]). It starts no process and keeps no state
+//! beyond the turn's own ([`Run`]).
+//!
+//! Written from the protocol's public description and from what the agents send; the old shell's
+//! page speaks the same protocol in TypeScript (src/agents/acp.ts).
+use serde_json::{Value, json};
+
+/// The agents reached this way, by their id in Pado, with the program that speaks ACP.
+pub const AGENTS: [(&str, &str, &[&str]); 1] = [("antigravity", "agy", &["acp"])];
+
+pub fn program(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
+    AGENTS.iter().find(|(id, _, _)| *id == kind).map(|(_, program, args)| (*program, *args))
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Stage {
+    Init,
+    Session,
+    /// Waiting for the agent to take the mode the task asks for.
+    Mode,
+    Prompt,
+}
+
+/// One turn's state.
+pub struct Run {
+    pub prompt: String,
+    /// The conversation to reopen, when the task has one.
+    pub resume: Option<String>,
+    pub session: Option<String>,
+    pub stage: Stage,
+    /// The task may not change anything: requests to edit, delete, move or run are refused here.
+    pub read_only: bool,
+    /// The last thing shown was the agent's own words, so more of them continue that text.
+    pub streaming: bool,
+    /// The agent said the turn is over; its process ending after that is not a failure.
+    pub done: bool,
+}
+
+impl Run {
+    pub fn new(prompt: String, resume: Option<String>, read_only: bool) -> Self {
+        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false }
+    }
+}
+
+/// What a line from the agent asks of the workspace.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// A line to write back to the agent.
+    Send(String),
+    /// More of the agent's answer.
+    Text(String),
+    /// Something it did, in a line.
+    Tool(String),
+    /// A question for the user: {request_id, tool, input, acp: the options it offers}.
+    Ask(Value),
+    /// The conversation's id, to reopen it next turn.
+    Session(String),
+    /// The turn is over: why it stopped, and what it used.
+    Done { stop: String, usage: Value },
+    Failed(String),
+}
+
+/// The first line: who we are. Files are the agent's own to read and write (in its folder).
+pub fn initialize() -> String {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": 1,
+        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+        "clientInfo": {"name": "pado", "title": "Pado", "version": env!("CARGO_PKG_VERSION")},
+    }})
+    .to_string()
+}
+
+/// Opens the conversation. The folder and the MCP servers are filled in by pado-core as the line
+/// is written (`agent::send`), so nothing here can name another folder.
+fn open(resume: Option<&str>, can_load: bool) -> String {
+    match resume.filter(|_| can_load) {
+        Some(session) => json!({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": session, "cwd": "", "mcpServers": []}}),
+        None => json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "", "mcpServers": []}}),
+    }
+    .to_string()
+}
+
+/// The user's answer to a question the agent asked. With no option of the wanted kind the
+/// question is cancelled, which an agent takes as "no".
+pub fn answer(request_id: &Value, options: &Value, allow: bool) -> String {
+    let wanted: &[&str] = if allow { &["allow_once", "allow_always"] } else { &["reject_once", "reject_always"] };
+    let pick = wanted.iter().find_map(|kind| options.as_array()?.iter().find(|o| o["kind"] == *kind)).and_then(|o| o["optionId"].as_str());
+    let outcome = match pick {
+        Some(id) => json!({"outcome": "selected", "optionId": id}),
+        None => json!({"outcome": "cancelled"}),
+    };
+    json!({"jsonrpc": "2.0", "id": request_id, "result": {"outcome": outcome}}).to_string()
+}
+
+fn error_of(msg: &Value) -> Option<String> {
+    let e = &msg["error"];
+    (!e.is_null()).then(|| e["message"].as_str().map(String::from).unwrap_or_else(|| e.to_string()).chars().take(600).collect())
+}
+
+/// Sends the request; from here on what the agent says is the answer.
+fn prompt(run: &mut Run) -> Step {
+    run.stage = Stage::Prompt;
+    Step::Send(json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": run.session, "prompt": [{"type": "text", "text": run.prompt}]}}).to_string())
+}
+
+/// Takes one line from the agent.
+pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
+    let method = msg["method"].as_str();
+    // The agent asks something of us.
+    if let (Some(method), false) = (method, msg["id"].is_null()) {
+        if method != "session/request_permission" {
+            return vec![Step::Send(json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": format!("지원하지 않는 요청: {method}")}}).to_string())];
+        }
+        let call = &msg["params"]["toolCall"];
+        let title: String = call["title"].as_str().or(call["kind"].as_str()).unwrap_or("도구 사용").chars().take(200).collect();
+        let options = &msg["params"]["options"];
+        run.streaming = false;
+        // A task that may only read does not get to change things by asking.
+        if run.read_only && matches!(call["kind"].as_str(), Some("edit" | "delete" | "move" | "execute")) {
+            return vec![Step::Send(answer(&msg["id"], options, false)), Step::Tool(format!("읽기 전용이라 거절했어요: {title}"))];
+        }
+        let input = if call["rawInput"].is_null() { json!(title) } else { call["rawInput"].clone() };
+        return vec![Step::Ask(json!({"request_id": msg["id"], "tool": title, "input": input, "acp": options}))];
+    }
+    // It tells us something.
+    if method == Some("session/update") {
+        // Reopening a conversation replays all of it, and that is already on screen.
+        if run.stage != Stage::Prompt {
+            return vec![];
+        }
+        let update = &msg["params"]["update"];
+        return match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => update["content"]["text"].as_str().filter(|t| !t.is_empty()).map(|t| vec![Step::Text(t.to_string())]).unwrap_or_default(),
+            Some("tool_call") => {
+                let title: String = update["title"].as_str().or(update["kind"].as_str()).unwrap_or("도구 사용").chars().take(200).collect();
+                vec![Step::Tool(title)]
+            }
+            _ => vec![],
+        };
+    }
+    if method.is_some() {
+        return vec![];
+    }
+    // It answers one of ours.
+    match (msg["id"].as_i64(), &run.stage) {
+        (Some(1), Stage::Init) => {
+            if let Some(error) = error_of(msg) {
+                return vec![Step::Failed(format!("에이전트와 연결하지 못했어요: {error}"))];
+            }
+            let can_load = msg["result"]["agentCapabilities"]["loadSession"] == true;
+            run.stage = Stage::Session;
+            let mut steps = vec![Step::Send(open(run.resume.as_deref(), can_load))];
+            if run.resume.is_some() && !can_load {
+                run.resume = None;
+                steps.push(Step::Tool("이 에이전트는 이전 대화를 이어받지 못해서 새 대화로 시작했어요.".into()));
+            }
+            steps
+        }
+        (Some(2), Stage::Session) => {
+            if let Some(error) = error_of(msg) {
+                let login = msg["error"]["code"] == -32000;
+                return vec![Step::Failed(if login { format!("로그인이 필요해요. 터미널에서 agy를 한 번 실행해 로그인한 뒤 다시 보내 주세요. ({error})") } else { format!("대화를 열지 못했어요: {error}") })];
+            }
+            let Some(session) = msg["result"]["sessionId"].as_str().map(String::from).or(run.resume.clone()) else { return vec![Step::Failed("에이전트가 대화 id를 주지 않았어요".into())] };
+            run.session = Some(session.clone());
+            // An agent decides by its own settings what it asks about, so a read-only task is not
+            // kept read-only by refusing questions alone: the agent is put in its planning mode,
+            // where it changes nothing. A task that may change things is put back in the usual one.
+            let has = |id: &str| msg["result"]["modes"]["availableModes"].as_array().is_some_and(|modes| modes.iter().any(|m| m["id"] == id));
+            let wanted = if run.read_only { "plan" } else { "default" };
+            if has(wanted) {
+                run.stage = Stage::Mode;
+                return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"sessionId": session, "modeId": wanted}}).to_string())];
+            }
+            if run.read_only {
+                return vec![Step::Session(session), Step::Failed("이 에이전트에는 읽기만 하는 모드가 없어서 읽기 전용으로는 시작하지 않았어요. 수정 허용으로 바꿔서 보내 주세요.".into())];
+            }
+            vec![Step::Session(session), prompt(run)]
+        }
+        (Some(4), Stage::Mode) => match error_of(msg) {
+            // Without the mode a read-only task would not be read-only, so it does not start.
+            Some(error) if run.read_only => vec![Step::Failed(format!("에이전트를 읽기 전용으로 두지 못해서 시작하지 않았어요: {error}"))],
+            _ => vec![prompt(run)],
+        },
+        (Some(3), Stage::Prompt) => match error_of(msg) {
+            Some(error) => vec![Step::Failed(error)],
+            None => {
+                run.done = true;
+                vec![Step::Done { stop: msg["result"]["stopReason"].as_str().unwrap_or("").to_string(), usage: msg["result"]["usage"].clone() }]
+            }
+        },
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent(steps: &[Step]) -> Value {
+        steps.iter().find_map(|s| match s {
+            Step::Send(line) => serde_json::from_str(line).ok(),
+            _ => None,
+        }).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn a_turn_goes_from_hello_to_the_answer() {
+        let mut run = Run::new("할 일".into(), None, false);
+        assert_eq!(serde_json::from_str::<Value>(&initialize()).unwrap()["method"], "initialize");
+        // The agent says hello: a new conversation is opened.
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"loadSession": true}}}));
+        assert_eq!(sent(&steps)["method"], "session/new");
+        // It is open: its id is kept and the request goes out.
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s-1"}}));
+        assert_eq!(steps[0], Step::Session("s-1".into()));
+        assert_eq!((sent(&steps)["method"].as_str(), sent(&steps)["params"]["prompt"][0]["text"].as_str()), (Some("session/prompt"), Some("할 일")));
+        // Its words arrive in pieces, and what it does in lines.
+        let chunk = |text: &str| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}});
+        assert_eq!(step(&mut run, &chunk("안녕")), [Step::Text("안녕".into())]);
+        assert_eq!(step(&mut run, &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "src/a.ts 읽기", "kind": "read"}}})), [Step::Tool("src/a.ts 읽기".into())]);
+        // The turn ends.
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 5}}}));
+        assert!(run.done && matches!(&steps[0], Step::Done { stop, .. } if stop == "end_turn"));
+    }
+
+    #[test]
+    fn a_conversation_is_reopened_without_showing_it_twice() {
+        let mut run = Run::new("이어서".into(), Some("s-9".into()), false);
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"loadSession": true}}}));
+        assert_eq!((sent(&steps)["method"].as_str(), sent(&steps)["params"]["sessionId"].as_str()), (Some("session/load"), Some("s-9")));
+        // What it replays while reopening is already on screen.
+        assert!(step(&mut run, &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "예전 말"}}}})).is_empty());
+        // A reopened conversation keeps its id even when the answer doesn't repeat it.
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+        assert_eq!(steps[0], Step::Session("s-9".into()));
+        // An agent that can't reopen starts anew and says so.
+        let mut run = Run::new("이어서".into(), Some("s-9".into()), false);
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        assert!(sent(&steps)["method"] == "session/new" && steps.iter().any(|s| matches!(s, Step::Tool(_))) && run.resume.is_none());
+    }
+
+    #[test]
+    fn questions_are_asked_answered_and_refused_when_read_only() {
+        let ask = json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "toolCall": {"title": "src/a.ts 고치기", "kind": "edit", "rawInput": {"path": "src/a.ts"}},
+            "options": [{"optionId": "yes", "kind": "allow_once"}, {"optionId": "always", "kind": "allow_always"}, {"optionId": "no", "kind": "reject_once"}],
+        }});
+        let mut run = Run::new("x".into(), None, false);
+        run.stage = Stage::Prompt;
+        let steps = step(&mut run, &ask);
+        let Step::Ask(question) = &steps[0] else { panic!("{steps:?}") };
+        assert_eq!((question["tool"].as_str(), question["input"]["path"].as_str(), question["request_id"].as_i64()), (Some("src/a.ts 고치기"), Some("src/a.ts"), Some(7)));
+        // Yes is this once, never "always"; no is no.
+        let yes: Value = serde_json::from_str(&answer(&question["request_id"], &question["acp"], true)).unwrap();
+        assert_eq!((yes["id"].as_i64(), yes["result"]["outcome"]["optionId"].as_str()), (Some(7), Some("yes")));
+        let no: Value = serde_json::from_str(&answer(&question["request_id"], &question["acp"], false)).unwrap();
+        assert_eq!(no["result"]["outcome"]["optionId"], "no");
+        assert_eq!(serde_json::from_str::<Value>(&answer(&json!(7), &json!([]), true)).unwrap()["result"]["outcome"]["outcome"], "cancelled");
+        // A read-only task refuses a change without asking, and still asks about reading.
+        let mut run = Run::new("x".into(), None, true);
+        run.stage = Stage::Prompt;
+        let steps = step(&mut run, &ask);
+        assert_eq!(sent(&steps)["result"]["outcome"]["optionId"], "no");
+        assert!(matches!(&steps[1], Step::Tool(text) if text.contains("읽기 전용")));
+        let mut reading = ask.clone();
+        reading["params"]["toolCall"]["kind"] = json!("read");
+        assert!(matches!(step(&mut run, &reading)[0], Step::Ask(_)));
+        // What it asks of us that we don't do is refused as such.
+        assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 8, "method": "fs/write_text_file", "params": {}})))["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn failures_are_said_in_words() {
+        let mut run = Run::new("x".into(), None, false);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "auth required"}}));
+        assert!(matches!(&steps[0], Step::Failed(text) if text.contains("로그인") && text.contains("auth required")));
+        // A read-only task puts the agent in its planning mode first, and does not start without it.
+        let modes = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]}}});
+        let mut run = Run::new("x".into(), None, true);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        let steps = step(&mut run, &modes);
+        assert_eq!((sent(&steps)["method"].as_str(), sent(&steps)["params"]["modeId"].as_str()), (Some("session/set_mode"), Some("plan")));
+        assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "result": {}})))["method"], "session/prompt");
+        let mut run = Run::new("x".into(), None, true);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        step(&mut run, &modes);
+        assert!(matches!(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "error": {"message": "no"}}))[0], Step::Failed(_)));
+        let mut run = Run::new("x".into(), None, true);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        assert!(step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}})).iter().any(|s| matches!(s, Step::Failed(_))));
+        // One that may change things goes back to the usual mode.
+        let mut run = Run::new("x".into(), None, false);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        assert_eq!(sent(&step(&mut run, &modes))["params"]["modeId"], "default");
+        assert_eq!(program("antigravity"), Some(("agy", &["acp"][..])));
+        assert_eq!(program("claude"), None);
+    }
+}
