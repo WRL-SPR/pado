@@ -29,7 +29,7 @@ export function FlowSave({ space }: { space: string }) {
         setNote("같은 이름의 절차가 이미 있어요.");
         return;
       }
-      const d = draftFlow(name, description.trim(), open.steps);
+      const d = await draftFlow(name, description.trim(), open.steps);
       await library.save(name, d.skillMd, d.flowJs);
       setOpen(null);
       setNote(`"${name}" 흐름을 절차에 저장했어요 (${open.steps.length}단계, 입력값 ${d.inputs.length + 1}개). 에이전트 연결 → 절차에서 확인하고 고쳐 주세요.`);

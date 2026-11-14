@@ -14,6 +14,19 @@ struct StepEvent {
     step: serde_json::Value,
 }
 
+/// A draft flow from a task's browser actions (`gate_steps`): pado-core's rule, shared with the
+/// native app.
+#[tauri::command]
+pub fn flow_draft(name: String, description: String, steps: Vec<serde_json::Value>) -> Result<pado_core::flows::Draft, String> {
+    pado_core::flows::draft(&name, &description, &steps)
+}
+
+/// A flow's inputs, read from its SKILL.md.
+#[tauri::command]
+pub fn flow_inputs(skill_md: String) -> Vec<pado_core::flows::Input> {
+    pado_core::flows::inputs(&skill_md)
+}
+
 /// Runs a flow in a task's browser with `input`; returns the runner's "done" line. Steps arrive as
 /// `flow-step` events first. The gate's questions wait in the task as usual. With `unwatched`, it
 /// runs in a light browser of the task (lite.rs) opened at the page in front, closed afterwards.

@@ -26,7 +26,7 @@ export function FlowRun({ space, prepare }: { space: string; prepare: () => Prom
   const pick = async (n: string) => {
     setName(n);
     const { skill_md } = await library.read(n).catch(() => ({ skill_md: "" }));
-    const found = flowInputs(skill_md);
+    const found = await flowInputs(skill_md).catch(() => []);
     setInputs(found);
     setValues(Object.fromEntries(found.map((i) => [i.name, i.example ?? ""])));
   };

@@ -124,6 +124,8 @@ pub struct Workspace {
     pub naming_role: bool,
     /// The name being taken is for a flow.
     pub naming_flow: bool,
+    /// The new flow is drafted from the browser actions of the task on screen ("name || what it does").
+    pub recording_flow: bool,
     /// The flow the agents panel's box is taking input for.
     pub flow_input: Option<String>,
     pub flow_run: Option<FlowRun>,
@@ -585,6 +587,7 @@ impl Workspace {
             naming_skill: false,
             naming_role: false,
             naming_flow: false,
+            recording_flow: false,
             flow_input: None,
             flow_run: None,
             ai_field: None,
@@ -1370,11 +1373,23 @@ impl Workspace {
     /// Starts a skill from a template and says where its SKILL.md is, to open it.
     pub fn new_skill(&mut self, name: &str) -> Result<PathBuf, String> {
         let (root, roots) = self.library_at()?;
-        let name = name.trim();
+        let recording = self.naming_flow && self.recording_flow;
+        let (name, about) = match recording {
+            true => name.split_once("||").map(|(name, about)| (name.trim(), about.trim())).ok_or("이름 || 설명 꼴로 적어 주세요 (예: checkout || 장바구니에 담고 결제 화면까지 가요)")?,
+            false => (name.trim(), ""),
+        };
         if pado_core::library::valid_name(name) && root.join(name).exists() {
             return Err("같은 이름이 이미 있어요".into());
         }
-        if self.naming_flow {
+        if recording {
+            // What the gate saw the task's agent do in its browser; a secret field's value was
+            // never kept there. The draft is opened for the user to check before any run.
+            let task = self.selected.clone().ok_or("\"대화\"에서 작업을 하나 고른 뒤에 해 주세요. 그 작업의 브라우저 동작으로 만들어요")?;
+            let steps = pado_core::gate::steps(&self.gate, &task);
+            let draft = pado_core::flows::draft(name, about, &steps)?;
+            pado_core::library::save(&root, &roots, name, &draft.skill_md, Some(&draft.flow_js))?;
+            self.skill_note = format!("\"{name}\" 흐름을 만들었어요 ({}단계, 입력값 {}개). 초안이니 flow.js의 단계가 맞는지 확인한 뒤에 실행해 주세요.", steps.len().min(pado_core::flows::MAX_DRAFT_STEPS), draft.inputs.len() + 1);
+        } else if self.naming_flow {
             let (md, js) = pado_core::library::flow_template(name);
             pado_core::library::save(&root, &roots, name, &md, Some(&js))?;
         } else {
@@ -1533,6 +1548,10 @@ impl Workspace {
     /// Whether running a flow would first download the runner's playwright-core.
     pub fn flow_needs_download(&self) -> bool {
         pado_core::flows::runner_dir(&*self.host).is_ok_and(|dir| !pado_core::flows::installed(&dir))
+    }
+    /// The line a flow's run starts from: the inputs its SKILL.md lists, with the values recorded.
+    pub fn flow_input_line(&self, name: &str) -> String {
+        self.library_at().and_then(|(root, _)| pado_core::library::read(&root, name, None)).map(|content| pado_core::flows::input_line(&pado_core::flows::inputs(&content.skill_md))).unwrap_or_default()
     }
     /// Runs a flow in the browser of the task on screen, with the input typed (`name=value`).
     /// Its acting steps go through the gate, whose questions wait in that task. `download` says

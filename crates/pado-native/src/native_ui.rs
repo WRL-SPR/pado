@@ -1017,6 +1017,7 @@ impl Editor {
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
         let (naming_flow, flow_input, flow_run) = (w.naming_flow, w.flow_input.clone(), w.flow_run.clone());
+        let recording_flow = w.recording_flow;
         let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
         let (fetching_skill, skill_note) = (w.fetching_skill, w.skill_note.clone());
@@ -1503,7 +1504,9 @@ impl Editor {
                                     })))
                                     .child(ui::secondary(("native-flow-run", i), "실행").tooltip(ui::tip("지금 보는 작업의 브라우저에서 에이전트 없이 돌려요. 위험한 단계는 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
-                                            w.input = Some(ai::Prompt::default());
+                                            let mut line = ai::Prompt::default();
+                                            line.replace(None, &w.flow_input_line(&runs), None, false);
+                                            w.input = Some(line);
                                             w.typing = true;
                                             (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
                                             w.flow_input = Some(runs.clone());
@@ -1539,6 +1542,7 @@ impl Editor {
                                 w.naming_skill = true;
                                 w.naming_role = false;
                                 w.naming_flow = false;
+                                w.recording_flow = false;
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
@@ -1558,6 +1562,7 @@ impl Editor {
                                 w.naming_skill = true;
                                 w.naming_role = true;
                                 w.naming_flow = false;
+                                w.recording_flow = false;
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
@@ -1577,6 +1582,27 @@ impl Editor {
                                 w.naming_skill = true;
                                 w.naming_role = false;
                                 w.naming_flow = true;
+                                w.recording_flow = false;
+                                w.fetching_skill = false;
+                                w.packing = false;
+                                w.naming_profile = false;
+                                w.searching_skill = false;
+                                w.searching_mcp = false;
+                                w.adding_market = false;
+                                w.flow_input = None;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-flow-record", "작업 동작을 흐름으로").tooltip(ui::tip("지금 보는 작업에서 에이전트가 브라우저로 한 동작을 flow.js 초안으로 저장해요. 비밀 칸에 넣은 값은 남기지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_skill = true;
+                                w.naming_role = false;
+                                w.naming_flow = true;
+                                w.recording_flow = true;
                                 w.fetching_skill = false;
                                 w.packing = false;
                                 w.naming_profile = false;
@@ -1853,7 +1879,7 @@ impl Editor {
                                     })))))
                         }
                     })
-                    .child(ui::muted("흐름을 화면에서 녹화해 만드는 것은 아직 없어요: flow.js를 직접 적어요.").text_size(px(12.)))
+                    .child(ui::muted("\"작업 동작을 흐름으로\"는 지금 보는 작업에서 에이전트나 흐름이 브라우저로 한 동작(허락된 것만)을 초안으로 옮겨요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -2619,6 +2645,7 @@ impl Editor {
                                         View::Settings if ai_field == Some("model") => "지시 편집 모델 이름".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
                                         View::Agents if flow_input.is_some() => "입력값 (예: url=https://example.com || 이름=값)".to_string(),
+                                        View::Agents if naming_skill && naming_flow && recording_flow => "흐름 이름 (영문) || 무엇을 하는 흐름인지".to_string(),
                                         View::Agents if naming_skill && naming_flow => "새 흐름 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if naming_skill && naming_role => "새 역할 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
@@ -2645,6 +2672,7 @@ impl Editor {
                                             View::Memory if naming_note => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Memory => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
                                             View::Agents if flow_input.is_some() => "Enter 실행 · 지금 보는 작업의 브라우저에서 돌아요 · Esc 그만두기",
+                                            View::Agents if naming_skill && naming_flow && recording_flow => "Enter 초안 만들고 열기 · Esc 그만두기",
                                             View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",

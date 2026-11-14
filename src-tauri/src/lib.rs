@@ -96,6 +96,8 @@ pub fn run() {
             library::library_delete,
             library::library_pack,
             flows::flow_run,
+            flows::flow_draft,
+            flows::flow_inputs,
             library::library_reveal_pack,
             agent::agent_start,
             agent::agent_send,

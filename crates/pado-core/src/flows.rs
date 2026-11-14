@@ -79,13 +79,180 @@ pub fn flow_file(library: &Path, name: &str) -> Result<PathBuf, String> {
 pub fn parse_input(line: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let mut input = serde_json::Map::new();
     for part in line.split(" || ").map(str::trim).filter(|p| !p.is_empty()) {
-        let (name, value) = part.split_once('=').map(|(n, v)| (n.trim(), v.trim())).filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).ok_or("입력값은 이름=값 꼴로 적어 주세요 (여럿이면 \" || \"로 나눠요)")?;
+        let (name, value) = part.split_once('=').map(|(n, v)| (n.trim(), v.trim())).filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_')).ok_or("입력값은 이름=값 꼴로 적어 주세요 (여럿이면 \" || \"로 나눠요)")?;
         if input.len() >= MAX_INPUT || value.chars().count() > 2000 {
             return Err(format!("입력값은 {MAX_INPUT}개까지, 값마다 2,000자까지예요"));
         }
         input.insert(name.to_string(), serde_json::Value::String(value.to_string()));
     }
     Ok(input)
+}
+
+/// One thing a flow asks for when it runs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Input {
+    pub name: String,
+    /// A value typed into a secret field: never recorded, asked for at each run.
+    pub secret: bool,
+    /// What was typed when the flow was recorded (never for a secret).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+}
+
+/// A flow drafted from a task's browser actions.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub skill_md: String,
+    pub flow_js: String,
+    pub inputs: Vec<Input>,
+}
+
+/// The most recorded steps a draft is made from (the gate keeps 500 for a task).
+pub const MAX_DRAFT_STEPS: usize = 500;
+
+fn js(s: &str) -> String {
+    serde_json::Value::String(s.to_string()).to_string()
+}
+/// An input's name from a field's label: letters, digits and _ only, not taken yet.
+fn input_name(label: &str, taken: &mut Vec<String>) -> String {
+    let mut base = String::new();
+    for c in label.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || ('가'..='힣').contains(&c) {
+            base.push(c);
+        } else if !base.is_empty() && !base.ends_with('_') {
+            base.push('_');
+        }
+    }
+    let mut base: String = base.trim_end_matches('_').chars().take(40).collect();
+    if base.is_empty() {
+        base = "value".into();
+    }
+    if base.starts_with(|c: char| c.is_ascii_digit()) {
+        base = format!("v_{base}");
+    }
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken.contains(&name) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    taken.push(name.clone());
+    name
+}
+/// Playwright's locator for a recorded element: by role and accessible name when known.
+fn locate(t: &serde_json::Value) -> String {
+    match (t["role"].as_str().filter(|r| !r.is_empty()), t["name"].as_str().filter(|n| !n.is_empty())) {
+        (Some(role), Some(name)) => format!("page.getByRole({}, {{ name: {} }})", js(role), js(name)),
+        (None, Some(name)) => format!("page.getByText({})", js(name)),
+        _ => format!("page.getByText({}) /* 요소를 확인해 주세요 */", js(t["element"].as_str().filter(|e| !e.is_empty()).unwrap_or("?"))),
+    }
+}
+
+/// A draft flow from a task's browser actions as the gate recorded them (`gate::steps`). The
+/// first page opened becomes the `url` input; what was typed becomes inputs too, and a secret
+/// field's value was never recorded. The user checks the draft before using it.
+pub fn draft(name: &str, description: &str, steps: &[serde_json::Value]) -> Result<Draft, String> {
+    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !crate::library::valid_name(name) {
+        return Err("이름은 영문, 숫자, -, _로 64자까지 적어 주세요".into());
+    }
+    if description.is_empty() || description.chars().count() > 300 {
+        return Err("무엇을 하는 흐름인지 300자 안으로 적어 주세요".into());
+    }
+    if steps.is_empty() {
+        return Err("이 작업에서 에이전트가 브라우저로 한 동작이 아직 없어요".into());
+    }
+    let steps = &steps[..steps.len().min(MAX_DRAFT_STEPS)];
+    let mut taken = vec!["url".to_string()];
+    let mut inputs: Vec<Input> = vec![];
+    let mut lines: Vec<String> = vec![];
+    let mut first_url: Option<String> = None;
+    let mut ask = |label: &str, secret: bool, example: Option<&str>, inputs: &mut Vec<Input>| {
+        let name = input_name(label, &mut taken);
+        // An example stays on one line of SKILL.md.
+        inputs.push(Input { name: name.clone(), secret, example: example.filter(|_| !secret).map(|e| e.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()) });
+        name
+    };
+    let label = |t: &serde_json::Value, or: &str| ["field", "name", "element"].iter().find_map(|k| t[*k].as_str().filter(|v| !v.is_empty())).unwrap_or(or).to_string();
+    for s in steps {
+        let tool = s["tool"].as_str().unwrap_or("");
+        match tool {
+            "browser_navigate" => {
+                let to = s["to"].as_str().unwrap_or("");
+                if first_url.is_none() {
+                    first_url = Some(to.to_string());
+                    lines.push("await page.goto(input.url);".into());
+                } else {
+                    lines.push(format!("await page.goto({});", js(to)));
+                }
+            }
+            "browser_click" => lines.push(format!("await {}.click();", locate(&s["target"]))),
+            "browser_hover" => lines.push(format!("await {}.hover();", locate(&s["target"]))),
+            "browser_type" => {
+                let n = ask(&label(&s["target"], "text"), s["secret"] == true, s["text"].as_str(), &mut inputs);
+                lines.push(format!("await {}.fill(input.{n});", locate(&s["target"])));
+                if s["submit"] == true {
+                    lines.push("await page.keyboard.press(\"Enter\");".into());
+                }
+            }
+            "browser_fill_form" => {
+                for f in s["fields"].as_array().into_iter().flatten() {
+                    let n = ask(&label(f, "field"), f["secret"] == true, f["value"].as_str(), &mut inputs);
+                    lines.push(format!("await {}.fill(input.{n});", locate(f)));
+                }
+            }
+            "browser_select_option" => lines.push(format!("await {}.selectOption({});", locate(&s["target"]), if s["values"].is_array() { s["values"].to_string() } else { "[]".into() })),
+            "browser_press_key" => lines.push(format!("await page.keyboard.press({});", js(s["key"].as_str().unwrap_or("")))),
+            "browser_drag" => lines.push(format!("await {}.dragTo({});", locate(&s["from"]), locate(&s["to"]))),
+            "browser_handle_dialog" => lines.push(format!("page.once(\"dialog\", (d) => d.{}());", if s["accept"] == true { "accept" } else { "dismiss" })),
+            "browser_file_upload" | "browser_drop" => lines.push("// 파일 올리기: 이 단계는 사용자가 고른 파일로 바꿔 주세요 (input.files).".into()),
+            // A tool's name is the agent's word: only plain names go into the script's comment.
+            other => lines.push(format!("// {}: 자동으로 옮기지 못한 단계예요. 확인해 주세요.", other.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(60).collect::<String>())),
+        }
+    }
+    let flow_js = format!(
+        "// Pado가 작업의 브라우저 동작으로 만든 초안이에요. 실행 전에 확인해 주세요.\n// page: 작업의 브라우저 탭, input: SKILL.md의 입력값.\nexport default async function run(page, input) {{\n{}\n}}\n",
+        lines.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
+    );
+    let mut input_lines = vec![format!("- `url`: 시작 주소{}", first_url.as_deref().filter(|u| !u.is_empty()).map(|u| format!(" (녹화할 때: {u})")).unwrap_or_default())];
+    input_lines.extend(inputs.iter().map(|i| match (&i.example, i.secret) {
+        (_, true) => format!("- `{}`: 비밀값이에요. 녹화하지 않았으니 실행할 때 받아야 해요.", i.name),
+        (Some(example), _) => format!("- `{}` (녹화할 때: {example})", i.name),
+        _ => format!("- `{}`", i.name),
+    }));
+    let skill_md = format!(
+        "---\nname: {name}\ndescription: {description}\npado-kind: flow\n---\n\n# {name}\n\n{description}\n\n## 입력값\n\n{}\n\n## 쓰는 법\n\n`flow.js`를 Pado 브라우저에서 실행해요. 단계마다 검증 관문이 위험한 동작(결제, 삭제, 비밀번호 입력 등)을 물어요.\n녹화된 {}단계로 만든 초안이라, 처음 쓰기 전에 각 단계의 요소가 맞는지 확인해 주세요.\n",
+        input_lines.join("\n"),
+        steps.len()
+    );
+    Ok(Draft { skill_md, flow_js, inputs })
+}
+
+/// A flow's inputs, read back from the "## 입력값" list of its SKILL.md (as [`draft`] writes it).
+pub fn inputs(skill_md: &str) -> Vec<Input> {
+    let mut found = vec![];
+    let mut inside = false;
+    for line in skill_md.lines() {
+        if let Some(title) = line.strip_prefix("## ") {
+            inside = title.trim() == "입력값";
+            continue;
+        }
+        let Some((name, rest)) = line.strip_prefix("- `").filter(|_| inside).and_then(|l| l.split_once('`')) else { continue };
+        if found.len() >= MAX_INPUT || name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let secret = rest.contains("비밀");
+        let example = rest.rsplit_once("녹화할 때: ").and_then(|(_, e)| e.trim_end().strip_suffix(')')).filter(|_| !secret).map(String::from);
+        found.push(Input { name: name.to_string(), secret, example });
+    }
+    found
+}
+
+/// The inputs as the line a run is typed on (`parse_input` reads it back): the recorded values to
+/// start from, a secret left empty to fill in.
+pub fn input_line(inputs: &[Input]) -> String {
+    inputs.iter().map(|i| format!("{}={}", i.name, i.example.as_deref().unwrap_or("").replace(" || ", " | "))).collect::<Vec<_>>().join(" || ")
 }
 
 /// What one run needs.
@@ -191,5 +358,49 @@ mod tests {
         // Nothing installed there: running would need the download first.
         assert!(!installed(&library));
         let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn a_draft_is_made_from_recorded_steps_and_read_back() {
+        use serde_json::json;
+        let steps = vec![
+            json!({ "tool": "browser_navigate", "to": "https://shop.test/login" }),
+            json!({ "tool": "browser_type", "target": { "role": "textbox", "name": "이메일" }, "text": "a@b.test" }),
+            json!({ "tool": "browser_type", "target": { "role": "textbox", "name": "Password" }, "text": null, "secret": true, "submit": true }),
+            json!({ "tool": "browser_fill_form", "fields": [{ "field": "Search", "role": "textbox", "name": "Search", "value": "shoes || x" }, { "name": "Card number", "value": null, "secret": true }] }),
+            json!({ "tool": "browser_click", "target": { "role": "button", "name": "Say \"hi\"" } }),
+            json!({ "tool": "browser_click", "target": { "element": "the cart" } }),
+            json!({ "tool": "browser_navigate", "to": "https://shop.test/cart" }),
+            json!({ "tool": "browser_select_option", "target": { "role": "combobox", "name": "Size" }, "values": ["M"] }),
+            json!({ "tool": "browser_handle_dialog", "accept": false }),
+            json!({ "tool": "browser_weird\n}; evil()" }),
+        ];
+        let d = draft("checkout", "장바구니까지\n가요", &steps).unwrap();
+        assert!(d.flow_js.contains("await page.goto(input.url);") && d.flow_js.contains("await page.goto(\"https://shop.test/cart\");"));
+        assert!(d.flow_js.contains("page.getByRole(\"textbox\", { name: \"이메일\" }).fill(input.이메일);"));
+        assert!(d.flow_js.contains(".fill(input.password);\n  await page.keyboard.press(\"Enter\");"));
+        assert!(d.flow_js.contains("getByRole(\"button\", { name: \"Say \\\"hi\\\"\" }).click();") && d.flow_js.contains("page.getByText(\"the cart\") /* 요소를 확인해 주세요 */.click();"));
+        assert!(d.flow_js.contains(".selectOption([\"M\"]);") && d.flow_js.contains("d.dismiss()"));
+        // A tool's name can't end the comment and add code.
+        assert!(d.flow_js.contains("// browser_weirdevil: ") && !d.flow_js.contains("evil()"));
+        assert!(d.skill_md.contains("description: 장바구니까지 가요\npado-kind: flow") && d.skill_md.contains("녹화된 10단계"));
+        assert!(!d.skill_md.contains("4111") && d.skill_md.contains("- `url`: 시작 주소 (녹화할 때: https://shop.test/login)"));
+        let names: Vec<(&str, bool)> = d.inputs.iter().map(|i| (i.name.as_str(), i.secret)).collect();
+        assert_eq!(names, [("이메일", false), ("password", true), ("search", false), ("card_number", true)]);
+
+        // Read back from SKILL.md, and typed on a line a run can read.
+        let back = inputs(&d.skill_md);
+        assert_eq!(back.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["url", "이메일", "password", "search", "card_number"]);
+        assert_eq!((back[0].example.as_deref(), back[2].secret, back[2].example.as_deref()), (Some("https://shop.test/login"), true, None));
+        let line = input_line(&back);
+        assert_eq!(line, "url=https://shop.test/login || 이메일=a@b.test || password= || search=shoes | x || card_number=");
+        let read = parse_input(&line).unwrap();
+        assert_eq!((read.len(), read["이메일"].as_str(), read["password"].as_str()), (5, Some("a@b.test"), Some("")));
+
+        // Names stay apart, and nothing is drafted from nothing or under a bad name.
+        let twice = [json!({ "tool": "browser_type", "target": { "name": "1 Name" }, "text": "a" }), json!({ "tool": "browser_type", "target": { "name": "1 name" }, "text": "b" }), json!({ "tool": "browser_type", "target": {}, "text": "c" })];
+        assert_eq!(draft("x", "y", &twice).unwrap().inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), ["v_1_name", "v_1_name_2", "text"]);
+        assert!(draft("x", "y", &[]).is_err() && draft("../x", "y", &twice).is_err() && draft("x", " ", &twice).is_err());
+        assert!(inputs("# x\n\n입력값: url\n").is_empty());
     }
 }
