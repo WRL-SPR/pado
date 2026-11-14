@@ -398,6 +398,22 @@ impl Editor {
         if input.marked.is_some() {
             return true;
         }
+        // A new skill's name: made from a template in Pado's own folder and opened to write.
+        if w.naming_skill {
+            match w.new_skill(&input.text.clone()) {
+                Ok(path) => {
+                    w.input = None;
+                    w.typing = false;
+                    w.naming_skill = false;
+                    w.error.clear();
+                    self.load(path, cx);
+                    window.focus(&self.focus);
+                }
+                Err(error) => w.error = error,
+            }
+            cx.notify();
+            return true;
+        }
         let checked = crate::workspace::parse_mcp(&input.text).and_then(|new| pado_core::registry::check_new(vec![], vec![new.clone()]).map(|(_, _, lines)| (new, lines)));
         let (new, lines) = match checked {
             Ok(found) => found,
@@ -442,6 +458,58 @@ impl Editor {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         if let Err(e) = w.remove_mcp(&id) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    /// Showing a procedure to the agents, or taking it back, just happens. When Pado's copy in an
+    /// agent's folder was edited there, writing over it or removing it loses those edits, so the
+    /// user is asked in the system's own dialog first.
+    pub fn export_skill(&mut self, name: &str, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        let Some(p) = w.library.iter().find(|p| p.name == name) else { return };
+        if p.exported == on && !p.changed_outside {
+            return;
+        }
+        if !p.changed_outside {
+            if let Err(e) = w.export_skill(name, on, false) {
+                w.error = e;
+            }
+            return cx.notify();
+        }
+        let detail = format!("{name}\n\n에이전트의 스킬 폴더에 있는 사본이 Pado 바깥에서 고쳐졌어요. {} 거기서 고친 내용은 사라지고 되돌릴 수 없어요.", if on { "라이브러리의 내용으로 덮어써요." } else { "그 사본을 지워요." });
+        let name = name.to_string();
+        let answer = window.prompt(PromptLevel::Warning, if on { "바깥에서 고친 사본을 덮어쓸까요?" } else { "바깥에서 고친 사본을 지울까요?" }, Some(&detail), &[if on { "덮어쓰기" } else { "지우기" }, "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.export_skill(&name, on, true) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    /// A deleted procedure takes its earlier versions and Pado's copies with it.
+    pub fn delete_skill_dialog(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.workspace.as_ref().and_then(|w| w.library.iter().find(|p| p.name == name)) else { return };
+        let detail = format!("{name}\n\n라이브러리에서 지워요. 이전 버전 {}개{}도 함께 지워요. 되돌릴 수 없어요.", p.versions, if p.exported { "와 에이전트 폴더에 둔 Pado의 사본" } else { "" });
+        let name = name.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "이 절차를 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.delete_skill(&name) {
                             w.error = e;
                         }
                     }
@@ -547,6 +615,7 @@ impl Editor {
         let root = w.root.clone();
         let installed = w.installed.clone();
         let mcp = w.mcp.clone();
+        let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let chart = w.chart.clone();
         let review = w.review.clone();
         let writable = w.writable;
@@ -644,12 +713,69 @@ impl Editor {
                         if let Some(w) = this.workspace.as_mut() {
                             w.input = Some(ai::Prompt::default());
                             w.typing = true;
+                            w.naming_skill = false;
                             w.error.clear();
                         }
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     }))))
                     .child(ui::muted("켜고 끈 것은 다음에 시작하는 에이전트부터 적용돼요. 토큰 같은 비밀값이 필요한 서버는 아직 호환 화면에서 등록해요. 거기서 등록한 서버도 여기에 보여요.").text_size(px(12.)))
+                    .child(ui::section("스킬 · 역할 · 흐름"))
+                    .child(ui::muted("에이전트가 따를 절차를 Pado에 두고 고쳐요. 저장할 때마다 이전 내용을 버전으로 남겨요(20개까지). \"에이전트에게 보이기\"를 켜면 에이전트들의 스킬 폴더에 사본을 둬요.").text_size(px(12.)))
+                    .when(library.is_empty(), |v| v.child(ui::muted("라이브러리가 비어 있어요.")))
+                    .children(library.into_iter().enumerate().map(|(i, m)| {
+                        let (open, off, on, back, gone) = (library_at.as_ref().map(|d| d.join(&m.name).join("SKILL.md")), m.name.clone(), m.name.clone(), m.name.clone(), m.name.clone());
+                        ui::card()
+                            .gap(px(7.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(ui::dot(if m.changed_outside { p.warn } else if m.exported { p.ok } else { p.fg4 }))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(m.name.clone()))
+                                .child(ui::pill(match m.kind.as_str() { "role" => "역할", "flow" => "흐름", _ => "스킬" }, p.fg2))
+                                .when(m.versions > 0, |v| v.child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(format!("이전 버전 {}", m.versions)))))
+                            .when(!m.description.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).max_h(px(36.)).overflow_hidden().child(m.description.chars().take(300).collect::<String>())))
+                            .when(m.changed_outside, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child("에이전트 폴더의 사본이 Pado 바깥에서 고쳐졌어요.")))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("에이전트에게 보이기"))
+                                .child(ui::segmented()
+                                    .child(ui::segment(("native-skill-off", i), "끔", !m.exported).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.export_skill(&off, false, window, cx))))
+                                    .child(ui::segment(("native-skill-on", i), "켬", m.exported).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.export_skill(&on, true, window, cx))))))
+                            .child(div().flex().items_center().gap(px(6.))
+                                .child(ui::secondary(("native-skill-open", i), "열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    if let Some(path) = open.clone() {
+                                        this.load(path, cx);
+                                        window.focus(&this.focus);
+                                    }
+                                    cx.notify();
+                                })))
+                                .when(m.versions > 0, |v| v.child(ui::secondary(("native-skill-back", i), "직전 버전으로").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.rollback_skill(&back) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                                .child(div().flex_1())
+                                .child(ui::icon_button(("native-skill-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.delete_skill_dialog(&gone, window, cx)))))
+                    }))
+                    .child(div().flex().gap(px(6.))
+                        .child(ui::secondary("native-skill-add", "새 스킬").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.typing = true;
+                                w.naming_skill = true;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                        .child(ui::secondary("native-skill-reload", "다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.reload_library();
+                            }
+                            cx.notify();
+                        }))))
+                    .child(ui::muted("설치 전 검사, 찾아보기(마켓플레이스), 버전 비교, 팩으로 내보내기, 흐름 실행은 아직 호환 화면에 있어요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -1016,7 +1142,7 @@ impl Editor {
                         .when(storage.as_ref().is_some_and(|(_, plan)| !plan.is_empty()), |v| v.child(ui::secondary("native-storage-clean", "정리하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clean_storage(window, cx)))))
                         .child(if measuring { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() }))
                     .child(ui::section("그 밖의 설정"))
-                    .child(ui::muted("스킬, 확장, 터미널 설정은 아직 호환 화면에 있어요. MCP 서버는 에이전트 연결에 있어요."))
+                    .child(ui::muted("확장과 터미널 설정은 아직 호환 화면에 있어요. MCP 서버와 스킬은 에이전트 연결에 있어요."))
             })
             .when_some(pending, |v, request| {
                 v.child(
@@ -1190,6 +1316,7 @@ impl Editor {
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
+                                        View::Agents if naming_skill => "새 스킬 이름 (영문, 숫자, -, _)".to_string(),
                                         View::Agents => "이름 = 명령 (예: docs = npx -y @acme/docs-mcp)".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
                                     },
@@ -1203,6 +1330,7 @@ impl Editor {
                                             View::Board if goal_mode => "Enter 목표 쪼개기 · Esc 편집기로",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
+                                            View::Agents if naming_skill => "Enter 만들고 열기 · Esc 그만두기",
                                             View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",
                                         }))

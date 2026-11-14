@@ -62,6 +62,10 @@ pub struct Workspace {
     pub cleaned: String,
     /// The MCP servers the user registered, on or off (`pado_core::registry`). Not per folder.
     pub mcp: Vec<pado_core::registry::McpServer>,
+    /// The procedure library: skills, roles and flows (`pado_core::library`). Not per folder.
+    pub library: Vec<pado_core::library::Procedure>,
+    /// The agents panel's box is taking a new skill's name (rather than an MCP server).
+    pub naming_skill: bool,
     pub agent: String,
     pub profile: String,
     profiles_loading: bool,
@@ -370,6 +374,8 @@ impl Workspace {
             measuring: false,
             cleaned: String::new(),
             mcp: vec![],
+            library: vec![],
+            naming_skill: false,
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -381,6 +387,7 @@ impl Workspace {
             plan_pending: false,
         };
         this.mcp = pado_core::registry::load(&*this.host).mcp;
+        this.reload_library();
         // What task browsers fetched for themselves is cleared as the app starts: it comes back
         // when wanted and nothing else is touched (`storage::clear_rebuildable`).
         let host = this.host.clone();
@@ -705,6 +712,54 @@ impl Workspace {
             json!({"behavior":"deny","message":"사용자가 거부했어요"})
         };
         agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":p["request_id"],"response":response}}).to_string())
+    }
+    fn library_at(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        Ok((pado_core::library::dir(&*self.host)?, pado_core::library::skill_roots()?))
+    }
+    pub fn reload_library(&mut self) {
+        match self.library_at().and_then(|(root, roots)| pado_core::library::list(&root, &roots)) {
+            Ok(list) => self.library = list,
+            Err(error) => self.error = error,
+        }
+    }
+    /// Starts a skill from a template and says where its SKILL.md is, to open it.
+    pub fn new_skill(&mut self, name: &str) -> Result<PathBuf, String> {
+        let (root, roots) = self.library_at()?;
+        let name = name.trim();
+        if pado_core::library::valid_name(name) && root.join(name).exists() {
+            return Err("같은 이름이 이미 있어요".into());
+        }
+        pado_core::library::save(&root, &roots, name, &pado_core::library::template(name), None)?;
+        self.reload_library();
+        Ok(root.join(name).join("SKILL.md"))
+    }
+    /// Copies a procedure into the agents' skill folders, or takes Pado's copies back out.
+    /// `force` writes over (or removes) a copy that was edited there: **only after the system's
+    /// own dialog** (`Editor::export_skill`).
+    pub fn export_skill(&mut self, name: &str, on: bool, force: bool) -> Result<(), String> {
+        let (root, roots) = self.library_at()?;
+        if !force && self.library.iter().any(|p| p.name == name && p.changed_outside) {
+            return Err("에이전트 폴더의 사본이 바깥에서 고쳐졌어요".into());
+        }
+        let done = pado_core::library::export(&root, &roots, name, on, force);
+        self.reload_library();
+        done.map_err(|e| if e == "changed" { "에이전트 폴더의 사본이 바깥에서 고쳐졌어요".into() } else { e })
+    }
+    /// Brings back the version before this one, as a new version: nothing is lost by it.
+    pub fn rollback_skill(&mut self, name: &str) -> Result<(), String> {
+        let (root, roots) = self.library_at()?;
+        let last = pado_core::library::versions(&root, name)?.last().copied().ok_or("이전 버전이 없어요")?;
+        pado_core::library::rollback(&root, &roots, name, last)?;
+        self.reload_library();
+        Ok(())
+    }
+    /// Deletes a procedure, its versions and Pado's copies. **Called after the system's own
+    /// dialog** (`Editor::delete_skill_dialog`): none of it comes back.
+    pub fn delete_skill(&mut self, name: &str) -> Result<(), String> {
+        let (root, roots) = self.library_at()?;
+        let done = pado_core::library::delete(&root, &roots, name);
+        self.reload_library();
+        done
     }
     /// Registers an MCP server every agent run is handed from then on. **The caller has already
     /// had the user confirm the exact command in the system's own dialog** (`Editor::mcp_submit`).

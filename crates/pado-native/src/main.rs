@@ -1236,6 +1236,17 @@ impl Editor {
             self.note = "열린 파일이 없어요".into();
             return cx.notify();
         };
+        // A library procedure's own file: its text is checked and what is there is kept as a
+        // version first, and Pado's exported copies follow afterwards (`pado_core::library`).
+        let library = self.workspace.as_ref().and_then(|w| pado_core::library::dir(&*w.host).ok());
+        let procedure = match library.as_ref().map(|root| pado_core::library::writing(root, path, &self.buffer.text().to_string())) {
+            Some(Err(error)) => {
+                self.note = format!("저장하지 못했어요: {error}").into();
+                return cx.notify();
+            }
+            Some(Ok(name)) => name,
+            None => None,
+        };
         // Written whole and then moved into place, so a crash mid-write can't leave half a file.
         let tmp = path.with_extension("pado-tmp");
         let done = std::fs::File::create(&tmp).and_then(|f| self.buffer.text().write_to(BufWriter::new(f))).and_then(|_| std::fs::rename(&tmp, path));
@@ -1253,6 +1264,15 @@ impl Editor {
                     tree.refresh();
                 }
                 self.note = "저장했어요".into();
+                if let (Some(root), Some(name)) = (&library, &procedure) {
+                    if let Ok(roots) = pado_core::library::skill_roots() {
+                        pado_core::library::wrote(root, &roots, name);
+                    }
+                    if let Some(w) = self.workspace.as_mut() {
+                        w.reload_library();
+                    }
+                    self.note = "저장했어요 · 이전 내용은 버전으로 남겼어요".into();
+                }
             }
             Err(e) => self.note = format!("저장하지 못했어요: {e}").into(),
         }

@@ -3,24 +3,9 @@ use std::path::PathBuf;
 /// Marks a skill folder Pado installed; only those may be removed from here.
 const MARKER: &str = ".pado-skill.json";
 
-fn home() -> Result<PathBuf, String> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .ok_or_else(|| "홈 폴더를 찾지 못했어요".into())
-}
-
-/// The user-level skill folders the agents read, in the order Pado installs to them.
+/// The user-level skill folders the agents read (pado-core, `library::skill_roots`).
 pub fn roots() -> Result<Vec<PathBuf>, String> {
-    let h = home()?;
-    Ok(vec![
-        // Codex, Gemini CLI and OpenCode.
-        h.join(".agents").join("skills"),
-        // Claude Code (OpenCode reads it too).
-        h.join(".claude").join("skills"),
-        // Antigravity CLI.
-        h.join(".gemini").join("antigravity-cli").join("skills"),
-    ])
+    pado_core::library::skill_roots()
 }
 
 #[tauri::command]

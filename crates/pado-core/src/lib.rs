@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod crossreview;
 pub mod folders;
 pub mod host;
+pub mod library;
 pub mod memory;
 pub mod migrate;
 pub mod places;
