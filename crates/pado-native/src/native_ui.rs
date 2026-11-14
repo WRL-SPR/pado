@@ -1381,14 +1381,15 @@ impl Editor {
                             }
                             cx.notify();
                         })))
-                        .child(ui::secondary(("native-gate-always", i), "이 작업에서 이 사이트는 다시 묻지 않기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        // Only where the site is known: there is no "this site" to stop asking about otherwise.
+                        .when(!pado_core::gate::host_of(&report.place).is_empty(), |v| v.child(ui::secondary(("native-gate-always", i), "이 작업에서 이 사이트는 다시 묻지 않기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 if let Err(e) = w.gate_answer(&always, true, true) {
                                     w.error = e;
                                 }
                             }
                             cx.notify();
-                        })))
+                        }))))
                         .child(ui::secondary(("native-gate-deny", i), "거부").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 if let Err(e) = w.gate_answer(&deny, false, false) {

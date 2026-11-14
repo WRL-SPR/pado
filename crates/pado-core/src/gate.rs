@@ -377,8 +377,10 @@ pub fn answer(host: &dyn Host, gate: &Gate, id: &str, allow: bool, remember: boo
         let (r, tx) = pending.get(id).ok_or("이미 답했거나 끝난 질문이에요")?;
         (r.clone(), tx.clone())
     };
-    if allow && remember {
-        let site = host_of(&report.place);
+    // Remembered for a site. When the site isn't known (the relay had not seen the page yet),
+    // nothing is remembered: "this site" would otherwise mean every page it can't name.
+    let site = host_of(&report.place);
+    if allow && remember && !site.is_empty() {
         let ask_at = policy(host).ask_at;
         let mut known = gate.0.remembered.lock().unwrap();
         for f in report.findings.iter().filter(|f| f.level >= ask_at) {
@@ -1007,5 +1009,29 @@ rl.on("line", (l) => { const m = JSON.parse(l);
         let policy = |ask_at, block: bool| Policy { ask_at, block_at: block.then_some(Level::Danger) };
         assert!(loosens(&policy(Level::Warn, false), &policy(Level::Danger, false)) && loosens(&policy(Level::Warn, true), &policy(Level::Warn, false)));
         assert!(!loosens(&policy(Level::Warn, false), &policy(Level::Info, true)) && !loosens(&policy(Level::Warn, false), &policy(Level::Warn, false)));
+    }
+
+    #[test]
+    fn dont_ask_again_is_for_a_site_that_is_known() {
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-gate-remember-{}", std::process::id())));
+        let gate = Gate::default();
+        let held = |id: &str, place: &str| {
+            let (tx, rx) = mpsc::channel();
+            let report = Report { id: id.into(), at: 1, kind: "browser".into(), subject: "x".into(), place: place.into(), space: Some("task".into()), findings: vec![Finding { level: Level::Warn, rule: "irreversible".into(), text: "t".into() }], verdict: Verdict::Ask, decision: None };
+            gate.0.pending.lock().unwrap().insert(id.into(), (report, tx));
+            rx
+        };
+        // The page isn't known: allowed this once, and nothing is remembered.
+        let answered = held("a", "");
+        answer(&host, &gate, "a", true, true).unwrap();
+        assert!(answered.recv().unwrap() && gate.0.remembered.lock().unwrap().is_empty());
+        // A known site: remembered for that task, that rule and that site.
+        let answered = held("b", "https://shop.example.com/account");
+        answer(&host, &gate, "b", true, true).unwrap();
+        assert!(answered.recv().unwrap());
+        assert!(gate.0.remembered.lock().unwrap().contains(&("task".to_string(), "irreversible".to_string(), "shop.example.com".to_string())));
+        // Closing the task forgets it.
+        close_space(&gate, "task");
+        assert!(gate.0.remembered.lock().unwrap().is_empty());
     }
 }
