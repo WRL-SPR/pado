@@ -31,6 +31,41 @@ pub struct Worktree {
     /// Where the agent works: the open folder's place inside the worktree.
     pub cwd: String,
     pub base: String,
+    /// The settings files git doesn't know (`.env`…) that were put into a new copy, relative to
+    /// the repository's top folder.
+    pub carried: Vec<String>,
+}
+
+/// The most settings files a new copy is given, and the most one may hold.
+pub const MAX_CARRIED: usize = 20;
+const MAX_CARRIED_BYTES: u64 = 64 * 1024;
+
+/// Puts the repository's `.env` and `.env.*` files that git ignores into a new copy, so what the
+/// task runs there (a dev server, tests) finds its settings. Only ignored ones: an untracked file
+/// git would list comes back with the task's result, and these must not. Not from dependency or
+/// build folders, not links, not big ones. They go away with the copy.
+fn carry_settings(top: &str, copy: &std::path::Path) -> Vec<String> {
+    let Ok(Ok(listed)) = git(top, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(glob)**/.env", ":(glob)**/.env.*"], None).map(ok) else { return vec![] };
+    let mut carried = vec![];
+    for rel in listed.split('\0').filter(|p| !p.is_empty()) {
+        if carried.len() >= MAX_CARRIED {
+            break;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.iter().any(|p| *p == ".." || p.is_empty()) || parts[..parts.len() - 1].iter().any(|p| ["node_modules", "target", "dist", "build", "vendor", ".git", ".venv", "venv"].contains(p)) {
+            continue;
+        }
+        let from = std::path::Path::new(top).join(rel);
+        let to = copy.join(rel);
+        let plain = std::fs::symlink_metadata(&from).map(|m| m.is_file() && m.len() <= MAX_CARRIED_BYTES).unwrap_or(false);
+        if !plain || to.exists() {
+            continue;
+        }
+        if to.parent().map(std::fs::create_dir_all).is_some_and(|made| made.is_ok()) && std::fs::copy(&from, &to).is_ok() {
+            carried.push(rel.to_string());
+        }
+    }
+    carried
 }
 
 #[derive(Serialize, Debug)]
@@ -141,7 +176,8 @@ pub fn create(host: &dyn Host, root: &str, name: &str) -> Result<Worktree, Strin
     let prefix = ok(git(root, &["rev-parse", "--show-prefix"], None)?)?;
     ok(git(root, &["worktree", "add", "--detach", "--quiet", &path, &base], None)?)?;
     let cwd = dir.join(prefix.trim_end_matches('/')).to_string_lossy().into_owned();
-    Ok(Worktree { path, cwd: cwd.trim_end_matches(['\\', '/']).to_string(), base })
+    let carried = ok(git(root, &["rev-parse", "--show-toplevel"], None)?).map(|top| carry_settings(&top, &dir)).unwrap_or_default();
+    Ok(Worktree { path, cwd: cwd.trim_end_matches(['\\', '/']).to_string(), base, carried })
 }
 
 /// Brings everything the task changed since `base` into the open folder, without committing.
@@ -204,7 +240,7 @@ pub fn leftovers(host: &dyn Host, root: &str, owned: &[String]) -> Result<Vec<Wo
             Some(true) => {
                 let base = ok(git(&path, &["rev-parse", "HEAD"], None)?)?;
                 let cwd = entry.path().join(prefix.trim_end_matches('/')).to_string_lossy().into_owned();
-                kept.push(Worktree { cwd: cwd.trim_end_matches(['\\', '/']).to_string(), path, base });
+                kept.push(Worktree { cwd: cwd.trim_end_matches(['\\', '/']).to_string(), path, base, carried: vec![] });
             }
             // Just made: another window may be starting a task in it whose record isn't saved yet.
             _ if entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < FRESH) => {}
@@ -287,9 +323,19 @@ mod tests {
         }
         std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env*\nnode_modules/\n").unwrap();
         run(&repo, &["add", "--all"]);
         run(&repo, &["commit", "--quiet", "-m", "init"]);
         assert!(supported(&root));
+        // Settings git ignores: the copy gets the small ones outside dependency folders.
+        for dir in ["web", "node_modules/pkg"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        std::fs::write(repo.join(".env"), "KEY=1\n").unwrap();
+        std::fs::write(repo.join("web/.env.local"), "PORT=5173\n").unwrap();
+        std::fs::write(repo.join("node_modules/pkg/.env"), "X=1\n").unwrap();
+        std::fs::write(repo.join(".env.big"), vec![b'x'; 70 * 1024]).unwrap();
+        std::fs::write(repo.join("web/env.txt"), "not a settings file\n").unwrap();
 
         assert!(create(&host, &root, "../x").is_err(), "a name can't leave the copies folder");
         // A folder's copies stop at their limit.
@@ -302,6 +348,12 @@ mod tests {
         let copy = create(&host, &root, "t-1").unwrap();
         assert!(crate::places::in_copies(&host, &copy.path));
         let work = Path::new(&copy.cwd);
+        let mut carried = copy.carried.clone();
+        carried.sort();
+        assert_eq!(carried, [".env", "web/.env.local"]);
+        assert_eq!(std::fs::read_to_string(work.join("web/.env.local")).unwrap(), "PORT=5173\n");
+        assert!(!work.join(".env.big").exists() && !work.join("node_modules").exists() && !work.join("web/env.txt").exists());
+        std::fs::remove_file(repo.join("web/env.txt")).unwrap();
         // The agent changes two files and adds one; the user changes another line of a.txt meanwhile.
         std::fs::write(work.join("a.txt"), "one\ntwo\nTHREE\n").unwrap();
         std::fs::write(work.join("b.txt"), "b changed\n").unwrap();

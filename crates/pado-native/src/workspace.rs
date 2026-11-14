@@ -818,6 +818,10 @@ impl Workspace {
                 if new_copy {
                     let made = pado_core::worktree::create(&*host, &root, &format!("t-{:x}", now()))?;
                     task["worktree"] = json!({"path": made.path, "base": made.base, "state": "open", "applied": 0});
+                    if !made.carried.is_empty() {
+                        // Said on the copy's card: these hold settings (often keys) the agent there can read.
+                        task["worktree"]["result"] = json!({"tone": "info", "text": format!("git이 모르는 설정 파일 {}개를 복사본에 넣었어요: {}. 복사본을 지우면 함께 지워져요.", made.carried.len(), made.carried.join(", "))});
+                    }
                     task["agent"]["cwd"] = json!(made.cwd);
                     host.emit("native-copy", json!({"task": task["id"], "worktree": task["worktree"], "cwd": made.cwd}));
                     place = made.cwd;
