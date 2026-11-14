@@ -252,30 +252,8 @@ fn mcp_servers(app: &AppHandle, o: &StartOptions) -> Vec<(String, crate::registr
             list.push(m);
         }
     }
-    list.extend(crate::registry::load(app).mcp.into_iter().filter(|m| m.enabled && !(m.command.is_empty() && m.url.is_empty())));
-    let mut used = std::collections::HashSet::new();
-    list.into_iter()
-        .map(|s| {
-            let base: String = s.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-            let base = match base.trim_matches('_') {
-                "" => s.id.clone(),
-                b => b.to_string(),
-            };
-            let mut key = base.clone();
-            let mut n = 2;
-            while !used.insert(key.clone()) {
-                key = format!("{base}_{n}");
-                n += 1;
-            }
-            (key, s)
-        })
-        .collect()
-}
-
-/// The agent process's variable that carries one secret, unique per server.
-fn secret_var(key: &str, name: &str) -> String {
-    let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect::<String>();
-    format!("PADO_MCP_{}__{}", clean(key), clean(name))
+    list.extend(pado_core::registry::enabled(&crate::host::TauriHost(app.clone())));
+    pado_core::registry::keyed(list)
 }
 
 /// Claude Code reads extra servers from a file given to --mcp-config. A file rather than inline JSON,
@@ -287,22 +265,7 @@ fn claude_mcp_args(app: &AppHandle, o: &StartOptions) -> Result<(Vec<String>, Ve
     if servers.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let mut env = Vec::new();
-    let mut config = serde_json::Map::new();
-    for (k, s) in servers {
-        let mut values = if s.url.is_empty() { s.env.clone() } else { s.headers.clone() };
-        for (name, value) in s.secret_values() {
-            let var = secret_var(&k, &name);
-            values.insert(name, format!("${{{var}}}"));
-            env.push((var, value));
-        }
-        let entry = if s.url.is_empty() {
-            json!({ "command": s.command, "args": s.args, "env": values })
-        } else {
-            json!({ "type": "http", "url": s.url, "headers": values })
-        };
-        config.insert(k, entry);
-    }
+    let (config, env) = pado_core::registry::claude_config(servers);
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("mcp");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // One file per task: each task's browser has its own profile.
@@ -311,51 +274,9 @@ fn claude_mcp_args(app: &AppHandle, o: &StartOptions) -> Result<(Vec<String>, Ve
     Ok((vec!["--mcp-config".into(), path.to_string_lossy().into_owned()], env))
 }
 
-/// A TOML string for a Codex -c override. Codex runs through a .cmd shim on Windows, where cmd.exe
-/// strips double quotes, so literal (single-quoted) strings are used whenever the value allows it.
-fn toml(v: &str) -> String {
-    if v.contains(['\'', '\r', '\n']) {
-        serde_json::to_string(v).unwrap_or_default()
-    } else {
-        format!("'{v}'")
-    }
-}
-
-/// Codex takes config overrides as TOML values. Secrets are not put on its command line (anyone on
-/// the computer can read that): Codex is told which of its own environment variables to pass on.
+/// Codex takes config overrides as TOML values; how they are written is in pado-core (`registry`).
 fn codex_mcp_args(app: &AppHandle, o: &StartOptions) -> (Vec<String>, Vec<(String, String)>) {
-    let mut out = Vec::new();
-    let mut env = Vec::new();
-    for (key, s) in mcp_servers(app, o) {
-        let secrets = s.secret_values();
-        if s.url.is_empty() {
-            out.extend(["-c".into(), format!("mcp_servers.{key}.command={}", toml(&s.command))]);
-            out.extend(["-c".into(), format!("mcp_servers.{key}.args=[{}]", s.args.iter().map(|a| toml(a)).collect::<Vec<_>>().join(","))]);
-            for (k, v) in &s.env {
-                out.extend(["-c".into(), format!("mcp_servers.{key}.env.{k}={}", toml(v))]);
-            }
-            // Passed on under their own names, which is how Codex forwards them.
-            if !secrets.is_empty() {
-                out.extend(["-c".into(), format!("mcp_servers.{key}.env_vars=[{}]", secrets.iter().map(|(k, _)| toml(k)).collect::<Vec<_>>().join(","))]);
-                env.extend(secrets);
-            }
-        } else {
-            out.extend(["-c".into(), format!("mcp_servers.{key}.url={}", toml(&s.url))]);
-            for (h, v) in &s.headers {
-                out.extend(["-c".into(), format!("mcp_servers.{key}.http_headers.{h}={}", toml(v))]);
-            }
-            for (h, v) in secrets {
-                let var = secret_var(&key, &h);
-                out.extend(["-c".into(), format!("mcp_servers.{key}.env_http_headers.{h}={}", toml(&var))]);
-                env.push((var, v));
-            }
-        }
-        // Pado runs Codex with approval "never" (it can't be asked mid-run), which otherwise
-        // refuses every MCP tool call. These servers are Pado's own or ones the user confirmed
-        // when registering them, so their tools may run.
-        out.extend(["-c".into(), format!("mcp_servers.{key}.default_tools_approval_mode='approve'")]);
-    }
-    (out, env)
+    pado_core::registry::codex_args(mcp_servers(app, o))
 }
 
 /// For ACP session/new and session/load, which go over the agent's stdin, so secret values are put
@@ -434,12 +355,4 @@ pub fn agent_kill(state: State<AgentState>, id: String) -> Result<(), String> {
 
 pub fn kill(state: &AgentState, id: &str) {
     pado_core::agent::kill(state, id)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_secret_gets_a_variable_of_its_own() {
-        assert_eq!(super::secret_var("my-server", "X-Api-Key"), "PADO_MCP_MY_SERVER__X_API_KEY");
-    }
 }

@@ -18,6 +18,7 @@ pub mod places;
 pub mod proc;
 pub mod profiles;
 pub mod pty;
+pub mod registry;
 pub mod space;
 pub mod storage;
 pub mod taskstore;

@@ -260,6 +260,9 @@ impl Editor {
     /// system's own dialog, with the command and the folder in front of them. It is a program
     /// Pado will run after an agent's work, so no click inside the window can stand in for that.
     pub fn settings_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.workspace.as_ref().is_some_and(|w| w.view == View::Agents) {
+            return self.mcp_submit(window, cx);
+        }
         let Some(w) = self.workspace.as_mut() else { return false };
         if w.view != View::Settings || !w.typing {
             return false;
@@ -383,6 +386,71 @@ impl Editor {
         })
         .detach();
     }
+    /// An MCP server typed in the agents panel: nothing is kept until the user says yes in the
+    /// system's own dialog, with the exact command in front of them. It is a program every agent
+    /// run will start, so no click inside the window can stand in for that.
+    pub fn mcp_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(w) = self.workspace.as_mut() else { return false };
+        if w.view != View::Agents || !w.typing {
+            return false;
+        }
+        let Some(input) = w.input.as_ref() else { return false };
+        if input.marked.is_some() {
+            return true;
+        }
+        let checked = crate::workspace::parse_mcp(&input.text).and_then(|new| pado_core::registry::check_new(vec![], vec![new.clone()]).map(|(_, _, lines)| (new, lines)));
+        let (new, lines) = match checked {
+            Ok(found) => found,
+            Err(error) => {
+                w.error = error;
+                cx.notify();
+                return true;
+            }
+        };
+        let detail = format!("{}\n\n등록하면 에이전트를 시작할 때마다 이 명령이 실행돼요. 어느 폴더의 작업이든 넘겨요. 직접 고른 명령이 아니라면 취소하세요.", lines.join("\n"));
+        let answer = window.prompt(PromptLevel::Warning, "이 MCP 서버를 Pado에 등록할까요?", Some(&detail), &["등록하기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        match w.add_mcp(new) {
+                            Ok(()) => {
+                                w.input = None;
+                                w.typing = false;
+                                w.error.clear();
+                            }
+                            Err(error) => w.error = error,
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        true
+    }
+    /// Taking a server off the list also removes the secret values kept for it, which do not come
+    /// back, so the user is asked in the system's own dialog first.
+    pub fn remove_mcp_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.workspace.as_ref().and_then(|w| w.mcp.iter().find(|m| m.id == id)) else { return };
+        let after = if server.secrets.is_empty() { "목록에서 지워요. 다시 쓰려면 다시 등록해야 해요.".to_string() } else { format!("목록에서 지우고, 이 서버에 저장해 둔 비밀값({})도 자격 증명 관리자에서 지워요. 되돌릴 수 없어요.", server.secrets.join(", ")) };
+        let detail = format!("{}: {}\n\n{after}", server.name, server.summary());
+        let id = id.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "이 MCP 서버를 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.remove_mcp(&id) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn clear_done_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.as_ref() else { return };
         let Some(root) = w.root.clone() else { return };
@@ -478,6 +546,7 @@ impl Editor {
         let input = w.input.as_ref().map(|p| p.text.clone());
         let root = w.root.clone();
         let installed = w.installed.clone();
+        let mcp = w.mcp.clone();
         let chart = w.chart.clone();
         let review = w.review.clone();
         let writable = w.writable;
@@ -539,6 +608,48 @@ impl Editor {
                             }))
                     }))
                     .child(ui::muted("로그인은 터미널에서 해요: codex login, claude auth login. 다른 에이전트와 확장은 아직 호환 화면에서만 돼요.").text_size(px(12.)))
+                    .child(ui::section("MCP 서버"))
+                    .child(ui::muted("에이전트가 시작할 때 함께 띄우는 도구 서버예요. 켜 둔 서버는 어느 폴더의 작업에든 넘겨요. Pado의 코드 해도는 늘 함께 가요.").text_size(px(12.)))
+                    .when(mcp.is_empty(), |v| v.child(ui::muted("등록한 서버가 없어요.")))
+                    .children(mcp.into_iter().enumerate().map(|(i, m)| {
+                        let (off, on, gone) = (m.id.clone(), m.id.clone(), m.id.clone());
+                        ui::card()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(ui::dot(if m.enabled { p.ok } else { p.fg4 }))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(m.name.clone()))
+                                .child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if m.secrets.is_empty() { m.summary() } else { format!("{} · 비밀값 {}개", m.summary(), m.secrets.len()) })))
+                            .child(ui::segmented()
+                                .child(ui::segment(("native-mcp-off", i), "끔", !m.enabled).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.set_mcp(&off, false) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::segment(("native-mcp-on", i), "켬", m.enabled).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = w.set_mcp(&on, true) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                }))))
+                            .child(ui::icon_button(("native-mcp-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_mcp_dialog(&gone, window, cx))))
+                    }))
+                    .child(div().flex().child(ui::secondary("native-mcp-add", "MCP 서버 더하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.input = Some(ai::Prompt::default());
+                            w.typing = true;
+                            w.error.clear();
+                        }
+                        window.focus(&this.native_input_focus);
+                        cx.notify();
+                    }))))
+                    .child(ui::muted("켜고 끈 것은 다음에 시작하는 에이전트부터 적용돼요. 토큰 같은 비밀값이 필요한 서버는 아직 호환 화면에서 등록해요. 거기서 등록한 서버도 여기에 보여요.").text_size(px(12.)))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -905,7 +1016,7 @@ impl Editor {
                         .when(storage.as_ref().is_some_and(|(_, plan)| !plan.is_empty()), |v| v.child(ui::secondary("native-storage-clean", "정리하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clean_storage(window, cx)))))
                         .child(if measuring { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() }))
                     .child(ui::section("그 밖의 설정"))
-                    .child(ui::muted("스킬, MCP, 확장, 터미널 설정은 아직 호환 화면에 있어요."))
+                    .child(ui::muted("스킬, 확장, 터미널 설정은 아직 호환 화면에 있어요. MCP 서버는 에이전트 연결에 있어요."))
             })
             .when_some(pending, |v, request| {
                 v.child(
@@ -999,7 +1110,7 @@ impl Editor {
                     if let Some(w) = this.workspace.as_mut() {
                         w.typing = false;
                         // Leaving the box while writing a range, or a test command, gives it up.
-                        if w.ranging.take().is_some() | w.returning.take().is_some() || w.view == View::Settings {
+                        if w.ranging.take().is_some() | w.returning.take().is_some() || matches!(w.view, View::Settings | View::Agents) {
                             w.input = None;
                         }
                     }
@@ -1034,7 +1145,7 @@ impl Editor {
                 )
                 .child(body)
                 .when(
-                    matches!(view, View::Tasks | View::Board | View::Chart) || (view == View::Settings && editing),
+                    matches!(view, View::Tasks | View::Board | View::Chart) || (matches!(view, View::Settings | View::Agents) && editing),
                     |panel| {
                         panel.when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title)))
                         .child(
@@ -1079,6 +1190,7 @@ impl Editor {
                                         View::Board => "할 일 적기".to_string(),
                                         View::Chart => "함수·타입 이름으로 찾기".to_string(),
                                         View::Settings => "테스트 명령 (예: npm test)".to_string(),
+                                        View::Agents => "이름 = 명령 (예: docs = npx -y @acme/docs-mcp)".to_string(),
                                         _ => "에이전트에게 요청하기".to_string(),
                                     },
                                 }))
@@ -1091,7 +1203,7 @@ impl Editor {
                                             View::Board if goal_mode => "Enter 목표 쪼개기 · Esc 편집기로",
                                             View::Board => "Enter 적기 · Esc 편집기로",
                                             View::Chart => "Enter 찾기 · 비우고 Enter 전체 · Esc 편집기로",
-                                            View::Settings => "Enter 확인 창 열기 · Esc 그만두기",
+                                            View::Settings | View::Agents => "Enter 확인 창 열기 · Esc 그만두기",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",
                                         }))
                                         .child(
@@ -1106,7 +1218,7 @@ impl Editor {
                                                 .rounded(px(8.))
                                                 .bg(c(if has_text { p.accent } else { p.raised }))
                                                 .cursor(CursorStyle::PointingHand)
-                                                .child(ui::icon(match view { View::Chart => "search", View::Board => "plus", View::Settings => "check", _ => "arrow-up" }, 16., if has_text { p.accent_fg } else { p.fg3 }))
+                                                .child(ui::icon(match view { View::Chart => "search", View::Board => "plus", View::Settings | View::Agents => "check", _ => "arrow-up" }, 16., if has_text { p.accent_fg } else { p.fg3 }))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {

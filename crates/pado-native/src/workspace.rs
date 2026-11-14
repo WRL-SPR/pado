@@ -60,6 +60,8 @@ pub struct Workspace {
     pub measuring: bool,
     /// What the last clean-up did, in a line.
     pub cleaned: String,
+    /// The MCP servers the user registered, on or off (`pado_core::registry`). Not per folder.
+    pub mcp: Vec<pado_core::registry::McpServer>,
     pub agent: String,
     pub profile: String,
     profiles_loading: bool,
@@ -367,6 +369,7 @@ impl Workspace {
             storage: None,
             measuring: false,
             cleaned: String::new(),
+            mcp: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
             permissions: VecDeque::new(),
@@ -377,6 +380,7 @@ impl Workspace {
             plan_stamp: String::new(),
             plan_pending: false,
         };
+        this.mcp = pado_core::registry::load(&*this.host).mcp;
         // What task browsers fetched for themselves is cleared as the app starts: it comes back
         // when wanted and nothing else is touched (`storage::clear_rebuildable`).
         let host = this.host.clone();
@@ -553,30 +557,35 @@ impl Workspace {
                     .to_string_lossy()
                     .to_string();
                 let mut env = vec![];
+                if exe.contains('\'') {
+                    return Err("실행 경로에 작은따옴표가 있어요".into());
+                }
+                // Pado's read-only chart, then the servers the user registered and left on. The
+                // chart's capability and any stored secret go by environment, never on a command
+                // line or into a file (`pado_core::registry`).
+                let chart = pado_core::registry::McpServer {
+                    id: "pado-chart".into(),
+                    name: "chart".into(),
+                    command: if kind == "codex" { exe.replace('\\', "/") } else { exe },
+                    args: vec!["--mcp-chart".into()],
+                    enabled: true,
+                    given: std::collections::BTreeMap::from_iter(capability).into_iter().collect(),
+                    ..Default::default()
+                };
+                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(pado_core::registry::enabled(&*host)).collect());
                 if kind == "codex" {
                     args.pop();
-                    // The only attached MCP server is Pado's read-only chart. Capabilities stay in env.
-                    env.extend(capability.clone());
-                    if exe.contains('\'') {
-                        return Err("실행 경로에 작은따옴표가 있어요".into());
-                    }
-                    args.extend([
-                        "-c".into(),
-                        format!("mcp_servers.chart.command='{}'", exe.replace('\\', "/")),
-                        "-c".into(),
-                        "mcp_servers.chart.args=['--mcp-chart']".into(),
-                        "-c".into(),
-                        "mcp_servers.chart.env_vars=['PADO_CHART_ADDRESS','PADO_CHART_KEY']".into(),
-                        "-c".into(),
-                        "mcp_servers.chart.default_tools_approval_mode='approve'".into(),
-                        "-".into(),
-                    ]);
+                    let (more, vars) = pado_core::registry::codex_args(servers);
+                    args.extend(more);
+                    args.push("-".into());
+                    env.extend(vars);
                 } else {
                     // Windows .cmd shims do not preserve inline JSON; keep only env references on disk.
-                    env.extend(capability);
+                    let (servers, vars) = pado_core::registry::claude_config(servers);
+                    env.extend(vars);
                     let config = host.data.join("mcp").join(format!("claude-mcp-{id}.json"));
                     std::fs::create_dir_all(config.parent().unwrap()).map_err(|e| e.to_string())?;
-                    std::fs::write(&config,json!({"mcpServers":{"chart":{"command":exe,"args":["--mcp-chart"],"env":{"PADO_CHART_ADDRESS":"${PADO_CHART_ADDRESS}","PADO_CHART_KEY":"${PADO_CHART_KEY}"}}}}).to_string()).map_err(|e|e.to_string())?;
+                    std::fs::write(&config, json!({"mcpServers": servers}).to_string()).map_err(|e| e.to_string())?;
                     args.extend(["--mcp-config".into(), config.to_string_lossy().to_string()]);
                 }
                 let program = agent::on_path(&kind)
@@ -696,6 +705,24 @@ impl Workspace {
             json!({"behavior":"deny","message":"사용자가 거부했어요"})
         };
         agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":p["request_id"],"response":response}}).to_string())
+    }
+    /// Registers an MCP server every agent run is handed from then on. **The caller has already
+    /// had the user confirm the exact command in the system's own dialog** (`Editor::mcp_submit`).
+    pub fn add_mcp(&mut self, new: pado_core::registry::NewMcp) -> Result<(), String> {
+        let (agents, mcp, _) = pado_core::registry::check_new(vec![], vec![new])?;
+        self.mcp = pado_core::registry::add_confirmed(&*self.host, agents, mcp)?.mcp;
+        Ok(())
+    }
+    /// Off: still listed, no longer handed to agents. Runs nothing new, so nothing is asked.
+    pub fn set_mcp(&mut self, id: &str, on: bool) -> Result<(), String> {
+        self.mcp = pado_core::registry::set_enabled(&*self.host, id, on)?.mcp;
+        Ok(())
+    }
+    /// Takes a server off the list, with the secret values stored for it. **Called after the
+    /// system's own dialog** (`Editor::remove_mcp_dialog`): those values do not come back.
+    pub fn remove_mcp(&mut self, id: &str) -> Result<(), String> {
+        self.mcp = pado_core::registry::remove(&*self.host, id)?.mcp;
+        Ok(())
     }
     pub fn query_chart(&mut self, goal: String) {
         let Some(root) = self.root.clone() else {
@@ -1680,6 +1707,26 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
     Ok(
         json!({"stored_tasks_loaded":tasks,"board_items_loaded":items,"graph_nodes":w.chart["nodes"].as_array().map(Vec::len),"gui_verified":false}),
     )
+}
+
+/// What was typed to add an MCP server: "이름 = 명령", or "이름 = https://…" for a remote one.
+pub fn parse_mcp(line: &str) -> Result<pado_core::registry::NewMcp, String> {
+    let shape = "이름 = 명령 꼴로 적어 주세요 (예: docs = npx -y @acme/docs-mcp)";
+    let (name, what) = line.split_once('=').map(|(n, w)| (n.trim(), w.trim())).filter(|(n, w)| !n.is_empty() && !w.is_empty()).ok_or(shape)?;
+    let remote = what.starts_with("http://") || what.starts_with("https://");
+    Ok(pado_core::registry::NewMcp { name: name.into(), command: if remote { String::new() } else { what.into() }, url: if remote { what.into() } else { String::new() }, ..Default::default() })
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    #[test]
+    fn reads_a_typed_server() {
+        let m = super::parse_mcp(" docs = npx -y @acme/docs --mode=fast ").unwrap();
+        assert_eq!((m.name.as_str(), m.command.as_str(), m.url.as_str()), ("docs", "npx -y @acme/docs --mode=fast", ""));
+        let m = super::parse_mcp("far=https://mcp.example.com/mcp").unwrap();
+        assert_eq!((m.name.as_str(), m.command.as_str(), m.url.as_str()), ("far", "", "https://mcp.example.com/mcp"));
+        assert!(super::parse_mcp("npx -y x").is_err() && super::parse_mcp(" = x").is_err() && super::parse_mcp("x = ").is_err());
+    }
 }
 
 #[cfg(test)]
