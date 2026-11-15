@@ -1810,6 +1810,8 @@ impl Workspace {
         Ok(())
     }
     pub fn request_review(&mut self) {
+        // Said plainly that it is about the task's last turn: the folder may well have other changes.
+        const NO_TURN_CHANGES: &str = "이 작업의 마지막 차례에 바뀐 파일이 없어요";
         let Some(task) = self.active() else { return };
         let task_id = task["id"].clone();
         let snapshot = task["state"]["nativeSnapshot"].as_str().map(str::to_string);
@@ -1832,7 +1834,7 @@ impl Workspace {
                 let root_text = root.to_string_lossy();
                 let changes = pado_core::checkpoint::diff(&*host, &root_text, &snapshot)?;
                 if changes.is_empty() {
-                    return Ok("바뀐 파일이 없어요".into());
+                    return Ok(NO_TURN_CHANGES.into());
                 }
                 // Each changed file with its diff: the changed blocks with a few lines around them.
                 let files: Vec<Value> = changes.iter().take(REVIEW_FILES).filter(|change| pado_core::places::inside(&root, &root.join(&change.path))).map(|change| {
@@ -1843,7 +1845,7 @@ impl Workspace {
                 host.emit("native-review-files", json!({"id": task_id, "files": files}));
                 Ok(format!("이 차례에 바뀐 파일 {}개{}", changes.len(), if changes.len() > REVIEW_FILES { format!(" · 앞의 {REVIEW_FILES}개만 보여요") } else { String::new() }))
             })();
-            if result.is_err() || result.as_deref() == Ok("바뀐 파일이 없어요") {
+            if result.is_err() || result.as_deref() == Ok(NO_TURN_CHANGES) {
                 host.emit("native-review-files", json!({"id": task_id, "files": []}));
             }
             host.emit(

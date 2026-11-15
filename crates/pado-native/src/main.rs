@@ -2167,7 +2167,8 @@ impl Render for Editor {
         div().flex_1().min_h(px(0.)).flex().flex_row().pr(px(ui::GAP)).child(rail).child(
         div().flex_1().min_w(px(0.)).h_full().flex().flex_row().children(side).children(left_gap).child(
         // The editor, and under it the terminal while it is shown.
-        div().when(board_space, |v| v.hidden()).flex_1().min_w(px(0.)).h_full().flex().flex_col().gap(px(ui::GAP)).child(
+        // Hidden last: `flex()` after `hidden()` would show it again, as a sliver beside the wide board.
+        div().flex_1().min_w(px(0.)).h_full().flex().flex_col().gap(px(ui::GAP)).when(board_space, |v| v.hidden()).child(
         ui::panel()
             .flex_1()
             .min_h(px(0.))

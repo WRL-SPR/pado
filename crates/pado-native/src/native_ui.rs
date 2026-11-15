@@ -1130,6 +1130,8 @@ impl Editor {
         // Who the folder's record would give a new task to, when it says enough.
         let advised_plain = w.advice_plain();
         // Agents a comparison can be given to, and whether each is picked.
+        // The agents a new task can be given to, and the one chosen now.
+        let ready_agents: Vec<(String, String, bool)> = w.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), *id == w.agent)).collect();
         let compare_agents: Vec<(String, String, bool)> = w.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), w.compare_picks.contains(id))).collect();
         let compare_picked = w.compare_picks.len();
         // The comparison the selected task belongs to: its candidates, the one chosen, and whether this one can be decided on.
@@ -2101,6 +2103,13 @@ impl Editor {
                         })))
                         .child(ui::secondary("native-leftovers-drop", "버리기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.drop_leftovers_dialog(window, cx)))))))
                 .when(leftovers == 0 && !leftover_note.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(leftover_note.clone())))
+                // Who a new task goes to: chosen here, where the task is started, not only in the settings.
+                .when(chat_options && ready_agents.len() >= 2, |v| v.child(div().flex().flex_col().items_start().gap(px(6.))
+                    .child(div().text_size(px(12.)).text_color(c(p.fg2)).child("새 작업을 맡을 에이전트"))
+                    .child(ui::segmented().flex_wrap().max_w_full().children(ready_agents.iter().enumerate().map(|(i, (id, name, on))| {
+                        let kind = id.clone();
+                        ui::segment(("native-agent-pick", i), name.clone(), *on).tooltip(ui::tip("다음에 시작하는 새 작업부터 이 에이전트가 맡아요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.choose_agent(&kind); } cx.notify(); }))
+                    })))))
                 .when(chat_options, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("브라우저 도구"))
                     .child(ui::segmented()
@@ -2111,9 +2120,10 @@ impl Editor {
                     .child(ui::segmented()
                         .child(ui::segment("native-place-folder", "이 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
                         .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); }))))))
-                .when(copy_ok && compare_agents.len() >= 2, |v| v.child(div().flex().items_center().gap(px(10.))
-                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(if compare_picked >= 2 { format!("{compare_picked}개로 비교해요") } else { "여러 에이전트로 비교".to_string() }))
-                    .child(ui::segmented().children(compare_agents.iter().enumerate().map(|(i, (id, name, on))| {
+                // The label over the choices: beside them it had no room left in the narrow panel.
+                .when(copy_ok && compare_agents.len() >= 2, |v| v.child(div().flex().flex_col().items_start().gap(px(6.))
+                    .child(div().text_size(px(12.)).text_color(c(p.fg2)).child(if compare_picked >= 2 { format!("{compare_picked}개로 비교해요") } else { "여러 에이전트로 비교".to_string() }))
+                    .child(ui::segmented().flex_wrap().max_w_full().children(compare_agents.iter().enumerate().map(|(i, (id, name, on))| {
                         let kind = id.clone();
                         ui::segment(("native-compare-pick", i), name.clone(), *on).tooltip(ui::tip("고른 에이전트마다 같은 요청을 따로 복사본에서 시켜요. 둘 이상 고르면 비교가 돼요 (셋까지) · 수정 허용이어야 해요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.toggle_compare(&kind); } cx.notify(); }))
                     }))))))
