@@ -251,7 +251,8 @@ pub struct ScoreTable {
 }
 
 /// The seconds a task's turns took, added up: from each request to the last thing said before
-/// the next one. Read from the items' ids, which carry the time they were made.
+/// the next one, less the time its questions waited for the user's answer (`waitedMs`). Read
+/// from the items' ids, which carry the time they were made.
 fn turn_seconds(task: &Value) -> u64 {
     let at = |item: &Value| item["id"].as_str().and_then(|id| id.strip_prefix("n-")).and_then(|ms| ms.parse::<u64>().ok());
     let (mut total, mut began, mut last) = (0u64, None, None);
@@ -264,7 +265,7 @@ fn turn_seconds(task: &Value) -> u64 {
             last = Some(time);
         }
     }
-    (total + began.zip(last).map_or(0, |(from, to)| to.saturating_sub(from))) / 1000
+    (total + began.zip(last).map_or(0, |(from, to)| to.saturating_sub(from))).saturating_sub(task["state"]["waitedMs"].as_u64().unwrap_or(0)) / 1000
 }
 
 /// How many agents one comparison may give the same request to.
@@ -2007,6 +2008,13 @@ impl Workspace {
         let p = self.pending.take().ok_or("기다리는 권한 요청이 없어요")?;
         self.pending = self.permissions.pop_front();
         let run = p["run"].as_str().ok_or("작업 id 없음")?;
+        // How long the question waited is kept with the task and left out of its working time.
+        if let (Some(asked), Some((task_id, _))) = (p["asked"].as_u64(), self.runs.get(run)) {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == task_id.as_str()) {
+                let waited = task["state"]["waitedMs"].as_u64().unwrap_or(0) + now().saturating_sub(asked);
+                task["state"]["waitedMs"] = json!(waited);
+            }
+        }
         // An ACP agent is answered with one of the options it offered.
         if !p["acp"].is_null() {
             return agent::send(&self.state, run, crate::acp::answer(&p["request_id"], &p["acp"], allow));
@@ -3736,6 +3744,8 @@ impl Workspace {
                             }
                             Step::Ask(mut ask) => {
                                 ask["run"] = json!(run);
+                                // When it was asked: the wait for an answer is the user's time, not the agent's.
+                                ask["asked"] = json!(now());
                                 if self.permissions.len() >= 32 || ask["input"].to_string().len() > 128 * 1024 {
                                     let _ = agent::send(&self.state, run, crate::acp::answer(&ask["request_id"], &ask["acp"], false));
                                 } else if self.pending.is_none() {
@@ -3787,7 +3797,7 @@ impl Workspace {
                 if message["type"] == "control_request"
                     && message["request"]["subtype"] == "can_use_tool"
                 {
-                    let ask = json!({"run":run,"request_id":message["request_id"],"tool":message["request"]["tool_name"],"input":message["request"]["input"]});
+                    let ask = json!({"run":run,"request_id":message["request_id"],"tool":message["request"]["tool_name"],"input":message["request"]["input"],"asked":now()});
                     if self.permissions.len() >= 32 || ask["input"].to_string().len() > 128 * 1024 {
                         let _=agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":{"behavior":"deny","message":"권한 요청 대기 한도 초과"}}}).to_string());
                     } else if self.pending.is_none() {
@@ -4464,6 +4474,10 @@ mod tests {
         // Two turns: 12 s and 3 s. The wait between them, and a request never answered, don't count.
         let task = json!({"state": {"items": [item("user", 1_000), item("text", 5_000), item("notice", 13_000), item("user", 100_000), item("text", 103_900), item("user", 200_000)]}});
         assert_eq!(turn_seconds(&task), 15);
+        // Time a question waited for the user's answer is not the agent's.
+        let asked = json!({"state": {"waitedMs": 9_000, "items": [item("user", 1_000), item("text", 21_000)]}});
+        assert_eq!(turn_seconds(&asked), 11);
+        assert_eq!(turn_seconds(&json!({"state": {"waitedMs": 99_000, "items": [item("user", 1_000), item("text", 21_000)]}})), 0);
         assert_eq!(turn_seconds(&json!({"state": {"items": []}})), 0);
         assert_eq!(turn_seconds(&json!({"state": {"items": [{"kind": "text", "id": "odd"}]}})), 0);
     }
