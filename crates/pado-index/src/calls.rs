@@ -289,12 +289,18 @@ impl Graph {
         graph
     }
 
+    /// The nodes a name stands for: a function of that name, a method of that name whatever
+    /// type it is on, every method of a type of that name, or `Type.method` in full. A node is
+    /// named `path::function` or `path::Type.method`.
     pub fn matching(&self, name: &str) -> Vec<String> {
         let mut names: Vec<_> = self
             .outgoing
             .keys()
             .chain(self.incoming.keys())
-            .filter(|k| *k == name || k.rsplit("::").next() == Some(name))
+            .filter(|k| {
+                let last = k.rsplit("::").next().unwrap_or(k);
+                *k == name || last == name || last.split_once('.').is_some_and(|(owner, method)| owner == name || method == name)
+            })
             .cloned()
             .collect();
         names.sort();
@@ -361,6 +367,27 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A type's name finds its methods, a method's name finds it on whatever type, and the full
+    /// `Type.method` still finds the one.
+    #[test]
+    fn a_name_finds_functions_methods_and_a_types_methods() {
+        let mut index = Index::default();
+        index.update("keys.rs", "pub struct Keystroke;
+impl Keystroke {
+    pub fn parse(text: &str) -> Keystroke { helper(); Keystroke }
+    pub fn unparse(&self) -> String { helper(); String::new() }
+}
+pub fn helper() {}
+pub fn parse() { helper(); }
+");
+        let graph = Graph::build(&index);
+        assert_eq!(graph.matching("Keystroke"), ["keys.rs::Keystroke.parse", "keys.rs::Keystroke.unparse"]);
+        assert_eq!(graph.matching("parse"), ["keys.rs::Keystroke.parse", "keys.rs::parse"]);
+        assert_eq!(graph.matching("Keystroke.parse"), ["keys.rs::Keystroke.parse"]);
+        assert_eq!(graph.matching("helper"), ["keys.rs::helper"]);
+        assert!(graph.matching("Key").is_empty() && graph.matching("stroke").is_empty());
+    }
+
     #[test]
     fn typescript_import_aliases_and_rust_module_calls_keep_their_evidence() {
         let mut index = Index::default();
