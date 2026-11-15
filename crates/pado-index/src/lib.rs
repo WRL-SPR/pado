@@ -31,6 +31,8 @@ const CHUNK: usize = 16;
 const STRIDE: usize = 8;
 /// Files larger than this are generated or data, not something to complete from.
 const MAX_FILE: u64 = 400_000;
+/// The most threads a folder is indexed with.
+const BUILD_THREADS: usize = 8;
 const RECENT: usize = 8;
 
 const SOURCE: [&str; 34] = [
@@ -299,40 +301,62 @@ impl Index {
                 paths.push(norm_path(rel));
             }
         }
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(paths.len().max(1));
-        let per = paths.len().div_ceil(threads).max(1);
-        let parsed: Vec<Parsed> = std::thread::scope(|scope| {
-            let handles: Vec<_> = paths
-                .chunks(per)
-                .map(|part| {
-                    scope.spawn(move || {
-                        let mut parsers = symbols::Parsers::default();
-                        part.iter()
-                            // Not text (or not UTF-8): nothing to complete from.
-                            // The text is let go as soon as it is parsed: the folder has it.
-                            .filter_map(|rel| std::fs::read_to_string(root.join(rel)).ok().map(|text| {
-                                let mut parsed = parse(&mut parsers, rel.clone(), text);
-                                parsed.0.held = None;
-                                parsed
-                            }))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        });
+        // Not every core: each parsing thread leaves its working memory behind in the process
+        // (measured on 12 MB of source: 53 MB with one thread, 61 with four, 77 with 24), and
+        // past a few threads the build gains little.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(BUILD_THREADS).min(paths.len().max(1));
         let folder: Arc<Path> = Arc::from(root);
         let mut index = Index { folder: Some(folder.clone()), ..Index::default() };
-        for mut p in parsed {
-            p.0.folder = Some(folder.clone());
-            index.insert(p);
+        // Each file's place is given out in the order the folder was walked, so the index comes
+        // out the same however the threads take their turns.
+        for path in &paths {
+            index.by_path.insert(path.clone(), index.files.len() as u32);
+            index.files.push(None);
         }
-        // Lists grown one push at a time hold room they will not use: across a big folder that
-        // is a good part of the index.
+        // Files are parsed on all cores and put in as they come, a few waiting at most. Parsed
+        // files held until all were done cost several times the finished index while it was
+        // built, and that memory did not go back to the system afterwards.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (send, receive) = std::sync::mpsc::sync_channel::<Parsed>(threads * 2);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let (send, next, paths) = (send.clone(), &next, &paths);
+                scope.spawn(move || {
+                    let mut parsers = symbols::Parsers::default();
+                    while let Some(rel) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        // Not text (or not UTF-8): nothing to complete from.
+                        let Ok(text) = std::fs::read_to_string(root.join(rel)) else { continue };
+                        let mut parsed = parse(&mut parsers, rel.clone(), text);
+                        // The text is let go as soon as it is parsed: the folder has it.
+                        parsed.0.held = None;
+                        if send.send(parsed).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(send);
+            for mut parsed in receive {
+                parsed.0.folder = Some(folder.clone());
+                index.insert(parsed);
+            }
+        });
+        // A file that could not be read gives its place back.
+        let unread: Vec<String> = index.by_path.iter().filter(|(_, id)| index.files[**id as usize].is_none()).map(|(path, _)| path.clone()).collect();
+        for path in unread {
+            if let Some(id) = index.by_path.remove(&path) {
+                index.vacant.push(id);
+            }
+        }
+        index.vacant.sort_unstable_by(|a, b| b.cmp(a));
+        // In file order, as if the files had been put in one after another; and lists grown one
+        // push at a time hold room they will not use.
         for list in index.postings.values_mut() {
+            list.sort_unstable();
             list.shrink_to_fit();
         }
         for list in index.names.values_mut() {
+            list.sort_unstable();
             list.shrink_to_fit();
         }
         index.postings.shrink_to_fit();
