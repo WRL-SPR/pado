@@ -113,6 +113,9 @@ fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String> {
     if of(Why::OldLog).count() > 0 {
         lines.push(format!("{}일 지난 관문 기록 {}개 ({})", pado_core::storage::GATE_LOG_DAYS, of(Why::OldLog).count(), size_text(total(Why::OldLog))));
     }
+    if of(Why::SignedIn).count() > 0 {
+        lines.push(format!("Edge가 내 계정으로 저절로 로그인한 작업 브라우저 프로필 {}개 ({}, 동기화된 비밀번호·기록이 들어 있을 수 있어요)", of(Why::SignedIn).count(), size_text(total(Why::SignedIn))));
+    }
     if of(Why::UnusedTool).count() > 0 {
         lines.push(format!("{}일 넘게 쓰지 않은 데스크톱 도구 ({}, 필요하면 다시 받아요)", pado_core::desktop::UNUSED_DAYS, size_text(total(Why::UnusedTool))));
     }

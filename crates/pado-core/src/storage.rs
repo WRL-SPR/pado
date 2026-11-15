@@ -93,6 +93,10 @@ pub enum Why {
     /// The desktop tool Pado fetched, unused for [`crate::desktop::UNUSED_DAYS`]: fetched again
     /// when wanted.
     UnusedTool,
+    /// A task's browser profile that Edge signed in to the user's own account by itself (before
+    /// task browsers were started with that turned off, 2026-11-15): it may hold what the account
+    /// syncs, saved passwords included. Offered whatever the task's state.
+    SignedIn,
 }
 
 /// One thing a clean-up would remove.
@@ -162,6 +166,17 @@ fn snapshots(repo: &Path) -> Vec<PathBuf> {
     refs.into_iter().map(|(_, path)| path).collect()
 }
 
+/// Whether a task's browser profile is signed in to an account (Edge's own record of it; nothing
+/// the account holds is read).
+fn signed_in(dir: &Path) -> bool {
+    ["profile", "light"].iter().any(|p| {
+        std::fs::read_to_string(dir.join(p).join("Default").join("Preferences"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|prefs| prefs["account_info"].as_array().is_some_and(|a| !a.is_empty()))
+    })
+}
+
 /// What a clean-up would remove as of `now`, and why. Reads only.
 pub fn plan(host: &dyn Host, now: SystemTime) -> Result<Vec<Removal>, String> {
     let base = host.data_dir()?;
@@ -171,6 +186,10 @@ pub fn plan(host: &dyn Host, now: SystemTime) -> Result<Vec<Removal>, String> {
     for entry in std::fs::read_dir(base.join("browser")).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !entry.path().is_dir() || OWN_PROFILES.contains(&name.as_str()) {
+            continue;
+        }
+        if signed_in(&entry.path()) {
+            out.push(Removal { why: Why::SignedIn, bytes: measure(&entry.path()).0, path: entry.path(), count: 1 });
             continue;
         }
         let why = if !known.contains(name.as_str()) {
@@ -258,7 +277,7 @@ pub fn clean(host: &dyn Host, plan: &[Removal]) -> Result<Cleaned, String> {
     let mut done = Cleaned::default();
     for item in plan {
         let home = base.join(match item.why {
-            Why::NoTask | Why::IdleTask | Why::Rebuildable => "browser",
+            Why::NoTask | Why::IdleTask | Why::Rebuildable | Why::SignedIn => "browser",
             Why::OldLog => "gate-log",
             Why::OldSnapshots => "checkpoints",
             Why::UnusedTool => "tools",
@@ -270,7 +289,7 @@ pub fn clean(host: &dyn Host, plan: &[Removal]) -> Result<Cleaned, String> {
         }
         let gone = match item.why {
             // A driver in use is held open and refuses the rename: left whole, like a profile.
-            Why::NoTask | Why::IdleTask | Why::UnusedTool => {
+            Why::NoTask | Why::IdleTask | Why::UnusedTool | Why::SignedIn => {
                 let aside = home.join(format!("{name}.removing"));
                 std::fs::rename(&item.path, &aside).and_then(|()| std::fs::remove_dir_all(&aside)).is_ok()
             }
@@ -396,6 +415,28 @@ mod tests {
         assert_eq!(snapshots(&base.join("checkpoints/ffff")).len(), SNAPSHOTS_KEPT);
         // Nothing left to do.
         assert!(plan(&host, much_later).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_profile_signed_in_to_the_users_account_is_offered() {
+        let base = std::env::temp_dir().join(format!("pado-storage-signed-{}", std::process::id()));
+        let host = DirHost(base.clone());
+        let prefs = |dir: &str, accounts: &str| {
+            let d = base.join("browser").join(dir).join("profile").join("Default");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("Preferences"), format!(r#"{{"account_info": {accounts}}}"#)).unwrap();
+        };
+        prefs("t-signed", r#"[{"email": "x"}]"#);
+        prefs("t-clean", "[]");
+        prefs("personal", r#"[{"email": "x"}]"#);
+        let plan = plan(&host, SystemTime::now()).unwrap();
+        let signed: Vec<_> = plan.iter().filter(|r| r.why == Why::SignedIn).collect();
+        // Only the task's signed-in profile: never one without an account, never the user's own.
+        assert_eq!(signed.len(), 1);
+        assert!(signed[0].path.ends_with("t-signed"));
+        assert_eq!(clean(&host, &plan.iter().filter(|r| r.why == Why::SignedIn).cloned().collect::<Vec<_>>()).unwrap().removed, 1);
+        assert!(!base.join("browser").join("t-signed").exists() && base.join("browser").join("personal").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

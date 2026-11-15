@@ -47,6 +47,13 @@ fn args(profile: &std::path::Path, port: u16) -> Vec<String> {
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--disable-component-update".into(),
+        // Never the user's account. Without these, Edge signs a new profile in with the Windows
+        // account by itself and syncs it: on 2026-11-15 a fresh task profile held the user's 90
+        // saved passwords, 607 history entries and favourites. `msImplicitSignin` stops the
+        // sign-in (`msEdgeImplicitSignin` does not); `--disable-sync` stops syncing should one
+        // happen anyway.
+        "--disable-features=msImplicitSignin".into(),
+        "--disable-sync".into(),
         // The window is often behind Pado's. A browser that stops drawing when it is covered
         // never tells the tool a button has settled, and every click then times out.
         "--disable-backgrounding-occluded-windows".into(),
@@ -340,7 +347,7 @@ impl Drop for Light {
 fn light_args(profile: &std::path::Path, port: u16) -> Vec<String> {
     let mut list = args(profile, port);
     let page = list.pop();
-    list.extend(["--headless=new", "--blink-settings=imagesEnabled=false", "--mute-audio", "--disable-extensions", "--disable-sync"].map(String::from));
+    list.extend(["--headless=new", "--blink-settings=imagesEnabled=false", "--mute-audio", "--disable-extensions"].map(String::from));
     list.extend(page);
     list
 }
@@ -428,6 +435,8 @@ mod tests {
         assert!(!list.iter().any(|a| a.contains("remote-debugging-address")) && list.contains(&"--disable-component-update".to_string()));
         // It keeps drawing while another window covers it.
         assert!(list.contains(&"--disable-backgrounding-occluded-windows".to_string()));
+        // Never signed in to the user's account, never syncing it.
+        assert!(list.contains(&"--disable-features=msImplicitSignin".to_string()) && list.contains(&"--disable-sync".to_string()));
         // The light one has no window and fetches no images; the page to open stays last.
         let light = light_args(std::path::Path::new("C:/data/browser/t1/light"), 9334);
         assert!(light.contains(&"--headless=new".to_string()) && light.contains(&"--blink-settings=imagesEnabled=false".to_string()) && light.contains(&"--remote-debugging-port=9334".to_string()));
@@ -458,6 +467,27 @@ mod tests {
         let r = beside(off, screen);
         assert!(r.x >= 0 && r.y >= 0 && r.x + r.width <= 2560 && r.y + r.height <= 1400);
         assert!(show(&Browsers::default(), "none").is_err());
+    }
+
+    /// Starts a real task browser and waits: its new profile must hold no account and nothing
+    /// synced from the user's own Edge. Opens a window, so not run by default.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_task_browser_never_signs_in_to_the_users_account() {
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-signin-{}", std::process::id())));
+        let browsers = Browsers::default();
+        ensure(&host, &browsers, "signin-test").unwrap();
+        std::thread::sleep(Duration::from_secs(25));
+        let default = crate::space::browser_dir(&host, Some("signin-test")).unwrap().join("profile").join("Default");
+        let prefs: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(default.join("Preferences")).unwrap()).unwrap();
+        let accounts = prefs["account_info"].as_array().map(|a| a.len()).unwrap_or(0);
+        let bookmarks = std::fs::read_to_string(default.join("Bookmarks")).unwrap_or_default();
+        close(&browsers, "signin-test");
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&host.0);
+        assert_eq!(accounts, 0, "the task browser signed in to an account");
+        assert!(!bookmarks.contains("\"type\": \"url\""), "the task browser has synced favourites");
     }
 
     #[cfg(windows)]
