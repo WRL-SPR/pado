@@ -1125,6 +1125,8 @@ impl Editor {
         let revert_undo = w.revert_undo.as_ref().filter(|(task, ..)| w.selected.as_deref() == Some(task.as_str())).map(|(_, path, _)| path.clone());
         let writable = w.writable;
         let (copy_new, copy_ok) = (w.copy_new, w.copy_ok);
+        // Who the folder's record would give a new task to, when it says enough.
+        let advised_plain = w.advice_plain();
         // Agents a comparison can be given to, and whether each is picked.
         let compare_agents: Vec<(String, String, bool)> = w.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), w.compare_picks.contains(id))).collect();
         let compare_picked = w.compare_picks.len();
@@ -2231,7 +2233,8 @@ impl Editor {
                     v.child(
                         div().py(px(14.)).flex().flex_col().gap(px(4.))
                             .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 할까요?"))
-                            .child(ui::muted(format!("아래에 적으면 {agent_name}에게 새 작업으로 넘겨요. 에이전트는 {}", if writable { "파일을 고칠 수 있어요." } else { "읽기만 해요. 고치게 하려면 수정 허용을 골라요." }))),
+                            .child(ui::muted(format!("아래에 적으면 {agent_name}에게 새 작업으로 넘겨요. 에이전트는 {}", if writable { "파일을 고칠 수 있어요." } else { "읽기만 해요. 고치게 하려면 수정 허용을 골라요." })))
+                            .when_some(advised_plain, |v, (who, good, seen)| v.child(div().pt(px(4.)).text_size(px(12.)).text_color(c(p.fg3)).child(format!("이 폴더의 기록으로는 {who}가 한 번에 끝낸 일이 많아요 ({good}/{seen}). 정하는 것은 사용자예요.")))),
                     )
                 })
                 .when_some(talk.filter(|_| !overview), |v, talk| {

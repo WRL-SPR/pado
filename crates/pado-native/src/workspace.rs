@@ -1776,8 +1776,13 @@ impl Workspace {
             return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
         }
         let (root, path, _, cwd) = self.copy_of(id)?;
+        // Changes nobody brought in go with the copy: that work was not wanted.
+        let thrown = pado_core::worktree::unapplied(&path).is_ok_and(|waiting| !waiting.is_empty());
         pado_core::worktree::remove_copy(&*self.host, &root, &path, Some(&cwd))?;
         self.patch_copy(id, json!({"state": "removed", "result": null}));
+        if thrown {
+            self.note_direct(id, false, "discarded");
+        }
         Ok(())
     }
     pub fn remove_task(&mut self, id: &str) -> Result<(), String> {
@@ -1890,6 +1895,9 @@ impl Workspace {
         let place = task_place(&*self.host, task, &open)?;
         self.revert_armed = None;
         let back = pado_core::checkpoint::restore(&*self.host, &place, &snapshot)?;
+        if !back.files.is_empty() {
+            self.note_direct(&id, false, "reverted");
+        }
         self.revert_undo = Some((id, String::new(), back.undo));
         self.candidates_stale = true;
         self.request_review();
@@ -2803,6 +2811,28 @@ impl Workspace {
             Err(error) => self.error = error,
         }
     }
+    /// What the user did with the work of a task given directly (not a board item's, not a
+    /// comparison's candidate: those are recorded where they are decided): brought in, or put
+    /// back, or thrown away. The plainest signal there is of whether the work was wanted.
+    fn note_direct(&mut self, task_id: &str, good: bool, how: &str) {
+        let Some(task) = self.tasks.iter().find(|t| t["id"] == task_id) else { return };
+        if task["compare"]["group"].is_string() || self.board.items.iter().any(|i| i.session == task_id) {
+            return;
+        }
+        let title = task["title"].as_str().unwrap_or("").to_string();
+        let checks: Vec<&Value> = task["state"]["items"].as_array().into_iter().flatten().filter(|i| i["kind"] == "check").collect();
+        let files: Vec<String> = checks.last().and_then(|check| check["names"].as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+        let risks = checks.iter().flat_map(|check| check["findings"].as_array().into_iter().flatten()).filter(|f| matches!(f["level"].as_str(), Some("danger" | "warn"))).count() as u32;
+        self.note_outcome(task_id, &title, files, good, how, 0, risks);
+    }
+    /// Who the folder's record would give a new task to, when it says enough (no files to go
+    /// by: the plain count). The agent as it is called on screen, and good/seen.
+    pub fn advice_plain(&self) -> Option<(String, u32, u32)> {
+        use pado_core::dispatch::{pick, ByRecord, Chooser, Work};
+        let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        let ranked = ByRecord.rank(&Work { title: "", files: &[] }, &candidates, &self.dispatch);
+        pick(&ranked).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+    }
     /// Who the folder's record would give a board item to, when it says enough: the agent as it
     /// is called on screen, and how many of its pieces of work were taken as they came. Advice
     /// only: the user's profile and choice decide.
@@ -3629,6 +3659,9 @@ impl Workspace {
                     }
                 };
                 self.patch_copy(&id, patch);
+                if p["error"].is_null() && p["files"].as_array().is_some_and(|f| !f.is_empty()) && p["conflicts"].as_array().is_none_or(|c| c.is_empty()) {
+                    self.note_direct(&id, true, "brought-in");
+                }
                 // A board item closed on this work: with it in the folder, its files are committed
                 // and the copy, now holding nothing the folder lacks, goes. Trouble bringing it in
                 // puts the item back in front of the user.

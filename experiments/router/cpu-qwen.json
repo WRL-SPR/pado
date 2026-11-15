@@ -1,0 +1,247 @@
+{
+  "accuracy": 0.71875,
+  "macro_f1": 0.7254238816738816,
+  "per_label_f1": {
+    "read": 0.75,
+    "edit": 0.8571428571428571,
+    "plan": 0.5714285714285714,
+    "review": 0.5454545454545454,
+    "research": 0.8888888888888888,
+    "parallel": 0.6666666666666666,
+    "recover": 0.8571428571428571,
+    "clarify": 0.6666666666666666
+  },
+  "accepted": 16,
+  "accepted_errors": 5,
+  "forward_p50_ms": 172.95879998710006,
+  "forward_p95_ms": 201.06560000567697,
+  "details": [
+    {
+      "text": "이 저장소는 어떤 순서로 실행돼? 읽어서 알려줘",
+      "expected": "read",
+      "predicted": "read",
+      "probability": 0.9964978098869324,
+      "correct": true
+    },
+    {
+      "text": "수정 없이 인증 흐름을 짚어줘",
+      "expected": "read",
+      "predicted": "review",
+      "probability": 0.9787001013755798,
+      "correct": false
+    },
+    {
+      "text": "현재까지 구현된 기능을 확인해줘",
+      "expected": "read",
+      "predicted": "read",
+      "probability": 0.9991111159324646,
+      "correct": true
+    },
+    {
+      "text": "함수 호출 관계를 살펴보고 설명만 해줘",
+      "expected": "read",
+      "predicted": "read",
+      "probability": 0.9982593655586243,
+      "correct": true
+    },
+    {
+      "text": "한글 이름을 저장하면 깨지는데 해결해줘",
+      "expected": "edit",
+      "predicted": "review",
+      "probability": 0.9127601385116577,
+      "correct": false
+    },
+    {
+      "text": "창을 닫을 때 생기는 예외를 없애줘",
+      "expected": "edit",
+      "predicted": "edit",
+      "probability": 0.5195645689964294,
+      "correct": true
+    },
+    {
+      "text": "누락된 입력 검사를 넣어줘",
+      "expected": "edit",
+      "predicted": "edit",
+      "probability": 0.9903477430343628,
+      "correct": true
+    },
+    {
+      "text": "자동 분류 기능을 실제 코드로 만들어줘",
+      "expected": "edit",
+      "predicted": "edit",
+      "probability": 0.8512438535690308,
+      "correct": true
+    },
+    {
+      "text": "당장 만들지는 말고 이식 순서를 잡아줘",
+      "expected": "plan",
+      "predicted": "clarify",
+      "probability": 0.5805559158325195,
+      "correct": false
+    },
+    {
+      "text": "DB를 교체하려는데 설계안부터 필요해",
+      "expected": "plan",
+      "predicted": "clarify",
+      "probability": 0.9944783449172974,
+      "correct": false
+    },
+    {
+      "text": "작업 의존관계를 먼저 정리하고 기다려줘",
+      "expected": "plan",
+      "predicted": "plan",
+      "probability": 0.526675820350647,
+      "correct": true
+    },
+    {
+      "text": "수정에 들어가기 전 구현 전략을 세워줘",
+      "expected": "plan",
+      "predicted": "plan",
+      "probability": 0.9999955892562866,
+      "correct": true
+    },
+    {
+      "text": "합치기 전에 이번 변경에 빠진 부분이 있나 봐줘",
+      "expected": "review",
+      "predicted": "review",
+      "probability": 0.9998397827148438,
+      "correct": true
+    },
+    {
+      "text": "리뷰만 하고 파일은 건드리지 마",
+      "expected": "review",
+      "predicted": "read",
+      "probability": 0.5378821492195129,
+      "correct": false
+    },
+    {
+      "text": "권한 검사 우회가 가능한지 살펴줘",
+      "expected": "review",
+      "predicted": "review",
+      "probability": 0.4535124897956848,
+      "correct": true
+    },
+    {
+      "text": "이 수정으로 기존 기능이 깨질 가능성을 짚어줘",
+      "expected": "review",
+      "predicted": "review",
+      "probability": 0.9772152304649353,
+      "correct": true
+    },
+    {
+      "text": "이 모델을 제품에 넣어 팔아도 되는지 원문에서 확인해줘",
+      "expected": "research",
+      "predicted": "research",
+      "probability": 0.9900325536727905,
+      "correct": true
+    },
+    {
+      "text": "후보들의 최근 도구 호출 성능 자료를 찾아줘",
+      "expected": "research",
+      "predicted": "research",
+      "probability": 0.999889612197876,
+      "correct": true
+    },
+    {
+      "text": "2026년 기준 대체 라이브러리를 조사해줘",
+      "expected": "research",
+      "predicted": "research",
+      "probability": 0.9997738003730774,
+      "correct": true
+    },
+    {
+      "text": "공식 출처를 확인해서 요금 차이를 알려줘",
+      "expected": "research",
+      "predicted": "research",
+      "probability": 0.6536564826965332,
+      "correct": true
+    },
+    {
+      "text": "문서 번역과 별개 테스트 패키지 수정을 각각 동시에 맡겨줘",
+      "expected": "parallel",
+      "predicted": "parallel",
+      "probability": 0.9998847246170044,
+      "correct": true
+    },
+    {
+      "text": "같은 문제를 두 모델이 독립적으로 풀게 해서 비교해줘",
+      "expected": "parallel",
+      "predicted": "research",
+      "probability": 0.9891921877861023,
+      "correct": false
+    },
+    {
+      "text": "에이전트를 나눠서 서로 다른 플러그인을 한꺼번에 만들어줘",
+      "expected": "parallel",
+      "predicted": "plan",
+      "probability": 0.9545989632606506,
+      "correct": false
+    },
+    {
+      "text": "독립 작업 세 개를 별도 작업 공간에서 진행해줘",
+      "expected": "parallel",
+      "predicted": "parallel",
+      "probability": 0.9999423027038574,
+      "correct": true
+    },
+    {
+      "text": "재부팅했는데 어제 돌리던 작업 이어갈 수 있어?",
+      "expected": "recover",
+      "predicted": "recover",
+      "probability": 0.502758800983429,
+      "correct": true
+    },
+    {
+      "text": "응답 중간에 연결이 끝났어. 완료 여부부터 확인해줘",
+      "expected": "recover",
+      "predicted": "review",
+      "probability": 0.9851236939430237,
+      "correct": false
+    },
+    {
+      "text": "검증에 실패한 결과를 가지고 다시 맡겨줘",
+      "expected": "recover",
+      "predicted": "recover",
+      "probability": 0.9859716296195984,
+      "correct": true
+    },
+    {
+      "text": "작업이 두 번 실행되지 않게 현재 상태부터 복구해줘",
+      "expected": "recover",
+      "predicted": "recover",
+      "probability": 0.9997864365577698,
+      "correct": true
+    },
+    {
+      "text": "그걸 저쪽에 옮겨줘",
+      "expected": "clarify",
+      "predicted": "clarify",
+      "probability": 0.906762421131134,
+      "correct": true
+    },
+    {
+      "text": "지난번 거랑 똑같이 해",
+      "expected": "clarify",
+      "predicted": "clarify",
+      "probability": 0.9973472356796265,
+      "correct": true
+    },
+    {
+      "text": "모델은 아무거나 그것처럼",
+      "expected": "clarify",
+      "predicted": "clarify",
+      "probability": 0.9994276165962219,
+      "correct": true
+    },
+    {
+      "text": "고쳐줘",
+      "expected": "clarify",
+      "predicted": "review",
+      "probability": 0.4430265724658966,
+      "correct": false
+    }
+  ],
+  "process_rss_mb": 3078.84765625,
+  "threads": 8,
+  "device": "cpu"
+}

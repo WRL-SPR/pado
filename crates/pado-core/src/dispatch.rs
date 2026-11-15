@@ -41,7 +41,8 @@ pub struct Outcome {
     pub files: Vec<String>,
     /// It was taken as it came: approved without having been sent back, or chosen over others.
     pub good: bool,
-    /// "approved", "approved-after-rework", "sent-back", "chosen" or "passed-over".
+    /// A board item: "approved", "approved-after-rework", "sent-back". A comparison: "chosen",
+    /// "passed-over". A task given directly: "brought-in", "reverted", "discarded".
     pub how: String,
     /// How many times it had been sent back before this.
     pub bounces: u32,
