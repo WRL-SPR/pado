@@ -402,6 +402,8 @@ pub struct Workspace {
     pub flow_unwatched: bool,
     /// The line being typed registers an ACP agent ("label = command").
     pub adding_agent: bool,
+    /// Step-by-step form values collected for guided multi-field inputs in `Agents`.
+    pub draft_parts: Vec<String>,
     /// The agents a new task is given to at once, each in a copy of its own, to compare what
     /// they make. Fewer than two: an ordinary task.
     pub compare_picks: Vec<String>,
@@ -431,6 +433,8 @@ pub struct Workspace {
     pub agent_model: HashMap<String, String>,
     /// An agent is being asked for its models.
     pub models_reading: bool,
+    pub settings_tab: u8,
+    pub board_filter: u8,
     /// Which part of the agents panel is shown: 0 connections, 1 profiles, 2 extensions.
     pub agents_tab: u8,
     /// The chart is shown as the city of files (3D) rather than as nodes.
@@ -991,6 +995,7 @@ impl Workspace {
             flow_secrets: vec![],
             flow_unwatched: false,
             adding_agent: false,
+            draft_parts: Vec::new(),
             compare_picks: vec![],
             compare_group: None,
             candidate_files: HashMap::new(),
@@ -1005,6 +1010,8 @@ impl Workspace {
             agent_models: HashMap::new(),
             agent_model: models_kept,
             models_reading: false,
+            settings_tab: 0,
+            board_filter: 0,
             agents_tab: 0,
             chart_city: false,
             chart_links: 0,

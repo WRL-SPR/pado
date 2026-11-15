@@ -58,6 +58,7 @@ fn colour(kind: Kind) -> u32 {
     theme::syntax(kind)
 }
 const GUTTER: f32 = 64.;
+fn gutter() -> f32 { if theme::editor_prefs().line_numbers { GUTTER } else { 18. } }
 /// How wide the strip at the editor's right edge is where the scroll bar sits.
 const SCROLL_BAR: f32 = 12.;
 const ASYNC_SYNTAX_BYTES: usize = 128 * 1024;
@@ -158,6 +159,9 @@ struct Editor {
     structure_view: bool,
     chat_options: bool,
     panel_width: f32,
+    mode_pill_from: f32,
+    mode_pill_to: f32,
+    mode_pill_at: Option<Instant>,
     /// Which of the two is being dragged: 1 the tree, 2 the work panel.
     resizing: u8,
     /// The scroll bar of the editor is being dragged.
@@ -218,6 +222,25 @@ impl Editor {
             }
         })
         .detach();
+        // Smooth 30fps animation only while an agent/measurement runs or the mode pill is sliding.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                if this
+                    .update(cx, |editor, cx| {
+                        let busy_anim = editor.workspace.as_ref().is_some_and(|w| !w.busy.is_empty() || w.measuring || w.checking_together);
+                        let pill_anim = editor.mode_pill_at.is_some();
+                        if busy_anim || pill_anim {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         Editor {
             workspace: None,
             native_input_bounds: None,
@@ -269,6 +292,9 @@ impl Editor {
             structure_view: true,
             chat_options: false,
             panel_width: 320.,
+            mode_pill_from: 1.,
+            mode_pill_to: 1.,
+            mode_pill_at: None,
             resizing: 0,
             scrolling: false,
             chat_scroll: gpui::ScrollHandle::new(),
@@ -922,7 +948,7 @@ impl Editor {
         let row = ((p.y - bounds.top()) / self.line_height).floor().max(0.);
         let line = ((self.scroll.floor() + row) as usize).min(self.text().len_lines().saturating_sub(1));
         let Some((_, shaped)) = self.shown.iter().find(|(l, _)| *l == line) else { return self.offset(line, usize::MAX) };
-        let byte = shaped.closest_index_for_x(p.x - bounds.left() - px(GUTTER));
+        let byte = shaped.closest_index_for_x(p.x - bounds.left() - px(gutter()));
         let col = self.line_text(line).char_indices().take_while(|(i, _)| *i < byte).count();
         self.offset(line, col)
     }
@@ -1092,7 +1118,9 @@ impl Editor {
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.as_ref().is_some_and(|w| w.typing) { return; }
         if self.accept_suggestion(cx) { return; }
-        self.insert("    ", cx);
+        let prefs = theme::editor_prefs();
+        let indent = if prefs.insert_spaces { " ".repeat(prefs.tab_size as usize) } else { "\t".to_string() };
+        self.insert(&indent, cx);
     }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, false); return cx.notify(); }
@@ -1828,7 +1856,7 @@ impl EntityInputHandler for Editor {
         let (line, col) = self.position(self.from_utf16(&range).start);
         let (_, shaped) = self.shown.iter().find(|(l, _)| *l == line)?;
         let byte = self.line_text(line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
-        let origin = point(bounds.left() + px(GUTTER) + shaped.x_for_index(byte), bounds.top() + self.line_height * (line as f32 - self.scroll.floor()));
+        let origin = point(bounds.left() + px(gutter()) + shaped.x_for_index(byte), bounds.top() + self.line_height * (line as f32 - self.scroll.floor()));
         Some(Bounds::new(origin, size(px(2.), self.line_height)))
     }
 
@@ -1903,9 +1931,10 @@ impl Element for Lines {
         let focused = focus.is_focused(window);
         let run = |len: usize, color: u32| TextRun { len, font: style.font(), color: rgb(color).into(), background_color: None, underline: None, strikethrough: None };
         let mut shown = Vec::with_capacity(lines.len());
+        let show_numbers = theme::editor_prefs().line_numbers;
         for (row, (line, text, start)) in lines.into_iter().enumerate() {
             let y = bounds.top() + height * row as f32;
-            let x = bounds.left() + px(GUTTER);
+            let x = bounds.left() + px(gutter());
             let chars = text.chars().count();
             let byte_of = |col: usize| text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
             let number: SharedString = format!("{:>5}", line + 1).into();
@@ -1957,7 +1986,9 @@ impl Element for Lines {
                 let colour = if problem.severity <= 1 { 0xe06c75 } else { 0xd19a66 };
                 window.paint_quad(fill(Bounds::from_corners(point(x + x0, y + height - px(3.)), point(x + x1, y + height - px(1.))), rgb(colour)));
             }
-            let _ = shaped_number.paint(point(bounds.left() + px(8.), y), height, window, cx);
+            if show_numbers {
+                let _ = shaped_number.paint(point(bounds.left() + px(8.), y), height, window, cx);
+            }
             let _ = shaped.paint(point(x, y), height, window, cx);
             // The suggestion, faint, where the cursor is. At a line's end it follows the text.
             // Inside a line it goes on a plate just under the cursor instead: over the line it
@@ -2022,7 +2053,7 @@ impl Element for Lines {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let wide = window.viewport_size().width;
-        let board_space = self.workspace.as_ref().is_some_and(|w| w.open && w.view == workspace::View::Board);
+        let board_space = self.workspace.as_ref().is_some_and(|w| w.open && matches!(w.view, workspace::View::Board | workspace::View::Settings | workspace::View::Agents));
         let chat_width = self.panel_width;
         if board_space { self.panel_width = (f32::from(wide) - 60.).max(300.); }
         let panel = self.render_workspace(cx);
@@ -2047,7 +2078,12 @@ impl Render for Editor {
         // the cursor is: a bar that came and went with every suggestion moved the whole text
         // down and back up while typing.
         let preview = self.suggestion.as_ref().filter(|s| s.editing).map(|s| (s.editing, self.text().slice(s.stamp.range.clone()).to_string(), s.replacement.clone()));
-        let blame = self.git_info.as_ref().filter(|i| self.path.as_ref()==Some(&i.path) && i.epoch==self.buffer.revision() && i.line==line).and_then(|i| i.blame.as_ref()).map(|c| format!("{} · {}", c.author, c.summary));
+        let prefs = theme::editor_prefs();
+        let blame = if prefs.line_blame {
+            self.git_info.as_ref().filter(|i| self.path.as_ref()==Some(&i.path) && i.epoch==self.buffer.revision() && i.line==line).and_then(|i| i.blame.as_ref()).map(|c| format!("{} · {}", c.author, c.summary))
+        } else {
+            None
+        };
         let history = self.git_info.as_ref().map(|i| i.history.clone()).unwrap_or_default();
         let history_patch = self.history_patch.clone();
         let current = self.path.clone();
@@ -2115,7 +2151,7 @@ impl Render for Editor {
                 .text_size(px(12.5))
                 .child(ui::panel_header().child(ui::panel_title(root))
                     .child(div().flex_1())
-                    .child(ui::secondary("tree-view", if self.structure_view { "구조" } else { "파일" }).tooltip(ui::tip("구조 / 실제 파일 이름 전환")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
+                    .child(ui::ghost("tree-view", if self.structure_view { "구조" } else { "파일" }).tooltip(ui::tip("폴더 이름 표시 전환 (구조 / 실제 이름)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
                     let display_name = if self.structure_view && folder {
@@ -2132,7 +2168,7 @@ impl Render for Editor {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .rounded(px(6.))
+                        .rounded(px(ui::ITEM_RADIUS))
                         .when(shown, |v| v.bg(c(p.raised)))
                         .hover(move |style| style.bg(c(if shown { p.raised } else { p.hover })))
                         .text_color(c(change.map(|(_, color)| color).unwrap_or(if shown { p.fg } else { p.fg2 })))
@@ -2147,7 +2183,6 @@ impl Render for Editor {
         // The window has no system title bar: this row is one, with the mark, the folder, the
         // panel switches and the window's own buttons.
         let project = self.tree.as_ref().map(|t| file_name(t.root()));
-        let panel_open = self.workspace.as_ref().is_some_and(|w| w.open);
         let control = |id: &'static str, name: &'static str, size: f32, area: WindowControlArea| {
             let close = area == WindowControlArea::Close;
             div().id(id).group("window-control").w(px(46.)).h_full().flex().items_center().justify_center().window_control_area(area)
@@ -2158,22 +2193,91 @@ impl Render for Editor {
             .child(div().h_full().pl(px(14.)).pr(px(10.)).flex().items_center().gap(px(8.)).window_control_area(WindowControlArea::Drag)
                 .child(ui::brand_mark(20.))
                 .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c(p.accent)).child("Pado")))
-            .child(div().id("project-button").h(px(28.)).flex_none().flex().items_center().gap(px(6.)).px(px(10.)).rounded(px(7.)).text_color(c(p.fg2))
+            .child(div().id("project-button").h(px(28.)).flex_none().flex().items_center().gap(px(6.)).px(px(10.)).rounded(px(ui::CONTROL_RADIUS)).text_color(c(p.fg2))
                 .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
+                .active(move |style| style.bg(c(p.raised)))
                 .cursor(CursorStyle::PointingHand)
                 .child(ui::icon("folder-open", 14., p.fg3))
                 .child(project.clone().unwrap_or_else(|| "폴더 열기".into()))
                 .tooltip(ui::tip("폴더 열기"))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
-            .child(ui::segmented().absolute().left(relative(0.5)).ml(px(-58.)).top(px(5.)).children([(0usize,"code","편집 · 코드에 집중해요 (패널 닫기)"),(1,"message-square","에이전트 · 에이전트와 대화해요"),(2,"layout-dashboard","작업 · 작업판에서 할 일을 봐요")].into_iter().map(|(i,glyph,label)| {
-                let selected = self.workspace.as_ref().is_some_and(|w| if i == 0 { !w.open } else { w.open && if i == 2 { w.view == workspace::View::Board } else { w.view == workspace::View::Tasks } });
-                ui::icon_segment(("workspace-layout", i), glyph, selected).tooltip(ui::tip(label)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    if let Some(w) = this.workspace.as_mut() { w.open = i != 0; w.typing = false; w.view = if i == 2 { workspace::View::Board } else { workspace::View::Tasks }; }
-                    window.focus(if i == 0 { &this.focus } else { &this.native_input_focus }); cx.notify();
-                }))
-            })))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(div().id("quick-search").w(px(230.)).flex_shrink().min_w(px(40.)).h(px(28.)).mr(px(8.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(8.)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_size(px(12.5)).text_color(c(p.fg3))
+            .child({
+                let target_idx = self.workspace.as_ref().map_or(0.0f32, |w| {
+                    if !w.open { 0.0 } else if w.view == workspace::View::Board { 2.0 } else { 1.0 }
+                });
+                let now_pos = if let Some(started) = self.mode_pill_at {
+                    let raw = (started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - raw).powi(3);
+                    let pos = self.mode_pill_from + (self.mode_pill_to - self.mode_pill_from) * eased;
+                    if raw >= 1.0 {
+                        self.mode_pill_from = self.mode_pill_to;
+                        self.mode_pill_at = None;
+                    }
+                    pos
+                } else {
+                    self.mode_pill_to
+                };
+                if (self.mode_pill_to - target_idx).abs() > f32::EPSILON {
+                    self.mode_pill_from = now_pos;
+                    self.mode_pill_to = target_idx;
+                    self.mode_pill_at = Some(Instant::now());
+                }
+                let pill_x = if let Some(started) = self.mode_pill_at {
+                    let raw = (started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - raw).powi(3);
+                    self.mode_pill_from + (self.mode_pill_to - self.mode_pill_from) * eased
+                } else {
+                    self.mode_pill_to
+                };
+                let tab_w = 34.0f32;
+                ui::segmented()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(px(3. + pill_x * tab_w))
+                            .w(px(tab_w))
+                            .h(px(26.))
+                            .rounded(px(7.))
+                            .bg(c(p.raised))
+                            .border_1()
+                            .border_color(c(p.line_strong))
+                            .shadow_sm(),
+                    )
+                    .children([
+                        (0usize, "pado-mode-code", "편집 · 코드에 집중해요 (패널 닫기)"),
+                        (1, "pado-tasks", "에이전트 · 에이전트와 대화해요"),
+                        (2, "pado-mode-board", "작업판 · 할 일 보드를 봐요"),
+                    ].into_iter().map(|(i, glyph, label)| {
+                        let selected = self.workspace.as_ref().is_some_and(|w| if i == 0 { !w.open } else { w.open && if i == 2 { w.view == workspace::View::Board } else { w.view != workspace::View::Board } });
+                        div()
+                            .id(("workspace-layout", i))
+                            .group("mode-segment")
+                            .w(px(tab_w))
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .when(!selected, |v| v.hover(move |s| s.bg(c(p.hover))))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui::tip(label))
+                            .child(ui::icon(glyph, 15., if selected { p.fg } else { p.fg3 }).group_hover("mode-segment", move |s| s.text_color(c(p.fg))))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.open = i != 0;
+                                    w.typing = false;
+                                    w.view = if i == 2 { workspace::View::Board } else { workspace::View::Tasks };
+                                }
+                                window.focus(if i == 0 { &this.focus } else { &this.native_input_focus });
+                                cx.notify();
+                            }))
+                    }))
+            })
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(div().id("quick-search").w(px(220.)).flex_shrink().min_w(px(40.)).h(px(28.)).mr(px(6.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(ui::CONTROL_RADIUS)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_size(px(12.5)).text_color(c(p.fg3))
                 .hover(move |style| style.border_color(c(p.line_strong)).text_color(c(p.fg2)))
                 .active(move |style| style.bg(c(p.raised)))
                 .cursor(CursorStyle::PointingHand)
@@ -2182,18 +2286,10 @@ impl Render for Editor {
                 .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child("파일 찾기"))
                 .child(ui::kbd("Ctrl P"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
-            .child(div().flex().gap(px(2.)).pr(px(8.))
-                .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("왼쪽 패널 · 탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
-                .child(ui::icon_button("toggle-terminal", "panel-bottom", 16., self.terminal_open).tooltip(ui::tip("하단 패널 · 터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+            .child(div().flex().pr(px(8.))
+                .child(ui::icon_button("toggle-terminal", "panel-bottom", 16., self.terminal_open).tooltip(ui::tip("터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.toggle_terminal(&ToggleTerminal, window, cx);
-                })))
-                .child(ui::icon_button("toggle-panel", "panel-right", 16., panel_open).tooltip(ui::tip("오른쪽 패널 · 에이전트와 작업 보기/숨기기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    if let Some(w) = this.workspace.as_mut() {
-                        w.open = !w.open;
-                        w.typing = false;
-                    }
-                    cx.notify();
                 }))))
             // A hairline between what is the window's and what is the app's.
             .child(div().w(px(1.)).h(px(16.)).flex_none().mr(px(4.)).bg(c(p.line)))
@@ -2264,25 +2360,21 @@ impl Render for Editor {
                 div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().gap(px(8.)).bg(c(p.warn_bg)).border_b_1().border_color(c(p.warn_line)).text_size(px(12.5)).text_color(c(p.warn))
                     .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{} · 저장하지 않은 변경이 있어요", file_name(&path))))
                     .child(ui::secondary("cancel-close", "계속 편집").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
-                    .child(ui::secondary("discard-close", "변경 버리고 닫기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
+                    .child(ui::destructive("discard-close", "변경 버리고 닫기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
             ))
             .when(self.path.is_some(), |view| {
                 let last = breadcrumb.len().saturating_sub(1);
-                view.child(div().h(px(28.)).flex_none().px(px(16.)).flex().items_center().gap(px(7.)).bg(c(p.raised)).text_size(px(12.)).text_color(c(p.fg3)).overflow_hidden().whitespace_nowrap()
-                    .children(breadcrumb.into_iter().enumerate().flat_map(|(i, part)| {
-                        let part = div().flex_none().when(i == last, |v| v.text_color(c(p.fg2))).child(part);
-                        if i == 0 { vec![part] } else { vec![div().flex_none().text_color(c(p.fg4)).child("›"), part] }
-                    })))
+                view.child(div().h(px(32.)).flex_none().pl(px(16.)).pr(px(8.)).flex().items_center().gap(px(4.)).bg(c(p.raised)).border_b_1().border_color(c(p.line))
+                    .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(7.)).text_size(px(12.)).text_color(c(p.fg3)).overflow_hidden().whitespace_nowrap()
+                        .children(breadcrumb.into_iter().enumerate().flat_map(|(i, part)| {
+                            let part = div().flex_none().when(i == last, |v| v.text_color(c(p.fg2))).child(part);
+                            if i == 0 { vec![part] } else { vec![div().flex_none().text_color(c(p.fg4)).child("›"), part] }
+                        })))
+                    .child(ui::icon_button("context-agent", "sparkles", 14., false).tooltip(ui::tip("현재 파일을 대화에 첨부")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.attach_current_file(window, cx))))
+                    .child(ui::icon_button("context-terminal", "terminal", 14., self.terminal_open).tooltip(ui::tip("빌드·실행 터미널 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.toggle_terminal(&ToggleTerminal, window, cx))))
+                    .child(ui::icon_button("context-check", "check", 14., false).tooltip(ui::tip("작업 검증·테스트")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Board; w.typing = false; } window.focus(&this.native_input_focus); cx.notify(); })))
+                    .child(ui::icon_button("context-review", "git-compare-arrows", 14., false).tooltip(ui::tip("변경 검토")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Review; w.request_review(); } cx.notify(); }))))
             })
-            .when(self.path.is_some(), |view| view.child(div().h(px(34.)).flex_none().px(px(12.)).flex().items_center().gap(px(5.)).border_b_1().border_color(c(p.line))
-                .child(ui::icon_button("context-agent", "sparkles", 15., false).tooltip(ui::tip("현재 파일을 대화에 첨부")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.attach_current_file(window, cx))))
-                .child(div().text_color(c(p.fg4)).child("›"))
-                .child(ui::icon_button("context-terminal", "terminal", 15., self.terminal_open).tooltip(ui::tip("빌드·실행 터미널")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.toggle_terminal(&ToggleTerminal, window, cx))))
-                .child(div().text_color(c(p.fg4)).child("›"))
-                .child(ui::icon_button("context-check", "check", 15., false).tooltip(ui::tip("작업 검증·테스트")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Board; w.typing = false; } window.focus(&this.native_input_focus); cx.notify(); })))
-                .child(div().text_color(c(p.fg4)).child("›"))
-                .child(ui::icon_button("context-review", "git-compare-arrows", 15., false).tooltip(ui::tip("변경 검토")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Review; w.request_review(); } cx.notify(); })))
-            ))
             .when(self.history_open, |view| view.child(div().h(px(200.)).flex_none().flex().flex_col().bg(c(p.sunken)).border_b_1().border_color(c(p.line)).px(px(16.)).py(px(8.)).gap(px(6.)).text_size(px(12.))
                 .child(div().flex().items_center().justify_between().text_color(c(p.fg3)).child("파일 기록 · 최근 30개 · 커밋을 누르면 변경 내용이 보여요").child(ui::icon_button("close-history", "x", 14., false).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
                 .child(div().id("file-history").flex_1().min_h(px(0.)).overflow_y_scroll().font(font(ui::MONO)).text_color(c(p.fg2))
@@ -2303,8 +2395,8 @@ impl Render for Editor {
                     .track_focus(&self.focus)
                     .cursor(CursorStyle::IBeam)
                     .font(font(ui::MONO))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
+                    .text_size(px(prefs.font_size))
+                    .line_height(px(prefs.line_height))
                     .on_action(cx.listener(Self::backspace))
                     .on_action(cx.listener(Self::request_completion))
                     .on_action(cx.listener(Self::inline_edit))
@@ -2363,9 +2455,6 @@ impl Render for Editor {
                         .child(div().flex().flex_col().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3))
                             .child(shortcut("파일 찾기", &["Ctrl", "P"]))
                             .child(shortcut("에이전트에게 요청", &["Ctrl", "L"]))
-                            .child(shortcut("파일 열기", &["Ctrl", "O"]))
-                            .child(shortcut("탐색기 보기/숨기기", &["Ctrl", "B"]))
-                            .child(shortcut("열린 파일 전환", &["Ctrl", "Tab"]))
                             .child(shortcut("저장", &["Ctrl", "S"])))
                         // The two ways in, as things to press: nobody has to know a key first.
                         .child(div().flex().gap(px(8.)).pt(px(6.))
@@ -2383,7 +2472,7 @@ impl Render for Editor {
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
                 .child(div().flex_none().child("UTF-8"))
                 // Which agent, what it may do, and whether it is at work; a press goes to it.
-                .when_some(agent, |view, (name, writable, busy)| view.child(div().id("status-agent").flex_none().h(px(22.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(6.)).text_color(c(p.fg2))
+                .when_some(agent, |view, (name, writable, busy)| view.child(div().id("status-agent").flex_none().h(px(22.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(ui::ITEM_RADIUS)).text_color(c(p.fg2))
                     .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
                     .cursor(CursorStyle::PointingHand)
                     .child(if busy { ui::wave(16., 11.).into_any_element() } else { ui::dot(p.fg4).into_any_element() })

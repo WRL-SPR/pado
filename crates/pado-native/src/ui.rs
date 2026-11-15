@@ -17,6 +17,10 @@ pub const GAP: f32 = 8.;
 pub const RADIUS: f32 = 14.;
 /// Blocks inside a panel, a step smaller than the panel that holds them so the two corners look nested.
 pub const CARD_RADIUS: f32 = 12.;
+/// Standard interactive controls (inputs, ghost buttons, search bar).
+pub const CONTROL_RADIUS: f32 = 8.;
+/// Dense list rows, tree items, and status pills.
+pub const ITEM_RADIUS: f32 = 6.;
 /// Small buttons are capsules: half their height.
 pub const CAPSULE: f32 = 14.;
 
@@ -29,7 +33,9 @@ macro_rules! icons {
 icons!(
     "pado", "files", "sparkles", "layout-dashboard", "waypoints", "git-compare-arrows", "plug", "settings", "folder-open", "folder",
     "chevron-right", "chevron-down", "x", "minus", "square", "copy", "plus", "arrow-up", "search", "panel-left", "panel-right",
-    "refresh-cw", "circle-stop", "check", "terminal", "bookmark", "list-checks", "bot", "panel-bottom", "code", "message-square", "box",
+    "refresh-cw", "circle-stop", "check", "terminal", "bookmark", "list-checks", "bot", "panel-bottom", "code", "message-square", "box", "lock", "pencil",
+    "pado-chart", "pado-tasks", "pado-memory", "pado-agents", "pado-mode-code", "pado-mode-board",
+    "provider-codex", "provider-claude", "provider-antigravity", "provider-opencode",
 );
 
 /// The drawings and fonts built into the app: nothing is read from disk at run time.
@@ -130,10 +136,10 @@ pub fn file_icon(name: &str) -> Div {
         .child(label)
 }
 
-/// A panel: the rounded, bordered surface everything sits on, over the window's own colour.
+/// A panel: the rounded surface everything sits on, separated from the window by surface contrast.
 pub fn panel() -> Div {
     let p = pal();
-    div().flex().flex_col().min_w(px(0.)).bg(c(p.panel)).border_1().border_color(c(p.line)).rounded(px(RADIUS)).overflow_hidden()
+    div().flex().flex_col().min_w(px(0.)).bg(c(p.panel)).rounded(px(RADIUS)).overflow_hidden()
 }
 pub fn panel_header() -> Div {
     div().h(px(38.)).flex_none().flex().items_center().gap(px(6.)).pl(px(14.)).pr(px(8.))
@@ -160,16 +166,19 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .flex()
         .items_center()
         .rounded(px(CAPSULE))
+        .border_1()
+        .border_color(c(0x00000000))
         .bg(c(p.accent))
         .text_color(c(p.accent_fg))
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(move |s| s.bg(c(p.accent_hover)))
+        .focus(move |s| s.border_color(c(p.fg)))
         .active(|s| s.opacity(0.86))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
-/// Something else that can be pressed: an outline.
+/// Something else that can be pressed: a calm raised surface with a subtle hairline.
 pub fn secondary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     let p = pal();
     div()
@@ -181,14 +190,66 @@ pub fn secondary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> St
         .items_center()
         .gap(px(6.))
         .rounded(px(CAPSULE))
+        .bg(c(p.raised))
         .border_1()
-        .border_color(c(p.line_strong))
+        .border_color(c(p.line))
+        .text_color(c(p.fg2))
+        .text_size(px(12.5))
+        .hover(move |s| s.bg(c(p.hover)).border_color(c(p.line_strong)).text_color(c(p.fg)))
+        .focus(move |s| s.border_color(c(p.accent)))
+        .active(move |s| s.bg(c(p.sunken)))
+        .cursor(CursorStyle::PointingHand)
+        .child(label.into())
+}
+/// A quiet text/surface action that stays out of the way until hovered.
+pub fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let p = pal();
+    div()
+        .id(id)
+        .h(px(28.))
+        .px(px(10.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(c(0x00000000))
         .text_color(c(p.fg2))
         .text_size(px(12.5))
         .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
+        .focus(move |s| s.border_color(c(p.line_strong)))
         .active(move |s| s.bg(c(p.raised)))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
+}
+/// An irreversible or dangerous action (discarding changes, deleting, dropping).
+pub fn destructive(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let p = pal();
+    div()
+        .id(id)
+        .h(px(28.))
+        .px(px(12.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(CAPSULE))
+        .bg(c(p.err_bg))
+        .border_1()
+        .border_color(c(p.err_line))
+        .text_color(c(p.err))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(move |s| s.border_color(c(p.err)))
+        .focus(move |s| s.border_color(c(p.err)))
+        .active(|s| s.opacity(0.84))
+        .cursor(CursorStyle::PointingHand)
+        .child(label.into())
+}
+/// Marks an interactive element as visually unavailable.
+pub fn disabled(el: Stateful<Div>) -> Stateful<Div> {
+    el.opacity(0.45).cursor(CursorStyle::Arrow)
 }
 /// A square button holding only a drawing; `on` is for one that shows a state.
 pub fn icon_button(id: impl Into<ElementId>, name: &'static str, size: f32, on: bool) -> Stateful<Div> {
@@ -202,8 +263,12 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, size: f32, on: 
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(9.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(c(0x00000000))
+        .when(on, |v| v.bg(c(p.raised)))
         .hover(move |s| s.bg(c(p.hover)))
+        .focus(move |s| s.border_color(c(p.line_strong)))
         .active(move |s| s.bg(c(p.raised)))
         .cursor(CursorStyle::PointingHand)
         .child(icon(name, size, if on { p.fg } else { p.fg3 }).group_hover("icon-button", move |s| s.text_color(c(p.fg))))
@@ -222,9 +287,28 @@ pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .border_1()
         .border_color(c(if on { p.accent } else { p.line_strong }))
         .bg(c(if on { p.accent } else { p.sunken }))
+        .hover(|s| s.opacity(0.92))
+        .focus(move |s| s.border_color(c(p.fg)))
         .cursor(CursorStyle::PointingHand)
         .active(|s| s.opacity(0.85))
-        .child(div().absolute().top(px(2.)).left(px(if on { 16. } else { 2. })).w(px(16.)).h(px(16.)).rounded(px(8.)).bg(c(if on { p.accent_fg } else { p.fg3 })).shadow_sm())
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .w(px(16.))
+                .h(px(16.))
+                .rounded(px(8.))
+                .bg(c(if on { p.accent_fg } else { p.fg3 }))
+                .shadow_sm()
+                .with_animation(
+                    ("switch-knob", on as usize),
+                    Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_in_out),
+                    move |el, delta| {
+                        let x = if on { 2. + 14. * delta } else { 16. - 14. * delta };
+                        el.left(px(x))
+                    },
+                ),
+        )
 }
 /// A few choices side by side, one of them in force.
 pub fn segmented() -> Div {
@@ -240,11 +324,14 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .flex()
         .items_center()
         .rounded(px(7.))
+        .border_1()
+        .border_color(c(if on { p.line_strong } else { 0x00000000 }))
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(if on { p.fg } else { p.fg3 }))
-        .when(on, |v| v.bg(c(p.raised)))
-        .when(!on, |v| v.hover(move |s| s.text_color(c(p.fg2))))
+        .when(on, |v| v.bg(c(p.raised)).shadow_sm())
+        .when(!on, |v| v.hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).active(move |s| s.bg(c(p.sunken))))
+        .focus(move |s| s.border_color(c(p.line_strong)))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
@@ -289,24 +376,36 @@ pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
-/// An agent's badge: its first letters on the panel's own raised grey. Pado's screens are ink,
-/// ivory and grey (the vermilion is the mark's alone), so the badge has no colour of its own.
-/// These stand in until the providers' marks are added to `assets/icons` as one-colour drawings
-/// (check each one's brand rules first).
-pub fn provider_tile(kind: &str, size: f32) -> Div {
-    let letters = match kind {
-        "codex" => "Cx".to_string(),
-        "claude" => "Cl".to_string(),
-        "antigravity" => "Ag".to_string(),
-        "opencode" => "Oc".to_string(),
-        other => {
-            let first = other.trim_start_matches("custom-").chars().take(1).collect::<String>().to_uppercase();
-            if first.is_empty() { "•".to_string() } else { first }
-        }
+/// Monochrome provider icon without a surrounding tile, for compact inline controls.
+pub fn provider_icon(kind: &str, size: f32, color: u32) -> AnyElement {
+    let svg_name = match kind {
+        "codex" => Some("provider-codex"),
+        "claude" => Some("provider-claude"),
+        "antigravity" => Some("provider-antigravity"),
+        "opencode" => Some("provider-opencode"),
+        _ => None,
     };
+    if let Some(name) = svg_name {
+        return icon(name, size, color).into_any_element();
+    }
+    let first = kind.trim_start_matches("custom-").chars().take(1).collect::<String>().to_uppercase();
+    let letter = if first.is_empty() { "•".to_string() } else { first };
+    div().w(px(size)).h(px(size)).flex_none().flex().items_center().justify_center().text_color(c(color)).font_weight(FontWeight::BOLD).text_size(px(size * 0.72)).child(letter).into_any_element()
+}
+/// An agent's badge: its monochrome provider mark on the panel's raised surface, falling back
+/// to an initial letter for custom ACP agents.
+pub fn provider_tile(kind: &str, size: f32) -> Div {
     let p = pal();
-    div().w(px(size)).h(px(size)).flex_none().flex().items_center().justify_center().rounded(px(size * 0.28)).bg(c(p.raised)).text_color(c(p.fg2))
-        .font_weight(FontWeight::BOLD).text_size(px(size * 0.36)).child(letters)
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(size * 0.28))
+        .bg(c(p.raised))
+        .child(provider_icon(kind, (size * 0.68).round(), p.fg2))
 }
 /// Tokens as people say them: 1,234 below ten thousand, 1.2만 above.
 pub fn tokens_text(tokens: u64) -> String {
@@ -372,15 +471,11 @@ pub fn dot(color: u32) -> Div {
 pub fn wave_height(x: f32, t: f32) -> f32 {
     ((x * 1.5 - t) * std::f32::consts::TAU).sin()
 }
-/// Pado at work: a wave rolling by with the seal riding on it. The mark's own two colours, so it
-/// reads as Pado doing something rather than as a spinner.
-///
-/// It is drawn from the clock, and the window's own tick redraws it about eight times a second
-/// while an agent works. Redrawing on every frame of the display, as an animation would, cost
-/// about a quarter of a processor core for a picture this small.
+/// Pado at work: two layered waves rolling by with the vermilion seal riding the crest.
+/// Echoes Pado's own mark so active work feels unmistakably Pado rather than a generic spinner.
 pub fn wave(width: f32, height: f32) -> Div {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    const TURN: u128 = 1800;
+    const TURN: u128 = 1600;
     let t = (START.get_or_init(std::time::Instant::now).elapsed().as_millis() % TURN) as f32 / TURN as f32;
     let p = pal();
     {
@@ -389,24 +484,40 @@ pub fn wave(width: f32, height: f32) -> Div {
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let seal = (height * 0.36).max(3.);
-                    let swell = height * 0.2;
-                    // The water sits low so the seal has room above it.
+                    let seal = (height * 0.34).clamp(3., 6.);
+                    let swell = height * 0.19;
                     let middle = height - swell - 1.5;
-                    let y_at = |x: f32| middle - swell * wave_height(x / width, t);
-                    let mut line = PathBuilder::stroke(px((height / 9.).clamp(1.2, 2.)));
-                    line.move_to(bounds.origin + point(px(0.), px(y_at(0.))));
+                    let y_at = |x: f32, phase: f32, amp: f32| middle - amp * wave_height(x / width, (t + phase) % 1.0);
+                    let stroke_w = (height / 9.).clamp(1.2, 1.9);
+
+                    // Trailing secondary wave (Pado's second wave, muted).
+                    let mut back = PathBuilder::stroke(px((stroke_w * 0.85).max(1.0)));
+                    back.move_to(bounds.origin + point(px(0.), px(y_at(0., 0.36, swell * 0.65))));
                     let mut x = 1.;
                     while x <= width {
-                        line.line_to(bounds.origin + point(px(x), px(y_at(x))));
+                        back.line_to(bounds.origin + point(px(x), px(y_at(x, 0.36, swell * 0.65))));
+                        x += 1.;
+                    }
+                    if let Ok(back) = back.build() {
+                        window.paint_path(back, c(p.fg4));
+                    }
+
+                    // Primary foreground wave.
+                    let mut line = PathBuilder::stroke(px(stroke_w));
+                    line.move_to(bounds.origin + point(px(0.), px(y_at(0., 0.0, swell))));
+                    let mut x = 1.;
+                    while x <= width {
+                        line.line_to(bounds.origin + point(px(x), px(y_at(x, 0.0, swell))));
                         x += 1.;
                     }
                     if let Ok(line) = line.build() {
                         window.paint_path(line, c(p.accent));
                     }
-                    let at = width * 0.5;
-                    let mut rider = fill(Bounds::new(bounds.origin + point(px(at - seal / 2.), px(y_at(at) - seal - 1.)), size(px(seal), px(seal))), c(SEAL));
-                    rider.corner_radii = Corners::all(px(seal / 5.));
+
+                    // Vermilion seal riding the crest.
+                    let at = width * 0.52;
+                    let mut rider = fill(Bounds::new(bounds.origin + point(px(at - seal / 2.), px(y_at(at, 0.0, swell) - seal - 1.2)), size(px(seal), px(seal))), c(SEAL));
+                    rider.corner_radii = Corners::all(px(seal / 4.));
                     window.paint_quad(rider);
                 },
             )

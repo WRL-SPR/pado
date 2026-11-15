@@ -2,15 +2,51 @@
 use pado_editor::Kind;
 use serde_json::Value;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 static PAPER: AtomicBool = AtomicBool::new(false);
+static EDITOR_PREFS: RwLock<EditorPrefs> = RwLock::new(EditorPrefs::DEFAULT);
 static INK: OnceLock<Value> = OnceLock::new();
 static LIGHT: OnceLock<Value> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorPrefs {
+    pub font_size: f32,
+    pub line_height: f32,
+    pub tab_size: u8,
+    pub insert_spaces: bool,
+    pub line_numbers: bool,
+    pub line_blame: bool,
+}
+
+impl EditorPrefs {
+    pub const DEFAULT: Self = Self {
+        font_size: 14.0,
+        line_height: 20.0,
+        tab_size: 4,
+        insert_spaces: true,
+        line_numbers: true,
+        line_blame: true,
+    };
+}
+
+impl Default for EditorPrefs {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+pub fn editor_prefs() -> EditorPrefs {
+    *EDITOR_PREFS.read().unwrap()
+}
+
+pub fn settings_path(data: &Path) -> PathBuf {
+    data.join("settings.json")
+}
 fn source(paper: bool) -> &'static Value {
     if paper {
         LIGHT.get_or_init(|| {
@@ -40,28 +76,97 @@ fn color_from(theme: &Value, key: &str, fallback: u32) -> u32 {
         .and_then(hex)
         .unwrap_or(fallback)
 }
+fn read_settings(file: &Path) -> Result<Value, String> {
+    match std::fs::read_to_string(file) {
+        Ok(s) => serde_json::from_str::<Value>(&s)
+            .map_err(|_| "기존 설정을 읽지 못해 덮어쓰지 않았어요".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_settings(data: &Path, file: &Path, settings: &Value) -> Result<(), String> {
+    std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(settings).unwrap())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(tmp, file).map_err(|e| e.to_string())
+}
+
 pub fn load(data: &Path) {
-    let paper = std::fs::read_to_string(data.join("settings.json"))
+    let val = std::fs::read_to_string(data.join("settings.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let paper = val
+        .as_ref()
         .is_some_and(|v| v["workbench.colorTheme"] == "Pado Paper");
     PAPER.store(paper, Ordering::Relaxed);
+    if let Some(v) = val {
+        let mut prefs = EditorPrefs::DEFAULT;
+        if let Some(n) = v["editor.fontSize"].as_f64() {
+            prefs.font_size = (n as f32).clamp(11.0, 24.0);
+        }
+        if let Some(n) = v["editor.lineHeight"].as_f64() {
+            prefs.line_height = (n as f32).clamp(16.0, 36.0);
+        }
+        if let Some(n) = v["editor.tabSize"].as_u64() {
+            if matches!(n, 2 | 4 | 8) {
+                prefs.tab_size = n as u8;
+            }
+        }
+        if let Some(b) = v["editor.insertSpaces"].as_bool() {
+            prefs.insert_spaces = b;
+        }
+        if let Some(b) = v["editor.lineNumbers"].as_bool() {
+            prefs.line_numbers = b;
+        } else if let Some(s) = v["editor.lineNumbers"].as_str() {
+            prefs.line_numbers = s != "off";
+        }
+        if let Some(b) = v["pado.editor.lineBlame"].as_bool() {
+            prefs.line_blame = b;
+        }
+        *EDITOR_PREFS.write().unwrap() = prefs;
+    }
+}
+
+pub fn set_editor_prefs(data: &Path, mut prefs: EditorPrefs) -> Result<(), String> {
+    prefs.font_size = prefs.font_size.clamp(11.0, 24.0);
+    prefs.line_height = prefs.line_height.clamp(16.0, 36.0);
+    if !matches!(prefs.tab_size, 2 | 4 | 8) {
+        prefs.tab_size = 4;
+    }
+    let file = settings_path(data);
+    let mut settings = read_settings(&file)?;
+    let object = settings
+        .as_object_mut()
+        .ok_or("설정 형식이 올바르지 않아요")?;
+    object.insert("editor.fontSize".into(), serde_json::json!(prefs.font_size));
+    object.insert("editor.lineHeight".into(), serde_json::json!(prefs.line_height));
+    object.insert("editor.tabSize".into(), serde_json::json!(prefs.tab_size));
+    object.insert("editor.insertSpaces".into(), serde_json::json!(prefs.insert_spaces));
+    object.insert(
+        "editor.lineNumbers".into(),
+        Value::String(if prefs.line_numbers { "on" } else { "off" }.into()),
+    );
+    object.insert("pado.editor.lineBlame".into(), serde_json::json!(prefs.line_blame));
+    write_settings(data, &file, &settings)?;
+    *EDITOR_PREFS.write().unwrap() = prefs;
+    Ok(())
+}
+
+pub fn is_paper() -> bool {
+    PAPER.load(Ordering::Relaxed)
 }
 pub fn name() -> &'static str {
-    if PAPER.load(Ordering::Relaxed) {
+    if is_paper() {
         "Pado Paper"
     } else {
         "Pado Ink"
     }
 }
 pub fn toggle(data: &Path) -> Result<(), String> {
-    let file = data.join("settings.json");
-    let mut settings = match std::fs::read_to_string(&file) {
-        Ok(s) => serde_json::from_str::<Value>(&s)
-            .map_err(|_| "기존 설정을 읽지 못해 덮어쓰지 않았어요")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
+    let file = settings_path(data);
+    let mut settings = read_settings(&file)?;
     let object = settings
         .as_object_mut()
         .ok_or("설정 형식이 올바르지 않아요")?;
@@ -70,11 +175,7 @@ pub fn toggle(data: &Path) -> Result<(), String> {
         "workbench.colorTheme".into(),
         Value::String(if paper { "Pado Paper" } else { "Pado Ink" }.into()),
     );
-    std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&settings).unwrap())
-        .map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, file).map_err(|e| e.to_string())?;
+    write_settings(data, &file, &settings)?;
     PAPER.store(paper, Ordering::Relaxed);
     Ok(())
 }
