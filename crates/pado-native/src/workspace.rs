@@ -544,6 +544,9 @@ pub struct Workspace {
     pub naming_note: bool,
     /// New runs get the memory tool: agents can search, read and save notes (never delete).
     pub memory_tool: bool,
+    /// New runs get the desktop tool (Cua-Driver, behind the gate): agents work desktop apps
+    /// with a cursor of their own, without the user's mouse or keyboard.
+    pub desktop: bool,
     /// The sessions a line typed on the overview goes to.
     pub chosen: Vec<String>,
     pub agent: String,
@@ -914,6 +917,9 @@ fn save(host: &dyn Host, root: &str, task: &Value) -> Result<(), String> {
     )
 }
 
+/// What to do when the desktop tool is asked for and no driver is there.
+pub const DESKTOP_MISSING: &str = "데스크톱 도구(Cua-Driver)를 찾지 못했어요. cua-driver.exe를 Pado 데이터 폴더의 tools\\cua-driver에 두거나, 환경 변수 PADO_CUA_DRIVER로 경로를 알려 주세요";
+
 impl Workspace {
     pub fn new(root: Option<PathBuf>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(256);
@@ -1071,6 +1077,7 @@ impl Workspace {
             note_query: String::new(),
             naming_note: false,
             memory_tool: false,
+            desktop: false,
             chosen: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
@@ -1524,6 +1531,7 @@ impl Workspace {
         let writable = self.writable;
         let (gate, browser, browsers) = (self.gate.clone(), self.browser, self.browsers.clone());
         let memory_tool = self.memory_tool;
+        let desktop_tool = self.desktop;
         // The model chosen for this agent, used when the task's profile names none.
         let own_model = self.agent_model.get(&kind).cloned();
         let own_effort = self.agent_effort.get(&kind).cloned();
@@ -1633,7 +1641,16 @@ impl Workspace {
                 } else {
                     None
                 };
-                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(memory).chain(pado_core::registry::enabled(&*host)).collect());
+                // The desktop tool, when asked for: one driver for this run, gone when it ends,
+                // behind the gate's relay with the desktop rules.
+                let desktop = if desktop_tool {
+                    let driver = pado_core::desktop::driver(&*host).ok_or(DESKTOP_MISSING)?;
+                    let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
+                    Some(pado_core::gate::relayed_desktop(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, pado_core::desktop::command(&driver)))
+                } else {
+                    None
+                };
+                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(desktop).chain(memory).chain(pado_core::registry::enabled(&*host)).collect());
                 let mut acp_servers = None;
                 if acp.is_some() {
                     acp_servers = Some(pado_core::registry::acp_servers(servers));

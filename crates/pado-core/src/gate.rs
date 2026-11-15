@@ -206,6 +206,9 @@ struct Ask {
     /// From the flow runner: Pado works out the findings from `step` itself (same rules).
     #[serde(default)]
     classify: bool,
+    /// What the action is on: the browser (by default) or the desktop.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// A flow runner's step judged by the same rules as the agent's browser calls.
@@ -311,7 +314,7 @@ fn decide(host: &dyn Host, gate: &Gate, mut ask: Ask) -> bool {
     let report = Report {
         id: format!("gate-{:x}", rand_u128()),
         at: now_ms(),
-        kind: "browser".into(),
+        kind: ask.kind.clone().unwrap_or_else(|| "browser".into()),
         subject: ask.subject,
         place: ask.place,
         space: Some(ask.space.clone()),
@@ -423,6 +426,17 @@ pub fn relayed(exe: String, space: &str, (port, token): (u16, String), command: 
         env,
         ..Default::default()
     }
+}
+
+/// The desktop tool (Cua-Driver, [`crate::desktop`]) behind the gate's relay for one task, judged
+/// by the desktop rules.
+pub fn relayed_desktop(exe: String, space: &str, way_in: (u16, String), command: Vec<String>) -> crate::registry::McpServer {
+    let mut server = relayed(exe, space, way_in, command, crate::desktop::env());
+    server.id = "pado-desktop".into();
+    server.name = "desktop".into();
+    // `--mcp-gate` stays first: that is how the program knows it is the relay.
+    server.args.insert(1, "--desktop".into());
+    server
 }
 
 /// How the browser tool is started through the package runner. Agents start MCP servers without
@@ -610,6 +624,16 @@ fn matches(text: &str, words: &[&str]) -> Option<String> {
     words.iter().find(|w| has_word(&t, w)).map(|w| w.to_string())
 }
 
+/// The word that makes an action hard to take back, when `text` (a button's name) has one.
+pub fn irreversible(text: &str) -> Option<String> {
+    matches(text, IRREVERSIBLE)
+}
+
+/// Whether `text` (a field's name) names a secret or an identity number.
+pub fn sensitive(text: &str) -> bool {
+    matches(text, SENSITIVE).is_some()
+}
+
 fn str_arg<'a>(args: &'a serde_json::Value, key: &str) -> &'a str {
     args.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
@@ -701,12 +725,16 @@ const READ_ONLY: &[&str] = &[
     "browser_wait_for", "browser_find", "browser_hover", "browser_resize", "browser_emulate_media",
 ];
 
-/// `pado --mcp-gate --space <id> -- <program> <args…>`: sits between the agent and Playwright MCP
-/// and holds risky tool calls until Pado answers. Returns the exit code.
+/// `pado --mcp-gate [--desktop] --space <id> -- <program> <args…>`: sits between the agent and
+/// Playwright MCP (or, with `--desktop`, the desktop tool) and holds risky tool calls until Pado
+/// answers. Returns the exit code.
 pub fn relay_main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let space = args.iter().position(|a| a == "--space").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
     let Some(sep) = args.iter().position(|a| a == "--") else { return 2 };
+    if args[..sep].iter().any(|a| a == "--desktop") {
+        return relay_desktop(&space, &args[sep + 1..]);
+    }
     let Some(program) = args.get(sep + 1) else { return 2 };
     let port = std::env::var("PADO_GATE_PORT").ok().and_then(|p| p.parse::<u16>().ok());
     let token = std::env::var("PADO_GATE_TOKEN").unwrap_or_default();
@@ -802,6 +830,85 @@ pub fn relay_main() -> i32 {
                 let mut o = out.lock().unwrap();
                 let _ = writeln!(o, "{refused}");
                 let _ = o.flush();
+            }
+        });
+    }
+    drop(to_server);
+    let _ = child.wait();
+    let _ = reader.join();
+    0
+}
+
+/// The relay for the desktop tool: the same as the browser's, judged by the desktop rules. What
+/// the agent may never do is refused here without asking; looking passes; anything else goes to
+/// Pado, whose policy says whether to ask. Desktop actions are not kept as flow steps.
+fn relay_desktop(space: &str, command: &[String]) -> i32 {
+    let Some(program) = command.first() else { return 2 };
+    let port = std::env::var("PADO_GATE_PORT").ok().and_then(|p| p.parse::<u16>().ok());
+    let token = std::env::var("PADO_GATE_TOKEN").unwrap_or_default();
+    let mut child = match hidden_command(program).args(&command[1..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("pado gate: {program}: {e}");
+            return 1;
+        }
+    };
+    let to_server = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let from_server = child.stdout.take().unwrap();
+    let to_agent = Arc::new(Mutex::new(std::io::stdout()));
+    let view = Arc::new(Mutex::new(crate::desktop::View::default()));
+    let (out, seen) = (to_agent.clone(), view.clone());
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(from_server).lines().map_while(Result::ok) {
+            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
+                for c in msg["result"]["content"].as_array().into_iter().flatten() {
+                    if let Some(t) = c["text"].as_str() {
+                        seen.lock().unwrap().update(t);
+                    }
+                }
+            }
+            let mut o = out.lock().unwrap();
+            let _ = writeln!(o, "{line}");
+            let _ = o.flush();
+        }
+    });
+    let send = |to: &Arc<Mutex<std::process::ChildStdin>>, line: &str| {
+        let mut s = to.lock().unwrap();
+        let _ = writeln!(s, "{line}");
+        let _ = s.flush();
+    };
+    let answer = |out: &Arc<Mutex<std::io::Stdout>>, id: &serde_json::Value, text: String| {
+        let refused = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": text }], "isError": true } });
+        let mut o = out.lock().unwrap();
+        let _ = writeln!(o, "{refused}");
+        let _ = o.flush();
+    };
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let msg: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+        let Some(call) = msg.as_ref().filter(|m| m["method"] == "tools/call") else {
+            send(&to_server, &line);
+            continue;
+        };
+        let tool = call["params"]["name"].as_str().unwrap_or("").to_string();
+        if let Some(why) = crate::desktop::refused(&tool) {
+            answer(&to_agent, &call["id"], format!("Pado가 막았어요: {why}"));
+            continue;
+        }
+        let (subject, mut findings) = crate::desktop::classify(&tool, &call["params"]["arguments"], &view.lock().unwrap());
+        if crate::desktop::looking(&tool) && findings.is_empty() {
+            send(&to_server, &line);
+            continue;
+        }
+        if findings.is_empty() {
+            findings.push(Finding { level: Level::Info, rule: "action".into(), text: "데스크톱 앱에서 동작해요".into() });
+        }
+        let ask = serde_json::json!({ "token": token, "space": space, "subject": subject, "place": "", "host": "", "findings": findings, "kind": "desktop" });
+        let (to, out, id, line) = (to_server.clone(), to_agent.clone(), call["id"].clone(), line.clone());
+        std::thread::spawn(move || {
+            if port.is_some_and(|p| ask_pado(p, &ask).unwrap_or(false)) {
+                send(&to, &line);
+            } else {
+                answer(&out, &id, format!("사용자가 이 동작을 허락하지 않았어요: {}. 다른 방법을 찾거나 사용자에게 물어보세요.", ask["subject"].as_str().unwrap_or("")));
             }
         });
     }

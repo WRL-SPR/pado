@@ -15,6 +15,7 @@ pub mod dispatch;
 pub mod limits;
 pub mod chartlayout;
 pub mod decision;
+pub mod desktop;
 pub mod flows;
 pub mod folders;
 pub mod gate;

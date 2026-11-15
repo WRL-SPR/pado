@@ -1623,7 +1623,7 @@ impl Editor {
         let task_browser = selected.clone().filter(|id| pado_core::taskbrowser::open(&w.browsers).contains(id));
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
-        let (gate_policy, browser_tool) = (w.gate_policy(), w.browser);
+        let (gate_policy, browser_tool, desktop_tool) = (w.gate_policy(), w.browser, w.desktop);
         let note_project = w.note_project.clone();
         let (notes, note_total, note_query, naming_note, memory_tool) = (if view == View::Memory { w.shown_notes() } else { vec![] }, w.notes.len(), w.note_query.clone(), w.naming_note, w.memory_tool);
         let asking = w.asking();
@@ -2728,6 +2728,20 @@ impl Editor {
                     .child(ui::segmented()
                         .child(ui::segment("native-browser-off", "끔", !browser_tool).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.browser = false; } cx.notify(); })))
                         .child(ui::segment("native-browser-on", "켬", browser_tool).tooltip(ui::tip("다음에 시작하는 차례부터 에이전트가 브라우저를 쓸 수 있어요 · 위험한 동작은 관문이 붙잡고 물어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.browser = true; } cx.notify(); })))))
+                .when(chat_options, |v| v.child(div().flex().items_center().gap(px(10.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("데스크톱 도구"))
+                    .child(ui::segmented()
+                        .child(ui::segment("native-desktop-off", "끔", !desktop_tool).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.desktop = false; } cx.notify(); })))
+                        .child(ui::segment("native-desktop-on", "켬", desktop_tool).tooltip(ui::tip("다음 차례부터 에이전트가 자기 커서로 데스크톱 앱을 다뤄요(Cua-Driver) · 내 마우스와 키보드는 그대로예요 · 위험한 동작은 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if pado_core::desktop::driver(&*w.host).is_some() {
+                                    w.desktop = true;
+                                } else {
+                                    w.error = crate::workspace::DESKTOP_MISSING.into();
+                                }
+                            }
+                            cx.notify();
+                        }))))))
                 .when(copy_ok, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("새 작업이 일하는 곳"))
                     .child(ui::segmented()
@@ -3646,7 +3660,7 @@ impl Editor {
                 let danger = report.findings.iter().any(|f| f.level == Level::Danger);
                 let (allow, always, deny) = (report.id.clone(), report.id.clone(), report.id.clone());
                 div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(ui::RADIUS)).bg(c(if danger { p.err_bg } else { p.warn_bg })).border_1().border_color(c(if danger { p.err_line } else { p.warn_line }))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(if danger { p.err } else { p.warn })).child(if report.subject.starts_with("흐름:") { "흐름이 브라우저에서 이 동작을 하려고 해요" } else { "에이전트가 브라우저에서 이 동작을 하려고 해요" }))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(if danger { p.err } else { p.warn })).child(if report.subject.starts_with("흐름:") { "흐름이 브라우저에서 이 동작을 하려고 해요" } else if report.kind == "desktop" { "에이전트가 데스크톱 앱에서 이 동작을 하려고 해요" } else { "에이전트가 브라우저에서 이 동작을 하려고 해요" }))
                     .child(div().text_size(px(12.)).text_color(c(p.fg2)).child(format!("작업: {title}")))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(report.subject.chars().take(200).collect::<String>()))
                     .when(!report.place.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(report.place.chars().take(300).collect::<String>())))
