@@ -11,6 +11,7 @@ mod finder;
 mod search;
 mod skillfetch;
 mod git_info;
+mod md;
 mod workspace;
 mod native_ui;
 mod terminal;

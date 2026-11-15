@@ -2240,7 +2240,13 @@ impl Editor {
                         } else if user == 1 {
                             div().flex().justify_end().child(div().max_w(px(width - 70.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).child(text))
                         } else {
-                            div().text_color(c(theme::blend(p.fg, p.panel, 0.88))).child(text)
+                            // What the agent said, read as the little Markdown agents write.
+                            div().flex().flex_col().gap(px(6.)).text_color(c(theme::blend(p.fg, p.panel, 0.88))).children(crate::md::blocks(&text).into_iter().map(|block| match block {
+                                crate::md::Block::Text(text) => div().child(text),
+                                crate::md::Block::Heading(text) => div().pt(px(2.)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg)).child(text),
+                                crate::md::Block::Item(text) => div().flex().gap(px(7.)).child(div().flex_none().text_color(c(p.fg4)).child("•")).child(div().flex_1().min_w(px(0.)).child(text)),
+                                crate::md::Block::Code(code, _) => div().px(px(10.)).py(px(7.)).rounded(px(ui::RADIUS)).bg(c(p.raised)).border_1().border_color(c(p.line)).font(font(ui::MONO)).text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(code),
+                            }))
                         }
                     })))
                 })
