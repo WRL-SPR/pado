@@ -483,6 +483,10 @@ pub struct Workspace {
     pub review: String,
     /// The changed files of the selected task's last turn, as last read.
     pub review_files: Vec<ReviewFile>,
+    /// What the folder holds that its last commit does not, apart from the turn's own changes
+    /// shown above them, and how many such files there are in all.
+    pub folder_files: Vec<ReviewFile>,
+    pub folder_total: usize,
     /// The file a first press said would be put back ("" for the whole turn).
     pub revert_armed: Option<String>,
     /// The last thing put back: (task, path or "" for the whole turn, the folder as it was just before).
@@ -860,6 +864,8 @@ impl Workspace {
             pending: None,
             review: String::new(),
             review_files: vec![],
+            folder_files: vec![],
+            folder_total: 0,
             revert_armed: None,
             revert_undo: None,
             installed: vec![],
@@ -1812,26 +1818,32 @@ impl Workspace {
     pub fn request_review(&mut self) {
         // Said plainly that it is about the task's last turn: the folder may well have other changes.
         const NO_TURN_CHANGES: &str = "이 작업의 마지막 차례에 바뀐 파일이 없어요";
-        let Some(task) = self.active() else { return };
-        let task_id = task["id"].clone();
-        let snapshot = task["state"]["nativeSnapshot"].as_str().map(str::to_string);
         let Some(open) = self.root.clone() else {
             return;
         };
-        // A task in a copy of its own is reviewed there: that is where its changes are.
-        let root = match task_place(&*self.host, task, &open.to_string_lossy()) {
-            Ok(place) => PathBuf::from(place),
-            Err(error) => {
+        let open_text = open.to_string_lossy().into_owned();
+        // A task in a copy of its own is reviewed there: that is where its changes are. With no
+        // task chosen there is no turn to show, only what the folder has not committed.
+        let picked = self.active().map(|task| task_place(&*self.host, task, &open_text).map(|place| (task["id"].clone(), task["state"]["nativeSnapshot"].as_str().map(str::to_string), PathBuf::from(place))));
+        let (task_id, snapshot, root) = match picked {
+            Some(Ok(found)) => found,
+            Some(Err(error)) => {
                 self.error = error;
                 return;
             }
+            None => (Value::Null, None, open),
         };
         let host = self.host.clone();
         self.view = View::Review;
         std::thread::spawn(move || {
+            let root_text = root.to_string_lossy().into_owned();
+            // The files of the turn, so the folder's list below doesn't show them a second time.
+            let mut turn: Vec<String> = vec![];
             let result = (|| -> Result<String, String> {
+                if task_id.is_null() {
+                    return Ok(String::new());
+                }
                 let snapshot=snapshot.ok_or("이 작업에는 네이티브 체크포인트가 없어요. 기존 기록은 원본 앱에서 검토해 주세요")?;
-                let root_text = root.to_string_lossy();
                 let changes = pado_core::checkpoint::diff(&*host, &root_text, &snapshot)?;
                 if changes.is_empty() {
                     return Ok(NO_TURN_CHANGES.into());
@@ -1842,12 +1854,28 @@ impl Workspace {
                     let diff = pado_board::check::diff_text(&one, REVIEW_DIFF);
                     json!({"path": change.path, "status": change.status, "diff": diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect::<Vec<_>>().join("\n")})
                 }).collect();
+                turn = changes.iter().map(|change| change.path.clone()).collect();
                 host.emit("native-review-files", json!({"id": task_id, "files": files}));
                 Ok(format!("이 차례에 바뀐 파일 {}개{}", changes.len(), if changes.len() > REVIEW_FILES { format!(" · 앞의 {REVIEW_FILES}개만 보여요") } else { String::new() }))
             })();
-            if result.is_err() || result.as_deref() == Ok(NO_TURN_CHANGES) {
+            if result.is_err() || result.as_deref() == Ok(NO_TURN_CHANGES) || task_id.is_null() {
                 host.emit("native-review-files", json!({"id": task_id, "files": []}));
             }
+            // What the folder has not committed, apart from the turn's files. A folder that is
+            // not a repository has nothing to say here.
+            let (folder, others) = match pado_core::worktree::uncommitted(&root_text, REVIEW_FILES + turn.len()) {
+                Ok((found, total)) => {
+                    let files: Vec<Value> = found.iter().filter(|f| !turn.contains(&f.path) && pado_core::places::inside(&root, &root.join(&f.path))).take(REVIEW_FILES).map(|f| {
+                        let after = if f.status == "D" { None } else { std::fs::read_to_string(root.join(&f.path)).ok().map(|t| t.chars().take(400_000).collect()) };
+                        let one = [pado_board::check::Changed { path: f.path.clone(), before: f.before.clone(), after }];
+                        let diff = pado_board::check::diff_text(&one, REVIEW_DIFF);
+                        json!({"path": f.path, "status": f.status, "diff": diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect::<Vec<_>>().join("\n")})
+                    }).collect();
+                    (files, total.saturating_sub(found.iter().filter(|f| turn.contains(&f.path)).count()))
+                }
+                Err(_) => (vec![], 0),
+            };
+            host.emit("native-folder-changes", json!({"files": folder, "total": others}));
             host.emit(
                 "native-review",
                 json!({"id":task_id,"text":result.unwrap_or_else(|e|e)}),
@@ -3300,6 +3328,11 @@ impl Workspace {
                     self.review_files = serde_json::from_value(p["files"].clone()).unwrap_or_default();
                     self.revert_armed = None;
                 }
+                continue;
+            }
+            if event == "native-folder-changes" {
+                self.folder_files = serde_json::from_value(p["files"].clone()).unwrap_or_default();
+                self.folder_total = p["total"].as_u64().unwrap_or(0) as usize;
                 continue;
             }
             if event == "native-review" {

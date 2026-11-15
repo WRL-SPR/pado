@@ -1123,6 +1123,7 @@ impl Editor {
         let chart = w.chart.clone();
         let review = w.review.clone();
         let (review_files, revert_armed) = (w.review_files.clone(), w.revert_armed.clone());
+        let (folder_files, folder_total) = (w.folder_files.clone(), w.folder_total);
         // The last file put back, when it belongs to the task on screen.
         let revert_undo = w.revert_undo.as_ref().filter(|(task, ..)| w.selected.as_deref() == Some(task.as_str())).map(|(_, path, _)| path.clone());
         let writable = w.writable;
@@ -2533,6 +2534,20 @@ impl Editor {
                             }))))
                         .child(if file.diff.trim().is_empty() { div().text_size(px(12.)).text_color(c(p.fg3)).child("글이 아니거나 너무 길어서 차이를 보여 줄 수 없어요.") } else { diff_block(&file.diff) })
                 }))
+                // What the folder has not committed, apart from the turn above. Shown, not put
+                // back from here: these may be the user's own work.
+                .when(folder_total > 0, |v| v
+                    .child(div().pt(px(8.)).flex().flex_col().gap(px(3.))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(if some { format!("커밋하지 않은 다른 변경 {folder_total}개") } else { format!("폴더에서 커밋하지 않은 변경 {folder_total}개") }))
+                        .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(if folder_total > folder_files.len() { format!("마지막 커밋과 견준 것이에요 · 앞의 {}개만 보여요", folder_files.len()) } else { "마지막 커밋과 견준 것이에요".to_string() })))
+                    .children(folder_files.into_iter().map(|file| {
+                        let what = match file.status.as_str() { "A" => "새 파일", "D" => "지운 파일", _ => "고친 파일" };
+                        div().flex().flex_col().gap(px(5.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(file.path.clone()))
+                                .child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(what)))
+                            .child(if file.diff.trim().is_empty() { div().text_size(px(12.)).text_color(c(p.fg3)).child("글이 아니거나 너무 길어서 차이를 보여 줄 수 없어요.") } else { diff_block(&file.diff) })
+                    })))
             })
             .when(view == View::Chart, |v| v.child(self.native_graph(chart, cx)))
             .when(view == View::Settings, |v| {

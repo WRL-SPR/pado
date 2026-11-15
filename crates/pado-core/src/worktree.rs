@@ -279,6 +279,55 @@ pub fn unapplied(path: &str) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+/// One file a folder holds differently from its last commit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uncommitted {
+    /// Relative to the folder, with forward slashes.
+    pub path: String,
+    /// "A" new (also one git doesn't know yet), "M" changed, "D" deleted.
+    pub status: String,
+    /// The text it had in the last commit; None for a new file, or one that isn't text.
+    pub before: Option<String>,
+}
+
+/// How much of a committed file's text is read for a comparison.
+const BEFORE_CHARS: usize = 400_000;
+
+/// What the folder holds that its last commit does not: changed, new and deleted files, the
+/// first `most` of them with the text each had in the last commit, and how many there are in
+/// all. Only what is under the folder, when the repository starts above it. Reads only.
+pub fn uncommitted(path: &str, most: usize) -> Result<(Vec<Uncommitted>, usize), String> {
+    // Names come relative to the repository's top; the folder may be below it.
+    let prefix = ok(git(path, &["rev-parse", "--show-prefix"], None)?)?;
+    let out = git(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--", "."], None)?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut entries = text.split('\0').filter(|e| !e.is_empty());
+    let mut found = vec![];
+    while let Some(e) = entries.next() {
+        if e.len() <= 3 || !e.is_char_boundary(3) {
+            continue;
+        }
+        let (code, name) = e.split_at(3);
+        // A rename or copy is followed by the name it had: the new name is a new file here.
+        let moved = code.starts_with(['R', 'C']);
+        if moved {
+            entries.next();
+        }
+        let Some(rel) = name.strip_prefix(prefix.as_str()) else { continue };
+        let status = if moved || code.starts_with("??") || code.starts_with('A') { "A" } else if code[..2].contains('D') { "D" } else { "M" };
+        found.push((rel.to_string(), status));
+    }
+    let total = found.len();
+    let files = found.into_iter().take(most).map(|(rel, status)| {
+        let before = if status == "A" { None } else { git(path, &["show", &format!("HEAD:./{rel}")], None).ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).map(|t| t.chars().take(BEFORE_CHARS).collect()) };
+        Uncommitted { path: rel, status: status.to_string(), before }
+    }).collect();
+    Ok((files, total))
+}
+
 /// Deletes a task's copy and its snapshots (`cwd`: where its agent worked). Callers have checked
 /// both folders.
 pub fn remove_copy(host: &dyn Host, root: &str, path: &str, cwd: Option<&str>) -> Result<(), String> {
@@ -304,6 +353,43 @@ mod tests {
     fn run(dir: &Path, args: &[&str]) {
         let out = git(&dir.to_string_lossy(), args, None).unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// What a folder holds that its last commit does not, also from a folder below the top.
+    #[test]
+    fn uncommitted_changes_are_listed_with_what_was_committed() {
+        let base = std::env::temp_dir().join(format!("pado-core-uncommitted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let root = repo.to_string_lossy().into_owned();
+        assert!(uncommitted(&root, 10).is_err(), "not a repository");
+        run(&repo, &["init", "--quiet"]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@localhost"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")] {
+            run(&repo, &["config", k, v]);
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("gone.txt"), "bye\n").unwrap();
+        std::fs::write(repo.join("sub/in.txt"), "in\n").unwrap();
+        run(&repo, &["add", "--all"]);
+        run(&repo, &["commit", "--quiet", "-m", "init"]);
+        assert_eq!(uncommitted(&root, 10).unwrap(), (vec![], 0));
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        std::fs::write(repo.join("new file.txt"), "new\n").unwrap();
+        std::fs::write(repo.join("sub/in.txt"), "changed\n").unwrap();
+        let (mut files, total) = uncommitted(&root, 10).unwrap();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let seen: Vec<(&str, &str, Option<&str>)> = files.iter().map(|f| (f.path.as_str(), f.status.as_str(), f.before.as_deref())).collect();
+        assert_eq!(seen, [("a.txt", "M", Some("one\n")), ("gone.txt", "D", Some("bye\n")), ("new file.txt", "A", None), ("sub/in.txt", "M", Some("in\n"))]);
+        assert_eq!(total, 4);
+        // Only the first few are read, and the count still says how many there are.
+        let (few, total) = uncommitted(&root, 1).unwrap();
+        assert_eq!((few.len(), total), (1, 4));
+        // From a folder below the top: only what is under it, named from it.
+        let (below, total) = uncommitted(&repo.join("sub").to_string_lossy(), 10).unwrap();
+        assert_eq!((below.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), below[0].before.as_deref(), total), (vec!["in.txt"], Some("in\n"), 1));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A task works in its own copy; its result comes into the folder uncommitted, a file the
