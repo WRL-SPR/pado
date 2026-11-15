@@ -1117,6 +1117,9 @@ impl Editor {
         };
         let chart = w.chart.clone();
         let review = w.review.clone();
+        let (review_files, revert_armed) = (w.review_files.clone(), w.revert_armed.clone());
+        // The last file put back, when it belongs to the task on screen.
+        let revert_undo = w.revert_undo.as_ref().filter(|(task, ..)| w.selected.as_deref() == Some(task.as_str())).map(|(_, path, _)| path.clone());
         let writable = w.writable;
         let (copy_new, copy_ok) = (w.copy_new, w.copy_ok);
         // Agents a comparison can be given to, and whether each is picked.
@@ -2455,7 +2458,36 @@ impl Editor {
                     }
                     cx.notify();
                 }))))
-                .child(div().font(font(ui::MONO)).text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(review))
+                .child(div().text_size(px(12.5)).line_height(px(19.)).text_color(c(p.fg2)).child(review))
+                .when_some(revert_undo, |v, path| v.child(div().flex().items_center().gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.ok)).child(format!("{path}을(를) 차례 전으로 되돌렸어요.")))
+                    .child(ui::secondary("native-review-undo", "되돌린 것 취소").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            if let Err(e) = w.undo_revert() {
+                                w.error = e;
+                            }
+                        }
+                        cx.notify();
+                    })))))
+                .children(review_files.into_iter().enumerate().map(|(i, file)| {
+                    let armed = revert_armed.as_deref() == Some(file.path.as_str());
+                    let path = file.path.clone();
+                    let what = match file.status.as_str() { "A" => "새 파일", "D" => "지운 파일", _ => "고친 파일" };
+                    div().flex().flex_col().gap(px(5.))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(file.path.clone()))
+                            .child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(what))
+                            .child(ui::secondary(("native-review-revert", i), if armed { "한 번 더 누르면 되돌려요" } else { "이 파일 되돌리기" }).tooltip(ui::tip(match file.status.as_str() { "A" => "이 차례가 만든 파일을 지워요. 바로 뒤에 취소할 수 있어요", "D" => "이 차례가 지운 파일을 되살려요. 바로 뒤에 취소할 수 있어요", _ => "이 파일을 차례 전의 내용으로 돌려요. 바로 뒤에 취소할 수 있어요" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    match w.revert_file(&path) {
+                                        Ok(()) => w.error.clear(),
+                                        Err(e) => w.error = e,
+                                    }
+                                }
+                                cx.notify();
+                            }))))
+                        .child(if file.diff.trim().is_empty() { div().text_size(px(12.)).text_color(c(p.fg3)).child("글이 아니거나 너무 길어서 차이를 보여 줄 수 없어요.") } else { diff_block(&file.diff) })
+                }))
             })
             .when(view == View::Chart, |v| v.child(self.native_graph(chart, cx)))
             .when(view == View::Settings, |v| {

@@ -77,6 +77,19 @@ pub fn veiled(line: &str, secret_names: &[String]) -> String {
         .join(" || ")
 }
 
+/// How many changed files the review shows, and how much of each one's diff.
+const REVIEW_FILES: usize = 40;
+const REVIEW_DIFF: usize = 12_000;
+
+/// One changed file in the review of a task's last turn.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct ReviewFile {
+    pub path: String,
+    /// "A" added, "M" modified, "D" deleted.
+    pub status: String,
+    pub diff: String,
+}
+
 /// How many of a turn's changed files are read for its check, and how much of the tests'
 /// output is kept with it.
 const CHECK_FILES: usize = 100;
@@ -416,6 +429,12 @@ pub struct Workspace {
     pub error: String,
     pub pending: Option<Value>,
     pub review: String,
+    /// The changed files of the selected task's last turn, as last read.
+    pub review_files: Vec<ReviewFile>,
+    /// The file a first press said would be put back.
+    pub revert_armed: Option<String>,
+    /// The last file put back: (task, path, the folder as it was just before).
+    pub revert_undo: Option<(String, String, String)>,
     pub installed: Vec<(String, bool)>,
     pub loading: bool,
     pub host: Arc<NativeHost>,
@@ -783,6 +802,9 @@ impl Workspace {
             error: String::new(),
             pending: None,
             review: String::new(),
+            review_files: vec![],
+            revert_armed: None,
+            revert_undo: None,
             installed: vec![],
             loading: false,
             host,
@@ -1699,34 +1721,65 @@ impl Workspace {
                 if changes.is_empty() {
                     return Ok("바뀐 파일이 없어요".into());
                 }
-                let mut out = vec![format!(
-                    "바뀐 파일 {}개 · 변경을 승인하기 전에 원문과 테스트를 확인하세요",
-                    changes.len()
-                )];
-                for change in changes.iter().take(20) {
-                    let path = root.join(&change.path);
-                    if !pado_core::places::inside(&root, &path) {
-                        continue;
-                    }
-                    let before =
-                        pado_core::checkpoint::read(&*host, &root_text, &snapshot, &change.path)?
-                            .unwrap_or_default();
-                    let after = std::fs::read_to_string(&path).unwrap_or_default();
-                    out.push(format!(
-                        "\n{} {}\n이전:\n{}\n이후:\n{}",
-                        change.status,
-                        change.path,
-                        before.chars().take(2000).collect::<String>(),
-                        after.chars().take(2000).collect::<String>()
-                    ));
-                }
-                Ok(out.join("\n").chars().take(32000).collect())
+                // Each changed file with its diff: the changed blocks with a few lines around them.
+                let files: Vec<Value> = changes.iter().take(REVIEW_FILES).filter(|change| pado_core::places::inside(&root, &root.join(&change.path))).map(|change| {
+                    let one = changed_texts(&*host, &root_text, &snapshot, std::slice::from_ref(change));
+                    let diff = pado_board::check::diff_text(&one, REVIEW_DIFF);
+                    json!({"path": change.path, "status": change.status, "diff": diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect::<Vec<_>>().join("\n")})
+                }).collect();
+                host.emit("native-review-files", json!({"id": task_id, "files": files}));
+                Ok(format!("이 차례에 바뀐 파일 {}개{}", changes.len(), if changes.len() > REVIEW_FILES { format!(" · 앞의 {REVIEW_FILES}개만 보여요") } else { String::new() }))
             })();
+            if result.is_err() || result.as_deref() == Ok("바뀐 파일이 없어요") {
+                host.emit("native-review-files", json!({"id": task_id, "files": []}));
+            }
             host.emit(
                 "native-review",
                 json!({"id":task_id,"text":result.unwrap_or_else(|e|e)}),
             );
         });
+    }
+    /// Puts one file of the task's last turn back to how it was before the turn. **Two presses**:
+    /// the first says so, the second does it. The folder as it was just before is kept, so the
+    /// last one can be taken back (`undo_revert`). Not while the task is working.
+    pub fn revert_file(&mut self, path: &str) -> Result<(), String> {
+        let task = self.active().ok_or("작업을 먼저 골라 주세요")?;
+        let id = task["id"].as_str().unwrap_or("").to_string();
+        if self.busy.contains_key(&id) {
+            return Err("일하는 중인 작업의 파일은 되돌릴 수 없어요. 먼저 멈춰 주세요".into());
+        }
+        if self.revert_armed.as_deref() != Some(path) {
+            self.revert_armed = Some(path.to_string());
+            return Ok(());
+        }
+        let snapshot = task["state"]["nativeSnapshot"].as_str().ok_or("이 작업에는 시작할 때의 기록이 없어요")?.to_string();
+        let open = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &open)?;
+        let place = task_place(&*self.host, task, &open)?;
+        self.revert_armed = None;
+        let undo = pado_core::checkpoint::restore_file(&*self.host, &place, &snapshot, path)?;
+        self.revert_undo = Some((id, path.to_string(), undo));
+        self.candidates_stale = true;
+        self.request_review();
+        Ok(())
+    }
+    /// Takes the last file put back to how it was before that.
+    pub fn undo_revert(&mut self) -> Result<(), String> {
+        let (id, path, tree) = self.revert_undo.clone().ok_or("되돌린 것이 없어요")?;
+        if self.selected.as_deref() != Some(id.as_str()) {
+            return Err("되돌린 작업을 골라 주세요".into());
+        }
+        if self.busy.contains_key(&id) {
+            return Err("일하는 중인 작업의 파일은 건드릴 수 없어요. 먼저 멈춰 주세요".into());
+        }
+        let open = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let task = self.active().ok_or("작업을 찾지 못했어요")?;
+        let place = task_place(&*self.host, task, &open)?;
+        pado_core::checkpoint::restore_file(&*self.host, &place, &tree, &path)?;
+        self.revert_undo = None;
+        self.candidates_stale = true;
+        self.request_review();
+        Ok(())
     }
     /// Reads the memory notes again. Only the start of each text is kept in the list.
     pub fn reload_notes(&mut self) {
@@ -3031,6 +3084,13 @@ impl Workspace {
             if event == "native-chart" {
                 if p["version"].as_u64() == Some(self.chart_version) {
                     self.chart = p["result"].clone();
+                }
+                continue;
+            }
+            if event == "native-review-files" {
+                if p["id"].as_str() == self.selected.as_deref() {
+                    self.review_files = serde_json::from_value(p["files"].clone()).unwrap_or_default();
+                    self.revert_armed = None;
                 }
                 continue;
             }

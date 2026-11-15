@@ -146,6 +146,37 @@ pub fn restore(host: &dyn Host, root: &str, tree: &str) -> Result<Restored, Stri
     Ok(Restored { undo, files })
 }
 
+/// Puts one file back to how the snapshot `tree` has it: its old bytes, or gone when the snapshot
+/// didn't have it. `rel` is relative to the folder. Returns a snapshot of the folder as it was
+/// just before, so this can be taken back (with this same function).
+pub fn restore_file(host: &dyn Host, root: &str, tree: &str, rel: &str) -> Result<String, String> {
+    let rel = rel.replace('\\', "/");
+    if rel.is_empty() || rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part == ".git") {
+        return Err("폴더 안의 파일만 되돌릴 수 있어요".into());
+    }
+    let undo = snapshot(host, root)?;
+    let repo = repo_dir(host, root)?;
+    let _guard = LOCK.lock().unwrap();
+    pin(&repo, root, &undo);
+    let path = Path::new(root).join(&rel);
+    let blob = git(&repo, root, &["cat-file", "blob", &format!("{tree}:{rel}")]);
+    match blob {
+        Ok(blob) if blob.status.success() => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{rel}: {e}"))?;
+            }
+            std::fs::write(&path, blob.stdout).map_err(|e| format!("{rel}: {e}"))?;
+        }
+        // Not in the snapshot: the file was made after it.
+        _ => {
+            if path.is_file() {
+                std::fs::remove_file(&path).map_err(|e| format!("{rel}: {e}"))?;
+            }
+        }
+    }
+    Ok(undo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +220,23 @@ mod tests {
         // The restore itself can be taken back.
         restore(&host, &root, &back.undo).unwrap();
         assert_eq!((text("src/edit.txt").as_deref(), text("gone.txt"), text("new.txt").as_deref()), (Some("고침"), None, Some("새 파일")));
+
+        // One file at a time: a changed one gets its old text, a new one goes, a deleted one comes
+        // back; the others stay as they are, and each step can be taken back.
+        let undo = restore_file(&host, &root, &before, "src\\edit.txt").unwrap();
+        assert_eq!((text("src/edit.txt").as_deref(), text("new.txt").as_deref(), text("gone.txt")), (Some("처음"), Some("새 파일"), None));
+        restore_file(&host, &root, &undo, "src/edit.txt").unwrap();
+        assert_eq!(text("src/edit.txt").as_deref(), Some("고침"));
+        let undo = restore_file(&host, &root, &before, "new.txt").unwrap();
+        assert_eq!(text("new.txt"), None);
+        restore_file(&host, &root, &undo, "new.txt").unwrap();
+        assert_eq!(text("new.txt").as_deref(), Some("새 파일"));
+        restore_file(&host, &root, &before, "gone.txt").unwrap();
+        assert_eq!(text("gone.txt").as_deref(), Some("지워질 파일"));
+        std::fs::remove_file(folder.join("gone.txt")).unwrap();
+        for bad in ["../outside.txt", "/abs.txt", "C:/x.txt", ".git/config", "src//x", ""] {
+            assert!(restore_file(&host, &root, &before, bad).is_err(), "{bad}");
+        }
 
         forget(&host, &root);
         assert!(take(&host, &root).is_ok(), "a forgotten folder starts over");
