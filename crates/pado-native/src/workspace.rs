@@ -3034,6 +3034,14 @@ impl Workspace {
                 }
             }
         }
+        // Where an item an agent stopped on was being worked, and the folder as that work found
+        // it: what the agent changed before it stopped is still there for whoever takes it next.
+        let root_text = root.to_string_lossy().to_string();
+        let stopped_at: Vec<(String, String, String)> = self.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work").filter_map(|i| {
+            let task = self.tasks.iter().find(|t| t["id"] == i.session.as_str())?;
+            let snapshot = task["state"]["nativeSnapshot"].as_str()?;
+            Some((i.id.clone(), task_place(&*self.host, task, &root_text).ok()?, snapshot.to_string()))
+        }).collect();
         // What is being worked on, with the agent that has it.
         let going: Vec<(String, String, Vec<String>)> = self.board.items.iter().filter(|i| i.status == "doing" || i.status == "review").filter_map(|i| {
             let kind = self.tasks.iter().find(|t| t["id"] == i.session.as_str()).and_then(|t| t["agent"]["kind"].as_str())?;
@@ -3064,7 +3072,12 @@ impl Workspace {
                 let shared = pado_core::dispatch::share_again(&record, &open, &busy, &agents, &failed)?;
                 let given: Vec<Value> = shared.given.iter().filter_map(|(id, agent)| {
                     let item = board.item(id)?;
-                    Some(json!({"id": id, "agent": agent, "code": pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))}))
+                    // Files the agent that stopped left changed (the first twenty).
+                    let left: Vec<String> = stopped_at.iter().find(|(stopped, _, _)| stopped == id)
+                        .and_then(|(_, place, snapshot)| pado_core::checkpoint::diff(&*host, place, snapshot).ok())
+                        .map(|changes| changes.into_iter().take(20).map(|change| change.path).collect())
+                        .unwrap_or_default();
+                    Some(json!({"id": id, "agent": agent, "left": left, "code": pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))}))
                 }).collect();
                 held.extend(shared.held.iter().map(|(id, why)| json!({"id": id, "why": why})));
                 Ok(json!({"given": given, "held": held, "waiting": waiting.len()}))
@@ -3727,7 +3740,17 @@ impl Workspace {
                     continue;
                 }
                 let title = |id: &str| self.board.items.iter().find(|i| i.id == id).map(|i| i.title.clone()).unwrap_or_default();
-                let given = p["result"]["given"].as_array().into_iter().flatten().filter_map(|g| Some((g["id"].as_str()?.to_string(), title(g["id"].as_str()?), g["agent"].as_str()?.to_string(), g["code"].as_str().unwrap_or("").to_string()))).collect();
+                let given = p["result"]["given"].as_array().into_iter().flatten().filter_map(|g| {
+                    let (id, agent) = (g["id"].as_str()?, g["agent"].as_str()?);
+                    let code = g["code"].as_str().unwrap_or("");
+                    let left: Vec<&str> = g["left"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    if left.is_empty() {
+                        return Some((id.to_string(), title(id), agent.to_string(), code.to_string()));
+                    }
+                    // The next agent is told what it starts from, and so is the user before it starts.
+                    let note = format!("주의: 앞서 다른 에이전트가 이 일을 하다 오류로 멈췄어요. 그때 바뀐 파일이 그대로 남아 있어요: {}. 그 변경을 먼저 읽고, 이어서 쓸지 고쳐 쓸지 판단해 주세요.", left.join(", "));
+                    Some((id.to_string(), format!("{} (앞선 에이전트가 고치다 만 파일 {}개)", title(id), left.len()), agent.to_string(), format!("{note}\n\n{code}")))
+                }).collect();
                 let held = p["result"]["held"].as_array().into_iter().flatten().filter_map(|h| Some((title(h["id"].as_str()?), h["why"].as_str()?.to_string()))).collect();
                 self.share = Some(ShareOut { stamp, given, held });
                 // Asked for by "다음 일 자동": the user turned that on, so it starts without

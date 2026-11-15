@@ -43,7 +43,7 @@ use ropey::Rope;
 actions!(
     editor,
     [
-        Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
+        Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal,
     ]
 );
@@ -1167,6 +1167,19 @@ impl Editor {
     }
     fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.move_all(true, |ed, s| ed.offset(ed.position(s.head).0, usize::MAX), cx);
+    }
+    /// The start and the end of the whole file (Ctrl+Home, Ctrl+End), moving or selecting.
+    fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(false, |_, _| 0, cx);
+    }
+    fn doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(false, |ed, _| ed.text().len_chars(), cx);
+    }
+    fn select_doc_start(&mut self, _: &SelectDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(true, |_, _| 0, cx);
+    }
+    fn select_doc_end(&mut self, _: &SelectDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_all(true, |ed, _| ed.text().len_chars(), cx);
     }
     fn move_line_up(&mut self, _: &MoveLineUp, _: &mut Window, cx: &mut Context<Self>) {
         let outcome = cursors::move_lines(self.text(), &self.sels(), true);
@@ -2416,6 +2429,10 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::page_down))
                     .on_action(cx.listener(Self::home))
                     .on_action(cx.listener(Self::end))
+                    .on_action(cx.listener(Self::doc_start))
+                    .on_action(cx.listener(Self::doc_end))
+                    .on_action(cx.listener(Self::select_doc_start))
+                    .on_action(cx.listener(Self::select_doc_end))
                     .on_action(cx.listener(Self::select_home))
                     .on_action(cx.listener(Self::select_end))
                     .on_action(cx.listener(Self::select_all))
@@ -2538,6 +2555,10 @@ fn main() {
             KeyBinding::new("end", End, Some("Editor")),
             KeyBinding::new("shift-home", SelectHome, Some("Editor")),
             KeyBinding::new("shift-end", SelectEnd, Some("Editor")),
+            KeyBinding::new("ctrl-home", DocStart, Some("Editor")),
+            KeyBinding::new("ctrl-end", DocEnd, Some("Editor")),
+            KeyBinding::new("ctrl-shift-home", SelectDocStart, Some("Editor")),
+            KeyBinding::new("ctrl-shift-end", SelectDocEnd, Some("Editor")),
             KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
             KeyBinding::new("ctrl-c", Copy, Some("Editor")),
             KeyBinding::new("ctrl-x", Cut, Some("Editor")),

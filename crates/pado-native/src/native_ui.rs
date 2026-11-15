@@ -3185,7 +3185,8 @@ impl Editor {
                     cx.notify();
                 })))
                 }))
-                .child(div().text_size(px(12.5)).line_height(px(19.)).text_color(c(p.fg2)).child(review))
+                // Nothing to say (no task chosen): no empty line where the words would be.
+                .when(!review.is_empty(), |v| v.child(div().text_size(px(12.5)).line_height(px(19.)).text_color(c(p.fg2)).child(review.clone())))
                 .when_some(revert_undo, |v, path| v.child(div().flex().items_center().gap(px(8.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.ok)).child(if path.is_empty() { "이 차례의 변경을 모두 차례 전으로 되돌렸어요.".to_string() } else { format!("{path}을(를) 차례 전으로 되돌렸어요.") }))
                     .child(ui::secondary("native-review-undo", "되돌린 것 취소").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
