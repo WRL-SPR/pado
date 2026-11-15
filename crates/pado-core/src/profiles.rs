@@ -144,22 +144,23 @@ pub fn role_preamble(name: &str, md: &str) -> Result<String, String> {
     if body.len() > 16000 { return Err("역할 본문은 16,000바이트까지예요".into()); }
     Ok(format!("[역할: {name}] 이 작업 동안 아래 역할대로 일해 주세요. (Pado 절차 라이브러리의 역할이에요.)\n\n{}\n\n---\n\n", body.trim()))
 }
+/// What a role from the library says, as the start of a prompt. The name is checked before it is
+/// joined to the library path, and the file must lie inside the library.
+pub fn role_text(host: &dyn Host, name: &str) -> Result<String, String> {
+    role_preamble(name, "")?;
+    let base = host.data_dir()?.join("library");
+    let path = base.join(name).join("SKILL.md");
+    if !crate::places::inside(&base, &path) { return Err("역할이 절차 라이브러리 밖을 가리켜요".into()); }
+    let mut md = String::new();
+    std::fs::File::open(path).and_then(|f| f.take(128*1024+1).read_to_string(&mut md)).map_err(|e| format!("역할을 읽지 못했어요: {e}"))?;
+    role_preamble(name, &md)
+}
 #[derive(Serialize)]
 pub struct Prepared { pub profile: Profile, pub mode: String, pub role: String }
 pub fn prepare(host: &dyn Host, id: &str) -> Result<Prepared, String> {
     let mut profile = load_checked(host)?.into_iter().find(|p| p.id == id).ok_or("세션 프로필을 찾지 못했어요")?;
     let mode = if ["claude", "codex"].contains(&profile.agent.as_str()) { cli_mode(&profile.agent, &profile.mode)? } else { profile.mode.clone() };
-    let role = if profile.role.is_empty() { String::new() } else {
-        let name = &profile.role;
-        // Validate before joining a role name to the library path.
-        role_preamble(name, "")?;
-        let base = host.data_dir()?.join("library");
-        let path = base.join(name).join("SKILL.md");
-        if !crate::places::inside(&base, &path) { return Err("역할이 절차 라이브러리 밖을 가리켜요".into()); }
-        let mut md = String::new();
-        std::fs::File::open(path).and_then(|f| f.take(128*1024+1).read_to_string(&mut md)).map_err(|e| format!("역할을 읽지 못했어요: {e}"))?;
-        role_preamble(name, &md)?
-    };
+    let role = if profile.role.is_empty() { String::new() } else { role_text(host, &profile.role)? };
     // A prepared profile is sent to a screen; environment values stay in the backend.
     profile.env.clear();
     Ok(Prepared { profile, mode, role })

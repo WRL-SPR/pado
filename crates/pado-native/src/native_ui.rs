@@ -15,12 +15,20 @@ fn rail_button(id: impl Into<ElementId>, name: &'static str, label: &'static str
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(9.))
+        .relative()
+        .rounded(px(12.))
         .when(on, |v| v.bg(c(p.raised)))
         .hover(move |s| s.bg(c(if on { p.raised } else { p.hover })))
         .cursor(CursorStyle::PointingHand)
+        // The chosen button is also marked by a bar on its left edge, for when the fill is hard to tell.
+        .when(on, |v| v.child(div().absolute().left(px(-5.)).top(px(11.)).w(px(3.)).h(px(14.)).rounded(px(2.)).bg(c(p.accent))))
         .child(ui::icon(name, 19., if on { p.fg } else { p.fg3 }).group_hover("rail", move |s| s.text_color(c(p.fg))))
         .tooltip(ui::tip(label))
+}
+
+/// A thin line between groups of rail buttons.
+fn rail_divider() -> Div {
+    div().w(px(24.)).h(px(1.)).flex_none().my(px(4.)).bg(c(pal().line))
 }
 
 /// A board item's state in the user's words rather than the file's, and the colour that goes with it.
@@ -178,6 +186,351 @@ impl Editor {
                     )
             }))
     }
+    /// Rail buttons that open a view of the workbench panel; a second press puts the panel away.
+    fn rail_group(&self, items: &[(View, &'static str, &'static str, usize)], selected: Option<View>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        items
+            .iter()
+            .map(|&(view, name, label, i)| {
+                rail_button(("native-rail", i), name, label, selected == Some(view)).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.input = None;
+                            w.ranging = None;
+                            w.returning = None;
+                            w.typing = false;
+                            w.open = !(w.open && w.view == view);
+                            w.view = view;
+                            if w.open && view == View::Chart {
+                                w.query_chart(String::new());
+                                if w.chart_city {
+                                    w.query_city();
+                                }
+                            }
+                            if w.open && view == View::Review {
+                                w.request_review();
+                            }
+                            if w.open && view == View::Memory {
+                                w.naming_note = false;
+                                w.reload_notes();
+                            }
+                        }
+                        if view == View::Board {
+                            window.focus(&this.native_input_focus);
+                        }
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect()
+    }
+    /// What new tasks start with, in one place: the agent, its model and how hard it thinks. A line
+    /// that says so, and under it, once opened, what each agent offers. Only what the agent can
+    /// really be told is shown: Claude's three models, Codex's effort, and the models an ACP
+    /// agent has said it has.
+    fn model_picker(&self, cx: &mut Context<Self>) -> Div {
+        let p = pal();
+        let Some(w) = self.workspace.as_ref() else { return div() };
+        let kind = w.agent.clone();
+        let acp = crate::acp::program(&kind).is_some();
+        let models: Vec<(String, String)> = if kind == "claude" {
+            ["opus", "sonnet", "haiku"].map(|m| (m.to_string(), m[..1].to_uppercase() + &m[1..])).to_vec()
+        } else {
+            w.agent_models.get(&kind).cloned().unwrap_or_default()
+        };
+        let model = w.agent_model.get(&kind).cloned().unwrap_or_default();
+        let effort = w.agent_effort.get(&kind).cloned().unwrap_or_default();
+        let (open, reading, installed) = (w.picking, w.models_reading, w.installed.clone());
+        let (copy_ok, compare_picks) = (w.copy_ok, w.compare_picks.clone());
+        // Each agent's models as they are called on screen, for naming the director's pick whichever agent it is.
+        let model_names: Vec<(String, String, String)> = w.installed.iter().flat_map(|(id, _)| -> Vec<(String, String, String)> {
+            if id == "claude" { ["opus", "sonnet", "haiku"].map(|m| (id.clone(), m.to_string(), m[..1].to_uppercase() + &m[1..])).to_vec() } else { w.agent_models.get(id).into_iter().flatten().map(|(m, name)| (id.clone(), m.clone(), name.clone())).collect() }
+        }).collect();
+        let models_name = |agent: &str, model: &str| -> String { model_names.iter().find(|(a, id, _)| a == agent && id == model).map(|(_, _, name)| name.clone()).unwrap_or_else(|| model.to_string()) };
+        let advised = w.advised();
+        let advice = advised.best.clone();
+        let stats = w.record_stats();
+        let (time_limit, role, roles, role_stats, more) = (w.time_limit, w.role.clone(), w.role_names(), w.role_stats(&kind), w.picker_more);
+        let (limit, own_limit) = (w.limit_status(&kind), w.limit_settings.get(&kind).cloned());
+        let advice_limit = advice.as_ref().and_then(|a| w.limit_status(&a.pick.agent));
+        // How much of each agent's limit is used, for the slim bar under its tab.
+        let use_of: std::collections::HashMap<String, f64> = installed.iter().filter_map(|(id, _)| w.limit_status(id).map(|s| (id.clone(), s.ratio()))).collect();
+        let advised_agent_name = |agent: &str, model: &str| -> String { if model.is_empty() { crate::acp::label(agent) } else { format!("{} · {}", crate::acp::label(agent), models_name(agent, model)) } };
+        let reported = w.limit_windows(&kind);
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let current_model = w.agent_model.get(&kind).cloned().unwrap_or_default();
+        let other_advised = advice.as_ref().is_some_and(|a| a.pick.agent != kind || a.pick.model != current_model);
+        let together: Vec<(String, String, bool)> = installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), compare_picks.contains(id))).collect();
+        let word = |e: &str| match e { "low" => "Low", "medium" => "Medium", "high" => "High", _ => "" };
+        let summary = if compare_picks.len() >= 2 { format!("{}개로 비교", compare_picks.len()) } else { [
+            Some(crate::acp::label(&kind)),
+            models.iter().find(|(id, _)| *id == model).map(|(_, name)| name.clone()),
+            (kind == "codex" && !effort.is_empty()).then(|| word(&effort).to_string()),
+            (!role.is_empty()).then(|| format!("역할 {role}")),
+            (time_limit > 0).then(|| format!("{} 안", ui::seconds_text(time_limit))),
+        ].into_iter().flatten().collect::<Vec<_>>().join(" · ") };
+        // What this folder's record says the model costs: the mean tokens and time, and how often it was taken as it came.
+        let detail = |model: &str| -> String {
+            match stats.iter().find(|s| s.agent == kind && s.model == model) {
+                Some(s) => [
+                    (s.avg_tokens > 0).then(|| format!("{} 토큰", ui::tokens_text(s.avg_tokens))),
+                    (s.avg_seconds > 0).then(|| ui::seconds_text(s.avg_seconds)),
+                    Some(format!("{}/{}", s.good, s.seen)),
+                ].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                None => "기록 없음".to_string(),
+            }
+        };
+        let row = |id: &'static str, i: usize, name: String, detail: String, on: bool| {
+            ui::picker_row_with((id, i), name, detail, on)
+        };
+        let (kind_for_none, kind_for_read) = (kind.clone(), kind.clone());
+        div().flex().flex_col().gap(px(6.))
+            .child(div().flex().items_center()
+                .child(div().id("native-pick-toggle").h(px(30.)).flex_none().flex().items_center().gap(px(7.)).pl(px(6.)).pr(px(10.)).rounded(px(ui::CAPSULE + 1.))
+                    .border_1().border_color(c(if open { p.line_strong } else { p.line })).bg(c(if open { p.raised } else { p.sunken }))
+                    .text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg))
+                    .hover(move |s| s.border_color(c(p.line_strong)))
+                    .active(move |s| s.bg(c(p.raised)))
+                    .cursor(CursorStyle::PointingHand)
+                    .tooltip(ui::tip(if other_advised { "새 작업이 쓸 에이전트, 모델, 생각 깊이 · 총괄이 다른 에이전트를 추천해요" } else { "새 작업이 쓸 에이전트, 모델, 생각 깊이" }))
+                    .child(ui::provider_tile(&kind, 18.))
+                    .child(summary)
+                    // The director has another agent in mind: a quiet dot, in the screen's ivory (the vermilion is the mark's alone).
+                    .when(other_advised, |v| v.child(ui::dot(p.accent)))
+                    .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 13., p.fg3))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.picking = !w.picking;
+                        }
+                        cx.notify();
+                    }))))
+            .when(open, |v| v.child(
+                div().id("native-pick-sheet").flex().flex_col().gap(px(8.)).p(px(8.)).rounded(px(ui::RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md()
+                    .child(div().flex().flex_col().gap(px(6.)).p(px(10.)).rounded(px(10.)).bg(c(p.panel)).border_1().border_color(c(p.line))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(ui::icon("sparkles", 14., p.fg2))
+                            .child(div().flex_1().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg2)).child("총괄 추천"))
+                            .child(div().text_size(px(11.)).text_color(c(p.fg4)).child("이 폴더의 기록")))
+                        .child(match advice.clone() {
+                            None => ui::muted("기록이 아직 적어서 추천하지 않아요. 일이 쌓이면 이 폴더에서 누가 한 번에 끝냈는지, 토큰이 얼마나 들었는지로 골라 드려요.").text_size(px(12.)).into_any_element(),
+                            Some(a) => {
+                                let (take_agent, take_model, who) = (a.pick.agent.clone(), a.pick.model.clone(), a.pick.agent.clone());
+                                let take_role = a.role.as_ref().map(|r| r.name.clone());
+                                let same = a.pick.agent == kind && a.pick.model == current_model && a.role.as_ref().is_none_or(|r| r.name == role);
+                                div().flex().flex_col().gap(px(6.))
+                                    .child(div().flex().items_center().gap(px(8.))
+                                        .child(ui::provider_tile(&who, 24.))
+                                        .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(advised_agent_name(&a.pick.agent, &a.pick.model))))
+                                        .child(if same {
+                                            div().text_size(px(11.5)).text_color(c(p.fg3)).child("지금 이 조합이에요").into_any_element()
+                                        } else {
+                                            ui::secondary("native-director-take", "이 조합으로").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                if let Some(w) = this.workspace.as_mut() {
+                                                    w.choose_agent(&take_agent);
+                                                    w.choose_model(&take_agent, &take_model);
+                                                    if let Some(name) = &take_role {
+                                                        w.choose_role(name);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })).into_any_element()
+                                        }))
+                                    .when(!a.why.is_empty(), |v| {
+                                        // One reason is enough to read; the rest is a press away.
+                                        let first = a.why.split(" · ").next().unwrap_or("").to_string();
+                                        let more_parts = a.why.contains(" · ");
+                                        v.child(div().flex().items_start().gap(px(6.))
+                                            .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(if more == 5 { a.why.clone() } else { first }))
+                                            .when(more_parts, |v| v.child(div().id("native-why-toggle").flex_none().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg2)).cursor(CursorStyle::PointingHand)
+                                                .hover(move |s| s.text_color(c(p.fg)))
+                                                .child(if more == 5 { "접기" } else { "이유 보기" })
+                                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                    if let Some(w) = this.workspace.as_mut() {
+                                                        w.picker_more = if w.picker_more == 5 { 0 } else { 5 };
+                                                    }
+                                                    cx.notify();
+                                                })))))
+                                    })
+                                    .when_some(advice_limit.clone().filter(|s| s.ratio() >= 0.8), |v, s| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child(format!("{}는 한도의 {}%를 이미 썼어요. 추천이어도 여유를 보고 고르세요.", crate::acp::label(&a.pick.agent), (s.ratio() * 100.0).round() as u64))))
+                                    .into_any_element()
+                            }
+                        })
+                        .when(!advised.too_slow.is_empty(), |v| {
+                            let names: Vec<String> = advised.too_slow.iter().map(|(pk, secs)| format!("{} (평균 {})", advised_agent_name(&pk.agent, &pk.model), ui::seconds_text(*secs))).collect();
+                            v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child(format!("시간이 모자라서 뺀 것: {}", names.join(", "))))
+                        })
+                        .when(!advised.left_out.is_empty(), |v| {
+                            let mut agents: Vec<String> = advised.left_out.iter().map(|pk| crate::acp::label(&pk.agent)).collect();
+                            agents.dedup();
+                            v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child(format!("한도가 거의 다 차서 뺀 것: {}", agents.join(", "))))
+                        })
+                        .child(div().text_size(px(11.)).text_color(c(p.fg4)).child("추천만 해요. 정하는 것은 사용자예요.")))
+                    .child(div().flex().gap(px(4.)).children(installed.into_iter().enumerate().map(|(i, (id, ready))| {
+                        let on = id == kind;
+                        let pick = id.clone();
+                        let used = use_of.get(&id).copied();
+                        div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
+                            .child(div().id(("native-pick-agent", i)).h(px(32.)).w_full().flex().items_center().justify_center().gap(px(6.)).rounded(px(8.))
+                            .border_1().border_color(c(if on { p.line_strong } else { 0x00000000 })).when(on, |v| v.bg(c(p.panel)))
+                            .opacity(if ready { 1. } else { 0.45 })
+                            .when(ready && !on, |v| v.hover(move |s| s.bg(c(p.hover))).active(move |s| s.bg(c(p.panel))))
+                            .cursor(if ready { CursorStyle::PointingHand } else { CursorStyle::OperationNotAllowed })
+                            .tooltip(ui::tip(if ready { "이 에이전트로 새 작업을 시작해요" } else { "설치하거나 로그인해야 쓸 수 있어요" }))
+                            .child(ui::provider_tile(&id, 20.))
+                            .when(on, |v| v.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(crate::acp::label(&id))))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut().filter(|_| ready) {
+                                    w.choose_agent(&pick);
+                                }
+                                cx.notify();
+                            })))
+                            // A slim bar of how much of the agent's limit is used, when something says: none when nothing does.
+                            .child(div().h(px(3.)).mx(px(8.)).rounded(px(2.)).when(used.is_some(), |v| v.bg(c(p.line))).when_some(used, |v, ratio| v.child(div().h_full().w(relative(ratio.clamp(0.0, 1.0) as f32)).rounded(px(2.)).bg(c(if ratio >= 0.8 { p.warn } else { p.fg3 })))))
+                    })))
+                    .child(ui::section("모델"))
+                    .when(kind == "codex", |v| v.child(ui::muted("모델은 Codex CLI 설정을 따라요. 프로필에서는 model=로 정할 수 있어요.").text_size(px(12.))))
+                    .when(kind != "codex" && !(acp && models.is_empty()), |v| v.child(
+                        row("native-model-none", 0, "에이전트가 고름".into(), detail(""), model.is_empty()).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.choose_model(&kind_for_none, "");
+                            }
+                            cx.notify();
+                        }))))
+                    .children(models.iter().enumerate().map(|(i, (id, name))| {
+                        let (kind, id, on) = (kind.clone(), id.clone(), *id == model);
+                        row("native-model-pick", i + 1, name.clone(), detail(&id), on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.choose_model(&kind, &id);
+                            }
+                            cx.notify();
+                        }))
+                    }))
+                    .when(acp && models.is_empty(), |v| v.child(ui::muted(if reading { "에이전트에게 모델 목록을 묻는 중…" } else { "아직 목록을 읽지 않았어요." }).text_size(px(12.))))
+                    .when(acp, |v| v.child(div().flex().items_center().gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).child("목록은 에이전트가 알려 준 대로예요"))
+                        .child(ui::secondary("native-models-reread", if reading { "읽는 중…" } else if models.is_empty() { "목록 읽기" } else { "다시 읽기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut().filter(|w| !w.models_reading) {
+                                if let Err(e) = w.read_agent_models(&kind_for_read) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        })))))
+                    .when(kind == "codex", |v| v.child(ui::section("생각 깊이 (effort)"))
+                        .child(ui::segmented().w_full().children([("", "CLI 기본"), ("low", "Low"), ("medium", "Medium"), ("high", "High")].into_iter().enumerate().map(|(i, (value, label))| {
+                            ui::segment(("native-effort", i), label, effort == value).flex_1().justify_center().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.choose_effort("codex", value);
+                                }
+                                cx.notify();
+                            }))
+                        })))
+                        .child(ui::muted("새 작업부터 적용돼요. 프로필에 effort가 있으면 그쪽이 먼저예요.").text_size(px(11.5))))
+                    .child(div().flex().flex_wrap().gap(px(6.))
+                        .children([
+                            (1u8, "함께 돌리기", if compare_picks.len() >= 2 { format!("{}개", compare_picks.len()) } else { "끔".to_string() }, copy_ok && together.len() >= 2, false),
+                            (2, "한도", limit.as_ref().map(|s| format!("{}%", (s.ratio() * 100.0).round() as u64)).unwrap_or_else(|| "모름".to_string()), true, limit.as_ref().is_some_and(|s| s.ratio() >= 0.8)),
+                            (3, "역할", if role.is_empty() { "없음".to_string() } else { role.clone() }, !roles.is_empty(), false),
+                            (4, "제한 시간", if time_limit > 0 { ui::seconds_text(time_limit) } else { "없음".to_string() }, true, false),
+                        ].into_iter().filter(|chip| chip.3).map(|(which, label, value, _, hot)| {
+                            let on = more == which;
+                            div().id(("native-pick-more", which as usize)).h(px(26.)).flex_none().flex().items_center().gap(px(5.)).px(px(10.)).rounded(px(ui::CAPSULE))
+                                .border_1().border_color(c(if on { p.line_strong } else { p.line })).when(on, |v| v.bg(c(p.panel)))
+                                .text_size(px(12.)).text_color(c(p.fg2))
+                                .hover(move |s| s.border_color(c(p.line_strong)).text_color(c(p.fg)))
+                                .active(move |s| s.bg(c(p.panel)))
+                                .cursor(CursorStyle::PointingHand)
+                                .child(label)
+                                .child(div().text_color(c(if hot { p.warn } else { p.fg3 })).child(value))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.picker_more = if w.picker_more == which { 0 } else { which };
+                                    }
+                                    cx.notify();
+                                }))
+                        })))
+                    .when(more == 1 && copy_ok && together.len() >= 2, |v| v
+                        .child(ui::section("함께 돌리기"))
+                        .child(ui::muted("같은 요청을 에이전트마다 따로 복사본에서 시켜서 비교해요. 둘에서 셋까지 골라요. 수정 허용이어야 해요.").text_size(px(11.5)))
+                        .child(ui::segmented().flex_wrap().max_w_full().children(together.iter().enumerate().map(|(i, (id, name, on))| {
+                            let kind = id.clone();
+                            ui::segment(("native-compare-pick", i), name.clone(), *on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.toggle_compare(&kind); } cx.notify(); }))
+                        }))))
+                    .when(more == 2, |v| v
+                    .child(ui::section("한도"))
+                    .child(if !reported.is_empty() {
+                        // The agent's own account: a share of each window and when it starts over.
+                        div().flex().flex_col().gap(px(8.))
+                            .children(reported.iter().map(|win| {
+                                let near = win.used >= 0.8;
+                                let name = if win.hours >= 168 { "7일".to_string() } else { format!("{}시간", win.hours) };
+                                div().flex().flex_col().gap(px(4.))
+                                    .child(div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).child(format!("{name} 창 {}% 사용", (win.used * 100.0).round() as u64)))
+                                        .when_some(win.resets_at, |v, at| v.child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(format!("{} 뒤 새로 시작", ui::until_text(at.saturating_sub(now_ms)))))))
+                                    .child(div().h(px(4.)).w_full().rounded(px(2.)).bg(c(p.line)).child(div().h_full().w(relative(win.used.clamp(0.0, 1.0) as f32)).rounded(px(2.)).bg(c(if near { p.warn } else { p.fg2 }))))
+                                    .when(near, |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child("한도에 가까워요. 더 작은 모델이나 다른 에이전트를 써 보세요.")))
+                            }))
+                            .child(div().flex().items_center().gap(px(6.)).child(ui::pill("CLI가 알려 줌", p.fg3)).child(div().text_size(px(11.)).text_color(c(p.fg4)).child("이 계정 전체의 사용률이에요.")))
+                            .into_any_element()
+                    } else { match limit.clone() {
+                        None => ui::muted("이 에이전트는 아직 한도를 알려 주지 않았어요. 알려 주는 도구는 일을 한 번 시키면 여기에 나와요. 그 전에는 아래에서 정하거나, 한도에 닿은 기록으로 추정해요.").text_size(px(11.5)).into_any_element(),
+                        Some(s) => {
+                            let ratio = s.ratio();
+                            let near = ratio >= 0.8;
+                            div().flex().flex_col().gap(px(5.))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).child(format!("최근 {} 쓴 {} / {} 토큰 ({}%)", if s.hours >= 168 { "7일".to_string() } else { format!("{}시간", s.hours) }, ui::tokens_text(s.spent), ui::tokens_text(s.tokens), (ratio * 100.0).round() as u64)))
+                                    .child(ui::pill(if s.source == pado_core::limits::Source::User { "직접 정함" } else { "기록에서 추정" }, p.fg3)))
+                                .child(div().h(px(4.)).w_full().rounded(px(2.)).bg(c(p.line)).child(div().h_full().w(relative(ratio.clamp(0.0, 1.0) as f32)).rounded(px(2.)).bg(c(if near { p.warn } else { p.fg2 }))))
+                                .when(near, |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child("한도에 가까워요. 더 작은 모델이나 다른 에이전트를 써 보세요.")))
+                                .child(div().text_size(px(11.)).line_height(px(16.)).text_color(c(p.fg4)).child("Pado에서 쓴 양만 세서, 다른 곳에서 쓴 만큼은 빠져 있어요."))
+                                .into_any_element()
+                        }
+                    } })
+                    .when(reported.is_empty(), |v| v.child(div().flex().flex_col().gap(px(6.))
+                        .child(ui::segmented().w_full().children([("없음", 0u64), ("10만", 100_000), ("50만", 500_000), ("100만", 1_000_000), ("500만", 5_000_000)].into_iter().enumerate().map(|(i, (label, tokens))| {
+                            let (agent, hours) = (kind.clone(), own_limit.as_ref().map(|s| s.hours).unwrap_or(pado_core::limits::DEFAULT_HOURS));
+                            let on = own_limit.as_ref().map_or(0, |s| s.tokens) == tokens;
+                            ui::segment(("native-limit-tokens", i), label, on).flex_1().justify_center().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.choose_limit(&agent, tokens, hours);
+                                }
+                                cx.notify();
+                            }))
+                        })))
+                        .when(own_limit.is_some(), |v| v.child(ui::segmented().w_full().children([("5시간", 5u64), ("24시간", 24), ("7일", 168)].into_iter().enumerate().map(|(i, (label, hours))| {
+                            let (agent, tokens) = (kind.clone(), own_limit.as_ref().map(|s| s.tokens).unwrap_or(0));
+                            let on = own_limit.as_ref().map_or(0, |s| s.hours) == hours;
+                            ui::segment(("native-limit-hours", i), label, on).flex_1().justify_center().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.choose_limit(&agent, tokens, hours);
+                                }
+                                cx.notify();
+                            }))
+                        })))))))
+                    .when(more == 3 && !roles.is_empty(), |v| v
+                        .child(ui::section("역할"))
+                        .child(ui::muted("새 작업에 붙일 역할이에요. 프로필에 역할이 있으면 프로필이 먼저예요.").text_size(px(11.5)))
+                        .child(ui::picker_row_with(("native-role-pick", 0usize), "없음", "", role.is_empty()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.choose_role(""); } cx.notify(); })))
+                        .children(roles.iter().enumerate().map(|(i, name)| {
+                            let (pick, detail) = (name.clone(), role_stats.iter().find(|(r, ..)| r == name).map(|(_, seen, good)| format!("{good}/{seen}")).unwrap_or_else(|| "기록 없음".to_string()));
+                            ui::picker_row_with(("native-role-pick", i + 1), name.clone(), detail, *name == role).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.choose_role(&pick); } cx.notify(); }))
+                        })))
+                    .when(more == 4, |v| v
+                    .child(ui::section("제한 시간"))
+                    .child(ui::muted("이 시간보다 평균이 오래 걸린 모델은 추천에서 빼요. 일을 실제로 멈추지는 않아요.").text_size(px(11.5)))
+                    .child(ui::segmented().w_full().children([("없음", 0u64), ("5분", 300), ("15분", 900), ("30분", 1800), ("1시간", 3600)].into_iter().enumerate().map(|(i, (label, seconds))| {
+                        ui::segment(("native-time-limit", i), label, time_limit == seconds).flex_1().justify_center().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.choose_time_limit(seconds);
+                            }
+                            cx.notify();
+                        }))
+                    }))))
+            ))
+    }
     pub fn render_rail(&self, cx: &mut Context<Self>) -> Div {
         let selected = self.workspace.as_ref().filter(|w| w.open).map(|w| w.view);
         let files = self.sidebar;
@@ -191,57 +544,27 @@ impl Editor {
             .gap(px(4.))
             .pt(px(2.))
             .pb(px(6.))
-            .child(rail_button("rail-files", "files", "탐색기 (Ctrl+B)", files).on_mouse_down(
+            .child(rail_button("rail-files", "files", "탐색기 · 파일 트리 (Ctrl+B)", files).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.sidebar = !this.sidebar;
                     cx.notify();
                 }),
             ))
-            .children(
-                [
-                    (View::Chart, "waypoints", "해도"),
-                    (View::Review, "git-compare-arrows", "변경 검토"),
-                    (View::Tasks, "sparkles", "에이전트 작업"),
-                    (View::Board, "layout-dashboard", "작업판"),
-                    (View::Memory, "bookmark", "기억"),
-                    (View::Agents, "plug", "에이전트·스킬·MCP 연결 관리"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (view, name, label))| {
-                    div().when(i == 2 || i == 5, |v| v.child(div().w(px(38.)).h(px(1.)).my(px(5.)).mx_auto().bg(c(pal().line))))
-                    .child(rail_button(("native-rail", i), name, label, selected == Some(view))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(w) = this.workspace.as_mut() {
-                                    w.input = None;
-                                    w.ranging = None;
-                                    w.returning = None;
-                                    w.typing = false;
-                                    w.open = !(w.open && w.view == view);
-                                    w.view = view;
-                                    if w.open && view == View::Chart {
-                                        w.query_chart(String::new());
-                                    }
-                                    if w.open && view == View::Review {
-                                        w.request_review();
-                                    }
-                                    if w.open && view == View::Memory {
-                                        w.naming_note = false;
-                                        w.reload_notes();
-                                    }
-                                }
-                                if view == View::Board { window.focus(&this.native_input_focus); }
-                                cx.notify();
-                            }),
-                        )
-                    )
-                }),
-            )
+            .children(self.rail_group(&[
+                (View::Chart, "waypoints", "해도 · 코드 구조 지도", 0),
+                (View::Review, "git-compare-arrows", "변경 검토 · 에이전트가 고친 diff", 1),
+            ], selected, cx))
+            .child(rail_divider())
+            .children(self.rail_group(&[
+                (View::Tasks, "list-checks", "에이전트 작업 · 맡긴 일", 2),
+                (View::Board, "layout-dashboard", "작업판 · 할 일 보드", 3),
+                (View::Memory, "bookmark", "기억 · 프로젝트 메모", 4),
+            ], selected, cx))
+            .child(rail_divider())
+            .children(self.rail_group(&[(View::Agents, "bot", "에이전트 · 스킬 · MCP 연결 관리", 5)], selected, cx))
             .child(div().flex_1())
-            .child(rail_button("rail-settings", "settings", "설정", selected == Some(View::Settings)).on_mouse_down(
+            .child(rail_button("rail-settings", "settings", "설정 (모양·AI·저장 공간)", selected == Some(View::Settings)).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
@@ -501,7 +824,12 @@ impl Editor {
         }
         // Words to look for MCP servers with. The box stays, to look again.
         if w.searching_mcp {
-            match w.search_mcp(&input.text.clone()) {
+            // With the skill search on too, one set of words is looked for in both.
+            let words = input.text.clone();
+            if w.searching_skill {
+                w.search_skills(&words, true);
+            }
+            match w.search_mcp(&words) {
                 Ok(()) => w.error.clear(),
                 Err(error) => w.error = error,
             }
@@ -703,6 +1031,55 @@ impl Editor {
         })
         .detach();
         true
+    }
+    /// Opens a new task whose first message asks the agent to make a skill or to say how to
+    /// attach an MCP server, with how Pado wants it done already written in. The cursor waits
+    /// after "하고 싶은 일:" for the user's own words. Nothing is sent until they press Enter.
+    fn ask_to_make(&mut self, skill: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let head = if skill { "Skill을 하나 만들어 줘.\n하고 싶은 일: " } else { "MCP 서버를 붙이고 싶어.\n붙이고 싶은 서비스와 하고 싶은 일: " };
+        let guide = if skill {
+            format!("\n\n---\n제작 가이드 (Pado)\n- 위치: 열린 폴더의 {}/<이름>/SKILL.md (이름은 영문, 숫자, -, _ 만, 64자 이하). 이 폴더의 파일만 만들고 다른 파일은 바꾸지 마. 파일을 만들려면 \"수정 허용\"이 켜져 있어야 해\n- 모양: 맨 위에 ---로 둘러싼 front matter에 name과 description, 그 아래에 에이전트가 따를 절차를 짧은 단계로\n- 지킬 것: 비밀값(키, 토큰, 비밀번호)은 파일에 쓰지 마. 삭제하거나 네트워크로 나가는 명령은 꼭 필요한 이유를 적어\n- 끝나면: 만든 파일 경로와 쓰는 법을 알려 줘. Pado가 검사하고 내가 확인한 뒤에 등록해", crate::workspace::DRAFTS)
+        } else {
+            "\n\n---\n제작 가이드 (Pado)\n- 파일은 만들지 말고, 등록 줄 한 줄만 알려 줘: 이름 = 실행 명령 (예: 이름 = npx -y @scope/package). 원격 서버면 이름 = 주소\n- 필요한 환경 변수는 || 로 이어 변수=값 꼴로, 비밀값은 secret 토큰=값 꼴로 적되 값 자리에는 내가 채울 칸만 남겨 줘\n- 버전을 고정할 수 있으면 고정해 줘\n- 내가 확장 탭의 \"MCP 서버 더하기\"에 붙여 넣고 확인 창에서 승인할 거야".to_string()
+        };
+        let text = format!("{head}{guide}");
+        let at = head.encode_utf16().count();
+        if let Some(w) = self.workspace.as_mut() {
+            w.view = View::Tasks;
+            w.selected = None;
+            w.typing = true;
+            w.adding_agent = false;
+            (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
+            w.flow_input = None;
+            w.error.clear();
+            w.input = Some(ai::Prompt { text, selection: at..at, marked: None, multiline: true });
+        }
+        window.focus(&self.native_input_focus);
+        cx.notify();
+    }
+    /// A skill an agent wrote is taken into the library only after the system's own dialog has
+    /// shown what it says and what the check found.
+    pub fn take_draft_dialog(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.workspace.as_ref().and_then(|w| w.drafts.iter().find(|d| d.name == name)).cloned() else { return };
+        let checks = if draft.checks.is_empty() { "검사에서 걸린 것이 없어요.".to_string() } else { draft.checks.iter().map(|(level, text)| format!("[{}] {text}", match level.as_str() { "danger" => "위험", "warn" => "주의", _ => "참고" })).collect::<Vec<_>>().join("\n") };
+        let start: String = draft.md.chars().take(500).collect();
+        let detail = format!("{}\n\n검사 결과\n{checks}\n\n내용의 처음\n{start}{}", draft.name, if draft.md.chars().count() > 500 { "\n…" } else { "" });
+        let name = draft.name.clone();
+        let answer = window.prompt(PromptLevel::Warning, "이 스킬을 라이브러리에 등록할까요?", Some(&detail), &["등록", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        match w.take_draft(&name) {
+                            Ok(()) => w.error.clear(),
+                            Err(error) => w.error = error,
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
     /// A removed profile and its secrets do not come back, so the user is asked in the system's
     /// own dialog first.
@@ -1085,6 +1462,8 @@ impl Editor {
         // a flow's secret input): its value is drawn as dots.
         let input = w.input.as_ref().map(|p| if w.view == View::Agents { crate::workspace::veiled(&p.text, if w.flow_input.is_some() { &w.flow_secrets } else { &[] }) } else { p.text.clone() });
         let installed = w.installed.clone();
+        let agents_tab = w.agents_tab;
+        let (ext_kind, drafts) = (w.ext_kind, w.drafts.clone());
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
         let naming_role = w.naming_role;
@@ -1118,6 +1497,7 @@ impl Editor {
             SkillStage::Choose(found) => SkillStage::Choose(found.clone()),
             SkillStage::Review(c) => SkillStage::Review(c.clone()),
             SkillStage::Done(_) => SkillStage::Idle,
+            SkillStage::Results(found) if ext_kind == 2 => { let _ = found; SkillStage::Idle }
             SkillStage::Results(found) => SkillStage::Results(found.clone()),
         };
         let chart = w.chart.clone();
@@ -1132,9 +1512,6 @@ impl Editor {
         let advised_plain = w.advice_plain();
         // Agents a comparison can be given to, and whether each is picked.
         // The agents a new task can be given to, and the one chosen now.
-        let ready_agents: Vec<(String, String, bool)> = w.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), *id == w.agent)).collect();
-        let compare_agents: Vec<(String, String, bool)> = w.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), w.compare_picks.contains(id))).collect();
-        let compare_picked = w.compare_picks.len();
         // The comparison the selected task belongs to: its candidates, the one chosen, and whether this one can be decided on.
         let comparison = w.active().and_then(|t| t["id"].as_str().map(String::from)).and_then(|id| {
             let (rows, chosen) = w.candidates(&id)?;
@@ -1266,12 +1643,21 @@ impl Editor {
                     }))
             })
             .when(view == View::Agents, |v| {
-                v.child(ui::muted("이미 로그인한 CLI 계정을 그대로 써요. API 키나 Pado 구독은 필요 없어요."))
+                v.child(div().flex().flex_none().border_b_1().border_color(c(p.line)).mx(px(-2.))
+                    .children([("연결", 0u8), ("프로필", 1), ("확장", 2)].into_iter().map(|(label, which)| {
+                        ui::tab(("native-agents-tab", which as usize), label, agents_tab == which).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.agents_tab = which;
+                            }
+                            cx.notify();
+                        }))
+                    })))
+                    .when(agents_tab == 0, |v| v.child(ui::muted("CLI 로그인과 설치 상태예요. 이미 로그인한 계정을 그대로 써요. API 키는 필요 없어요."))
                     .children(installed.into_iter().enumerate().map(|(i, (id, ready))| {
                         let name = id.clone();
                         let on = agent == id;
                         let own = id.starts_with("custom-");
-                        let (shown, drop_id) = (crate::acp::label(&id), id.clone());
+                        let (shown, drop_id, id_kind) = (crate::acp::label(&id), id.clone(), id.clone());
                         ui::card()
                             .id(("native-agent", i))
                             .flex_row()
@@ -1280,11 +1666,18 @@ impl Editor {
                             .when(on, |v| v.border_color(c(p.fg4)))
                             .hover(move |s| s.border_color(c(if on { p.fg4 } else { p.line_strong })))
                             .cursor(CursorStyle::PointingHand)
-                            .child(ui::dot(if ready { p.ok } else { p.err }))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(shown))
-                            .when(own, |v| v.child(ui::pill("직접 등록 · ACP", p.fg3)))
-                            .child(div().flex_1())
-                            .child(if !ready { div().text_size(px(12.)).text_color(c(p.err)).child(if own { "명령을 찾지 못했어요" } else { "설치가 필요해요" }) } else if on { ui::pill("지금 쓰는 에이전트", p.fg) } else { div().text_size(px(12.)).text_color(c(p.fg3)).child("설치됨") })
+                            .child(ui::provider_tile(&id_kind, 32.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(shown))
+                                .child(div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(c(if ready { p.fg3 } else { p.err }))
+                                    .child(ui::dot(if ready { p.ok } else { p.err }))
+                                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(match (ready, own) {
+                                        (false, true) => "명령을 찾지 못했어요",
+                                        (false, false) => "설치 필요 · 터미널에서 CLI를 설치해 주세요",
+                                        (true, true) => "직접 등록 · ACP · 설치됨",
+                                        (true, false) => "설치됨",
+                                    }))))
+                            .when(on, |v| v.child(ui::pill("기본", p.fg2)).tooltip(ui::tip("새 작업이 처음 쓰는 에이전트예요. 작업을 시작할 때 입력창에서 바꿀 수 있어요")))
                             .when(own, |v| v.child(ui::secondary(("native-agent-drop", i), "지우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     match w.remove_agent(&drop_id) {
@@ -1298,14 +1691,12 @@ impl Editor {
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     w.choose_agent(&name);
-                                    w.selected = None;
-                                    w.view = View::Tasks;
                                 }
                                 cx.notify();
                             }))
                     }))
                     .child(div().flex().items_center().gap(px(6.))
-                        .child(ui::secondary("native-agent-add", "ACP 에이전트 더하기").tooltip(ui::tip("ACP로 말하는 다른 에이전트를 명령으로 등록해요 (예: OpenCode = opencode acp). 등록 전에 확인 창을 거쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        .child(ui::secondary("native-agent-add", "ACP 에이전트 추가").tooltip(ui::tip("ACP로 말하는 다른 에이전트를 명령으로 등록해요 (예: OpenCode = opencode acp). 등록 전에 확인 창을 거쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
                                 w.input = Some(ai::Prompt::default());
                                 w.typing = true;
@@ -1353,7 +1744,8 @@ impl Editor {
                             .child(ui::muted("새 작업부터 적용돼요. 세션 프로필에 모델이 있으면 그쪽이 먼저예요.").text_size(px(11.5))))
                     })
                     .child(ui::muted("로그인은 터미널에서 해요: codex login, claude auth login, agy(Antigravity는 한 번 실행해 로그인). 그 밖의 에이전트와 확장은 아직 호환 화면에서만 돼요.").text_size(px(12.)))
-                    .child(ui::section("세션 프로필"))
+                    )
+                    .when(agents_tab == 1, |v| v.child(ui::section("세션 프로필"))
                     .child(ui::muted("새 작업을 시작하는 방식에 이름을 붙여 둬요: 에이전트, 작업 방식, 일하는 곳, 역할, 에이전트에게 줄 환경 변수. \"대화\"와 작업판에서 골라 써요.").text_size(px(12.)))
                     .when(profile_cards.is_empty(), |v| v.child(ui::muted("저장한 프로필이 없어요.")))
                     .children(profile_cards.into_iter().zip(next_roles).enumerate().map(|(i, (m, next_role))| {
@@ -1396,10 +1788,10 @@ impl Editor {
                             .when(!about.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(about)))
                             .child(div().flex().items_center().gap(px(8.))
                                 .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("작업 방식"))
-                                .child(ui::segmented().child(mode(0, "plan-only", "읽기만", cx)).child(mode(1, "plan", "물어보고", cx)).child(mode(2, "quick", "바로", cx))))
+                                .child(ui::segmented().child(mode(0, "plan-only", "계획만", cx)).child(mode(1, "plan", "계획 후 구현", cx)).child(mode(2, "quick", "빠른 수정", cx))))
                             .child(div().flex().items_center().gap(px(8.))
                                 .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("일하는 곳"))
-                                .child(ui::segmented().child(place(3, "folder", "이 폴더", cx)).child(place(4, "copy", "따로 복사본", cx))))
+                                .child(ui::segmented().child(place(3, "folder", "열린 폴더", cx)).child(place(4, "copy", "따로 복사본", cx))))
                             .child(div().flex().flex_wrap().items_center().gap(px(6.))
                                 .child(ui::secondary(("native-profile-role", i), role_label).tooltip(ui::tip("누르면 라이브러리의 다음 역할 · 마지막 다음은 없음")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
@@ -1435,12 +1827,250 @@ impl Editor {
                         window.focus(&this.native_input_focus);
                         cx.notify();
                     }))))
-                    .child(ui::muted("새 프로필은 읽기만, 이 폴더에서 시작해요. 모델(model=)과 생각 깊이(effort=, Codex만), 환경 변수는 만들 때 적어요: 바꾸려면 지우고 다시 만들어요. Antigravity의 모델은 그 에이전트가 쓰는 id로 적어요(예: model=gemini-3.8-flash-low). 없는 id면 시작하지 않고 쓸 수 있는 id를 알려 줘요.").text_size(px(12.)))
+                    .child(ui::muted("새 프로필은 계획만, 열린 폴더에서 시작해요. 모델(model=)과 생각 깊이(effort=, Codex만), 환경 변수는 만들 때 적어요: 바꾸려면 지우고 다시 만들어요. Antigravity의 모델은 그 에이전트가 쓰는 id로 적어요(예: model=gemini-3.8-flash-low). 없는 id면 시작하지 않고 쓸 수 있는 id를 알려 줘요.").text_size(px(12.)))
+                    )
+                    .when(agents_tab == 2, |v| v
+                    .child(ui::card().gap(px(8.))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("에이전트에게 만들어 달라고 하기"))
+                        .child(ui::muted("하고 싶은 일을 적으면 에이전트가 만들어요. 제작 가이드는 요청에 함께 들어가요.").text_size(px(12.)))
+                        .child(div().flex().flex_wrap().gap(px(6.))
+                            .child(ui::primary("native-make-skill", "Skill 만들기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.ask_to_make(true, window, cx))))
+                            .child(ui::secondary("native-make-mcp", "MCP 서버 붙이기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.ask_to_make(false, window, cx))))
+                            .child(ui::secondary("native-drafts-read", "만든 초안 확인").tooltip(ui::tip("에이전트가 .pado/skill-drafts 에 쓴 스킬을 읽고 검사해요. 아무것도 등록하지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.read_drafts();
+                                }
+                                cx.notify();
+                            })))))
+                    .children(drafts.into_iter().enumerate().map(|(i, d)| {
+                        let (name, worst) = (d.name.clone(), d.checks.iter().any(|(level, _)| level == "danger"));
+                        ui::card().gap(px(6.)).border_color(c(if worst { p.err_line } else { p.line }))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(d.name.clone()))
+                                .child(ui::pill("초안", p.fg2))
+                                .child(ui::secondary(("native-draft-take", i), "등록").tooltip(ui::tip("확인 창에서 내용과 검사 결과를 보고 등록해요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.take_draft_dialog(&name, window, cx)))))
+                            .children(d.checks.iter().map(|(level, text)| div().flex().gap(px(6.)).text_size(px(11.5)).line_height(px(17.)).text_color(c(match level.as_str() { "danger" => p.err, "warn" => p.warn, _ => p.fg3 })).child(div().flex_none().child(match level.as_str() { "danger" => "위험", "warn" => "주의", _ => "참고" })).child(div().flex_1().min_w(px(0.)).child(text.clone()))))
+                    }))
+                    .child(div().id("native-ext-search").h(px(34.)).flex_none().flex().items_center().gap(px(8.)).px(px(10.)).rounded(px(8.)).border_1().border_color(c(p.line)).bg(c(p.sunken)).text_color(c(p.fg3))
+                        .hover(move |s| s.border_color(c(p.line_strong)).text_color(c(p.fg2)))
+                        .active(move |s| s.bg(c(p.panel)))
+                        .cursor(CursorStyle::PointingHand)
+                        .child(ui::icon("search", 14., p.fg3))
+                        .child(div().flex_1().min_w(px(0.)).child("Skill · MCP · 플러그인 찾기"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                w.input = Some(ai::Prompt::default());
+                                w.mcp_needs.clear();
+                                w.typing = true; w.adding_agent = false;
+                                (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.adding_market) = (false, false, false, false, false);
+                                // Both looks at once: the skill sources and the MCP registry answer the same words.
+                                w.searching_skill = true;
+                                w.searching_mcp = true;
+                                w.flow_input = None;
+                                w.error.clear();
+                            }
+                            window.focus(&this.native_input_focus);
+                            cx.notify();
+                        })))
+                    .child(ui::segmented().child(ui::segment("native-ext-all", "전체", ext_kind == 0).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.ext_kind = 0; } cx.notify(); })))
+                        .child(ui::segment("native-ext-skill", "Skill", ext_kind == 1).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.ext_kind = 1; } cx.notify(); })))
+                        .child(ui::segment("native-ext-mcp", "MCP", ext_kind == 2).tooltip(ui::tip("플러그인이 가진 MCP 서버도 여기에 나와요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.ext_kind = 2; } cx.notify(); }))))
+                    .when(ext_kind != 1, |v| v
+                    .children(match mcp_search {
+                        McpSearch::Idle => None,
+                        McpSearch::Loading(text) => Some(ui::card().child(div().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
+                            .child(ui::secondary("native-mcp-search-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.drop_mcp_search();
+                                }
+                                cx.notify();
+                            }))))),
+                        McpSearch::Found(found) => Some(ui::card()
+                            .gap(px(9.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { "찾은 서버가 없어요.".to_string() } else { format!("찾은 서버 {}개", found.len()) }))
+                                .child(ui::secondary("native-mcp-search-drop", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.drop_mcp_search();
+                                    }
+                                    cx.notify();
+                                }))))
+                            .child(ui::muted("마켓플레이스 출처의 플러그인이 가진 서버와, 공식 MCP 레지스트리의 목록이에요. Pado가 살펴본 것이 아니에요. \"등록 줄 채우기\"는 정확한 버전에 고정한 명령을 아래 칸에 넣기만 해요: 고쳐서 Enter를 누르면 확인 창에 명령이 그대로 나오고, 거기서 승인해야 등록돼요.").text_size(px(12.)))
+                            .children(found.into_iter().enumerate().map(|(i, offer)| {
+                                let (title, about, id) = (offer.title.clone(), offer.about.clone(), [offer.id.clone(), offer.version.clone()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "));
+                                let (line, needs) = (offer.line.clone(), crate::workspace::Workspace::needs_lines(&offer.needs));
+                                let why = line.clone().err().unwrap_or_default();
+                                div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
+                                    .child(div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                                        .when_some(line.ok(), |v, line| v.child(ui::secondary(("native-mcp-offer", i), "등록 줄 채우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                let mut input = ai::Prompt::default();
+                                                input.replace(None, &line, None, false);
+                                                w.input = Some(input);
+                                                w.typing = true; w.adding_agent = false;
+                                                // The box now takes a server to register, whatever it was taking.
+                                                (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
+                                                w.mcp_needs = needs.clone();
+                                                w.error.clear();
+                                            }
+                                            window.focus(&this.native_input_focus);
+                                            cx.notify();
+                                        })))))
+                                    .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(id))
+                                    .when(!about.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(about)))
+                                    .when(!why.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(why)))
+                            }))),
+                    })
+                    )
+                    .children(match skill_stage {
+                        SkillStage::Idle | SkillStage::Done(_) => None,
+                        SkillStage::Loading(text) => Some(ui::card()
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
+                                .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.drop_skill();
+                                    }
+                                    cx.notify();
+                                }))))),
+                        SkillStage::Results(found) => Some(ui::card()
+                            .gap(px(9.))
+                            .child(div().flex().items_center().gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { "찾은 것이 없어요.".to_string() } else { format!("찾은 것 {}개", found.len()) }))
+                                .child(ui::secondary("native-skill-drop", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.drop_skill();
+                                    }
+                                    cx.notify();
+                                }))))
+                            .child(ui::muted("Pado 추천, 마켓플레이스 출처의 스킬, GitHub에서 agent-skills 주제를 단 저장소예요. 어느 것이든 받아서 검사한 뒤에 보여 드리고, 확인하기 전에는 저장하지 않아요.").text_size(px(12.)))
+                            .child(div().flex().flex_wrap().items_center().gap(px(5.))
+                                .child(div().text_size(px(11.5)).text_color(c(p.fg3)).child("출처"))
+                                .children(markets.iter().enumerate().map(|(i, repo)| {
+                                    let gone = repo.clone();
+                                    div().flex().items_center().gap(px(2.)).pl(px(8.)).rounded(px(999.)).border_1().border_color(c(p.line)).text_size(px(11.5)).text_color(c(p.fg2))
+                                        .child(repo.clone())
+                                        .child(ui::icon_button(("native-market-remove", i), "x", 12., false).tooltip(ui::tip("이 출처를 빼요. 가져온 스킬은 그대로예요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.remove_market(&gone);
+                                            }
+                                            cx.notify();
+                                        })))
+                                }))
+                                .child(ui::secondary("native-market-read", "출처의 스킬 보기").tooltip(ui::tip("출처마다 GitHub에 물어 그 안의 스킬을 모두 보여요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.search_skills("", true);
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::secondary("native-market-add", "출처 더하기").tooltip(ui::tip("marketplace.json이 있는 GitHub 저장소를 출처로 더해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        w.input = Some(ai::Prompt::default());
+                                        w.typing = true; w.adding_agent = false;
+                                        (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
+                                        w.adding_market = true;
+                                        w.flow_input = None;
+                                        w.error.clear();
+                                    }
+                                    window.focus(&this.native_input_focus);
+                                    cx.notify();
+                                }))))
+                            .children(found.into_iter().enumerate().map(|(i, hit)| {
+                                let about = [hit.from.clone(), hit.stars.map(|n| format!("★ {n}")).unwrap_or_default(), hit.license.clone().unwrap_or_default(), if hit.repo != hit.from { hit.repo.clone() } else { String::new() }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+                                let (title, text, pick) = (hit.title.clone(), hit.about.clone(), hit.dir.is_some());
+                                div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
+                                    .child(div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                                        .child(ui::secondary(("native-skill-hit", i), if pick { "받아서 검사" } else { "스킬 보기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                if let Err(e) = w.open_hit(hit.clone()) {
+                                                    w.error = e;
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))))
+                                    .when(!about.is_empty(), |v| v.child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(about)))
+                                    .when(!text.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(text)))
+                            }))),
+                        SkillStage::Choose(found) => {
+                            let more = found.len().saturating_sub(30);
+                            Some(ui::card()
+                                .gap(px(7.))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(format!("스킬 {}개를 찾았어요. 어느 것을 볼까요?", found.len())))
+                                    .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.drop_skill();
+                                        }
+                                        cx.notify();
+                                    }))))
+                                .children(found.into_iter().take(30).enumerate().map(|(i, f)| {
+                                    let (name, dir) = (f.name.clone(), f.dir.clone());
+                                    div().flex().items_center().gap(px(8.))
+                                        .child(div().flex_none().text_size(px(12.5)).child(name))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(dir))
+                                        .child(ui::secondary(("native-skill-pick", i), "받아서 검사").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.review_skill(f.clone());
+                                            }
+                                            cx.notify();
+                                        })))
+                                }))
+                                .when(more > 0, |v| v.child(ui::muted(format!("{more}개가 더 있어요. 스킬 폴더의 주소를 넣으면 바로 그것을 봐요.")).text_size(px(12.)))))
+                        }
+                        SkillStage::Review(k) => {
+                            let size: usize = k.files.iter().map(|(_, b)| b.len()).sum();
+                            let danger = k.checks.iter().any(|x| x.level == "danger");
+                            let exists = library_names.contains(&k.name);
+                            let names: Vec<&str> = k.files.iter().map(|(path, _)| path.as_str()).collect();
+                            let listed = if names.len() > 12 { format!("{} 외 {}개", names[..12].join(", "), names.len() - 12) } else { names.join(", ") };
+                            // SKILL.md as it is, up to a screenful or so; the rest is named, not hidden.
+                            let total = k.skill_md.lines().count();
+                            let shown: String = k.skill_md.lines().take(200).collect::<Vec<_>>().join("\n").chars().take(12_000).collect();
+                            let cut = total > 200 || shown.chars().count() >= 12_000;
+                            Some(ui::card()
+                                .gap(px(7.))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("가져오기 전에 확인: {}", k.name)))
+                                    .child(ui::pill(k.license.clone().map_or("라이선스 없음".to_string(), |l| l.chars().take(24).collect()), p.fg2)))
+                                .child(ui::muted("자동 검사는 흔한 위험 신호만 찾아요. 아래 내용도 직접 읽어 보세요. 가져오기 전에는 아무것도 저장하지 않아요.").text_size(px(12.)))
+                                .when(!k.description.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(k.description.chars().take(400).collect::<String>())))
+                                .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("{} · 파일 {}개 · {}", k.source, k.files.len(), if size < 1024 { format!("{size}B") } else { format!("{:.1}KB", size as f64 / 1024.) })))
+                                .children(k.checks.iter().map(|x| {
+                                    let color = match x.level.as_str() { "danger" => p.err, "warn" => p.warn, "ok" => p.ok, _ => p.fg3 };
+                                    div().flex().items_start().gap(px(7.))
+                                        .child(div().pt(px(6.)).child(ui::dot(color)))
+                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).text_color(c(if x.level == "danger" { p.err } else { p.fg })).child(x.text.clone()))
+                                }))
+                                .when(exists, |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(if skill_diff.is_empty() { "같은 이름의 절차가 라이브러리에 있고, 내용이 지금과 같아요." } else { "같은 이름의 절차가 라이브러리에 있어요. 가져오면 아래처럼 바뀌고, 지금 내용은 이전 버전으로 남아요." })))
+                                .when(exists && !skill_diff.is_empty(), |v| v.child(diff_block(&skill_diff)))
+                                .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("파일: {listed}")))
+                                .child(div().px(px(9.)).py(px(7.)).rounded(px(6.)).border_1().border_color(c(p.line)).bg(c(p.raised)).font(font(ui::MONO)).text_size(px(11.)).line_height(px(16.)).text_color(c(p.fg2)).child(shown))
+                                .when(cut, |v| v.child(ui::muted(format!("SKILL.md는 모두 {total}줄이에요. 여기에는 앞부분만 보여요.")).text_size(px(12.))))
+                                .child(div().flex().items_center().gap(px(6.))
+                                    .child(ui::primary("native-skill-import", if danger { "위험 신호가 있지만 가져오기" } else { "라이브러리로 가져오기" }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            if let Err(e) = w.import_skill() {
+                                                w.error = e;
+                                            }
+                                        }
+                                        cx.notify();
+                                    })))
+                                    .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() {
+                                            w.drop_skill();
+                                        }
+                                        cx.notify();
+                                    })))))
+                        }
+                    })
                     .child(ui::section("MCP 서버"))
                     .child(ui::muted("에이전트가 시작할 때 함께 띄우는 도구 서버예요. 켜 둔 서버는 어느 폴더의 작업에든 넘겨요. Pado의 코드 해도는 늘 함께 가요.").text_size(px(12.)))
                     .when(mcp.is_empty(), |v| v.child(ui::muted("등록한 서버가 없어요.")))
                     .children(mcp.into_iter().enumerate().map(|(i, m)| {
-                        let (off, on, gone) = (m.id.clone(), m.id.clone(), m.id.clone());
+                        let (toggle, was_on, gone) = (m.id.clone(), m.enabled, m.id.clone());
                         ui::card()
                             .flex_row()
                             .items_center()
@@ -1449,23 +2079,14 @@ impl Editor {
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col()
                                 .child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(m.name.clone()))
                                 .child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if m.secrets.is_empty() { m.summary() } else { format!("{} · 비밀값 {}개", m.summary(), m.secrets.len()) })))
-                            .child(ui::segmented()
-                                .child(ui::segment(("native-mcp-off", i), "끔", !m.enabled).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        if let Err(e) = w.set_mcp(&off, false) {
-                                            w.error = e;
-                                        }
+                            .child(ui::switch(("native-mcp-switch", i), m.enabled).tooltip(ui::tip(if m.enabled { "켜져 있어요 · 누르면 꺼요" } else { "꺼져 있어요 · 누르면 켜요" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.set_mcp(&toggle, !was_on) {
+                                        w.error = e;
                                     }
-                                    cx.notify();
-                                })))
-                                .child(ui::segment(("native-mcp-on", i), "켬", m.enabled).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        if let Err(e) = w.set_mcp(&on, true) {
-                                            w.error = e;
-                                        }
-                                    }
-                                    cx.notify();
-                                }))))
+                                }
+                                cx.notify();
+                            })))
                             .child(ui::icon_button(("native-mcp-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_mcp_dialog(&gone, window, cx))))
                     }))
                     .child(div().flex().flex_wrap().gap(px(6.)).child(ui::secondary("native-mcp-add", "MCP 서버 더하기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -1535,53 +2156,6 @@ impl Editor {
                     .when(!mcp_needs.is_empty(), |v| v.child(ui::card().gap(px(5.)).border_color(c(p.warn_line))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("아래 칸의 줄에 더 적어야 하는 것"))
                         .children(mcp_needs.into_iter().map(|line| div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(line)))))
-                    .children(match mcp_search {
-                        McpSearch::Idle => None,
-                        McpSearch::Loading(text) => Some(ui::card().child(div().flex().items_center().gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
-                            .child(ui::secondary("native-mcp-search-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                if let Some(w) = this.workspace.as_mut() {
-                                    w.drop_mcp_search();
-                                }
-                                cx.notify();
-                            }))))),
-                        McpSearch::Found(found) => Some(ui::card()
-                            .gap(px(9.))
-                            .child(div().flex().items_center().gap(px(8.))
-                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { "찾은 서버가 없어요.".to_string() } else { format!("찾은 서버 {}개", found.len()) }))
-                                .child(ui::secondary("native-mcp-search-drop", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        w.drop_mcp_search();
-                                    }
-                                    cx.notify();
-                                }))))
-                            .child(ui::muted("마켓플레이스 출처의 플러그인이 가진 서버와, 공식 MCP 레지스트리의 목록이에요. Pado가 살펴본 것이 아니에요. \"등록 줄 채우기\"는 정확한 버전에 고정한 명령을 아래 칸에 넣기만 해요: 고쳐서 Enter를 누르면 확인 창에 명령이 그대로 나오고, 거기서 승인해야 등록돼요.").text_size(px(12.)))
-                            .children(found.into_iter().enumerate().map(|(i, offer)| {
-                                let (title, about, id) = (offer.title.clone(), offer.about.clone(), [offer.id.clone(), offer.version.clone()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · "));
-                                let (line, needs) = (offer.line.clone(), crate::workspace::Workspace::needs_lines(&offer.needs));
-                                let why = line.clone().err().unwrap_or_default();
-                                div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
-                                    .child(div().flex().items_center().gap(px(8.))
-                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
-                                        .when_some(line.ok(), |v, line| v.child(ui::secondary(("native-mcp-offer", i), "등록 줄 채우기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                                            if let Some(w) = this.workspace.as_mut() {
-                                                let mut input = ai::Prompt::default();
-                                                input.replace(None, &line, None, false);
-                                                w.input = Some(input);
-                                                w.typing = true; w.adding_agent = false;
-                                                // The box now takes a server to register, whatever it was taking.
-                                                (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
-                                                w.mcp_needs = needs.clone();
-                                                w.error.clear();
-                                            }
-                                            window.focus(&this.native_input_focus);
-                                            cx.notify();
-                                        })))))
-                                    .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(id))
-                                    .when(!about.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(about)))
-                                    .when(!why.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(why)))
-                            }))),
-                    })
                     .child(ui::muted("켜고 끈 것은 다음에 시작하는 에이전트부터 적용돼요. 변수는 명령 뒤에 \" || 이름=값\"으로 붙이고, 토큰 같은 비밀값은 \" || secret 이름=값\"으로 적어요. 비밀값은 목록이 아니라 Windows 자격 증명 관리자에 두고, 에이전트를 시작할 때만 읽어요.").text_size(px(12.)))
                     .child(ui::section("스킬 · 역할 · 흐름"))
                     .child(ui::muted("에이전트가 따를 절차를 Pado에 두고 고쳐요. 저장할 때마다 이전 내용을 버전으로 남겨요(20개까지). \"에이전트에게 보이기\"를 켜면 에이전트들의 스킬 폴더에 사본을 둬요.").text_size(px(12.)))
@@ -1904,149 +2478,7 @@ impl Editor {
                                 })))))
                     })
                     .when(!skill_note.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.ok)).child(skill_note)))
-                    .children(match skill_stage {
-                        SkillStage::Idle | SkillStage::Done(_) => None,
-                        SkillStage::Loading(text) => Some(ui::card()
-                            .child(div().flex().items_center().gap(px(8.))
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).child(text))
-                                .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        w.drop_skill();
-                                    }
-                                    cx.notify();
-                                }))))),
-                        SkillStage::Results(found) => Some(ui::card()
-                            .gap(px(9.))
-                            .child(div().flex().items_center().gap(px(8.))
-                                .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(if found.is_empty() { "찾은 것이 없어요.".to_string() } else { format!("찾은 것 {}개", found.len()) }))
-                                .child(ui::secondary("native-skill-drop", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        w.drop_skill();
-                                    }
-                                    cx.notify();
-                                }))))
-                            .child(ui::muted("Pado 추천, 마켓플레이스 출처의 스킬, GitHub에서 agent-skills 주제를 단 저장소예요. 어느 것이든 받아서 검사한 뒤에 보여 드리고, 확인하기 전에는 저장하지 않아요.").text_size(px(12.)))
-                            .child(div().flex().flex_wrap().items_center().gap(px(5.))
-                                .child(div().text_size(px(11.5)).text_color(c(p.fg3)).child("출처"))
-                                .children(markets.iter().enumerate().map(|(i, repo)| {
-                                    let gone = repo.clone();
-                                    div().flex().items_center().gap(px(2.)).pl(px(8.)).rounded(px(999.)).border_1().border_color(c(p.line)).text_size(px(11.5)).text_color(c(p.fg2))
-                                        .child(repo.clone())
-                                        .child(ui::icon_button(("native-market-remove", i), "x", 12., false).tooltip(ui::tip("이 출처를 빼요. 가져온 스킬은 그대로예요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                            if let Some(w) = this.workspace.as_mut() {
-                                                w.remove_market(&gone);
-                                            }
-                                            cx.notify();
-                                        })))
-                                }))
-                                .child(ui::secondary("native-market-read", "출처의 스킬 보기").tooltip(ui::tip("출처마다 GitHub에 물어 그 안의 스킬을 모두 보여요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        w.search_skills("", true);
-                                    }
-                                    cx.notify();
-                                })))
-                                .child(ui::secondary("native-market-add", "출처 더하기").tooltip(ui::tip("marketplace.json이 있는 GitHub 저장소를 출처로 더해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                    if let Some(w) = this.workspace.as_mut() {
-                                        w.input = Some(ai::Prompt::default());
-                                        w.typing = true; w.adding_agent = false;
-                                        (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp) = (false, false, false, false, false, false);
-                                        w.adding_market = true;
-                                        w.flow_input = None;
-                                        w.error.clear();
-                                    }
-                                    window.focus(&this.native_input_focus);
-                                    cx.notify();
-                                }))))
-                            .children(found.into_iter().enumerate().map(|(i, hit)| {
-                                let about = [hit.from.clone(), hit.stars.map(|n| format!("★ {n}")).unwrap_or_default(), hit.license.clone().unwrap_or_default(), if hit.repo != hit.from { hit.repo.clone() } else { String::new() }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-                                let (title, text, pick) = (hit.title.clone(), hit.about.clone(), hit.dir.is_some());
-                                div().flex().flex_col().gap(px(3.)).pt(px(7.)).border_t_1().border_color(c(p.line))
-                                    .child(div().flex().items_center().gap(px(8.))
-                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
-                                        .child(ui::secondary(("native-skill-hit", i), if pick { "받아서 검사" } else { "스킬 보기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                            if let Some(w) = this.workspace.as_mut() {
-                                                if let Err(e) = w.open_hit(hit.clone()) {
-                                                    w.error = e;
-                                                }
-                                            }
-                                            cx.notify();
-                                        }))))
-                                    .when(!about.is_empty(), |v| v.child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(about)))
-                                    .when(!text.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).max_h(px(36.)).overflow_hidden().text_color(c(p.fg2)).child(text)))
-                            }))),
-                        SkillStage::Choose(found) => {
-                            let more = found.len().saturating_sub(30);
-                            Some(ui::card()
-                                .gap(px(7.))
-                                .child(div().flex().items_center().gap(px(8.))
-                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).child(format!("스킬 {}개를 찾았어요. 어느 것을 볼까요?", found.len())))
-                                    .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        if let Some(w) = this.workspace.as_mut() {
-                                            w.drop_skill();
-                                        }
-                                        cx.notify();
-                                    }))))
-                                .children(found.into_iter().take(30).enumerate().map(|(i, f)| {
-                                    let (name, dir) = (f.name.clone(), f.dir.clone());
-                                    div().flex().items_center().gap(px(8.))
-                                        .child(div().flex_none().text_size(px(12.5)).child(name))
-                                        .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(dir))
-                                        .child(ui::secondary(("native-skill-pick", i), "받아서 검사").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                            if let Some(w) = this.workspace.as_mut() {
-                                                w.review_skill(f.clone());
-                                            }
-                                            cx.notify();
-                                        })))
-                                }))
-                                .when(more > 0, |v| v.child(ui::muted(format!("{more}개가 더 있어요. 스킬 폴더의 주소를 넣으면 바로 그것을 봐요.")).text_size(px(12.)))))
-                        }
-                        SkillStage::Review(k) => {
-                            let size: usize = k.files.iter().map(|(_, b)| b.len()).sum();
-                            let danger = k.checks.iter().any(|x| x.level == "danger");
-                            let exists = library_names.contains(&k.name);
-                            let names: Vec<&str> = k.files.iter().map(|(path, _)| path.as_str()).collect();
-                            let listed = if names.len() > 12 { format!("{} 외 {}개", names[..12].join(", "), names.len() - 12) } else { names.join(", ") };
-                            // SKILL.md as it is, up to a screenful or so; the rest is named, not hidden.
-                            let total = k.skill_md.lines().count();
-                            let shown: String = k.skill_md.lines().take(200).collect::<Vec<_>>().join("\n").chars().take(12_000).collect();
-                            let cut = total > 200 || shown.chars().count() >= 12_000;
-                            Some(ui::card()
-                                .gap(px(7.))
-                                .child(div().flex().items_center().gap(px(8.))
-                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("가져오기 전에 확인: {}", k.name)))
-                                    .child(ui::pill(k.license.clone().map_or("라이선스 없음".to_string(), |l| l.chars().take(24).collect()), p.fg2)))
-                                .child(ui::muted("자동 검사는 흔한 위험 신호만 찾아요. 아래 내용도 직접 읽어 보세요. 가져오기 전에는 아무것도 저장하지 않아요.").text_size(px(12.)))
-                                .when(!k.description.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg2)).child(k.description.chars().take(400).collect::<String>())))
-                                .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("{} · 파일 {}개 · {}", k.source, k.files.len(), if size < 1024 { format!("{size}B") } else { format!("{:.1}KB", size as f64 / 1024.) })))
-                                .children(k.checks.iter().map(|x| {
-                                    let color = match x.level.as_str() { "danger" => p.err, "warn" => p.warn, "ok" => p.ok, _ => p.fg3 };
-                                    div().flex().items_start().gap(px(7.))
-                                        .child(div().pt(px(6.)).child(ui::dot(color)))
-                                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).text_color(c(if x.level == "danger" { p.err } else { p.fg })).child(x.text.clone()))
-                                }))
-                                .when(exists, |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.warn)).child(if skill_diff.is_empty() { "같은 이름의 절차가 라이브러리에 있고, 내용이 지금과 같아요." } else { "같은 이름의 절차가 라이브러리에 있어요. 가져오면 아래처럼 바뀌고, 지금 내용은 이전 버전으로 남아요." })))
-                                .when(exists && !skill_diff.is_empty(), |v| v.child(diff_block(&skill_diff)))
-                                .child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(format!("파일: {listed}")))
-                                .child(div().px(px(9.)).py(px(7.)).rounded(px(6.)).border_1().border_color(c(p.line)).bg(c(p.raised)).font(font(ui::MONO)).text_size(px(11.)).line_height(px(16.)).text_color(c(p.fg2)).child(shown))
-                                .when(cut, |v| v.child(ui::muted(format!("SKILL.md는 모두 {total}줄이에요. 여기에는 앞부분만 보여요.")).text_size(px(12.))))
-                                .child(div().flex().items_center().gap(px(6.))
-                                    .child(ui::primary("native-skill-import", if danger { "위험 신호가 있지만 가져오기" } else { "라이브러리로 가져오기" }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        if let Some(w) = this.workspace.as_mut() {
-                                            if let Err(e) = w.import_skill() {
-                                                w.error = e;
-                                            }
-                                        }
-                                        cx.notify();
-                                    })))
-                                    .child(ui::secondary("native-skill-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                        if let Some(w) = this.workspace.as_mut() {
-                                            w.drop_skill();
-                                        }
-                                        cx.notify();
-                                    })))))
-                        }
-                    })
-                    .child(ui::muted("\"작업 동작을 흐름으로\"는 지금 보는 작업에서 에이전트나 흐름이 브라우저로 한 동작(허락된 것만)을 초안으로 옮겨요.").text_size(px(12.)))
+                    .child(ui::muted("\"작업 동작을 흐름으로\"는 지금 보는 작업에서 에이전트나 흐름이 브라우저로 한 동작(허락된 것만)을 초안으로 옮겨요.").text_size(px(12.))))
             })
             .when(view == View::Tasks, |v| {
                 v.child(
@@ -2087,6 +2519,7 @@ impl Editor {
                                 }))),
                         ),
                 )
+                .children(chat_options.then(|| self.model_picker(cx)))
                 .when(chat_options, |v| v.child(div().flex().gap(px(6.)).items_center()
                     .child(ui::secondary("native-profile", format!("새 작업 프로필: {profile_label}")).tooltip(ui::tip("누르면 다음 프로필 · 프로필의 작업 방식이 위 설정보다 우선해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(None) { w.error = e; } } cx.notify(); })))
                     .child(ui::secondary("native-profile-reload", "목록 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.refresh_profiles(); } cx.notify(); }))))
@@ -2104,13 +2537,6 @@ impl Editor {
                         })))
                         .child(ui::secondary("native-leftovers-drop", "버리기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.drop_leftovers_dialog(window, cx)))))))
                 .when(leftovers == 0 && !leftover_note.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(leftover_note.clone())))
-                // Who a new task goes to: chosen here, where the task is started, not only in the settings.
-                .when(chat_options && ready_agents.len() >= 2, |v| v.child(div().flex().flex_col().items_start().gap(px(6.))
-                    .child(div().text_size(px(12.)).text_color(c(p.fg2)).child("새 작업을 맡을 에이전트"))
-                    .child(ui::segmented().flex_wrap().max_w_full().children(ready_agents.iter().enumerate().map(|(i, (id, name, on))| {
-                        let kind = id.clone();
-                        ui::segment(("native-agent-pick", i), name.clone(), *on).tooltip(ui::tip("다음에 시작하는 새 작업부터 이 에이전트가 맡아요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.choose_agent(&kind); } cx.notify(); }))
-                    })))))
                 .when(chat_options, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("브라우저 도구"))
                     .child(ui::segmented()
@@ -2119,15 +2545,8 @@ impl Editor {
                 .when(copy_ok, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("새 작업이 일하는 곳"))
                     .child(ui::segmented()
-                        .child(ui::segment("native-place-folder", "이 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
-                        .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); }))))))
-                // The label over the choices: beside them it had no room left in the narrow panel.
-                .when(copy_ok && compare_agents.len() >= 2, |v| v.child(div().flex().flex_col().items_start().gap(px(6.))
-                    .child(div().text_size(px(12.)).text_color(c(p.fg2)).child(if compare_picked >= 2 { format!("{compare_picked}개로 비교해요") } else { "여러 에이전트로 비교".to_string() }))
-                    .child(ui::segmented().flex_wrap().max_w_full().children(compare_agents.iter().enumerate().map(|(i, (id, name, on))| {
-                        let kind = id.clone();
-                        ui::segment(("native-compare-pick", i), name.clone(), *on).tooltip(ui::tip("고른 에이전트마다 같은 요청을 따로 복사본에서 시켜요. 둘 이상 고르면 비교가 돼요 (셋까지) · 수정 허용이어야 해요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.toggle_compare(&kind); } cx.notify(); }))
-                    }))))))
+                        .child(ui::segment("native-place-folder", "열린 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
+                        .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); })))))))
                 .child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(format!("세션 {}개", tasks.len())))
                     .child(ui::segmented()
@@ -2551,7 +2970,7 @@ impl Editor {
                             .child(if file.diff.trim().is_empty() { div().text_size(px(12.)).text_color(c(p.fg3)).child("글이 아니거나 너무 길어서 차이를 보여 줄 수 없어요.") } else { diff_block(&file.diff) })
                     })))
             })
-            .when(view == View::Chart, |v| v.child(self.native_graph(chart, cx)))
+            .when(view == View::Chart, |v| v.child(self.native_chart(chart, cx)))
             .when(view == View::Settings, |v| {
                 let paper = theme::name() == "Pado Paper";
                 v.child(ui::section("테마"))
@@ -2982,6 +3401,7 @@ impl Editor {
                                         View::Agents if fetching_skill => "github.com/owner/repo 또는 스킬 폴더의 주소".to_string(),
                                         View::Agents if packing => "팩 이름 (영문, 예: team-skills) || 설명".to_string(),
                                         View::Agents if adding_market => "마켓플레이스 저장소 (예: owner/repo)".to_string(),
+                                        View::Agents if searching_skill && searching_mcp => "Skill · MCP · 플러그인 찾기 (예: github, code review)".to_string(),
                                         View::Agents if searching_skill => "스킬 찾기 (예: code review)".to_string(),
                                         View::Agents if searching_mcp => "MCP 서버 찾기 (예: github, postgres)".to_string(),
                                         View::Agents if naming_profile => "이름 = codex || model=… || 변수=값 || secret 토큰=값".to_string(),
@@ -3007,6 +3427,7 @@ impl Editor {
                                             View::Agents if fetching_skill => "Enter 받아서 검사 · 저장은 확인한 뒤에 · Esc 그만두기",
                                             View::Agents if packing => "Enter 팩 만들기 · 같은 이름의 폴더는 덮어쓰지 않아요 · Esc 그만두기",
                                             View::Agents if adding_market => "Enter 읽어 보고 더하기 · Esc 그만두기",
+                                            View::Agents if searching_skill && searching_mcp => "Enter 스킬 출처·GitHub·MCP 레지스트리에서 한꺼번에 찾기 · 아무것도 등록하지 않아요 · Esc 그만두기",
                                             View::Agents if searching_skill => "Enter 출처와 GitHub에서 찾기 · 비우고 Enter 출처의 모든 스킬 · Esc 그만두기",
                                             View::Agents if searching_mcp => "Enter 레지스트리에서 찾기 · 아무것도 등록하지 않아요 · Esc 그만두기",
                                             View::Agents if naming_profile => "Enter 저장 · 환경 변수가 있으면 확인 창을 거쳐요 · Esc 그만두기",
@@ -3071,128 +3492,6 @@ impl Editor {
                     },
                 ),
         )
-    }
-    fn native_graph(&mut self, chart: serde_json::Value, cx: &mut Context<Self>) -> Div {
-        let mut nodes = chart["nodes"].as_array().cloned().unwrap_or_default();
-        let total = nodes.len();
-        nodes.truncate(30);
-        let edges = chart["edges"].as_array().cloned().unwrap_or_default();
-        // Two columns, one name a row: who calls on the left, who is only called on the right, so
-        // a line mostly runs left to right and no name sits on another. A ring of thirty names
-        // put them on top of each other.
-        const ROW: f32 = 24.;
-        const LEFT: f32 = 0.;
-        const RIGHT: f32 = 188.;
-        const WIDE: f32 = 164.;
-        let calls: std::collections::HashSet<&str> = edges.iter().filter_map(|e| e["from"].as_str()).collect();
-        let half = nodes.len().div_ceil(2).max(1);
-        let (mut left, mut right): (Vec<usize>, Vec<usize>) = (0..nodes.len()).partition(|i| calls.contains(nodes[*i]["id"].as_str().unwrap_or("")));
-        // Neither column longer than half, so the picture stays short.
-        while left.len() > half { right.push(left.pop().unwrap()); }
-        while right.len() > half { left.push(right.pop().unwrap()); }
-        let rows = left.len().max(right.len());
-        let mut place: std::collections::HashMap<String, (f32, f32)> = Default::default();
-        for (column, x) in [(&left, LEFT), (&right, RIGHT)] {
-            for (row, i) in column.iter().enumerate() {
-                place.insert(nodes[*i]["id"].as_str().unwrap_or("").to_string(), (x, row as f32 * ROW));
-            }
-        }
-        // A line leaves the side of a name that faces the other column.
-        let anchor = |p: (f32, f32)| (if p.0 == LEFT { LEFT + WIDE } else { RIGHT }, p.1 + ROW / 2. - 2.);
-        let points = place.iter().map(|(id, p)| (id.clone(), anchor(*p))).collect::<std::collections::HashMap<_, _>>();
-        let line_color = pal().fg4;
-        let lines = edges
-            .iter()
-            .filter_map(|e| {
-                Some((
-                    *points.get(e["from"].as_str()?)?,
-                    *points.get(e["to"].as_str()?)?,
-                ))
-            })
-            .collect::<Vec<_>>();
-        let p = pal();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(ui::muted(format!(
-                "이름 {}개 · 호출 {}개{} · 왼쪽이 부르고 오른쪽이 불려요. 이름을 누르면 그 자리로 가요.",
-                nodes.len(),
-                lines.len(),
-                if total > nodes.len() { format!(" · 전체 {total}개 가운데 앞의 30개") } else { String::new() }
-            )))
-            .when(nodes.is_empty(), |v| v.child(ui::muted("보여 줄 이름이 없어요. 아래에 함수나 타입 이름을 적어 찾아보세요.")))
-            .child(
-                div()
-                    .relative()
-                    .w(px(352.))
-                    .h(px(rows as f32 * ROW + 4.))
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                for (a, b) in &lines {
-                                    let mut p = PathBuilder::stroke(px(1.));
-                                    p.move_to(bounds.origin + point(px(a.0), px(a.1)));
-                                    p.line_to(bounds.origin + point(px(b.0), px(b.1)));
-                                    if let Ok(p) = p.build() {
-                                        window.paint_path(p, c(line_color));
-                                    }
-                                }
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .children(nodes.into_iter().take(30).enumerate().map(|(i, n)| {
-                        let id = n["id"].as_str().unwrap_or("").to_string();
-                        let point = place.get(&id).copied().unwrap_or_default();
-                        let path = n["path"].as_str().unwrap_or("").to_string();
-                        let line = n["line"].as_u64().unwrap_or(1) as usize;
-                        div()
-                        .id(("native-chart-node", i))
-                        .absolute()
-                        .left(px(point.0))
-                        .top(px(point.1))
-                        .w(px(WIDE))
-                        .h(px(ROW - 4.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(c(p.line))
-                        .bg(c(p.sunken))
-                        .font(font(ui::MONO))
-                        .text_size(px(11.5))
-                        .text_color(c(p.fg2))
-                        .hover(move |s| s.border_color(c(p.fg4)).text_color(c(p.fg)))
-                        .cursor(CursorStyle::PointingHand)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(n["label"].as_str().unwrap_or("이름").to_string())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(w) = this.workspace.as_mut() {
-                                    if let Some(root) = w.root.clone() {
-                                        let target = root.join(&path);
-                                        if pado_core::places::inside(&root, &target) {
-                                            this.load(target, cx);
-                                            let row = line
-                                                .saturating_sub(1)
-                                                .min(this.text().len_lines().saturating_sub(1));
-                                            this.head = this.text().line_to_char(row);
-                                            this.anchor = this.head;
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )
-                    })),
-            )
     }
     /// The box that opens a file by a few letters of its name, over everything else.
     pub fn render_finder(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {

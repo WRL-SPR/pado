@@ -12,8 +12,13 @@ pub const UI: &str = "Pretendard";
 /// Code, paths and file badges.
 pub const MONO: &str = "Consolas";
 /// The space between panels, and how round their corners are.
-pub const GAP: f32 = 6.;
-pub const RADIUS: f32 = 10.;
+pub const GAP: f32 = 8.;
+/// Panels and sheets: large, soft corners.
+pub const RADIUS: f32 = 14.;
+/// Blocks inside a panel, a step smaller than the panel that holds them so the two corners look nested.
+pub const CARD_RADIUS: f32 = 12.;
+/// Small buttons are capsules: half their height.
+pub const CAPSULE: f32 = 14.;
 
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
@@ -24,7 +29,7 @@ macro_rules! icons {
 icons!(
     "pado", "files", "sparkles", "layout-dashboard", "waypoints", "git-compare-arrows", "plug", "settings", "folder-open", "folder",
     "chevron-right", "chevron-down", "x", "minus", "square", "copy", "plus", "arrow-up", "search", "panel-left", "panel-right",
-    "refresh-cw", "circle-stop", "check", "terminal", "bookmark",
+    "refresh-cw", "circle-stop", "check", "terminal", "bookmark", "list-checks", "bot", "panel-bottom", "code", "message-square", "box",
 );
 
 /// The drawings and fonts built into the app: nothing is read from disk at run time.
@@ -154,12 +159,13 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .flex_none()
         .flex()
         .items_center()
-        .rounded(px(8.))
+        .rounded(px(CAPSULE))
         .bg(c(p.accent))
         .text_color(c(p.accent_fg))
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(move |s| s.bg(c(p.accent_hover)))
+        .active(|s| s.opacity(0.86))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
@@ -174,12 +180,13 @@ pub fn secondary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> St
         .flex()
         .items_center()
         .gap(px(6.))
-        .rounded(px(8.))
+        .rounded(px(CAPSULE))
         .border_1()
         .border_color(c(p.line_strong))
         .text_color(c(p.fg2))
         .text_size(px(12.5))
         .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
+        .active(move |s| s.bg(c(p.raised)))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
@@ -195,15 +202,34 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, size: f32, on: 
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(9.))
         .hover(move |s| s.bg(c(p.hover)))
+        .active(move |s| s.bg(c(p.raised)))
         .cursor(CursorStyle::PointingHand)
         .child(icon(name, size, if on { p.fg } else { p.fg3 }).group_hover("icon-button", move |s| s.text_color(c(p.fg))))
+}
+/// An on/off switch: a capsule with a knob that sits at the end it is on at. Ivory when on, so it
+/// reads at a glance without a colour of its own.
+pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    let p = pal();
+    div()
+        .id(id)
+        .w(px(36.))
+        .h(px(22.))
+        .flex_none()
+        .relative()
+        .rounded(px(11.))
+        .border_1()
+        .border_color(c(if on { p.accent } else { p.line_strong }))
+        .bg(c(if on { p.accent } else { p.sunken }))
+        .cursor(CursorStyle::PointingHand)
+        .active(|s| s.opacity(0.85))
+        .child(div().absolute().top(px(2.)).left(px(if on { 16. } else { 2. })).w(px(16.)).h(px(16.)).rounded(px(8.)).bg(c(if on { p.accent_fg } else { p.fg3 })).shadow_sm())
 }
 /// A few choices side by side, one of them in force.
 pub fn segmented() -> Div {
     let p = pal();
-    div().flex().flex_none().p(px(3.)).rounded(px(9.)).bg(c(p.window)).border_1().border_color(c(p.line))
+    div().flex().flex_none().p(px(3.)).rounded(px(10.)).bg(c(p.window)).border_1().border_color(c(p.line))
 }
 pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     let p = pal();
@@ -213,7 +239,7 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .px(px(11.))
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded(px(7.))
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(if on { p.fg } else { p.fg3 }))
@@ -221,6 +247,117 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, on: boo
         .when(!on, |v| v.hover(move |s| s.text_color(c(p.fg2))))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
+}
+/// A choice in a `segmented` row that is only a drawing: the same size as a word segment, with the
+/// drawing a little larger than text so it reads at a glance. Its name is in its tooltip.
+pub fn icon_segment(id: impl Into<ElementId>, name: &'static str, on: bool) -> Stateful<Div> {
+    let p = pal();
+    div()
+        .id(id)
+        .group("icon-segment")
+        .w(px(36.))
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        // The border is always there, clear when not chosen, so the chosen one is not larger by a pixel.
+        .border_1()
+        .border_color(c(if on { p.line_strong } else { 0x00000000 }))
+        .when(on, |v| v.bg(c(p.raised)).shadow_sm())
+        .when(!on, |v| v.hover(move |s| s.bg(c(p.hover))).active(move |s| s.bg(c(p.raised))))
+        .cursor(CursorStyle::PointingHand)
+        .child(icon(name, 16., if on { p.fg } else { p.fg3 }).group_hover("icon-segment", move |s| s.text_color(c(p.fg))))
+}
+/// One of a row of tabs under a panel's title: the chosen one has a line under it, drawn over the
+/// row's own line so the two meet without a gap.
+pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    let p = pal();
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(12.))
+        .mb(px(-1.))
+        .flex()
+        .items_center()
+        .border_b_2()
+        .border_color(c(if on { p.accent } else { 0x00000000 }))
+        .text_size(px(12.5))
+        .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+        .text_color(c(if on { p.fg } else { p.fg3 }))
+        .when(!on, |v| v.hover(move |s| s.text_color(c(p.fg2))).active(move |s| s.text_color(c(p.fg))))
+        .cursor(CursorStyle::PointingHand)
+        .child(label.into())
+}
+/// An agent's badge: its first letters on the panel's own raised grey. Pado's screens are ink,
+/// ivory and grey (the vermilion is the mark's alone), so the badge has no colour of its own.
+/// These stand in until the providers' marks are added to `assets/icons` as one-colour drawings
+/// (check each one's brand rules first).
+pub fn provider_tile(kind: &str, size: f32) -> Div {
+    let letters = match kind {
+        "codex" => "Cx".to_string(),
+        "claude" => "Cl".to_string(),
+        "antigravity" => "Ag".to_string(),
+        "opencode" => "Oc".to_string(),
+        other => {
+            let first = other.trim_start_matches("custom-").chars().take(1).collect::<String>().to_uppercase();
+            if first.is_empty() { "•".to_string() } else { first }
+        }
+    };
+    let p = pal();
+    div().w(px(size)).h(px(size)).flex_none().flex().items_center().justify_center().rounded(px(size * 0.28)).bg(c(p.raised)).text_color(c(p.fg2))
+        .font_weight(FontWeight::BOLD).text_size(px(size * 0.36)).child(letters)
+}
+/// Tokens as people say them: 1,234 below ten thousand, 1.2만 above.
+pub fn tokens_text(tokens: u64) -> String {
+    if tokens < 10_000 {
+        return format!("{tokens}");
+    }
+    let tenths = tokens / 1000;
+    if tenths % 10 == 0 { format!("{}만", tenths / 10) } else { format!("{}.{}만", tenths / 10, tenths % 10) }
+}
+/// How long from now, in a few words: 곧, 12분, 2시간 10분, 3일 4시간.
+pub fn until_text(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match (minutes / 1440, (minutes / 60) % 24, minutes % 60) {
+        (0, 0, 0) => "곧".to_string(),
+        (0, 0, m) => format!("{m}분"),
+        (0, h, 0) => format!("{h}시간"),
+        (0, h, m) => format!("{h}시간 {m}분"),
+        (d, 0, _) => format!("{d}일"),
+        (d, h, _) => format!("{d}일 {h}시간"),
+    }
+}
+/// Seconds as 45초, 3분, 3분 20초.
+pub fn seconds_text(seconds: u64) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s}초"),
+        (m, 0) => format!("{m}분"),
+        (m, s) => format!("{m}분 {s}초"),
+    }
+}
+/// One choice in a list, in one line: its name, what the record says of it at the right (short,
+/// dimmer), and a check on the one in force. The whole row is the target.
+pub fn picker_row_with(id: impl Into<ElementId>, name: impl Into<SharedString>, detail: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    let detail: SharedString = detail.into();
+    let p = pal();
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(px(10.))
+        .text_size(px(12.5))
+        .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+        .text_color(c(if on { p.fg } else { p.fg2 }))
+        .when(on, |v| v.bg(c(p.panel)))
+        .when(!on, |v| v.hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).active(move |s| s.bg(c(p.panel))))
+        .cursor(CursorStyle::PointingHand)
+        .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(name.into()))
+        .when(!detail.is_empty(), |v| v.child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(p.fg3)).whitespace_nowrap().child(detail.clone())))
+        .child(div().w(px(14.)).flex_none().when(on, |v| v.child(icon("check", 14., p.fg))))
 }
 /// A small rounded label saying what state something is in.
 pub fn pill(label: impl Into<SharedString>, color: u32) -> Div {
@@ -286,7 +423,7 @@ pub fn kbd(label: &'static str) -> Div {
 /// A bordered block inside a panel: a board item, an agent, a notice.
 pub fn card() -> Div {
     let p = pal();
-    div().flex().flex_col().gap(px(6.)).min_w(px(0.)).px(px(12.)).py(px(10.)).rounded(px(RADIUS)).border_1().border_color(c(p.line)).bg(c(p.sunken))
+    div().flex().flex_col().gap(px(6.)).min_w(px(0.)).px(px(12.)).py(px(10.)).rounded(px(CARD_RADIUS)).border_1().border_color(c(p.line)).bg(c(p.sunken))
 }
 
 /// What a button with no words does, shown when the pointer rests on it.
@@ -294,8 +431,12 @@ pub struct Tip(pub SharedString);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = pal();
-        div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).font(font(UI)).text_size(px(12.)).text_color(c(p.fg)).child(self.0.clone())
+        div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).shadow_md().font(font(UI)).text_size(px(12.)).text_color(c(p.fg)).child(self.0.clone())
     }
+}
+/// The same with words made at run time.
+pub fn tip_owned(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(text.clone().into())).into()
 }
 pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| cx.new(|_| Tip(text.into())).into()

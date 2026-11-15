@@ -14,6 +14,7 @@ mod git_info;
 mod md;
 mod workspace;
 mod native_ui;
+mod chartview;
 mod terminal;
 mod theme;
 mod ui;
@@ -2153,7 +2154,7 @@ impl Render for Editor {
                 .hover(move |style| style.bg(c(if close { 0xc42b1c } else { p.hover })))
                 .child(ui::icon(name, size, p.fg2).group_hover("window-control", move |style| style.text_color(c(if close { 0xffffff } else { p.fg }))))
         };
-        let titlebar = div().h(px(42.)).flex_none().flex().items_center()
+        let titlebar = div().h(px(44.)).flex_none().relative().flex().items_center()
             .child(div().h_full().pl(px(14.)).pr(px(10.)).flex().items_center().gap(px(8.)).window_control_area(WindowControlArea::Drag)
                 .child(ui::brand_mark(20.))
                 .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(c(p.accent)).child("Pado")))
@@ -2164,29 +2165,38 @@ impl Render for Editor {
                 .child(project.clone().unwrap_or_else(|| "폴더 열기".into()))
                 .tooltip(ui::tip("폴더 열기"))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(ui::segmented().children([(0usize,"편집"),(1,"에이전트"),(2,"작업")].into_iter().map(|(i,label)| {
+            .child(ui::segmented().absolute().left(relative(0.5)).ml(px(-58.)).top(px(5.)).children([(0usize,"code","편집 · 코드에 집중해요 (패널 닫기)"),(1,"message-square","에이전트 · 에이전트와 대화해요"),(2,"layout-dashboard","작업 · 작업판에서 할 일을 봐요")].into_iter().map(|(i,glyph,label)| {
                 let selected = self.workspace.as_ref().is_some_and(|w| if i == 0 { !w.open } else { w.open && if i == 2 { w.view == workspace::View::Board } else { w.view == workspace::View::Tasks } });
-                ui::segment(("workspace-layout", i), label, selected).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                ui::icon_segment(("workspace-layout", i), glyph, selected).tooltip(ui::tip(label)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     if let Some(w) = this.workspace.as_mut() { w.open = i != 0; w.typing = false; w.view = if i == 2 { workspace::View::Board } else { workspace::View::Tasks }; }
                     window.focus(if i == 0 { &this.focus } else { &this.native_input_focus }); cx.notify();
                 }))
             })))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(ui::icon_button("quick-search", "search", 16., false).tooltip(ui::tip("파일 찾기 (Ctrl+P) · 내용 찾기 Ctrl+F · 전체 찾기 Ctrl+Shift+F")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
+            .child(div().id("quick-search").w(px(230.)).flex_shrink().min_w(px(40.)).h(px(28.)).mr(px(8.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(8.)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_size(px(12.5)).text_color(c(p.fg3))
+                .hover(move |style| style.border_color(c(p.line_strong)).text_color(c(p.fg2)))
+                .active(move |style| style.bg(c(p.raised)))
+                .cursor(CursorStyle::PointingHand)
+                .tooltip(ui::tip("파일 찾기 (Ctrl+P) · 파일 안 찾기 Ctrl+F · 폴더 전체 찾기 Ctrl+Shift+F"))
+                .child(ui::icon("search", 14., p.fg3))
+                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child("파일 찾기"))
+                .child(ui::kbd("Ctrl P"))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
             .child(div().flex().gap(px(2.)).pr(px(8.))
-                .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
-                .child(ui::icon_button("toggle-terminal", "terminal", 16., self.terminal_open).tooltip(ui::tip("터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("왼쪽 패널 · 탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
+                .child(ui::icon_button("toggle-terminal", "panel-bottom", 16., self.terminal_open).tooltip(ui::tip("하단 패널 · 터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.toggle_terminal(&ToggleTerminal, window, cx);
                 })))
-                .child(ui::icon_button("toggle-panel", "panel-right", 16., panel_open).tooltip(ui::tip("작업 패널 보기/숨기기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                .child(ui::icon_button("toggle-panel", "panel-right", 16., panel_open).tooltip(ui::tip("오른쪽 패널 · 에이전트와 작업 보기/숨기기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.open = !w.open;
                         w.typing = false;
                     }
                     cx.notify();
                 }))))
+            // A hairline between what is the window's and what is the app's.
+            .child(div().w(px(1.)).h(px(16.)).flex_none().mr(px(4.)).bg(c(p.line)))
             .child(control("window-min", "minus", 15., WindowControlArea::Min))
             .child(control("window-max", if window.is_maximized() { "copy" } else { "square" }, 12., WindowControlArea::Max))
             .child(control("window-close", "x", 16., WindowControlArea::Close));
@@ -2210,6 +2220,20 @@ impl Render for Editor {
         .on_action(cx.listener(Self::toggle_terminal))
         // A gap between panels being dragged: the pointer may be anywhere in the window meanwhile.
         .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+            // A drag on the chart turns or shifts it by how far the pointer went since the last move.
+            if let Some(w) = this.workspace.as_mut() {
+                if let Some((x, y)) = w.chart_drag {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        let (nx, ny) = (f32::from(e.position.x), f32::from(e.position.y));
+                        w.chart_turn(nx - x, ny - y);
+                        w.chart_drag = Some((nx, ny));
+                    } else {
+                        w.chart_drag = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
             match this.resizing {
                 1 => this.side_width = (f32::from(e.position.x) - 48.).clamp(170., 520.),
                 2 => this.panel_width = (f32::from(wide - e.position.x) - ui::GAP * 2.).clamp(300., 720.),
@@ -2219,7 +2243,13 @@ impl Render for Editor {
             }
             cx.notify();
         }))
-        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| { if this.resizing != 0 { this.resizing = 0; cx.notify(); } }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let Some(w) = this.workspace.as_mut().filter(|w| w.chart_drag.is_some()) {
+                w.chart_drag = None;
+                cx.notify();
+            }
+            if this.resizing != 0 { this.resizing = 0; cx.notify(); }
+        }))
         .font(font(ui::UI)).text_size(px(13.)).flex().flex_col().bg(c(p.window)).text_color(c(p.fg)).child(titlebar).child(
         div().flex_1().min_h(px(0.)).flex().flex_row().pr(px(ui::GAP)).child(rail).child(
         div().flex_1().min_w(px(0.)).h_full().flex().flex_row().children(side).children(left_gap).child(
