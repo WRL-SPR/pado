@@ -85,11 +85,12 @@ impl Index {
         for (file_id, chunk) in self.postings.get(&hash(name)).into_iter().flatten() {
             let Some(file) = self.files[*file_id as usize].as_ref() else { continue };
             let from = *chunk as usize * STRIDE;
+            let whole = file.text();
             for line in from..(from + CHUNK).min(file.line_count()) {
                 if !seen.insert((*file_id, line as u32)) {
                     continue;
                 }
-                let text = file.slice(line, line + 1);
+                let text = file.slice_in(&whole, line, line + 1);
                 let used = text.match_indices(name).any(|(at, _)| word_at(text, at, name.len()));
                 let defined = file.symbols.iter().any(|s| s.name == name && s.line as usize == line);
                 if used && !defined {

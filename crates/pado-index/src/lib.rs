@@ -1,6 +1,7 @@
 //! Pado's own code index. It answers one question fast enough to ask on every keystroke: "the
 //! cursor is here; what else in this project should a model see?" The answer is drawn from three
-//! things kept in memory:
+//! things kept in memory (the files' own text is not: it is read from the folder when a piece of
+//! it is shown, and only what the editor holds differently from the folder is kept):
 //!
 //! - what every file defines (symbols.rs), so the names used near the cursor come with their
 //!   signatures instead of being guessed;
@@ -12,7 +13,9 @@
 //! here knows a window or model; shells and the completion engine call it. The service module
 //! provides authenticated loopback transport for the app's thin MCP clients.
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 pub mod board;
 pub mod chart;
@@ -93,13 +96,21 @@ fn tokens(text: &str) -> HashSet<u64> {
 
 struct File {
     path: String,
-    text: String,
+    /// The text, when it is not what the folder holds: an editor's unsaved text, or a file of an
+    /// index that has no folder. Otherwise the text is read from the folder when it is needed.
+    held: Option<String>,
+    /// The folder the text is read from when it is not held.
+    folder: Option<Arc<Path>>,
+    /// How long the indexed text was, in bytes.
+    len: u32,
     /// Byte offset of each line's start.
     lines: Vec<u32>,
     symbols: Vec<Symbol>,
-    /// How many tokens each chunk has. The tokens themselves are not kept: they are in the
-    /// postings, and are read off the text again when the file leaves the index.
+    /// How many tokens each chunk has.
     sizes: Vec<u16>,
+    /// Every token of the file once, for taking the file out of the index again. Kept, and not
+    /// read off the text then: by that time the folder may hold another text.
+    tokens: Box<[u64]>,
 }
 
 impl File {
@@ -107,10 +118,35 @@ impl File {
         self.lines.len()
     }
 
-    fn slice(&self, from: usize, to: usize) -> &str {
-        let start = self.lines.get(from).copied().unwrap_or(self.text.len() as u32) as usize;
-        let end = self.lines.get(to).copied().unwrap_or(self.text.len() as u32) as usize;
-        self.text[start..end.max(start)].trim_end_matches(['\r', '\n'])
+    /// The file's text: the held one, or the folder's as it is now (empty when it can't be read).
+    /// Reads a file: take it once for several pieces.
+    fn text(&self) -> Cow<'_, str> {
+        match (&self.held, &self.folder) {
+            (Some(text), _) => Cow::Borrowed(text.as_str()),
+            (None, Some(folder)) => Cow::Owned(std::fs::read_to_string(folder.join(&self.path)).unwrap_or_default()),
+            (None, None) => Cow::Borrowed(""),
+        }
+    }
+
+    /// Lines `from..to` of `text`, which is this file's text as [`File::text`] gave it. When the
+    /// folder's file is no longer the one that was indexed, the lines are counted in what is
+    /// there now, so a piece is never cut in the wrong place.
+    fn slice_in<'a>(&self, text: &'a str, from: usize, to: usize) -> &'a str {
+        if text.len() == self.len as usize {
+            let start = self.lines.get(from).copied().unwrap_or(self.len) as usize;
+            let end = self.lines.get(to).copied().unwrap_or(self.len) as usize;
+            if let Some(part) = text.get(start..end.max(start)) {
+                return part.trim_end_matches(['\r', '\n']);
+            }
+        }
+        let at = |line: usize| if line == 0 { 0 } else { text.match_indices('\n').nth(line - 1).map_or(text.len(), |(i, _)| i + 1) };
+        let (start, end) = (at(from), at(to));
+        text[start..end.max(start)].trim_end_matches(['\r', '\n'])
+    }
+
+    /// Lines `from..to`, for one piece of a file. Reads the file when its text is not held.
+    fn slice(&self, from: usize, to: usize) -> String {
+        self.slice_in(&self.text(), from, to).to_string()
     }
 }
 
@@ -120,9 +156,10 @@ struct Parsed(File, Vec<Vec<u64>>);
 /// The tokens of each chunk of a file, in order: the same every time for the same text.
 fn chunk_tokens(file: &File) -> Vec<Vec<u64>> {
     let n = file.line_count();
+    let text = file.text();
     let (mut at, mut out) = (0, vec![]);
     loop {
-        let mut set: Vec<u64> = tokens(file.slice(at, (at + CHUNK).min(n))).into_iter().collect();
+        let mut set: Vec<u64> = tokens(file.slice_in(&text, at, (at + CHUNK).min(n))).into_iter().collect();
         set.sort_unstable();
         out.push(set);
         if at + CHUNK >= n {
@@ -140,8 +177,14 @@ fn parse(parsers: &mut symbols::Parsers, path: String, text: String) -> Parsed {
         lines.pop();
     }
     let symbols = parsers.symbols(&path, &text);
-    let file = File { path, text, lines, symbols, sizes: vec![] };
+    let len = text.len() as u32;
+    let mut file = File { path, held: Some(text), folder: None, len, lines, symbols, sizes: vec![], tokens: Box::default() };
     let sets = chunk_tokens(&file);
+    file.sizes = sets.iter().map(|set| set.len().min(u16::MAX as usize) as u16).collect();
+    let mut all: Vec<u64> = sets.iter().flatten().copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    file.tokens = all.into_boxed_slice();
     Parsed(file, sets)
 }
 
@@ -198,6 +241,8 @@ pub struct Index {
     chunks: usize,
     recent: VecDeque<Edit>,
     vacant: Vec<u32>,
+    /// The folder the index was built from: its files' text is read from there, not kept.
+    folder: Option<Arc<Path>>,
     links: std::sync::OnceLock<Vec<Vec<(u32, Option<u32>, String)>>>,
     sources: std::sync::OnceLock<HashMap<String,Vec<u32>>>,
 }
@@ -264,15 +309,22 @@ impl Index {
                         let mut parsers = symbols::Parsers::default();
                         part.iter()
                             // Not text (or not UTF-8): nothing to complete from.
-                            .filter_map(|rel| std::fs::read_to_string(root.join(rel)).ok().map(|text| parse(&mut parsers, rel.clone(), text)))
+                            // The text is let go as soon as it is parsed: the folder has it.
+                            .filter_map(|rel| std::fs::read_to_string(root.join(rel)).ok().map(|text| {
+                                let mut parsed = parse(&mut parsers, rel.clone(), text);
+                                parsed.0.held = None;
+                                parsed
+                            }))
                             .collect::<Vec<_>>()
                     })
                 })
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
-        let mut index = Index::default();
-        for p in parsed {
+        let folder: Arc<Path> = Arc::from(root);
+        let mut index = Index { folder: Some(folder.clone()), ..Index::default() };
+        for mut p in parsed {
+            p.0.folder = Some(folder.clone());
             index.insert(p);
         }
         // Lists grown one push at a time hold room they will not use: across a big folder that
@@ -288,7 +340,7 @@ impl Index {
         index
     }
 
-    fn insert(&mut self, Parsed(mut file, sets): Parsed) {
+    fn insert(&mut self, Parsed(file, sets): Parsed) {
         self.links.take();
         self.sources.take();
         let id = match self.by_path.get(&file.path) {
@@ -311,7 +363,6 @@ impl Index {
             }
         }
         self.chunks += sets.len();
-        file.sizes = sets.iter().map(|set| set.len().min(u16::MAX as usize) as u16).collect();
         self.files[id as usize] = Some(file);
     }
 
@@ -327,12 +378,11 @@ impl Index {
                 }
             }
         }
-        let all: HashSet<u64> = chunk_tokens(&file).into_iter().flatten().collect();
-        for t in all {
-            if let Some(list) = self.postings.get_mut(&t) {
+        for t in file.tokens.iter() {
+            if let Some(list) = self.postings.get_mut(t) {
                 list.retain(|(f, _)| *f != id);
                 if list.is_empty() {
-                    self.postings.remove(&t);
+                    self.postings.remove(t);
                 }
             }
         }
@@ -346,7 +396,15 @@ impl Index {
             self.take_out(id);
         }
         if is_source(&path) && text.len() as u64 <= MAX_FILE {
-            self.insert(parse(&mut symbols::Parsers::default(), path, text.to_string()));
+            let mut parsed = parse(&mut symbols::Parsers::default(), path, text.to_string());
+            // What the folder already holds is not kept a second time; an unsaved text is.
+            if let Some(folder) = &self.folder {
+                if std::fs::read(folder.join(&parsed.0.path)).is_ok_and(|bytes| bytes == text.as_bytes()) {
+                    parsed.0.held = None;
+                    parsed.0.folder = Some(folder.clone());
+                }
+            }
+            self.insert(parsed);
         }
     }
 
@@ -378,7 +436,7 @@ impl Index {
 
     pub fn stats(&self) -> Stats {
         let files: Vec<&File> = self.files.iter().flatten().collect();
-        Stats { files: files.len(), symbols: files.iter().map(|f| f.symbols.len()).sum(), chunks: self.chunks, bytes: files.iter().map(|f| f.text.len()).sum() }
+        Stats { files: files.len(), symbols: files.iter().map(|f| f.symbols.len()).sum(), chunks: self.chunks, bytes: files.iter().map(|f| f.len as usize).sum() }
     }
 
     /// Where a name is defined, most specific first.
@@ -414,7 +472,7 @@ impl Index {
             .filter(|((f, c), _)| skip.is_none_or(|(sf, line)| *f != sf || (*c as usize * STRIDE).abs_diff(line) > CHUNK + STRIDE))
             .map(|((f, c), s)| {
                 // Long chunks match more by size alone.
-                let size = self.files[f as usize].as_ref().map_or(1, |file| file.sizes[c as usize] as usize).max(1) as f32;
+                let size = self.files[f as usize].as_ref().and_then(|file| file.sizes.get(c as usize)).map_or(1, |size| *size as usize).max(1) as f32;
                 ((f, c), s / size.sqrt())
             })
             .collect();
@@ -429,7 +487,7 @@ impl Index {
             let Some(file) = self.files[f as usize].as_ref() else { continue };
             let from = c as usize * STRIDE;
             taken.push((f, c));
-            out.push(Snippet { kind: Kind::Similar, path: file.path.clone(), line: from as u32, text: file.slice(from, (from + CHUNK).min(file.line_count())).to_string(), score });
+            out.push(Snippet { kind: Kind::Similar, path: file.path.clone(), line: from as u32, text: file.slice(from, (from + CHUNK).min(file.line_count())), score });
             if out.len() >= limit {
                 break;
             }
@@ -720,5 +778,64 @@ mod tests {
         }
         // A cursor past the end of the text is not a crash.
         assert!(i.context(&Query { path: "src/x.rs", text: "", line: 50, budget: 100 }).len() <= 3);
+    }
+
+    /// The text of a folder's files is read from the folder, not kept; only what the editor
+    /// holds differently is kept, and a file that changed or went behind the index's back is
+    /// neither a crash nor a wrongly cut piece.
+    #[test]
+    fn text_is_read_from_the_folder_when_it_is_needed() {
+        let root = std::env::temp_dir().join(format!("pado-index-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let alpha = "pub fn alpha_total(prices: &[u32]) -> u32 {
+    prices.iter().sum()
+}
+";
+        std::fs::write(root.join("src/alpha.rs"), alpha).unwrap();
+        let beta = "pub fn beta_label(name: &str) -> String {
+    name.trim().to_string()
+}
+";
+        std::fs::write(root.join("src/beta.rs"), beta).unwrap();
+        let mut index = Index::build(&root);
+        let held = |index: &Index, path: &str| index.files[index.by_path[path] as usize].as_ref().unwrap().held.is_some();
+        assert_eq!(index.stats().files, 2);
+        assert!(!held(&index, "src/alpha.rs") && !held(&index, "src/beta.rs"), "nothing is kept for files the folder has");
+        assert_eq!(index.stats().bytes, alpha.len() + beta.len());
+        // A piece is read from the folder when it is shown.
+        let found = index.similar("alpha_total prices", None, 3);
+        assert!(found.iter().any(|s| s.path == "src/alpha.rs" && s.text.contains("prices.iter().sum()")), "{found:?}");
+        // What the editor holds and the folder does not is kept, and is what is shown.
+        let unsaved = "pub fn alpha_total(prices: &[u32]) -> u32 {
+    prices.iter().copied().max().unwrap_or(0)
+}
+";
+        index.update("src/alpha.rs", unsaved);
+        assert!(held(&index, "src/alpha.rs"));
+        assert!(index.similar("alpha_total prices", None, 3).iter().any(|s| s.text.contains("copied().max()")));
+        // Saved: the folder has it now, so it is let go again.
+        std::fs::write(root.join("src/alpha.rs"), unsaved).unwrap();
+        index.update("src/alpha.rs", unsaved);
+        assert!(!held(&index, "src/alpha.rs"));
+        assert!(index.similar("alpha_total prices", None, 3).iter().any(|s| s.text.contains("copied().max()")));
+        // The folder's file changes without the index being told: what is there now is shown,
+        // cut at its own lines, and telling the index afterwards leaves nothing of the old one.
+        std::fs::write(root.join("src/beta.rs"), "// 한글 주석이 앞에 붙었어요
+pub fn beta_label(name: &str) -> String {
+    name.to_uppercase()
+}
+").unwrap();
+        let shown = index.similar("beta_label name", None, 3);
+        assert!(shown.iter().any(|s| s.path == "src/beta.rs" && s.text.contains("to_uppercase")), "{shown:?}");
+        index.update("src/beta.rs", "pub fn gamma() {}
+");
+        assert!(index.similar("beta_label", None, 3).is_empty() && index.references("beta_label", 5).is_empty());
+        // The file is gone from the folder: nothing to show, and no crash.
+        std::fs::remove_file(root.join("src/alpha.rs")).unwrap();
+        assert!(index.similar("alpha_total prices", None, 3).iter().all(|s| s.text.is_empty()));
+        index.remove("src/alpha.rs");
+        assert_eq!(index.stats().files, 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -193,7 +193,8 @@ impl Index {
     fn resolve_taken(&self, file: &File) -> Vec<(u32, Option<u32>, String)> {
         let Some(lang) = Lang::of(&file.path) else { return vec![] };
         let mut out = vec![];
-        for imp in imports::of(&file.path, &file.text) {
+        let text = file.text();
+        for imp in imports::of(&file.path, &text) {
             let sources: Vec<(u32, &File)> = self.source_ids(&imp.from).into_iter().filter_map(|id| self.files[id as usize].as_ref().map(|g|(id,g))).filter(|(_,g)|g.path != file.path).collect();
             if imp.name == "*" {
                 out.extend(sources.iter().map(|(id, _)| (*id, None, "*".to_string())));
@@ -231,7 +232,7 @@ impl Index {
         // so a common name ties nothing.
         if family(lang) > 2 {
             let mut seen: HashSet<&str> = HashSet::new();
-            for id in crate::identifiers(&file.text) {
+            for id in crate::identifiers(&text) {
                 if !seen.insert(id) || out.iter().any(|(_, _, n)| n == id) {
                     continue;
                 }

@@ -183,11 +183,12 @@ impl Graph {
             if parser.set_language(&lang.grammar()).is_err() {
                 continue;
             }
-            let Some(tree) = parser.parse(&file.text, None) else {
+            let text = file.text();
+            let Some(tree) = parser.parse(text.as_ref(), None) else {
                 continue;
             };
-            let imports = imports::of(&file.path, &file.text);
-            for (line, name, receiver) in sites(tree.root_node(), &file.text) {
+            let imports = imports::of(&file.path, &text);
+            for (line, name, receiver) in sites(tree.root_node(), &text) {
                 let owner = file
                     .symbols
                     .iter()
@@ -243,7 +244,7 @@ impl Graph {
                     // Only explicit module/type paths, not `value.method()` whose type is unknown.
                     let static_path = lang == Lang::Rust
                         && file
-                            .slice(line as usize, line as usize + 1)
+                            .slice_in(&text, line as usize, line as usize + 1)
                             .contains(&format!("{r}::{name}"));
                     if static_path {
                         candidates.extend(
