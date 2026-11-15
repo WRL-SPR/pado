@@ -2,7 +2,7 @@
 // draws. Claude Code stays running between turns (stream-json on stdin and stdout) and asks the
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
 import { agentProc, baseName, checkpoint, fs, gate, space as taskSpace, type GateFinding, type StartOptions } from "../lib/ipc";
-import { diffText, riskSignals, type ChangedFile } from "./codecheck";
+import { diffText, reviewFindings, riskSignals, type ChangedFile } from "./codecheck";
 import { codemapEnabled } from "./codemap";
 import { setting } from "../editor/settings";
 import { optionPrefs, rememberOption } from "./prefs";
@@ -805,14 +805,7 @@ export class AgentSession {
     this.patchCheck(id, () => ({ review: { state: "running", reviewer } }));
     try {
       const answer = await gate.crossReview(this.cwd, reviewer, diff);
-      const who = reviewer === "codex" ? "Codex" : "Claude Code";
-      const LEVEL = { 필수: "danger", 권장: "warn", 참고: "info" } as const;
-      const found: GateFinding[] = answer
-        .split(/\r?\n/)
-        .map((l) => /^\s*[-*]?\s*\[(필수|권장|참고)\]\s*(.+)$/.exec(l))
-        .filter((m): m is RegExpExecArray => !!m)
-        .map((m) => ({ level: LEVEL[m[1] as keyof typeof LEVEL], rule: `review-${reviewer}`, text: `${who}: ${m[2].trim()}` }));
-      const findings = found.length ? found : [{ level: "ok" as const, rule: `review-${reviewer}`, text: `${who} 검토: 문제를 찾지 못했어요` }];
+      const findings = await reviewFindings(reviewer, answer);
       this.patchCheck(id, (c) => ({ findings: [...c.findings.filter((f) => f.rule !== `review-${reviewer}`), ...findings], review: { state: "done", reviewer } }));
       this.reportCheck(id);
     } catch (e) {

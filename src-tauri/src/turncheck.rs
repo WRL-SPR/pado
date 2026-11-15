@@ -31,8 +31,27 @@ pub fn turn_risk_signals(files: Vec<FileIn>) -> Vec<FindingOut> {
     let files: Vec<Changed> = files.into_iter().take(MAX_FILES).map(|f| Changed { path: f.path, before: cut(f.before), after: cut(f.after) }).collect();
     risk_signals(&files)
         .into_iter()
-        .map(|f| FindingOut { level: match f.level { Level::Danger => "danger", Level::Warn => "warn", Level::Info => "info", Level::Ok => "ok" }, rule: f.rule, text: f.text })
+        .map(|f| FindingOut { level: level(f.level), rule: f.rule, text: f.text })
         .collect()
+}
+
+/// What a reviewer's answer says, as findings (pado-board's `review_findings`): `[필수]` must be
+/// seen, `[권장]` is a warning, `[참고]` a note; an answer with none of these found nothing.
+#[tauri::command]
+pub fn review_findings(reviewer: String, answer: String) -> Result<Vec<FindingOut>, String> {
+    if !["claude", "codex"].contains(&reviewer.as_str()) {
+        return Err("검토자는 claude나 codex예요".into());
+    }
+    Ok(pado_board::check::review_findings(&reviewer, &answer).into_iter().map(|f| FindingOut { level: level(f.level), rule: f.rule, text: f.text }).collect())
+}
+
+fn level(level: Level) -> &'static str {
+    match level {
+        Level::Danger => "danger",
+        Level::Warn => "warn",
+        Level::Info => "info",
+        Level::Ok => "ok",
+    }
 }
 
 /// The most a diff made for the page holds; past it the remaining files are named as left out.
@@ -68,6 +87,12 @@ mod tests {
         assert_eq!(rules, [("danger", "secret"), ("warn", "test-removed"), ("warn", "env-file")]);
         assert!(found[0]["text"].as_str().unwrap().contains("a.ts:2"));
         assert!(turn_risk_signals(vec![]).is_empty());
+
+        // A reviewer's answer, read by the shared rule.
+        let said = serde_json::to_value(review_findings("codex".into(), "- [필수] a.ts:2 키가 들어갔어요\n잡담\n[참고] 이름".into()).unwrap()).unwrap();
+        assert_eq!((said[0]["level"].as_str(), said[0]["rule"].as_str(), said[1]["level"].as_str(), said.as_array().map(Vec::len)), (Some("danger"), Some("review-codex"), Some("info"), Some(2)));
+        assert_eq!(serde_json::to_value(review_findings("claude".into(), "좋아요".into()).unwrap()).unwrap()[0]["level"], "ok");
+        assert!(review_findings("other".into(), String::new()).is_err());
 
         // A diff for the page: with the file named, or bare for one file under its own heading.
         let one = |before: &str, after: &str| vec![FileIn { path: "SKILL.md".into(), before: Some(before.into()), after: Some(after.into()) }];

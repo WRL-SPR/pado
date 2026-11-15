@@ -104,6 +104,7 @@ pub fn run() {
             scorecard::score_lines,
             turncheck::turn_risk_signals,
             turncheck::diff_text,
+            turncheck::review_findings,
             library::library_reveal_pack,
             agent::agent_start,
             agent::agent_send,

@@ -21,3 +21,6 @@ export const riskSignals = (files: ChangedFile[]) => invoke<GateFinding[]>("turn
  * leaves out the lines naming the file; nothing changed is then "".
  */
 export const diffText = (files: ChangedFile[], bare = false) => invoke<string>("diff_text", { files, bare });
+
+/** What a cross reviewer's answer says, as findings: `[필수]`, `[권장]`, `[참고]`; none of these is "found nothing". */
+export const reviewFindings = (reviewer: "claude" | "codex", answer: string) => invoke<GateFinding[]>("review_findings", { reviewer, answer });
