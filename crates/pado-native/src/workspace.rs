@@ -477,9 +477,9 @@ pub struct Workspace {
     pub review: String,
     /// The changed files of the selected task's last turn, as last read.
     pub review_files: Vec<ReviewFile>,
-    /// The file a first press said would be put back.
+    /// The file a first press said would be put back ("" for the whole turn).
     pub revert_armed: Option<String>,
-    /// The last file put back: (task, path, the folder as it was just before).
+    /// The last thing put back: (task, path or "" for the whole turn, the folder as it was just before).
     pub revert_undo: Option<(String, String, String)>,
     pub installed: Vec<(String, bool)>,
     pub loading: bool,
@@ -1813,6 +1813,31 @@ impl Workspace {
         self.request_review();
         Ok(())
     }
+    /// Puts everything the task's last turn changed back to how it was before the turn: changed
+    /// files get their old bytes, new ones go, deleted ones return. **Two presses**, like one
+    /// file; the folder as it was just before is kept, so it can be taken back (`undo_revert`).
+    /// Not while the task is working.
+    pub fn revert_turn(&mut self) -> Result<(), String> {
+        let task = self.active().ok_or("작업을 먼저 골라 주세요")?;
+        let id = task["id"].as_str().unwrap_or("").to_string();
+        if self.busy.contains_key(&id) {
+            return Err("일하는 중인 작업은 되돌릴 수 없어요. 먼저 멈춰 주세요".into());
+        }
+        if self.revert_armed.as_deref() != Some("") {
+            self.revert_armed = Some(String::new());
+            return Ok(());
+        }
+        let snapshot = task["state"]["nativeSnapshot"].as_str().ok_or("이 작업에는 시작할 때의 기록이 없어요")?.to_string();
+        let open = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &open)?;
+        let place = task_place(&*self.host, task, &open)?;
+        self.revert_armed = None;
+        let back = pado_core::checkpoint::restore(&*self.host, &place, &snapshot)?;
+        self.revert_undo = Some((id, String::new(), back.undo));
+        self.candidates_stale = true;
+        self.request_review();
+        Ok(())
+    }
     /// Takes the last file put back to how it was before that.
     pub fn undo_revert(&mut self) -> Result<(), String> {
         let (id, path, tree) = self.revert_undo.clone().ok_or("되돌린 것이 없어요")?;
@@ -1825,7 +1850,11 @@ impl Workspace {
         let open = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
         let task = self.active().ok_or("작업을 찾지 못했어요")?;
         let place = task_place(&*self.host, task, &open)?;
-        pado_core::checkpoint::restore_file(&*self.host, &place, &tree, &path)?;
+        if path.is_empty() {
+            pado_core::checkpoint::restore(&*self.host, &place, &tree)?;
+        } else {
+            pado_core::checkpoint::restore_file(&*self.host, &place, &tree, &path)?;
+        }
         self.revert_undo = None;
         self.candidates_stale = true;
         self.request_review();

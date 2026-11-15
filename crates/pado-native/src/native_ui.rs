@@ -2448,15 +2448,25 @@ impl Editor {
                     }))
             })
             .when(view == View::Review, |v| {
-                v.child(div().flex().child(ui::secondary("native-review-refresh", "변경 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                let (some, whole) = (!review_files.is_empty(), revert_armed.as_deref() == Some(""));
+                v.child(div().flex().items_center().gap(px(6.)).child(ui::secondary("native-review-refresh", "변경 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.request_review();
                     }
                     cx.notify();
-                }))))
+                })))
+                .when(some, |v| v.child(ui::secondary("native-review-revert-all", if whole { "한 번 더 누르면 모두 되돌려요" } else { "차례 전체 되돌리기" }).tooltip(ui::tip("이 차례가 바꾼 파일을 모두 차례 전으로 돌려요. 바로 뒤에 취소할 수 있어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        match w.revert_turn() {
+                            Ok(()) => w.error.clear(),
+                            Err(e) => w.error = e,
+                        }
+                    }
+                    cx.notify();
+                })))))
                 .child(div().text_size(px(12.5)).line_height(px(19.)).text_color(c(p.fg2)).child(review))
                 .when_some(revert_undo, |v, path| v.child(div().flex().items_center().gap(px(8.))
-                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.ok)).child(format!("{path}을(를) 차례 전으로 되돌렸어요.")))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.ok)).child(if path.is_empty() { "이 차례의 변경을 모두 차례 전으로 되돌렸어요.".to_string() } else { format!("{path}을(를) 차례 전으로 되돌렸어요.") }))
                     .child(ui::secondary("native-review-undo", "되돌린 것 취소").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut() {
                             if let Err(e) = w.undo_revert() {
@@ -2466,7 +2476,7 @@ impl Editor {
                         cx.notify();
                     })))))
                 .children(review_files.into_iter().enumerate().map(|(i, file)| {
-                    let armed = revert_armed.as_deref() == Some(file.path.as_str());
+                    let armed = revert_armed.as_deref() == Some(file.path.as_str()) && !file.path.is_empty();
                     let path = file.path.clone();
                     let what = match file.status.as_str() { "A" => "새 파일", "D" => "지운 파일", _ => "고친 파일" };
                     div().flex().flex_col().gap(px(5.))
