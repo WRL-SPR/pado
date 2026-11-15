@@ -1134,12 +1134,15 @@ impl Editor {
             let changed = table.scores.iter().filter(|s| s.files > 0).count();
             let said = if working { "아직 작업 중인 후보가 있어 숫자가 바뀔 수 있어요".to_string() } else { match table.ahead { None => "검사로는 우열이 갈리지 않아요. 변경 내용을 보고 골라 주세요".to_string(), Some(i) if changed == 1 => format!("변경을 낸 후보는 {}뿐이에요", table.names[i]), Some(i) => format!("검사 기준으로 {}이(가) 앞서요", table.names[i]) } };
             let rows: Vec<(String, bool, Vec<(String, bool)>)> = table.scores.iter().enumerate().map(|(i, s)| {
-                let cells = vec![
-                    (if s.danger + s.warn > 0 { format!("위험 {} · 주의 {}", s.danger, s.warn) } else { "위험 신호 없음".to_string() }, table.best[0].contains(&i)),
-                    (if s.files == 0 { "변경 없음".to_string() } else { match s.lines { Some(l) => format!("파일 {}개 · +{} −{}", s.files, l.added, l.removed), None => format!("파일 {}개", s.files) } }, table.best[1].contains(&i)),
-                    (if s.seconds > 0 { duration(s.seconds) } else { "–".to_string() }, table.best[2].contains(&i)),
-                    (match s.tokens { Some(n) => format!("토큰 {}{}", crate::workspace::count_text(n), if s.cached > 0 { format!(" · 캐시 {}", crate::workspace::count_text(s.cached)) } else { String::new() }), None => "토큰 –".to_string() }, table.best[3].contains(&i)),
-                ];
+                use pado_board::scoring::TestOutcome;
+                let tested = table.scores.iter().any(|s| s.tests != TestOutcome::None);
+                let mut cells = if tested { vec![(match s.tests { TestOutcome::Pass => "테스트 통과", TestOutcome::Fail => "테스트 실패", TestOutcome::Timeout => "테스트 시간 초과", TestOutcome::None => "테스트 안 돌림" }.to_string(), table.best[0].contains(&i))] } else { vec![] };
+                cells.extend(vec![
+                    (if s.danger + s.warn > 0 { format!("위험 {} · 주의 {}", s.danger, s.warn) } else { "위험 신호 없음".to_string() }, table.best[1].contains(&i)),
+                    (if s.files == 0 { "변경 없음".to_string() } else { match s.lines { Some(l) => format!("파일 {}개 · +{} −{}", s.files, l.added, l.removed), None => format!("파일 {}개", s.files) } }, table.best[2].contains(&i)),
+                    (if s.seconds > 0 { duration(s.seconds) } else { "–".to_string() }, table.best[3].contains(&i)),
+                    (match s.tokens { Some(n) => format!("토큰 {}{}", crate::workspace::count_text(n), if s.cached > 0 { format!(" · 캐시 {}", crate::workspace::count_text(s.cached)) } else { String::new() }), None => "토큰 –".to_string() }, table.best[4].contains(&i)),
+                ]);
                 (table.names[i].clone(), table.ahead == Some(i), cells)
             }).collect();
             (said, rows)
@@ -1179,7 +1182,13 @@ impl Editor {
         let chat_scroll = self.chat_scroll.clone();
         let talk = active.as_ref().map(|t| {
             t["state"]["items"].as_array().into_iter().flatten().rev().take(12).collect::<Vec<_>>().into_iter().rev()
-                .filter_map(|item| item["text"].as_str().map(|s| (item["kind"] == "user", s.chars().take(4000).collect::<String>())))
+                // (who: 0 the agent, 1 the user, 2 a turn check with nothing found, 3 one with a warning, 4 one with a danger; the text)
+                .filter_map(|item| if item["kind"] == "check" {
+                    let (worst, lines) = crate::workspace::check_lines(item);
+                    Some((match worst { "danger" => 4u8, "warn" => 3, _ => 2 }, lines.join("\n")))
+                } else {
+                    item["text"].as_str().map(|s| (u8::from(item["kind"] == "user"), s.chars().take(4000).collect::<String>()))
+                })
                 .collect::<Vec<_>>()
         });
         let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
@@ -2172,7 +2181,7 @@ impl Editor {
                             .children(lines.into_iter().enumerate().map(|(i, (name, lead, cells))| div().flex().flex_wrap().gap_x(px(10.))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("후보 {} · {name}{}", i + 1, if lead { " · 앞섬" } else { "" })))
                                 .children(cells.into_iter().map(|(text, best)| div().text_color(c(if best { p.fg } else { p.fg3 })).when(best, |v| v.font_weight(FontWeight::SEMIBOLD)).child(text)))))
-                            .child(div().text_color(c(p.fg4)).child("굵은 칸은 그 항목에서 가장 나은 후보예요. '앞섬'은 위험 신호만 보고 정해요. 후보마다 테스트를 돌리거나 교차 검토를 하지는 않아요."))))
+                            .child(div().text_color(c(p.fg4)).child("굵은 칸은 그 항목에서 가장 나은 후보예요. '앞섬'은 테스트와 위험 신호만 보고 정해요. 테스트는 설정에서 명령을 확인해 뒀을 때 차례마다 돌려요."))))
                         .when(can_choose || others > 0, |v| v.child(div().flex().items_center().gap(px(6.))
                             .when(can_choose, |v| v.child(ui::secondary("native-candidate-choose", "이 결과로 결정").tooltip(ui::tip("이 후보의 변경을 열린 폴더에 커밋 없이 가져와요. 다른 후보의 복사본은 그대로 두고, 지울지는 따로 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
@@ -2216,7 +2225,14 @@ impl Editor {
                 })
                 .when_some(talk.filter(|_| !overview), |v, talk| {
                     v.child(div().pt(px(10.)).border_t_1().border_color(c(p.line)).flex().flex_col().gap(px(10.)).children(talk.into_iter().map(|(user, text)| {
-                        if user {
+                        if user >= 2 {
+                            // A turn check: what Pado saw in the changes, apart from what the agent said.
+                            let (line, ink) = match user { 4 => (p.err_line, p.err), 3 => (p.warn_line, p.warn), _ => (p.line, p.fg3) };
+                            let mut lines = text.lines().map(String::from).collect::<Vec<_>>().into_iter();
+                            div().flex().flex_col().gap(px(2.)).px(px(11.)).py(px(8.)).rounded(px(ui::RADIUS)).border_1().border_color(c(line)).text_size(px(12.)).line_height(px(18.))
+                                .children(lines.next().map(|head| div().font_weight(FontWeight::SEMIBOLD).text_color(c(ink)).child(head)))
+                                .children(lines.map(|l| div().text_color(c(p.fg2)).child(l)))
+                        } else if user == 1 {
                             div().flex().justify_end().child(div().max_w(px(width - 70.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).child(text))
                         } else {
                             div().text_color(c(theme::blend(p.fg, p.panel, 0.88))).child(text)

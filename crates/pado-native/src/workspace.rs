@@ -77,6 +77,87 @@ pub fn veiled(line: &str, secret_names: &[String]) -> String {
         .join(" || ")
 }
 
+/// How many of a turn's changed files are read for its check, and how much of the tests'
+/// output is kept with it.
+const CHECK_FILES: usize = 100;
+const CHECK_OUTPUT: usize = 2000;
+
+/// The look at what a turn changed, as the check item kept in the task (the shape the page's own
+/// check items have): how many files, the risk signals in them (pado-board's rules), and how the
+/// project's confirmed tests went. `None` when the turn changed nothing. Reads files and runs
+/// the tests: off the UI thread.
+fn turn_check(host: &dyn pado_core::Host, place: &str, tree: &str) -> Option<Value> {
+    let changed = pado_core::checkpoint::diff(host, place, tree).ok()?;
+    if changed.is_empty() {
+        return None;
+    }
+    let looked: Vec<pado_board::check::Changed> = changed.iter().take(CHECK_FILES).map(|change| pado_board::check::Changed {
+        path: change.path.clone(),
+        before: if change.status == "A" { None } else { pado_core::checkpoint::read(host, place, tree, &change.path).ok().flatten() },
+        after: if change.status == "D" { None } else { std::fs::read_to_string(Path::new(place).join(&change.path)).ok().map(|t| t.chars().take(400_000).collect()) },
+    }).collect();
+    let findings: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().take(20).map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", pado_board::scoring::Level::Info => "info", pado_board::scoring::Level::Ok => "ok" }, "rule": f.rule, "text": f.text.chars().take(300).collect::<String>()})).collect();
+    let mut check = json!({"files": changed.len(), "names": changed.iter().take(5).map(|c| c.path.clone()).collect::<Vec<_>>(), "findings": findings});
+    // The command the user confirmed for this project, and no other; none confirmed, none run.
+    match pado_core::testrun::run(host, place) {
+        Ok(run) => check["test"] = json!({"state": "done", "command": run.command, "success": run.success, "seconds": run.seconds, "output": tail(&run.output, CHECK_OUTPUT), "timedOut": run.timed_out}),
+        Err(error) if error.contains("확인한 테스트 명령이 없어요") => {}
+        Err(error) => check["test"] = json!({"state": "error", "message": error.chars().take(300).collect::<String>()}),
+    }
+    Some(check)
+}
+/// The end of a text, where a test run's results are.
+fn tail(text: &str, most: usize) -> String {
+    let count = text.chars().count();
+    text.chars().skip(count.saturating_sub(most)).collect()
+}
+
+/// A check item as lines to show: the worst level in it ("danger", "warn" or "ok") and the lines.
+pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
+    let mut worst = "ok";
+    let names: Vec<&str> = item["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let files = item["files"].as_u64().unwrap_or(0);
+    let mut lines = vec![format!("차례 검사 · 바뀐 파일 {files}개{}", if names.is_empty() { String::new() } else { format!(": {}{}", names.join(", "), if files as usize > names.len() { " …" } else { "" }) })];
+    for f in item["findings"].as_array().into_iter().flatten() {
+        let (level, text) = (f["level"].as_str().unwrap_or(""), f["text"].as_str().unwrap_or(""));
+        let word = match level {
+            "danger" => {
+                worst = "danger";
+                "위험"
+            }
+            "warn" => {
+                if worst == "ok" {
+                    worst = "warn";
+                }
+                "주의"
+            }
+            _ => continue,
+        };
+        lines.push(format!("{word}: {text}"));
+    }
+    if lines.len() == 1 {
+        lines.push("위험 신호는 찾지 못했어요.".into());
+    }
+    let test = &item["test"];
+    match test["state"].as_str() {
+        Some("done") if test["timedOut"] == true => {
+            if worst == "ok" {
+                worst = "warn";
+            }
+            lines.push(format!("테스트가 제시간에 끝나지 않았어요 ({})", test["command"].as_str().unwrap_or("")));
+        }
+        Some("done") if test["success"] == true => lines.push(format!("테스트 통과 ({}, {})", test["command"].as_str().unwrap_or(""), pado_board::scoring::duration(test["seconds"].as_u64().unwrap_or(0)))),
+        Some("done") => {
+            worst = "danger";
+            lines.push(format!("테스트 실패 ({})", test["command"].as_str().unwrap_or("")));
+            lines.extend(test["output"].as_str().unwrap_or("").lines().rev().filter(|l| !l.trim().is_empty()).take(6).collect::<Vec<_>>().into_iter().rev().map(|l| format!("  {}", l.chars().take(160).collect::<String>())));
+        }
+        Some("error") => lines.push(format!("테스트를 돌리지 못했어요: {}", test["message"].as_str().unwrap_or(""))),
+        _ => lines.push("테스트는 돌리지 않았어요 (설정에서 테스트 명령을 확인해 두면 차례마다 돌려요).".into()),
+    }
+    (worst, lines)
+}
+
 /// How many of a candidate's changed files are read for its score.
 const SCORE_FILES: usize = 50;
 
@@ -84,8 +165,8 @@ const SCORE_FILES: usize = 50;
 pub struct ScoreTable {
     pub names: Vec<String>,
     pub scores: Vec<pado_board::scoring::Score>,
-    /// The candidates standing best in: risk signals, size of the change, time, tokens.
-    pub best: [Vec<usize>; 4],
+    /// The candidates standing best in: tests, risk signals, size of the change, time, tokens.
+    pub best: [Vec<usize>; 5],
     pub ahead: Option<usize>,
 }
 
@@ -99,7 +180,7 @@ fn turn_seconds(task: &Value) -> u64 {
         if item["kind"] == "user" {
             total += began.zip(last).map_or(0, |(from, to): (u64, u64)| to.saturating_sub(from));
             (began, last) = (Some(time), None);
-        } else {
+        } else if item["kind"] != "check" {
             last = Some(time);
         }
     }
@@ -952,9 +1033,9 @@ impl Workspace {
     }
     /// The scorecard of the comparison a task belongs to: each candidate's numbers, the columns
     /// each stands best in, and the one ahead on what the checks can tell. The rules are
-    /// pado-board's (`scoring`), shared with the page. Here a candidate's numbers are: risk
-    /// signals in what it changed, how much it changed, its time and its tokens; no tests are
-    /// run on a candidate and no cross review is asked, so those two say nothing.
+    /// pado-board's (`scoring`), shared with the page. Here a candidate's numbers are: how the
+    /// tests went after its turns (its turn checks), risk signals in what it changed, how much
+    /// it changed, its time and its tokens. No cross review is asked, so that says nothing.
     pub fn scorecard(&self, id: &str) -> Option<ScoreTable> {
         use pado_board::scoring::{self, Column};
         let (rows, _) = self.candidates(id)?;
@@ -965,10 +1046,18 @@ impl Workspace {
             let task = self.tasks.iter().find(|t| t["id"] == row.task.as_str());
             let mark = self.candidate_marks.get(&row.task);
             let findings = mark.and_then(|m| m["found"].as_array()).into_iter().flatten().map(|f| scoring::Finding { level: if f[0] == true { scoring::Level::Danger } else { scoring::Level::Warn }, rule: f[1].as_str().unwrap_or("").into(), text: f[2].as_str().unwrap_or("").into() }).collect();
+            // Its turn checks, oldest first: their signals and how the tests went after each.
+            let mut checks: Vec<scoring::Check> = task.and_then(|t| t["state"]["items"].as_array()).into_iter().flatten().filter(|i| i["kind"] == "check").map(|i| scoring::Check {
+                findings: i["findings"].as_array().into_iter().flatten().map(|f| scoring::Finding { level: match f["level"].as_str() { Some("danger") => scoring::Level::Danger, Some("warn") => scoring::Level::Warn, Some("ok") => scoring::Level::Ok, _ => scoring::Level::Info }, rule: f["rule"].as_str().unwrap_or("").into(), text: f["text"].as_str().unwrap_or("").into() }).collect(),
+                tests: (i["test"]["state"] == "done").then(|| scoring::TestRun { success: i["test"]["success"] == true, timed_out: i["test"]["timedOut"] == true }),
+                reviewed: false,
+            }).collect();
+            // And what its whole change holds now (the same finding counts once).
+            checks.push(scoring::Check { findings, tests: None, reviewed: false });
             let tokens = task.map(|t| &t["state"]["tokens"]).filter(|t| t.is_object());
             scoring::score(&scoring::Candidate {
                 busy: row.status == "running" || row.status == "waiting",
-                checks: vec![scoring::Check { findings, tests: None, reviewed: false }],
+                checks,
                 files: mark.and_then(|m| m["files"].as_u64()).unwrap_or(0) as u32,
                 lines: mark.map(|m| scoring::Lines { added: m["added"].as_u64().unwrap_or(0) as u32, removed: m["removed"].as_u64().unwrap_or(0) as u32 }),
                 seconds: task.map_or(0, turn_seconds),
@@ -976,7 +1065,7 @@ impl Workspace {
                 cached: tokens.map_or(0, |t| t["cached"].as_u64().unwrap_or(0)),
             })
         }).collect();
-        let best = [Column::Danger, Column::Lines, Column::Seconds, Column::Tokens].map(|col| scoring::leaders(&scores, col));
+        let best = [Column::Tests, Column::Danger, Column::Lines, Column::Seconds, Column::Tokens].map(|col| scoring::leaders(&scores, col));
         let ahead = scoring::ahead(&scores);
         Some(ScoreTable { names: rows.into_iter().map(|row| row.name).collect(), ahead, best, scores })
     }
@@ -2885,6 +2974,23 @@ impl Workspace {
                 self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
                 continue;
             }
+            if event == "native-turn-check" {
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    let mut check = p["check"].clone();
+                    check["kind"] = json!("check");
+                    check["id"] = json!(format!("n-{}", now()));
+                    check["status"] = json!("done");
+                    append(task, check);
+                    self.candidates_stale |= task["compare"]["group"].is_string();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
             if event == "native-candidates" {
                 for row in p["rows"].as_array().into_iter().flatten() {
                     if let Some(task) = row[0].as_str() {
@@ -3388,6 +3494,19 @@ impl Workspace {
                         // What it changed is read off the folder first; the item is judged when that arrives.
                         item.reason = if run_tests && item.tests { "테스트를 돌리고 바뀐 파일을 확인하는 중이에요…" } else { "바뀐 파일을 확인하는 중이에요…" }.into();
                         waiting = true;
+                    }
+                }
+                // A task that isn't a board item's work gets a look of its own when its turn ends:
+                // what it changed is read for risk signals, and the project's confirmed tests run.
+                if !failed && !stopped && !waiting && !self.board.items.iter().any(|i| i.session == id) {
+                    if let (Some(root), Some(tree)) = (self.root.clone(), snapshot.clone()) {
+                        let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
+                        let (host, task_id) = (self.host.clone(), id.clone());
+                        std::thread::spawn(move || {
+                            if let Some(check) = turn_check(&*host, &place, &tree) {
+                                host.emit("native-turn-check", json!({"task": task_id, "check": check}));
+                            }
+                        });
                     }
                 }
                 if waiting {
@@ -3917,6 +4036,24 @@ mod tests {
         let tally = pado_board::review::tally(&[read], &[69_000], 0);
         assert_eq!((tally.reviews, tally.sent_back, tally.flagged, tally.flagged_sent_back, tally.wait_median, tally.holds), (1, 1, 1, 1, 60, 1));
     }
+    #[test]
+    fn a_turn_check_reads_as_lines_with_its_worst_level() {
+        let clean = json!({"kind": "check", "files": 1, "names": ["src/a.ts"], "findings": []});
+        let (worst, lines) = check_lines(&clean);
+        assert_eq!((worst, lines[0].as_str(), lines.len()), ("ok", "차례 검사 · 바뀐 파일 1개: src/a.ts", 3));
+        let risky = json!({"files": 7, "names": ["a", "b"], "findings": [{"level": "warn", "rule": "new-package", "text": "새 패키지"}, {"level": "info", "rule": "x", "text": "참고"}, {"level": "danger", "rule": "secret", "text": "키"}], "test": {"state": "done", "command": "npm test", "success": true, "seconds": 65, "timedOut": false}});
+        let (worst, lines) = check_lines(&risky);
+        assert_eq!(worst, "danger");
+        assert_eq!(lines, ["차례 검사 · 바뀐 파일 7개: a, b …", "주의: 새 패키지", "위험: 키", "테스트 통과 (npm test, 1분 5초)"]);
+        let failed = json!({"files": 1, "findings": [], "test": {"state": "done", "command": "npm test", "success": false, "output": "a\n\nFAIL x\n1 failed\n", "timedOut": false}});
+        let (worst, lines) = check_lines(&failed);
+        assert_eq!((worst, lines[2].as_str(), lines.last().map(String::as_str)), ("danger", "테스트 실패 (npm test)", Some("  1 failed")));
+        assert_eq!(tail("abcdef", 3), "def");
+        // The check's own arrival, after the tests ran, is not part of the turn's time.
+        let item = |kind: &str, ms: u64| json!({"kind": kind, "id": format!("n-{ms}"), "text": ""});
+        assert_eq!(turn_seconds(&json!({"state": {"items": [item("user", 0), item("text", 4_000), item("check", 90_000)]}})), 4);
+    }
+
     #[test]
     fn a_tasks_time_is_its_turns_added_up() {
         let item = |kind: &str, ms: u64| json!({"kind": kind, "id": format!("n-{ms}"), "text": ""});
