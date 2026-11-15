@@ -2389,6 +2389,8 @@ impl Editor {
                         let has_work = !item.session.is_empty() && item.status != "todo";
                         let waiting = item.status == "review";
                         let todo = item.status == "todo";
+                        // Who the folder's record would give this to, when it says enough.
+                        let advised = self.workspace.as_ref().and_then(|w| w.advice_for(&item.id));
                         let (word, color) = status_word(&item.status);
                         ui::card()
                             .when(waiting, |v| v.border_color(c(p.warn_line)))
@@ -2436,6 +2438,7 @@ impl Editor {
                                         }))))
                                         .when(todo, |v| v.child(ui::secondary(("native-item-profile", i), format!("프로필: {profile_name}")).tooltip(ui::tip("누르면 다음 프로필")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(Some(&profile_id)) { w.error = e; } } cx.notify(); }))))
                                         .when(todo && decision, |v| v.child(ui::secondary(("native-decide", i), "결정했어요").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.decide(&decide_id) { w.error = e; } } cx.notify(); }))))
+                                        .when_some(advised, |v, (who, good, seen)| v.child(ui::pill(format!("기록으로는 {who} ({good}/{seen})"), p.fg2).id(("native-advice", i)).tooltip(ui::tip("이 폴더에서 일을 맡겼던 기록으로 고른 추천이에요. 괄호는 한 번에 끝낸 횟수/맡긴 횟수예요. 비슷한 파일의 일을 더 쳐줘요. 정하는 것은 사용자예요"))))
                                         .when(todo && !decision, |v| v.child(ui::secondary(("native-assign", i), "에이전트에게 넘기기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             if let Some(w) = this.workspace.as_mut() {
                                                 if let Err(e) = w.assign(&id) {

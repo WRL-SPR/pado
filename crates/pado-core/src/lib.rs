@@ -10,6 +10,7 @@ pub mod board;
 pub mod appstate;
 pub mod checkpoint;
 pub mod crossreview;
+pub mod dispatch;
 pub mod flows;
 pub mod folders;
 pub mod gate;

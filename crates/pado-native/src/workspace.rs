@@ -390,6 +390,9 @@ pub struct Workspace {
     pub reviewing: Option<String>,
     /// The task whose tests are being run again now.
     pub retesting: Option<String>,
+    /// What happened each time work was given to an agent in the open folder
+    /// (`pado_core::dispatch`): what the advice on who to give work to is counted from.
+    pub dispatch: Vec<pado_core::dispatch::Outcome>,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -894,6 +897,7 @@ impl Workspace {
             candidates_stale: false,
             reviewing: None,
             retesting: None,
+            dispatch: vec![],
             flow_run: None,
             ai_field: None,
             shell,
@@ -1272,6 +1276,16 @@ impl Workspace {
                 task["compare"]["chosen"] = json!(id);
                 save(&*self.host, &root, task)?;
             }
+        }
+        // Chosen over the others on the same request: the plainest thing the record can learn.
+        for row in &rows {
+            let Some(task) = self.tasks.iter().find(|t| t["id"] == row.task.as_str()) else { continue };
+            let title = task["title"].as_str().unwrap_or("").to_string();
+            let checks: Vec<&Value> = task["state"]["items"].as_array().into_iter().flatten().filter(|i| i["kind"] == "check").collect();
+            let files: Vec<String> = checks.last().and_then(|check| check["names"].as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+            let risks = checks.iter().flat_map(|check| check["findings"].as_array().into_iter().flatten()).filter(|f| matches!(f["level"].as_str(), Some("danger" | "warn"))).count() as u32;
+            let chosen = row.task == id;
+            self.note_outcome(&row.task.clone(), &title, files, chosen, if chosen { "chosen" } else { "passed-over" }, 0, risks);
         }
         self.apply_copy(id)
     }
@@ -2770,8 +2784,43 @@ impl Workspace {
         self.selected = Some(session);
         self.request_review();
     }
+    /// Keeps what happened to a piece of work a task's agent did, for the advice on who to give
+    /// work to (`pado_core::dispatch`). Kept on this computer only.
+    fn note_outcome(&mut self, task_id: &str, title: &str, files: Vec<String>, good: bool, how: &str, bounces: u32, risks: u32) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        let Some(task) = self.tasks.iter().find(|t| t["id"] == task_id) else { return };
+        let agent = task["agent"]["kind"].as_str().unwrap_or("").to_string();
+        // The model the task ran on: its profile's, else the one chosen for the agent.
+        let model = task["state"]["profile"]["id"].as_str().and_then(|id| self.profiles.iter().find(|p| p.id == id)).and_then(|p| p.options.get("model").cloned()).or_else(|| self.agent_model.get(&agent).cloned()).unwrap_or_default();
+        let tokens = &task["state"]["tokens"];
+        let outcome = pado_core::dispatch::Outcome { at: now(), agent, model, title: title.to_string(), files, good, how: how.to_string(), bounces, seconds: turn_seconds(task), tokens: tokens["input"].as_u64().unwrap_or(0) + tokens["output"].as_u64().unwrap_or(0), risks };
+        match pado_core::dispatch::record(&*self.host, &root, outcome.clone()) {
+            Ok(()) => {
+                self.dispatch.push(outcome);
+                let extra = self.dispatch.len().saturating_sub(pado_core::dispatch::KEEP);
+                self.dispatch.drain(..extra);
+            }
+            Err(error) => self.error = error,
+        }
+    }
+    /// Who the folder's record would give a board item to, when it says enough: the agent as it
+    /// is called on screen, and how many of its pieces of work were taken as they came. Advice
+    /// only: the user's profile and choice decide.
+    pub fn advice_for(&self, id: &str) -> Option<(String, u32, u32)> {
+        use pado_core::dispatch::{pick, ByRecord, Chooser, Work};
+        let item = self.board.items.iter().find(|i| i.id == id && i.status == "todo")?;
+        let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        let ranked = ByRecord.rank(&Work { title: &item.title, files: &item.files }, &candidates, &self.dispatch);
+        pick(&ranked).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+    }
     /// Keeps the record of a look the user took, the newest two hundred of them.
     fn note_review(&mut self, id: &str, sent_back: bool) {
+        let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
+        // The same look, as an outcome of having given this work to that agent.
+        let (session, title, files, bounces, risks) = (item.session.clone(), item.title.clone(), if item.changed.is_empty() { item.files.clone() } else { item.changed.clone() }, item.bounces, item.signals.len() as u32);
+        if !session.is_empty() {
+            self.note_outcome(&session, &title, files, !sent_back && bounces == 0, if sent_back { "sent-back" } else if bounces == 0 { "approved" } else { "approved-after-rework" }, bounces, risks);
+        }
         let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
         let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return };
         self.board.reviews.push(review_record(&item, &flow, self.board.commit, sent_back, now()));
@@ -3201,6 +3250,7 @@ impl Workspace {
                     .flatten()
                     .filter_map(|v| Some((v[0].as_str()?.into(), v[1].as_bool()?)))
                     .collect();
+                self.dispatch = p["root"].as_str().map(|root| pado_core::dispatch::load(&*self.host, root)).unwrap_or_default();
                 continue;
             }
             if event == "native-chart" {
