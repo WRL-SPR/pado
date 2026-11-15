@@ -2836,20 +2836,16 @@ impl Workspace {
     /// Who the folder's record would give a new task to, when it says enough (no files to go
     /// by: the plain count). The agent as it is called on screen, and good/seen.
     pub fn advice_plain(&self) -> Option<(String, u32, u32)> {
-        use pado_core::dispatch::{pick, ByRecord, Chooser, Work};
         let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
-        let ranked = ByRecord.rank(&Work { title: "", files: &[] }, &candidates, &self.dispatch);
-        pick(&ranked).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+        pado_core::dispatch::advise(&self.dispatch, "", &[], &candidates).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
     }
     /// Who the folder's record would give a board item to, when it says enough: the agent as it
     /// is called on screen, and how many of its pieces of work were taken as they came. Advice
     /// only: the user's profile and choice decide.
     pub fn advice_for(&self, id: &str) -> Option<(String, u32, u32)> {
-        use pado_core::dispatch::{pick, ByRecord, Chooser, Work};
         let item = self.board.items.iter().find(|i| i.id == id && i.status == "todo")?;
         let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
-        let ranked = ByRecord.rank(&Work { title: &item.title, files: &item.files }, &candidates, &self.dispatch);
-        pick(&ranked).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+        pado_core::dispatch::advise(&self.dispatch, &item.title, &item.files, &candidates).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
     }
     /// Keeps the record of a look the user took, the newest two hundred of them.
     fn note_review(&mut self, id: &str, sent_back: bool) {

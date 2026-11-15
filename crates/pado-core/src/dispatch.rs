@@ -3,10 +3,13 @@
 //! this is where it is answered.
 //!
 //! Two things live here. The record: what happened each time work was given to an agent, kept
-//! per folder in a form a model could later be trained on (one JSON object a line). And the part
-//! that chooses, behind one small trait ([`Chooser`]) so it can be exchanged: today it counts the
-//! record ([`ByRecord`]); a small local model that answers with a choice rather than with prose
-//! can take its place without anything else changing.
+//! per folder in a form a model could later be trained on (one JSON object a line). And one way
+//! of judging candidates from that record ([`ByRecord`]).
+//!
+//! Choosing itself is `decision`'s: its engine checks the constraints and makes the plan, and
+//! takes its judgments from any [`crate::decision::Judge`]. [`ByRecord`] is one such judge (it
+//! counts the record); a small local model that scores candidates is another. There is one
+//! engine, and what it is told can be exchanged.
 //!
 //! Nothing here leaves the computer. A choice is advice, shown with its reason; the user decides.
 //!
@@ -123,68 +126,110 @@ pub struct Advice {
     pub why: String,
 }
 
-/// The work a choice is made for.
+/// The work a judgment is made for.
 pub struct Work<'a> {
     pub title: &'a str,
     pub files: &'a [String],
 }
 
-/// The part that chooses: ranks the candidates for a piece of work, best first, each with its
-/// reason. It answers with choices, never with prose, so a model that does only that fits here.
-pub trait Chooser {
-    fn rank(&self, work: &Work, candidates: &[String], record: &[Outcome]) -> Vec<Advice>;
-}
-
-/// Chooses by counting the folder's record. Work on the same kinds of files counts three times
-/// as much as other work; with little to go on a candidate stays near the middle (one imagined
-/// good and one imagined bad outcome are added, so one lucky run doesn't make a favourite).
-pub struct ByRecord;
-
 /// How much more an outcome on the same kinds of files weighs.
 const ALIKE_WEIGHT: f64 = 3.0;
+/// The record says enough to name someone when the first candidate has at least this many
+/// outcomes and stands this far ahead of the next.
+const ENOUGH_SEEN: u32 = 3;
+const CLEAR_LEAD: f64 = 0.08;
 
-impl Chooser for ByRecord {
-    fn rank(&self, work: &Work, candidates: &[String], record: &[Outcome]) -> Vec<Advice> {
-        let wanted = kinds(work.files);
-        let mut out: Vec<(usize, Advice)> = candidates.iter().enumerate().map(|(order, agent)| {
-            let (mut seen, mut good, mut alike, mut alike_good) = (0u32, 0u32, 0u32, 0u32);
-            let (mut weight, mut won) = (0.0f64, 0.0f64);
-            for o in record.iter().filter(|o| &o.agent == agent) {
-                let same = !wanted.is_empty() && !kinds(&o.files).is_disjoint(&wanted);
-                let w = if same { ALIKE_WEIGHT } else { 1.0 };
-                seen += 1;
-                weight += w;
-                if o.good {
-                    good += 1;
-                    won += w;
-                }
-                if same {
-                    alike += 1;
-                    alike_good += u32::from(o.good);
-                }
+/// The candidates for a piece of work as the folder's record sees them, best first. Work on the
+/// same kinds of files counts three times as much as other work; with little to go on a
+/// candidate stays near the middle (one imagined good and one imagined bad outcome are added, so
+/// one lucky run doesn't make a favourite).
+pub fn rank(work: &Work, candidates: &[String], record: &[Outcome]) -> Vec<Advice> {
+    let wanted = kinds(work.files);
+    let mut out: Vec<(usize, Advice)> = candidates.iter().enumerate().map(|(order, agent)| {
+        let (mut seen, mut good, mut alike, mut alike_good) = (0u32, 0u32, 0u32, 0u32);
+        let (mut weight, mut won) = (0.0f64, 0.0f64);
+        for o in record.iter().filter(|o| &o.agent == agent) {
+            let same = !wanted.is_empty() && !kinds(&o.files).is_disjoint(&wanted);
+            let w = if same { ALIKE_WEIGHT } else { 1.0 };
+            seen += 1;
+            weight += w;
+            if o.good {
+                good += 1;
+                won += w;
             }
-            let score = (won + 1.0) / (weight + 2.0);
-            let why = match (seen, alike) {
-                (0, _) => "이 폴더에 아직 기록이 없어요".to_string(),
-                (_, 0) => format!("이 폴더에서 {seen}건 중 {good}건을 한 번에 끝냈어요"),
-                _ => format!("이 폴더에서 {seen}건 중 {good}건을 한 번에 끝냈어요 · 비슷한 파일의 일은 {alike}건 중 {alike_good}건"),
-            };
-            (order, Advice { agent: agent.clone(), score, seen, good, alike, alike_good, why })
-        }).collect();
-        // Best first; level ones by how much is known, then as they were given.
-        out.sort_by(|(ao, a), (bo, b)| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(b.seen.cmp(&a.seen)).then(ao.cmp(bo)));
-        out.into_iter().map(|(_, a)| a).collect()
+            if same {
+                alike += 1;
+                alike_good += u32::from(o.good);
+            }
+        }
+        let score = (won + 1.0) / (weight + 2.0);
+        let why = match (seen, alike) {
+            (0, _) => "이 폴더에 아직 기록이 없어요".to_string(),
+            (_, 0) => format!("이 폴더에서 {seen}건 중 {good}건을 한 번에 끝냈어요"),
+            _ => format!("이 폴더에서 {seen}건 중 {good}건을 한 번에 끝냈어요 · 비슷한 파일의 일은 {alike}건 중 {alike_good}건"),
+        };
+        (order, Advice { agent: agent.clone(), score, seen, good, alike, alike_good, why })
+    }).collect();
+    // Best first; level ones by how much is known, then as they were given.
+    out.sort_by(|(ao, a), (bo, b)| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(b.seen.cmp(&a.seen)).then(ao.cmp(bo)));
+    out.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Whether a ranking says enough to name its first candidate.
+fn says_enough(ranked: &[Advice]) -> bool {
+    let Some(first) = ranked.first().filter(|a| a.seen >= ENOUGH_SEEN) else { return false };
+    ranked.get(1).is_none_or(|next| first.score - next.score >= CLEAR_LEAD)
+}
+
+/// A judge for `decision`'s engine that counts the folder's record: a candidate's suitability
+/// for a task is how its past work went (work on the same kinds of files weighing more), and a
+/// task is judged with enough information only when the record names someone clearly. It reads
+/// a candidate's `agent`: the record is kept by agent.
+pub struct ByRecord<'a>(pub &'a [Outcome]);
+
+impl crate::decision::Judge for ByRecord<'_> {
+    fn judge(&self, state: &crate::decision::State) -> Result<crate::decision::Judgments, String> {
+        use crate::decision::{Judgments, Score, Sufficiency};
+        let agents: Vec<String> = state.candidates.iter().map(|c| c.agent.clone()).collect();
+        let (mut scores, mut sufficiency) = (vec![], vec![]);
+        for task in &state.tasks {
+            let ranked = rank(&Work { title: &task.request, files: &task.files }, &agents, self.0);
+            for candidate in &state.candidates {
+                let suitability = ranked.iter().find(|a| a.agent == candidate.agent).map_or(0.5, |a| a.score);
+                scores.push(Score { task: task.id.clone(), candidate: candidate.id.clone(), suitability });
+            }
+            sufficiency.push(Sufficiency { task: task.id.clone(), sufficient: if says_enough(&ranked) { 1.0 } else { 0.0 } });
+        }
+        Ok(Judgments { basis: state.clone(), scorer: "record".into(), sufficiency, scores })
     }
 }
 
-/// The candidate worth naming, when the record says enough: the first of a ranking that has at
-/// least three outcomes and stands clearly ahead of the next. Otherwise nobody is named.
-pub fn pick(ranked: &[Advice]) -> Option<&Advice> {
-    let first = ranked.first().filter(|a| a.seen >= 3)?;
-    match ranked.get(1) {
-        Some(next) if first.score - next.score < 0.08 => None,
-        _ => Some(first),
+/// Who the folder's record would give one piece of work to, when it says enough: asked of
+/// `decision`'s engine with the record as its judge, so the same constraints and the same plan
+/// apply as anywhere else work is given out. `candidates` are agents that can be started now.
+/// Returns the advice for the one chosen, with its reason; nobody when the record says too little.
+pub fn advise(record: &[Outcome], title: &str, files: &[String], candidates: &[String]) -> Option<Advice> {
+    use crate::decision::{plan, Candidate, Judge, Policy, State, Status, Task};
+    // The engine takes paths inside the folder; anything else says nothing about the kind of work.
+    let files: Vec<String> = files.iter().map(|f| f.replace('\\', "/")).filter(|f| !f.trim().is_empty() && !f.starts_with('/') && !f.contains(':') && !f.split('/').any(|part| part.is_empty() || part == "." || part == "..")).take(MAX_FILES).collect();
+    let candidates: Vec<&String> = candidates.iter().filter(|c| !c.trim().is_empty()).take(16).collect();
+    if candidates.is_empty() {
+        return None;
     }
+    let state = State {
+        revision: 0,
+        context: String::new(),
+        budget: 0,
+        max_parallel: 1,
+        max_attempts: 1,
+        granted: vec![],
+        tasks: vec![Task { id: "work".into(), request: if title.trim().is_empty() { "work".into() } else { short(title, 200) }, context: String::new(), capabilities: vec![], permissions: vec![], files: files.clone(), writes: false, after: vec![], status: Status::Pending, attempts: 0, failed_candidates: vec![], candidate: None, run_id: None }],
+        candidates: candidates.iter().map(|agent| Candidate { id: (*agent).clone(), agent: (*agent).clone(), model: "default".into(), description: String::new(), capabilities: vec![], permissions: vec![], available: true, capacity: 1, cost: 0 }).collect(),
+    };
+    let judgments = ByRecord(record).judge(&state).ok()?;
+    let chosen = plan(&state, &judgments, &Policy { min_suitability: 0.0, min_sufficiency: 0.5 }).ok()?.assignments.into_iter().next()?;
+    let agents: Vec<String> = candidates.into_iter().cloned().collect();
+    rank(&Work { title, files: &files }, &agents, record).into_iter().find(|a| a.agent == chosen.candidate)
 }
 
 #[cfg(test)]
@@ -230,33 +275,47 @@ mod tests {
         let files = vec!["src/panel.tsx".to_string()];
         let work = Work { title: "패널 고치기", files: &files };
         let who = ["codex".to_string(), "claude".to_string(), "opencode".to_string()];
+        let named = |record: &[Outcome], who: &[String]| advise(record, "패널 고치기", &files, who);
         // Nothing known: everyone level, as given, and nobody named.
-        let ranked = ByRecord.rank(&work, &who, &[]);
+        let ranked = rank(&work, &who, &[]);
         assert_eq!(ranked.iter().map(|a| a.agent.as_str()).collect::<Vec<_>>(), ["codex", "claude", "opencode"]);
-        assert!(ranked.iter().all(|a| a.score == 0.5 && a.why.contains("기록이 없어요")) && pick(&ranked).is_none());
+        assert!(ranked.iter().all(|a| a.score == 0.5 && a.why.contains("기록이 없어요")) && named(&[], &who).is_none());
         // One lucky run doesn't make a favourite.
-        let ranked = ByRecord.rank(&work, &who, &[outcome("claude", true, &["src/x.tsx"])]);
-        assert_eq!(ranked[0].agent, "claude");
-        assert!(pick(&ranked).is_none());
-        // Enough of a record, clearly ahead: named, with the reason.
+        let lucky = [outcome("claude", true, &["src/x.tsx"])];
+        assert_eq!(rank(&work, &who, &lucky)[0].agent, "claude");
+        assert!(named(&lucky, &who).is_none());
+        // Enough of a record, clearly ahead: named by the engine, with the reason.
         let mut record: Vec<Outcome> = (0..5).map(|_| outcome("claude", true, &["src/a.tsx"])).collect();
         record.extend((0..5).map(|i| outcome("codex", i == 0, &["src/b.tsx"])));
-        let ranked = ByRecord.rank(&work, &who, &record);
-        let named = pick(&ranked).unwrap();
-        assert_eq!((named.agent.as_str(), named.seen, named.good, named.alike), ("claude", 5, 5, 5));
-        assert_eq!(named.why, "이 폴더에서 5건 중 5건을 한 번에 끝냈어요 · 비슷한 파일의 일은 5건 중 5건");
-        assert_eq!(ranked.iter().map(|a| a.agent.as_str()).collect::<Vec<_>>(), ["claude", "opencode", "codex"]);
+        let chosen = named(&record, &who).unwrap();
+        assert_eq!((chosen.agent.as_str(), chosen.seen, chosen.good, chosen.alike), ("claude", 5, 5, 5));
+        assert_eq!(chosen.why, "이 폴더에서 5건 중 5건을 한 번에 끝냈어요 · 비슷한 파일의 일은 5건 중 5건");
+        assert_eq!(rank(&work, &who, &record).iter().map(|a| a.agent.as_str()).collect::<Vec<_>>(), ["claude", "opencode", "codex"]);
         // Work on the same kinds of files counts for more: good at Rust, poor at this kind.
         let mut record: Vec<Outcome> = (0..6).map(|_| outcome("codex", true, &["crates/a.rs"])).collect();
         record.extend((0..3).map(|_| outcome("codex", false, &["src/c.tsx"])));
         record.extend((0..3).map(|_| outcome("claude", true, &["src/d.tsx"])));
-        let ranked = ByRecord.rank(&work, &who, &record);
-        assert_eq!(ranked[0].agent, "claude");
+        assert_eq!(named(&record, &who).map(|a| a.agent), Some("claude".to_string()));
         // With no files to go by, only the plain count is used.
-        let plain = ByRecord.rank(&Work { title: "", files: &[] }, &who, &record);
+        let plain = rank(&Work { title: "", files: &[] }, &who, &record);
         assert_eq!((plain[0].agent.as_str(), plain.iter().find(|a| a.agent == "codex").map(|a| a.alike)), ("claude", Some(0)));
-        // Two that are level: nobody is named.
+        // Two that are level: nobody is named. Nobody to choose from, or paths the engine won't take: no trouble.
         let level: Vec<Outcome> = (0..4).flat_map(|_| [outcome("codex", true, &[]), outcome("claude", true, &[])]).collect();
-        assert!(pick(&ByRecord.rank(&work, &who[..2], &level)).is_none());
+        assert!(named(&level, &who[..2]).is_none() && named(&record, &[]).is_none());
+        assert_eq!(advise(&record, "", &["C:/abs.tsx".to_string(), "../up.tsx".to_string()], &who).map(|a| (a.agent, a.alike)), Some(("claude".to_string(), 0)));
+    }
+
+    #[test]
+    fn the_record_is_a_judge_for_the_engine() {
+        use crate::decision::{Candidate, Judge, State, Status, Task};
+        let record: Vec<Outcome> = (0..4).map(|_| outcome("claude", true, &["a.ts"])).collect();
+        let candidate = |id: &str, agent: &str| Candidate { id: id.into(), agent: agent.into(), model: "m".into(), description: String::new(), capabilities: vec![], permissions: vec![], available: true, capacity: 1, cost: 0 };
+        let state = State { revision: 1, context: String::new(), budget: 0, max_parallel: 1, max_attempts: 1, granted: vec![], tasks: vec![Task { id: "t".into(), request: "r".into(), context: String::new(), capabilities: vec![], permissions: vec![], files: vec!["b.ts".into()], writes: false, after: vec![], status: Status::Pending, attempts: 0, failed_candidates: vec![], candidate: None, run_id: None }], candidates: vec![candidate("c1", "claude"), candidate("c2", "codex")] };
+        let judged = ByRecord(&record).judge(&state).unwrap();
+        // Scores are by candidate id, read off the candidate's agent; the state judged is carried along.
+        let score = |id: &str| judged.scores.iter().find(|s| s.candidate == id).map(|s| s.suitability).unwrap();
+        assert!(score("c1") > 0.9 && score("c2") == 0.5 && judged.basis == state && judged.scorer == "record");
+        assert_eq!(judged.sufficiency[0].sufficient, 1.0);
+        assert_eq!(ByRecord(&[]).judge(&state).unwrap().sufficiency[0].sufficient, 0.0);
     }
 }
