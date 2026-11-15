@@ -585,8 +585,14 @@ impl Editor {
                     self.ai_job = None;
                     match result {
                         Ok(s) if self.ai_stamp().as_ref() == Some(&s.stamp) => {
-                            if s.editing || !s.replacement.is_empty() { self.suggestion = Some(s); }
-                            self.note = "AI 제안 · Tab 수락 · Esc 거절".into();
+                            // A model with nothing to add says so with an empty line: then there
+                            // is no suggestion, and the status line must not say there is one.
+                            if s.editing || !s.replacement.is_empty() {
+                                self.suggestion = Some(s);
+                                self.note = "AI 제안 · Tab 수락 · Esc 거절".into();
+                            } else if self.note.starts_with("AI 제안") {
+                                self.note = "".into();
+                            }
                         }
                         Ok(_) => {}
                         Err(message) => self.note = message.into(),
@@ -993,6 +999,10 @@ impl Editor {
         self.ai_epoch = self.ai_epoch.wrapping_add(1);
         self.ai_changed = Instant::now();
         self.suggestion = None;
+        // The status line's word about the suggestion goes with it.
+        if self.note.starts_with("AI 제안 ·") {
+            self.note = "".into();
+        }
     }
     fn ai_stamp(&self) -> Option<ai::Stamp> {
         Some(ai::Stamp { path: self.path.clone()?, revision: self.ai_epoch, range: self.selection() })
@@ -1020,6 +1030,7 @@ impl Editor {
             self.ai_seen = Some((stamp.path.clone(), now.clone()));
         }
         self.suggestion = None;
+        let editing_request = instruction.is_some();
         let (send, receive) = std::sync::mpsc::channel();
         // A line completion also shows the model what the folder's index picks for this cursor:
         // the definitions of the names around it, similar code. Read off the window's thread.
@@ -1031,7 +1042,13 @@ impl Editor {
             let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction, extra));
         });
         self.ai_job = Some(receive);
-        self.note = "AI 제안 요청 중… 계속 편집할 수 있어요".into();
+        // Said only for an edit the user asked for. A line completion is asked for at every
+        // pause in typing: saying so each time made the status line flicker.
+        if editing_request {
+            self.note = "AI 제안 요청 중… 계속 편집할 수 있어요".into();
+        } else if self.note.starts_with("AI 제안 ·") {
+            self.note = "".into();
+        }
         cx.notify();
     }
     fn request_completion(&mut self, _: &RequestCompletion, _: &mut Window, cx: &mut Context<Self>) {
