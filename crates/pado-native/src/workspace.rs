@@ -388,6 +388,8 @@ pub struct Workspace {
     candidates_stale: bool,
     /// The task whose last turn another vendor's agent is reading now.
     pub reviewing: Option<String>,
+    /// The task whose tests are being run again now.
+    pub retesting: Option<String>,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -886,6 +888,7 @@ impl Workspace {
             candidate_marks: HashMap::new(),
             candidates_stale: false,
             reviewing: None,
+            retesting: None,
             flow_run: None,
             ai_field: None,
             shell,
@@ -1099,6 +1102,41 @@ impl Workspace {
         let kind = task["agent"]["kind"].as_str().unwrap_or("");
         let who: Vec<&'static str> = ["claude", "codex"].into_iter().filter(|r| *r != kind && self.installed.iter().any(|(id, ready)| id == r && *ready)).collect();
         (!who.is_empty()).then(|| (check["id"].as_str().unwrap_or("").to_string(), who))
+    }
+    /// The task's last turn check, when its tests can be run again: the task isn't working, its
+    /// place is still there, and no run is going on.
+    pub fn can_retest(&self, id: &str) -> Option<String> {
+        if self.busy.contains_key(id) || self.retesting.is_some() {
+            return None;
+        }
+        let task = self.tasks.iter().find(|t| t["id"] == id)?;
+        if task["worktree"]["state"] == "removed" {
+            return None;
+        }
+        task["state"]["items"].as_array()?.iter().rev().find(|i| i["kind"] == "check").and_then(|check| check["id"].as_str()).map(String::from)
+    }
+    /// Runs the project's confirmed test command again where the task worked, and puts the
+    /// result into the task's last turn check. For after the user fixed something by hand, or
+    /// confirmed a test command later. One run at a time.
+    pub fn retest_turn(&mut self, id: &str) -> Result<(), String> {
+        let check_id = self.can_retest(id).ok_or("지금은 테스트를 다시 돌릴 수 없어요")?;
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        let task = self.tasks.iter().find(|t| t["id"] == id).ok_or("작업을 찾지 못했어요")?;
+        let place = task_place(&*self.host, task, &root)?;
+        if pado_core::testrun::info(&*self.host, &place).command.is_none() {
+            return Err("확인해 둔 테스트 명령이 없어요. 설정에서 테스트 명령을 먼저 확인해 주세요".into());
+        }
+        self.retesting = Some(id.to_string());
+        let (host, task_id) = (self.host.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let test = match pado_core::testrun::run(&*host, &place) {
+                Ok(run) => json!({"state": "done", "command": run.command, "success": run.success, "seconds": run.seconds, "output": tail(&run.output, CHECK_OUTPUT), "timedOut": run.timed_out}),
+                Err(error) => json!({"state": "error", "message": error.chars().take(300).collect::<String>()}),
+            };
+            host.emit("native-turn-tests", json!({"task": task_id, "check": check_id, "test": test}));
+        });
+        Ok(())
     }
     /// Has another vendor's agent read what the task's last checked turn changed, read-only, and
     /// adds what it says to that check. Uses that agent's account, once. One review at a time.
@@ -3181,6 +3219,22 @@ impl Workspace {
             }
             if event == "native-storage-auto" {
                 self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
+                continue;
+            }
+            if event == "native-turn-tests" {
+                self.retesting = None;
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    if let Some(check) = task["state"]["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["kind"] == "check" && i["id"] == p["check"])) {
+                        check["test"] = p["test"].clone();
+                    }
+                    self.candidates_stale |= task["compare"]["group"].is_string();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
                 continue;
             }
             if event == "native-turn-review" {

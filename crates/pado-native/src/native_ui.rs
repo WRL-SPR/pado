@@ -1037,6 +1037,9 @@ impl Editor {
         let active = w.active().cloned();
         // Who may be asked to read the selected task's last checked turn.
         let turn_reviewers = active.as_ref().and_then(|t| t["id"].as_str()).and_then(|id| w.reviewers_for(id).map(|(_, who)| (id.to_string(), who)));
+        // Whether the last turn check's tests can be run again, and whether they are running now.
+        let turn_retest = active.as_ref().and_then(|t| t["id"].as_str()).filter(|id| w.can_retest(id).is_some()).map(String::from);
+        let retesting = active.as_ref().and_then(|t| t["id"].as_str()).is_some_and(|id| w.retesting.as_deref() == Some(id));
         let selected = w.selected.clone();
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
@@ -2256,6 +2259,16 @@ impl Editor {
                         }
                     })))
                 })
+                .when(retesting && !overview, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(c(p.fg3)).child(ui::wave(16., 11.)).child("테스트를 다시 돌리는 중이에요…")))
+                .when_some(turn_retest.filter(|_| !overview), |v, task| v.child(div().flex().child(ui::secondary("native-turn-retest", "테스트 다시 돌리기").tooltip(ui::tip("확인해 둔 테스트 명령을 이 작업이 일한 자리에서 다시 돌리고, 차례 검사 카드의 결과를 바꿔요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        match w.retest_turn(&task) {
+                            Ok(()) => w.error.clear(),
+                            Err(e) => w.error = e,
+                        }
+                    }
+                    cx.notify();
+                })))))
                 .when_some(turn_reviewers.filter(|_| !overview), |v, (task, who)| v.child(div().flex().items_center().flex_wrap().gap(px(6.))
                     .child(div().text_size(px(12.)).text_color(c(p.fg3)).child("이 차례의 변경을 다른 회사 에이전트에게"))
                     .children(who.into_iter().enumerate().map(|(i, reviewer)| {
