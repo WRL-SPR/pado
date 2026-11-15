@@ -1,9 +1,10 @@
 // The comparison scorecard under the compare bar: one row per candidate with what its checks
-// found, how much it changed, and what it cost. The numbers come from scoring.ts.
+// found, how much it changed, and what it cost. The numbers come from pado-board's scoring rules
+// (scoring.ts asks for them).
 import { useEffect, useState } from "react";
 import { fs } from "../lib/ipc";
 import { count } from "./SessionBoard";
-import { ahead, duration, leaders, lineCount, score, type Column, type Score } from "./scoring";
+import { candidate, lineCount, scoreTable, type Column, type Score, type Table } from "./scoring";
 import type { Task } from "./tasks";
 import { AgentAvatar } from "./TaskView";
 
@@ -24,7 +25,7 @@ function useLines(candidates: Task[]) {
       // A copy that is gone can't be read; what was counted while it was there stays.
       if (t.session.busy || t.worktree?.state === "removed" || lines[t.id]?.sig === sig) continue;
       const changes = t.session.state.changes.filter((c) => c.status !== "reverted" && c.baseline !== undefined);
-      void Promise.all(changes.map((c) => fs.readFile(c.path).then((b) => lineCount(c.baseline ?? null, decoder.decode(b)), () => lineCount(c.baseline ?? null, null))))
+      void Promise.all(changes.map((c) => fs.readFile(c.path).then((b) => decoder.decode(b), () => null).then((now) => lineCount(c.baseline ?? null, now))))
         .then((all) => {
           if (live) setLines((old) => ({ ...old, [t.id]: { sig, value: all.reduce((a, b) => ({ added: a.added + b.added, removed: a.removed + b.removed }), { added: 0, removed: 0 }) } }));
         });
@@ -39,9 +40,23 @@ function useLines(candidates: Task[]) {
 
 export function Scorecard({ candidates, current, chosen, onOpenTask }: { candidates: Task[]; current: string; chosen?: string; onOpenTask: (id: string) => void }) {
   const linesOf = useLines(candidates);
-  const scores = candidates.map((t) => score(t.session.state, linesOf(t.id)));
-  const best = leaders(scores);
-  const lead = ahead(scores);
+  // Asked again whenever what a candidate's session holds changes.
+  const held = candidates.map((t) => candidate(t.session.state, linesOf(t.id)));
+  const asked = JSON.stringify(held);
+  const [table, setTable] = useState<{ asked: string; value: Table } | null>(null);
+  useEffect(() => {
+    let live = true;
+    void scoreTable(held).then((value) => live && setTable({ asked, value }), () => undefined);
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asked]);
+  // Nothing is shown from a table that was made for other candidates.
+  if (!table || table.value.scores.length !== candidates.length) return null;
+  const scores: Score[] = table.value.scores;
+  const best = table.value.leaders;
+  const lead = table.value.ahead;
   const cell = (col: Column, i: number, text: React.ReactNode, tone = "") => <td className={(best[col].includes(i) ? "best " : "") + tone}>{text}</td>;
 
   return (
@@ -87,7 +102,7 @@ export function Scorecard({ candidates, current, chosen, onOpenTask }: { candida
                 {cell("danger", i, s.danger || s.warn ? `위험 ${s.danger} · 주의 ${s.warn}` : "없음", s.danger ? "bad" : s.warn ? "warn" : "")}
                 {cell("review", i, s.review ? (s.review.must || s.review.should ? `필수 ${s.review.must} · 권장 ${s.review.should}` : "문제 없음") : "안 함", s.review ? (s.review.must ? "bad" : "") : "muted")}
                 {cell("lines", i, s.files ? <>파일 {s.files}개{s.lines && <> · <span className="ok">+{s.lines.added}</span> <span className="bad">−{s.lines.removed}</span></>}</> : "변경 없음", s.files ? "" : "muted")}
-                {cell("seconds", i, s.seconds ? duration(s.seconds) : "–")}
+                {cell("seconds", i, s.seconds ? s.secondsText : "–")}
                 {cell("tokens", i, s.tokens === null ? "–" : <>{count(s.tokens)}{s.cached > 0 && <span className="muted"> · 캐시 {count(s.cached)}</span>}</>, s.tokens === null ? "muted" : "")}
               </tr>
             );

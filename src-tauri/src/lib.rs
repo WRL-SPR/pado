@@ -14,6 +14,7 @@ mod migrate;
 mod pty;
 mod registry;
 mod flows;
+mod scorecard;
 mod library;
 mod skills;
 mod space;
@@ -98,6 +99,8 @@ pub fn run() {
             flows::flow_run,
             flows::flow_draft,
             flows::flow_inputs,
+            scorecard::score_table,
+            scorecard::score_lines,
             library::library_reveal_pack,
             agent::agent_start,
             agent::agent_send,
