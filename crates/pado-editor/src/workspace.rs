@@ -128,17 +128,23 @@ pub fn parse_status(root: &Path, output: &str) -> HashMap<String, Change> {
 
 /// What git says has changed under `root`; empty when the folder isn't in a repository or git
 /// isn't there. Runs git and waits for it: call it off the window's thread.
-pub fn git_changes(root: &Path) -> HashMap<String, Change> {
+fn git_command(root: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(root).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdin(std::process::Stdio::null());
+    command.arg("-C").arg(root).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // No console window flashing up behind the editor.
         command.creation_flags(0x0800_0000);
     }
+    command
+}
+
+pub fn git_changes(root: &Path) -> HashMap<String, Change> {
+    let mut command = git_command(root);
+    command.args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     // Paths come relative to the repository's top, which may be above `root`.
-    let top = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let top = git_command(root).args(["rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
     match (command.output(), top) {
         (Ok(out), Some(top)) if out.status.success() => parse_status(&top, &String::from_utf8_lossy(&out.stdout)),
         _ => HashMap::new(),

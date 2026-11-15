@@ -3,7 +3,7 @@
 use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, McpUpdates, SkillStage, View}};
 use gpui::{div, prelude::*, px, *};
 
-/// A button of the rail: a drawing, with its name shown when the pointer rests on it.
+/// Compact tools with their names available on hover.
 fn rail_button(id: impl Into<ElementId>, name: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
     let p = pal();
     div()
@@ -200,20 +200,21 @@ impl Editor {
             ))
             .children(
                 [
-                    (View::Tasks, "sparkles", "작업"),
-                    (View::Board, "layout-dashboard", "작업판"),
                     (View::Chart, "waypoints", "해도"),
                     (View::Review, "git-compare-arrows", "변경 검토"),
-                    (View::Agents, "plug", "에이전트 연결"),
+                    (View::Tasks, "sparkles", "에이전트 작업"),
+                    (View::Board, "layout-dashboard", "작업판"),
                     (View::Memory, "bookmark", "기억"),
+                    (View::Agents, "plug", "에이전트·스킬·MCP 연결 관리"),
                 ]
                 .into_iter()
                 .enumerate()
                 .map(|(i, (view, name, label))| {
-                    rail_button(("native-rail", i), name, label, selected == Some(view))
+                    div().when(i == 2 || i == 5, |v| v.child(div().w(px(38.)).h(px(1.)).my(px(5.)).mx_auto().bg(c(pal().line))))
+                    .child(rail_button(("native-rail", i), name, label, selected == Some(view))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     w.input = None;
                                     w.ranging = None;
@@ -232,9 +233,11 @@ impl Editor {
                                         w.reload_notes();
                                     }
                                 }
+                                if view == View::Board { window.focus(&this.native_input_focus); }
                                 cx.notify();
                             }),
                         )
+                    )
                 }),
             )
             .child(div().flex_1())
@@ -1081,7 +1084,6 @@ impl Editor {
         // In the agents view a line may carry a secret (a server's or a profile's `secret NAME=…`,
         // a flow's secret input): its value is drawn as dots.
         let input = w.input.as_ref().map(|p| if w.view == View::Agents { crate::workspace::veiled(&p.text, if w.flow_input.is_some() { &w.flow_secrets } else { &[] }) } else { p.text.clone() });
-        let root = w.root.clone();
         let installed = w.installed.clone();
         let mcp = w.mcp.clone();
         let (library, naming_skill, library_at) = (w.library.clone(), w.naming_skill, pado_core::library::dir(&*w.host).ok());
@@ -1186,6 +1188,7 @@ impl Editor {
         let overview = w.overview && view == View::Tasks;
         let cards = if overview { w.sessions() } else { vec![] };
         let width = self.panel_width;
+        let chat_options = self.chat_options;
         // A new message, or another task: the conversation goes to its newest end.
         let seen = (selected.clone(), active.as_ref().and_then(|t| t["state"]["items"].as_array().map(|a| a.len())).unwrap_or(0) + working as usize);
         if view == View::Tasks && self.chat_seen != seen {
@@ -2081,10 +2084,10 @@ impl Editor {
                                 }))),
                         ),
                 )
-                .child(div().flex().gap(px(6.)).items_center()
+                .when(chat_options, |v| v.child(div().flex().gap(px(6.)).items_center()
                     .child(ui::secondary("native-profile", format!("새 작업 프로필: {profile_label}")).tooltip(ui::tip("누르면 다음 프로필 · 프로필의 작업 방식이 위 설정보다 우선해요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.cycle_profile(None) { w.error = e; } } cx.notify(); })))
                     .child(ui::secondary("native-profile-reload", "목록 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.refresh_profiles(); } cx.notify(); }))))
-                .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필은 에이전트 연결 화면에서 만들고 고쳐요.")))
+                .when(profile_label != "없음", |v| v.child(ui::muted("프로필의 모델·작업 방식·역할·환경 변수대로 새 작업을 시작해요. 프로필은 에이전트 연결 화면에서 만들고 고쳐요."))))
                 .when(leftovers > 0, |v| v.child(ui::card().gap(px(7.)).border_color(c(p.warn_line))
                     .child(div().text_size(px(12.5)).line_height(px(19.)).child(format!("지난 실행이 남긴 복사본 {leftovers}개에 가져오지 않은 변경이 있어요. 맡았던 작업은 남아 있지 않아요.")))
                     .child(div().flex().items_center().gap(px(6.))
@@ -2098,7 +2101,7 @@ impl Editor {
                         })))
                         .child(ui::secondary("native-leftovers-drop", "버리기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.drop_leftovers_dialog(window, cx)))))))
                 .when(leftovers == 0 && !leftover_note.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(leftover_note.clone())))
-                .child(div().flex().items_center().gap(px(10.))
+                .when(chat_options, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("브라우저 도구"))
                     .child(ui::segmented()
                         .child(ui::segment("native-browser-off", "끔", !browser_tool).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.browser = false; } cx.notify(); })))
@@ -2113,7 +2116,7 @@ impl Editor {
                     .child(ui::segmented().children(compare_agents.iter().enumerate().map(|(i, (id, name, on))| {
                         let kind = id.clone();
                         ui::segment(("native-compare-pick", i), name.clone(), *on).tooltip(ui::tip("고른 에이전트마다 같은 요청을 따로 복사본에서 시켜요. 둘 이상 고르면 비교가 돼요 (셋까지) · 수정 허용이어야 해요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.toggle_compare(&kind); } cx.notify(); }))
-                    })))))
+                    }))))))
                 .child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(format!("세션 {}개", tasks.len())))
                     .child(ui::segmented()
@@ -2232,8 +2235,8 @@ impl Editor {
                 .when(talk.is_none() && !overview, |v| {
                     v.child(
                         div().py(px(14.)).flex().flex_col().gap(px(4.))
-                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 할까요?"))
-                            .child(ui::muted(format!("아래에 적으면 {agent_name}에게 새 작업으로 넘겨요. 에이전트는 {}", if writable { "파일을 고칠 수 있어요." } else { "읽기만 해요. 고치게 하려면 수정 허용을 골라요." })))
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 만들까요?"))
+
                             .when_some(advised_plain, |v, (who, good, seen)| v.child(div().pt(px(4.)).text_size(px(12.)).text_color(c(p.fg3)).child(format!("이 폴더의 기록으로는 {who}가 한 번에 끝낸 일이 많아요 ({good}/{seen}). 정하는 것은 사용자예요.")))),
                     )
                 })
@@ -2876,15 +2879,8 @@ impl Editor {
                 .child(
                     ui::panel_header()
                         .child(ui::panel_title(view_title(view)))
-                        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg4)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match &root {
-                            // A long path keeps its end, where the folder's own name is.
-                            Some(path) => {
-                                let full = path.display().to_string();
-                                let n = full.chars().count();
-                                if n > 38 { format!("…{}", full.chars().skip(n - 37).collect::<String>()) } else { full }
-                            }
-                            None => "폴더를 열어 주세요".to_string(),
-                        }))
+                        .child(div().flex_1())
+                        .when(view == View::Tasks, |v| v.child(ui::icon_button("chat-options", "settings", 15., chat_options).tooltip(ui::tip("작업 옵션 · 프로필 · 브라우저 · 실행 위치")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.chat_options = !this.chat_options; cx.notify(); }))))
                         .child(ui::icon_button("native-close-panel", "x", 15., false).tooltip(ui::tip("패널 닫기")).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {

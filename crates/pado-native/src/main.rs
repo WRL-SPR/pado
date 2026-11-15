@@ -151,6 +151,8 @@ struct Editor {
     finder_bounds: Option<Bounds<Pixels>>,
     /// How wide the tree and the work panel are; the user drags the gap beside them.
     side_width: f32,
+    structure_view: bool,
+    chat_options: bool,
     panel_width: f32,
     /// Which of the two is being dragged: 1 the tree, 2 the work panel.
     resizing: u8,
@@ -258,8 +260,10 @@ impl Editor {
             on_disk: HashMap::new(),
             finder_focus: cx.focus_handle(),
             finder_bounds: None,
-            side_width: 250.,
-            panel_width: 380.,
+            side_width: 215.,
+            structure_view: true,
+            chat_options: false,
+            panel_width: 320.,
             resizing: 0,
             scrolling: false,
             chat_scroll: gpui::ScrollHandle::new(),
@@ -1595,6 +1599,16 @@ impl Editor {
             self.load(root.join(file), cx);
         }
     }
+    fn attach_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else { return };
+        let relative = self.tree.as_ref().and_then(|t| path.strip_prefix(t.root()).ok()).unwrap_or(&path);
+        let context = format!("파일: {}\n", relative.display());
+        self.focus_agent(&FocusAgent, window, cx);
+        if let Some(w) = self.workspace.as_mut() {
+            if let Some(prompt) = w.input.as_mut() { prompt.replace(None, &context, None, false); }
+        }
+        cx.notify();
+    }
     /// Ctrl+L: to the box where the agent is asked, opening the panel if it is away.
     fn focus_agent(&mut self, _: &FocusAgent, window: &mut Window, cx: &mut Context<Self>) {
         self.finder = None;
@@ -1952,7 +1966,12 @@ impl Element for Lines {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wide = window.viewport_size().width;
+        let board_space = self.workspace.as_ref().is_some_and(|w| w.open && w.view == workspace::View::Board);
+        let chat_width = self.panel_width;
+        if board_space { self.panel_width = (f32::from(wide) - 60.).max(300.); }
         let panel = self.render_workspace(cx);
+        self.panel_width = chat_width;
         let rail = self.render_rail(cx);
         let finder = self.render_finder(cx);
         let wide = window.viewport_size().width;
@@ -2028,7 +2047,7 @@ impl Render for Editor {
                 // The open tab is underlined in the accent.
                 .when(active, |v| v.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(c(p.accent))))
         }));
-        let rows = if self.sidebar { self.tree.as_ref().map(|t| (file_name(t.root()), t.rows())) } else { None };
+        let rows = if self.sidebar && !board_space { self.tree.as_ref().map(|t| (file_name(t.root()), t.rows())) } else { None };
         let side = rows.map(|(root, rows)| {
             ui::panel()
                 .id("tree")
@@ -2036,12 +2055,19 @@ impl Render for Editor {
                 .h_full()
                 .flex_none()
                 .text_size(px(12.5))
-                .child(ui::panel_header().child(ui::panel_title(root)))
+                .child(ui::panel_header().child(ui::panel_title(root))
+                    .child(div().flex_1())
+                    .child(ui::secondary("tree-view", if self.structure_view { "구조" } else { "파일" }).tooltip(ui::tip("구조 / 실제 파일 이름 전환")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
+                    let display_name = if self.structure_view && folder {
+                        match row.name.as_str() { "src" => "src · 소스", "tests" | "test" | "__tests__" => "테스트", "public" | "assets" | "res" => "리소스", "build" | "dist" | "target" => "빌드 출력", _ => &row.name }.to_string()
+                    } else { row.name.clone() };
                     // What git says of the file colours its name and puts a letter at the end.
                     let change = match row.change { Some(Change::Modified) => Some(("M", p.warn)), Some(Change::Added) => Some(("A", p.ok)), Some(Change::Conflict) => Some(("!", p.err)), None => None };
                     div().id(SharedString::from(format!("tree-row:{}", row.path.display())))
+                        .relative()
+                        .children((0..row.depth).map(|depth| div().absolute().left(px(9. + 12. * depth as f32)).top_0().bottom_0().w(px(1.)).bg(c(p.line))))
                         .h(px(26.))
                         .pl(px(2. + 12. * row.depth as f32))
                         .pr(px(8.))
@@ -2056,7 +2082,7 @@ impl Render for Editor {
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.tree_click(path.clone(), folder, cx)))
                         .child(div().w(px(14.)).flex_none().flex().justify_center().when(row.folder, |v| v.child(ui::icon(if row.open { "chevron-down" } else { "chevron-right" }, 14., p.fg3))))
                         .child(if row.folder { div().w(px(18.)).flex_none().flex().justify_center().child(ui::icon(if row.open { "folder-open" } else { "folder" }, 14., p.fg3)) } else { ui::file_icon(&row.name) })
-                        .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(row.name.clone()))
+                        .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(display_name))
                         .when_some(change, |v, (letter, color)| v.child(div().flex_none().font(font(ui::MONO)).text_size(px(10.)).text_color(c(color)).child(letter)))
                 })))
         });
@@ -2082,16 +2108,15 @@ impl Render for Editor {
                 .tooltip(ui::tip("폴더 열기"))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(div().id("search-button").w(px(380.)).h(px(28.)).flex_shrink().min_w(px(0.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(8.)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_color(c(p.fg3))
-                .hover(move |style| style.border_color(c(p.line_strong)).text_color(c(p.fg2)))
-                .cursor(CursorStyle::PointingHand)
-                .child(ui::icon("search", 14., p.fg3))
-                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if project.is_some() { "파일 찾기" } else { "폴더를 열면 파일을 찾을 수 있어요" }))
-                .child(ui::kbd("Ctrl P"))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
+            .child(ui::segmented().children([(0usize,"편집"),(1,"에이전트"),(2,"작업")].into_iter().map(|(i,label)| {
+                let selected = self.workspace.as_ref().is_some_and(|w| if i == 0 { !w.open } else { w.open && if i == 2 { w.view == workspace::View::Board } else { w.view == workspace::View::Tasks } });
+                ui::segment(("workspace-layout", i), label, selected).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    if let Some(w) = this.workspace.as_mut() { w.open = i != 0; w.typing = false; w.view = if i == 2 { workspace::View::Board } else { workspace::View::Tasks }; }
+                    window.focus(if i == 0 { &this.focus } else { &this.native_input_focus }); cx.notify();
+                }))
+            })))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(ui::secondary("find-in-file", "파일 안").tooltip(ui::tip("파일 안 찾기 (Ctrl+F)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.find_text(&FindText, window, cx))))
-            .child(ui::secondary("find-in-folder", "폴더 내용").tooltip(ui::tip("폴더 전체 찾기 (Ctrl+Shift+F)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.find_folder(&FindFolder, window, cx))))
+            .child(ui::icon_button("quick-search", "search", 16., false).tooltip(ui::tip("파일 찾기 (Ctrl+P) · 내용 찾기 Ctrl+F · 전체 찾기 Ctrl+Shift+F")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
             .child(div().flex().gap(px(2.)).pr(px(8.))
                 .child(ui::icon_button("toggle-tree", "panel-left", 16., self.sidebar).tooltip(ui::tip("탐색기 보기/숨기기 (Ctrl+B)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.sidebar = !this.sidebar; cx.notify(); })))
                 .child(ui::icon_button("toggle-terminal", "terminal", 16., self.terminal_open).tooltip(ui::tip("터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -2117,7 +2142,7 @@ impl Render for Editor {
                 .hover(move |style| style.bg(c(p.line)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { this.resizing = which; cx.stop_propagation(); cx.notify(); }))
         };
-        let (left_gap, right_gap) = (has_side.then(|| splitter(1)), has_panel.then(|| splitter(2)));
+        let (left_gap, right_gap) = (has_side.then(|| splitter(1)), (has_panel && !board_space).then(|| splitter(2)));
         let shortcut = |what: &'static str, keys: &[&'static str]| div().flex().items_center().gap(px(18.)).child(div().w(px(120.)).flex().justify_end().child(what)).child(div().w(px(120.)).flex().gap(px(4.)).children(keys.iter().map(|k| ui::kbd(k))));
         div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open))
         .on_action(cx.listener(Self::find_text))
@@ -2142,7 +2167,7 @@ impl Render for Editor {
         div().flex_1().min_h(px(0.)).flex().flex_row().pr(px(ui::GAP)).child(rail).child(
         div().flex_1().min_w(px(0.)).h_full().flex().flex_row().children(side).children(left_gap).child(
         // The editor, and under it the terminal while it is shown.
-        div().flex_1().min_w(px(0.)).h_full().flex().flex_col().gap(px(ui::GAP)).child(
+        div().when(board_space, |v| v.hidden()).flex_1().min_w(px(0.)).h_full().flex().flex_col().gap(px(ui::GAP)).child(
         ui::panel()
             .flex_1()
             .min_h(px(0.))
@@ -2161,6 +2186,15 @@ impl Render for Editor {
                         if i == 0 { vec![part] } else { vec![div().flex_none().text_color(c(p.fg4)).child("›"), part] }
                     })))
             })
+            .when(self.path.is_some(), |view| view.child(div().h(px(34.)).flex_none().px(px(12.)).flex().items_center().gap(px(5.)).border_b_1().border_color(c(p.line))
+                .child(ui::icon_button("context-agent", "sparkles", 15., false).tooltip(ui::tip("현재 파일을 대화에 첨부")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.attach_current_file(window, cx))))
+                .child(div().text_color(c(p.fg4)).child("›"))
+                .child(ui::icon_button("context-terminal", "terminal", 15., self.terminal_open).tooltip(ui::tip("빌드·실행 터미널")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.toggle_terminal(&ToggleTerminal, window, cx))))
+                .child(div().text_color(c(p.fg4)).child("›"))
+                .child(ui::icon_button("context-check", "check", 15., false).tooltip(ui::tip("작업 검증·테스트")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Board; w.typing = false; } window.focus(&this.native_input_focus); cx.notify(); })))
+                .child(div().text_color(c(p.fg4)).child("›"))
+                .child(ui::icon_button("context-review", "git-compare-arrows", 15., false).tooltip(ui::tip("변경 검토")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Review; w.request_review(); } cx.notify(); })))
+            ))
             .when(self.history_open, |view| view.child(div().h(px(200.)).flex_none().flex().flex_col().bg(c(p.sunken)).border_b_1().border_color(c(p.line)).px(px(16.)).py(px(8.)).gap(px(6.)).text_size(px(12.))
                 .child(div().flex().items_center().justify_between().text_color(c(p.fg3)).child("파일 기록 · 최근 30개 · 커밋을 누르면 변경 내용이 보여요").child(ui::icon_button("close-history", "x", 14., false).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
                 .child(div().id("file-history").flex_1().min_h(px(0.)).overflow_y_scroll().font(font(ui::MONO)).text_color(c(p.fg2))
