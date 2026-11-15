@@ -318,6 +318,8 @@ pub struct Shared {
 
 /// The most pieces of work started by one sharing-out.
 pub const SHARE_MOST: usize = 3;
+/// How many agents may fail at one piece of work before it is left for the user.
+pub const TRIES_MOST: u32 = 3;
 
 /// Gives the work that could start now to the agents that can take it, as many pieces as can
 /// run side by side: asked of `decision`'s engine, so the same rules hold as for one piece. An
@@ -327,6 +329,13 @@ pub const SHARE_MOST: usize = 3;
 /// not, they are taken as they were given. Nothing is started here: the caller shows the result
 /// and starts what the user accepts.
 pub fn share(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String]) -> Result<Shared, String> {
+    share_again(record, open, busy, agents, &[])
+}
+
+/// [`share`], knowing who has already failed at what: `failed` is (work, agent) for each time an
+/// agent stopped with an error on a piece of work. That agent is not given the work again, and
+/// work [`TRIES_MOST`] agents have failed at is left for the user rather than tried on and on.
+pub fn share_again(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String], failed: &[(String, String)]) -> Result<Shared, String> {
     use crate::decision::{plan, Candidate, Judge, Policy, State, Status, Task};
     let inside = |files: &[String]| files.iter().all(|f| {
         let f = f.replace('\\', "/");
@@ -351,6 +360,12 @@ pub fn share(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String]
     // The engine takes sixteen pieces and sixteen agents: what is going on comes first, since
     // new work must not collide with it.
     let busy: Vec<&Busy> = busy.iter().filter(|b| !b.id.is_empty() && !b.agent.trim().is_empty()).take(8).collect();
+    let mut names: Vec<&str> = vec![];
+    for agent in agents.iter().map(String::as_str).chain(busy.iter().map(|b| b.agent)) {
+        if !agent.trim().is_empty() && !names.contains(&agent) && names.len() < 16 {
+            names.push(agent);
+        }
+    }
     let mut tasks: Vec<Task> = busy.iter().map(|b| task(b.id, "work", if inside(b.files) { b.files } else { &[] }, Status::Running, Some(b.agent))).collect();
     for o in open {
         if tasks.iter().any(|t| t.id == o.id) || o.id.is_empty() {
@@ -361,13 +376,16 @@ pub fn share(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String]
         } else if tasks.len() >= 16 {
             out.held.push((o.id.to_string(), "한 번에 살필 수 있는 수를 넘었어요. 다음에 나눠요".into()));
         } else {
-            tasks.push(task(o.id, o.title, o.files, Status::Pending, None));
-        }
-    }
-    let mut names: Vec<&str> = vec![];
-    for agent in agents.iter().map(String::as_str).chain(busy.iter().map(|b| b.agent)) {
-        if !agent.trim().is_empty() && !names.contains(&agent) && names.len() < 16 {
-            names.push(agent);
+            let mut task = task(o.id, o.title, o.files, Status::Pending, None);
+            // Who failed at it: counted every time, and named where the agent can still be chosen.
+            let tried: Vec<&str> = failed.iter().filter(|(work, _)| work == o.id).map(|(_, agent)| agent.as_str()).collect();
+            task.attempts = tried.len() as u32;
+            for agent in tried {
+                if names.contains(&agent) && !task.failed_candidates.iter().any(|a| a == agent) {
+                    task.failed_candidates.push(agent.to_string());
+                }
+            }
+            tasks.push(task);
         }
     }
     let candidates: Vec<Candidate> = names.iter().map(|agent| Candidate {
@@ -383,18 +401,23 @@ pub fn share(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String]
         cost: 0,
     }).collect();
     let going = busy.len();
-    let state = State { revision: 0, context: String::new(), budget: 0, max_parallel: (going + SHARE_MOST).min(16), max_attempts: 1, granted: vec![], tasks, candidates };
+    let state = State { revision: 0, context: String::new(), budget: 0, max_parallel: (going + SHARE_MOST).min(16), max_attempts: TRIES_MOST, granted: vec![], tasks, candidates };
     let judgments = ByRecord(record).judge(&state)?;
     // Any agent may take any work: the record only orders them where it knows something.
     let planned = plan(&state, &judgments, &Policy { min_suitability: 0.0, min_sufficiency: 0.0 })?;
     out.given = state.tasks.iter().filter_map(|t| planned.assignments.iter().find(|a| a.task == t.id).map(|a| (a.task.clone(), a.candidate.clone()))).collect();
     for hold in planned.held.iter().filter(|h| !busy.iter().any(|b| b.id == h.task)) {
+        let tried = state.tasks.iter().find(|t| t.id == hold.task).map(|t| (t.attempts, t.failed_candidates.clone())).unwrap_or_default();
         let why = if !state.candidates.iter().any(|c| c.available) {
-            "쓸 수 있는 에이전트가 없어요"
+            "쓸 수 있는 에이전트가 없어요".to_string()
+        } else if hold.reason == "attempt_limit" {
+            format!("에이전트가 {}번 오류로 멈췄어요. 직접 봐 주세요", tried.0)
+        } else if tried.0 > 0 && state.candidates.iter().filter(|c| c.available).all(|c| tried.1.contains(&c.id)) {
+            "쓸 수 있는 에이전트가 모두 이 일에서 오류로 멈췄어요. 직접 봐 주세요".to_string()
         } else {
-            "지금은 자리가 없어요: 에이전트가 모두 일하고 있거나, 같은 파일을 건드릴 수 있는 일이 먼저 가요"
+            "지금은 자리가 없어요: 에이전트가 모두 일하고 있거나, 같은 파일을 건드릴 수 있는 일이 먼저 가요".to_string()
         };
-        out.held.push((hold.task.clone(), why.into()));
+        out.held.push((hold.task.clone(), why));
     }
     Ok(out)
 }
@@ -771,6 +794,31 @@ mod tests {
         let shared = share(&[], &lots, &[], &agents).unwrap();
         assert_eq!((shared.given.len(), shared.held.len()), (SHARE_MOST, 17));
         assert!(shared.held.iter().any(|(_, why)| why.contains("다음에 나눠요")));
+    }
+
+    /// Work an agent failed at goes to another, and is left for the user once enough have failed.
+    #[test]
+    fn work_an_agent_failed_at_goes_to_another_and_then_to_the_user() {
+        let range = vec!["src/ui".to_string()];
+        let open = [Open { id: "a", title: "패널", files: &range }];
+        let agents = ["codex".to_string(), "claude".to_string(), "opencode".to_string()];
+        let failed = |list: &[&str]| list.iter().map(|agent| ("a".to_string(), agent.to_string())).collect::<Vec<_>>();
+        // Nobody failed: the first agent. It failed: the next one, not the same again.
+        assert_eq!(share_again(&[], &open, &[], &agents, &[]).unwrap().given, [("a".to_string(), "codex".to_string())]);
+        assert_eq!(share_again(&[], &open, &[], &agents, &failed(&["codex"])).unwrap().given, [("a".to_string(), "claude".to_string())]);
+        assert_eq!(share_again(&[], &open, &[], &agents, &failed(&["codex", "claude"])).unwrap().given, [("a".to_string(), "opencode".to_string())]);
+        // A failure on other work says nothing about this one.
+        assert_eq!(share_again(&[], &open, &[], &agents, &[("other".to_string(), "codex".to_string())]).unwrap().given, [("a".to_string(), "codex".to_string())]);
+        // Three have failed: it is left for the user, with the count.
+        let left = share_again(&[], &open, &[], &agents, &failed(&["codex", "claude", "opencode"])).unwrap();
+        assert!(left.given.is_empty() && left.held[0].1.contains("3번 오류로 멈췄어요"), "{left:?}");
+        // Fewer agents than tries: everyone who can take it has failed.
+        let two = &agents[..2];
+        let left = share_again(&[], &open, &[], two, &failed(&["codex", "claude"])).unwrap();
+        assert!(left.given.is_empty() && left.held[0].1.contains("모두 이 일에서 오류로 멈췄어요"), "{left:?}");
+        // An agent that failed and can no longer be chosen still counts as a try, without breaking the plan.
+        let left = share_again(&[], &open, &[], two, &failed(&["gone", "gone", "gone"])).unwrap();
+        assert!(left.given.is_empty() && left.held[0].1.contains("3번"));
     }
 
     #[test]
