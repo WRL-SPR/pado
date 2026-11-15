@@ -829,6 +829,33 @@ impl Editor {
     }
     /// Deleting a task's copy just happens when everything in it was brought in. When it still
     /// holds changes, those are lost, so the user is asked in the system's own dialog first.
+    /// The candidates that were not chosen hold changes nobody brought in: deleting their copies
+    /// loses those, so the user is asked in the system's own dialog first.
+    pub fn drop_candidates_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        let others = w.other_candidates(id);
+        if others.is_empty() {
+            w.error = "지울 복사본이 없어요. 일하는 중인 후보는 먼저 멈춰 주세요".into();
+            return cx.notify();
+        }
+        let files: usize = others.iter().map(|(_, waiting)| waiting.len()).sum();
+        let detail = format!("고르지 않은 후보 {}개의 복사본을 지워요. 거기서 바뀐 {files}개 파일은 사라지고 되돌릴 수 없어요. 대화는 남아요.", others.len());
+        let id = id.to_string();
+        let answer = window.prompt(PromptLevel::Warning, "다른 후보의 복사본을 지울까요?", Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if let Err(e) = w.drop_other_candidates(&id) {
+                            w.error = e;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     pub fn remove_copy_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(w) = self.workspace.as_mut() else { return };
         let waiting = w.copy_waiting(id);
@@ -1090,6 +1117,16 @@ impl Editor {
         let review = w.review.clone();
         let writable = w.writable;
         let (copy_new, copy_ok) = (w.copy_new, w.copy_ok);
+        // Agents a comparison can be given to, and whether each is picked.
+        let compare_agents: Vec<(String, String, bool)> = w.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| (id.clone(), crate::acp::label(id), w.compare_picks.contains(id))).collect();
+        let compare_picked = w.compare_picks.len();
+        // The comparison the selected task belongs to: its candidates, the one chosen, and whether this one can be decided on.
+        let comparison = w.active().and_then(|t| t["id"].as_str().map(String::from)).and_then(|id| {
+            let (rows, chosen) = w.candidates(&id)?;
+            let can_choose = chosen.is_none() && rows.iter().any(|row| row.task == id && row.copy && row.status == "idle");
+            let others = if chosen.is_some() { w.candidates(&id).map(|(rows, chosen)| rows.iter().filter(|row| Some(&row.task) != chosen.as_ref() && row.copy).count()).unwrap_or(0) } else { 0 };
+            Some((id, rows, chosen, can_choose, others))
+        });
         let (leftovers, leftover_note) = (w.leftovers.len(), w.leftover_note.clone());
         // The selected task's copy: (task, state, what the last bringing-in said, whether that was a problem).
         let copy = w.active().and_then(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["state"].as_str()?.to_string(), t["worktree"]["result"]["text"].as_str().unwrap_or("").to_string(), t["worktree"]["result"]["tone"] == "error")));
@@ -2032,6 +2069,12 @@ impl Editor {
                     .child(ui::segmented()
                         .child(ui::segment("native-place-folder", "이 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
                         .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); }))))))
+                .when(copy_ok && compare_agents.len() >= 2, |v| v.child(div().flex().items_center().gap(px(10.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(if compare_picked >= 2 { format!("{compare_picked}개로 비교해요") } else { "여러 에이전트로 비교".to_string() }))
+                    .child(ui::segmented().children(compare_agents.iter().enumerate().map(|(i, (id, name, on))| {
+                        let kind = id.clone();
+                        ui::segment(("native-compare-pick", i), name.clone(), *on).tooltip(ui::tip("고른 에이전트마다 같은 요청을 따로 복사본에서 시켜요. 둘 이상 고르면 비교가 돼요 (셋까지) · 수정 허용이어야 해요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.toggle_compare(&kind); } cx.notify(); }))
+                    })))))
                 .child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(format!("세션 {}개", tasks.len())))
                     .child(ui::segmented()
@@ -2094,6 +2137,30 @@ impl Editor {
                             })))))
                 })))
                 .when(!tasks.is_empty() && !overview, |v| v.child(self.task_tabs(tasks.clone(), selected, cx)))
+                .when_some(comparison.filter(|_| !overview), |v, (current, rows, chosen, can_choose, others)| {
+                    let (decide, clear) = (current.clone(), current.clone());
+                    v.child(ui::card().gap(px(7.))
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(match &chosen { None => "같은 요청을 여러 에이전트에게 줬어요. 결과를 보고 하나를 골라요.".to_string(), Some(id) if *id == current => "이 결과를 골라서 원래 폴더로 가져왔어요.".to_string(), Some(_) => "다른 후보를 골랐어요.".to_string() })))
+                        .child(div().flex().flex_wrap().gap(px(6.)).children(rows.iter().enumerate().map(|(i, row)| {
+                            let (open, here, picked) = (row.task.clone(), row.task == current, chosen.as_deref() == Some(row.task.as_str()));
+                            let about = if picked { "골랐음".to_string() } else { match (row.status.as_str(), row.copy, row.files) { ("running", ..) => "작업 중".to_string(), ("waiting", ..) => "허락 대기".to_string(), ("error", ..) => "오류".to_string(), (_, false, _) => "복사본 없음".to_string(), (_, _, Some(n)) => format!("파일 {n}개"), _ => "세는 중".to_string() } };
+                            div().id(("native-candidate", i)).flex().items_center().gap(px(6.)).px(px(9.)).py(px(4.)).rounded(px(ui::RADIUS)).border_1().border_color(c(if here { p.fg4 } else { p.line })).cursor(CursorStyle::PointingHand)
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(format!("후보 {} · {}", i + 1, row.name)))
+                                .child(div().text_size(px(12.)).text_color(c(if picked { p.ok } else if row.status == "error" { p.err } else { p.fg3 })).child(about))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.selected = Some(open.clone()); } cx.notify(); }))
+                        })))
+                        .when(can_choose || others > 0, |v| v.child(div().flex().items_center().gap(px(6.))
+                            .when(can_choose, |v| v.child(ui::secondary("native-candidate-choose", "이 결과로 결정").tooltip(ui::tip("이 후보의 변경을 열린 폴더에 커밋 없이 가져와요. 다른 후보의 복사본은 그대로 두고, 지울지는 따로 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    if let Err(e) = w.choose_candidate(&decide) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            }))))
+                            .when(others > 0, |v| v.child(ui::secondary("native-candidate-clear", format!("다른 후보의 복사본 {others}개 지우기")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.drop_candidates_dialog(&clear, window, cx))))))))
+                })
                 .when_some(copy.filter(|_| !overview), |v, (id, state, said, problem)| {
                     let (bring, gone) = (id.clone(), id);
                     v.child(ui::card().gap(px(7.))

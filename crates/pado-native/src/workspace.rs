@@ -77,6 +77,25 @@ pub fn veiled(line: &str, secret_names: &[String]) -> String {
         .join(" || ")
 }
 
+/// How many agents one comparison may give the same request to.
+pub const MAX_CANDIDATES: usize = 3;
+/// Names task copies apart when several start in the same moment (a comparison's candidates).
+static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One candidate of a comparison: the same request given to another agent in a copy of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub task: String,
+    /// The agent, as it is called on screen.
+    pub name: String,
+    /// "running", "waiting", "error" or "idle".
+    pub status: String,
+    /// Files it changed in its copy and that are not in the folder; `None` until counted.
+    pub files: Option<usize>,
+    /// Its copy is still there.
+    pub copy: bool,
+}
+
 /// One task's copy as a look at the folder's copies found it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CopyRow {
@@ -167,6 +186,14 @@ pub struct Workspace {
     pub flow_unwatched: bool,
     /// The line being typed registers an ACP agent ("label = command").
     pub adding_agent: bool,
+    /// The agents a new task is given to at once, each in a copy of its own, to compare what
+    /// they make. Fewer than two: an ordinary task.
+    pub compare_picks: Vec<String>,
+    /// Set while a comparison's candidates are being started: the group they belong to.
+    compare_group: Option<String>,
+    /// Files each candidate changed in its copy, as last counted.
+    pub candidate_files: HashMap<String, Option<usize>>,
+    candidates_stale: bool,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -650,6 +677,10 @@ impl Workspace {
             flow_secrets: vec![],
             flow_unwatched: false,
             adding_agent: false,
+            compare_picks: vec![],
+            compare_group: None,
+            candidate_files: HashMap::new(),
+            candidates_stale: false,
             flow_run: None,
             ai_field: None,
             shell,
@@ -784,7 +815,127 @@ impl Workspace {
             .is_some_and(|id| self.busy.contains_key(id))
     }
     pub fn send(&mut self, prompt: String) -> Result<(), String> {
+        if self.selected.is_none() && self.compare_picks.len() >= 2 {
+            return self.start_compare(prompt);
+        }
         self.send_bounded(prompt, 16000, true)
+    }
+    /// Picks or unpicks an agent for the next comparison (up to [`MAX_CANDIDATES`]).
+    pub fn toggle_compare(&mut self, kind: &str) {
+        if let Some(at) = self.compare_picks.iter().position(|k| k == kind) {
+            self.compare_picks.remove(at);
+        } else if self.compare_picks.len() < MAX_CANDIDATES && self.installed.iter().any(|(id, ready)| id == kind && *ready) {
+            self.compare_picks.push(kind.to_string());
+        }
+    }
+    /// Gives the same request to each picked agent as a new task in a copy of its own, so their
+    /// results can be put side by side and one brought into the folder. No profile is applied.
+    fn start_compare(&mut self, prompt: String) -> Result<(), String> {
+        if !self.copy_ok {
+            return Err("비교는 후보마다 복사본이 필요해요. 커밋이 있는 git 저장소에서만 할 수 있어요".into());
+        }
+        if !self.writable {
+            return Err("비교는 에이전트가 복사본의 파일을 고쳐야 해요. \"수정 허용\"을 고른 뒤 보내 주세요".into());
+        }
+        let picks: Vec<String> = self.compare_picks.iter().filter(|kind| self.installed.iter().any(|(id, ready)| id == *kind && *ready)).cloned().collect();
+        if picks.len() < 2 {
+            return Err("비교할 에이전트를 둘 이상 골라 주세요".into());
+        }
+        if self.tasks.len() + picks.len() > 200 {
+            return Err("작업이 200개예요. 기존 작업을 정리해 주세요".into());
+        }
+        let group = format!("cmp-{:x}", now());
+        let (agent, profile, copy_new) = (self.agent.clone(), std::mem::take(&mut self.profile), self.copy_new);
+        self.copy_new = true;
+        self.compare_group = Some(group);
+        let mut started: Vec<String> = vec![];
+        let mut trouble = None;
+        for kind in picks {
+            self.agent = kind;
+            self.selected = None;
+            match self.send_bounded(prompt.clone(), 16000, true) {
+                Ok(()) => started.extend(self.selected.clone()),
+                Err(error) => {
+                    trouble = Some(error);
+                    break;
+                }
+            }
+            // Task ids are made from the clock.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        (self.agent, self.profile, self.copy_new) = (agent, profile, copy_new);
+        self.compare_group = None;
+        self.selected = started.first().cloned();
+        match (started.len(), trouble) {
+            (0, Some(error)) => Err(error),
+            (_, Some(error)) => {
+                self.error = format!("후보 {}개만 시작했어요: {error}", started.len());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    /// The candidates of the comparison a task belongs to, oldest first, and the one chosen.
+    pub fn candidates(&self, id: &str) -> Option<(Vec<Candidate>, Option<String>)> {
+        let task = self.tasks.iter().find(|t| t["id"] == id)?;
+        let group = task["compare"]["group"].as_str()?;
+        let mut rows: Vec<(u64, Candidate)> = self.tasks.iter().filter(|t| t["compare"]["group"] == group).filter_map(|t| {
+            let task = t["id"].as_str()?.to_string();
+            let status = if self.pending.as_ref().is_some_and(|p| p["run"].as_str().is_some_and(|run| self.runs.get(run).is_some_and(|(owner, _)| *owner == task))) { "waiting" } else if self.busy.contains_key(&task) { "running" } else if t["state"]["status"] == "error" { "error" } else { "idle" };
+            Some((t["createdAt"].as_u64().unwrap_or(0), Candidate { name: crate::acp::label(t["agent"]["kind"].as_str().unwrap_or("")), status: status.into(), files: self.candidate_files.get(&task).copied().flatten(), copy: t["worktree"]["state"] == "open", task }))
+        }).collect();
+        rows.sort_by_key(|(at, _)| *at);
+        Some((rows.into_iter().map(|(_, row)| row).collect(), task["compare"]["chosen"].as_str().map(String::from)))
+    }
+    /// Counts what each candidate with a copy changed there (asks git): off this thread.
+    pub fn count_candidates(&mut self) {
+        let copies: Vec<(String, String)> = self.tasks.iter().filter(|t| t["compare"]["group"].is_string() && t["worktree"]["state"] == "open").filter_map(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["path"].as_str()?.to_string()))).filter(|(_, path)| places::in_copies(&*self.host, path)).take(60).collect();
+        if copies.is_empty() {
+            return;
+        }
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let rows: Vec<Value> = copies.into_iter().map(|(task, path)| json!([task, pado_core::worktree::unapplied(&path).ok().map(|files| files.len())])).collect();
+            host.emit("native-candidates", json!({"rows": rows}));
+        });
+    }
+    /// Decides on a candidate: its result is brought into the open folder, uncommitted, and the
+    /// comparison is marked as decided. The other candidates' copies stay until the user deletes
+    /// them (`drop_other_candidates`, after the system's own dialog).
+    pub fn choose_candidate(&mut self, id: &str) -> Result<(), String> {
+        let (rows, chosen) = self.candidates(id).ok_or("비교하는 작업이 아니에요")?;
+        if chosen.is_some() {
+            return Err("이미 결과를 골랐어요".into());
+        }
+        self.copy_of(id)?;
+        if self.busy.contains_key(id) {
+            return Err("이 후보는 아직 일하는 중이에요".into());
+        }
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        for row in &rows {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == row.task) {
+                task["compare"]["chosen"] = json!(id);
+                save(&*self.host, &root, task)?;
+            }
+        }
+        self.apply_copy(id)
+    }
+    /// The other candidates of a decided comparison that still have a copy: (task, files not
+    /// brought in). Running ones are left out; they are stopped first.
+    pub fn other_candidates(&self, id: &str) -> Vec<(String, Vec<String>)> {
+        let Some((rows, Some(chosen))) = self.candidates(id) else { return vec![] };
+        rows.into_iter().filter(|row| row.task != chosen && row.copy && !self.busy.contains_key(&row.task)).map(|row| { let waiting = self.copy_waiting(&row.task); (row.task, waiting) }).collect()
+    }
+    /// Deletes the copies of the candidates that were not chosen; their conversations stay.
+    /// **Called only after the system's own dialog** (`Editor::drop_candidates_dialog`): what
+    /// they changed is lost.
+    pub fn drop_other_candidates(&mut self, id: &str) -> Result<usize, String> {
+        let mut gone = 0;
+        for (task, _) in self.other_candidates(id) {
+            self.remove_copy(&task)?;
+            gone += 1;
+        }
+        Ok(gone)
     }
     /// `may_copy`: a new task may get a copy of its own. Not for the board's hand-offs, whose
     /// results are judged in the open folder.
@@ -825,6 +976,9 @@ impl Workspace {
             // Made when the run starts, off this thread (it checks out the whole repository).
             if copy {
                 self.tasks[0]["worktree"] = json!({"state": "new"});
+            }
+            if let Some(group) = &self.compare_group {
+                self.tasks[0]["compare"] = json!({"group": group});
             }
             self.selected = Some(id);
         }
@@ -875,7 +1029,7 @@ impl Workspace {
                 let mut task = initial_task;
                 let mut place = place;
                 if new_copy {
-                    let made = pado_core::worktree::create(&*host, &root, &format!("t-{:x}", now()))?;
+                    let made = pado_core::worktree::create(&*host, &root, &format!("t-{:x}-{}", now(), COPY_SEQ.fetch_add(1, Ordering::Relaxed)))?;
                     task["worktree"] = json!({"path": made.path, "base": made.base, "state": "open", "applied": 0});
                     if !made.carried.is_empty() {
                         // Said on the copy's card: these hold settings (often keys) the agent there can read.
@@ -2481,6 +2635,10 @@ impl Workspace {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        // A candidate's run ended, or a result was brought in: its count is old.
+        if std::mem::take(&mut self.candidates_stale) {
+            self.count_candidates();
+        }
         if let Some(Ok((newer, note))) = self.mcp_updates_rx.as_ref().map(|rx| rx.try_recv()) {
             self.mcp_updates_rx = None;
             self.mcp_updates = McpUpdates::Found(newer, note);
@@ -2644,6 +2802,17 @@ impl Workspace {
             }
             if event == "native-storage-auto" {
                 self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
+                continue;
+            }
+            if event == "native-candidates" {
+                for row in p["rows"].as_array().into_iter().flatten() {
+                    if let Some(task) = row[0].as_str() {
+                        self.candidate_files.insert(task.to_string(), row[1].as_u64().map(|n| n as usize));
+                    }
+                }
+                // Only the tasks that are still there are kept.
+                let known: std::collections::HashSet<&str> = self.tasks.iter().filter_map(|t| t["id"].as_str()).collect();
+                self.candidate_files.retain(|task, _| known.contains(task.as_str()));
                 continue;
             }
             if event == "native-copies" {
@@ -2908,6 +3077,7 @@ impl Workspace {
             }
             if event == "native-copy-applied" {
                 let Some(id) = p["task"].as_str().map(str::to_string) else { continue };
+                self.candidates_stale = true;
                 let patch = match p["error"].as_str() {
                     Some(error) => json!({"state": "open", "result": {"tone": "error", "text": format!("가져오지 못했어요: {error}")}}),
                     None => {
@@ -3071,6 +3241,7 @@ impl Workspace {
                 }
             } else if event == "agent-exit" || event == "native-failed" {
                 self.busy.remove(&id);
+                self.candidates_stale |= task["compare"]["group"].is_string();
                 self.runs.remove(run);
                 let stopped = self.cancelled.remove(run).is_some_and(|c| c.load(Ordering::Relaxed));
                 let snapshot = self.snapshots.remove(run).or_else(|| task["state"]["nativeSnapshot"].as_str().map(String::from));
