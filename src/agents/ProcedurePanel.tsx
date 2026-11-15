@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { History, Package, Plus, Trash2 } from "lucide-react";
 import { gate, library, type GateFinding, type Procedure } from "../lib/ipc";
 import { checkProcedure } from "./skills";
-import { lineDiff } from "./updates";
+import { diffText } from "./codecheck";
 import { seedRoles } from "./roles";
 import { Findings } from "./Findings";
 
@@ -208,7 +208,7 @@ function Editor({ name, kind, isNew, info, onClose, onChanged }: { name: string;
   const show = async (n: number) => {
     if (md === null) return;
     const old = await library.read(name, n);
-    setCompare({ n, diff: lineDiff(old.skill_md, md) || "(SKILL.md 차이 없음)" });
+    setCompare({ n, diff: (await diffText([{ path: "SKILL.md", before: old.skill_md, after: md }], true)) || "(SKILL.md 차이 없음)" });
   };
   const rollback = async (n: number) => {
     setNote(null);

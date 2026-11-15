@@ -15,3 +15,9 @@ export interface ChangedFile {
 
 /** What in a turn's changes deserves a second look. */
 export const riskSignals = (files: ChangedFile[]) => invoke<GateFinding[]>("turn_risk_signals", { files });
+
+/**
+ * The files' changes as one diff to read (the changed blocks with a few lines around them). `bare`
+ * leaves out the lines naming the file; nothing changed is then "".
+ */
+export const diffText = (files: ChangedFile[], bare = false) => invoke<string>("diff_text", { files, bare });

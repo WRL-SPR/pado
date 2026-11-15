@@ -35,6 +35,23 @@ pub fn turn_risk_signals(files: Vec<FileIn>) -> Vec<FindingOut> {
         .collect()
 }
 
+/// The most a diff made for the page holds; past it the remaining files are named as left out.
+const MAX_DIFF: usize = 200_000;
+
+/// The files' changes as one diff a person or a reviewer can read (pado-board's `diff_text`: the
+/// changed blocks with a few lines around them). `bare` leaves out the two lines naming the
+/// file, for one file shown under its own heading; nothing changed is then an empty text.
+#[tauri::command]
+pub fn diff_text(files: Vec<FileIn>, bare: Option<bool>) -> String {
+    let cut = |text: Option<String>| text.map(|t| if t.len() > MAX_CHARS { t.chars().take(MAX_CHARS).collect() } else { t });
+    let files: Vec<Changed> = files.into_iter().take(MAX_FILES).map(|f| Changed { path: f.path, before: cut(f.before), after: cut(f.after) }).collect();
+    let text = pado_board::check::diff_text(&files, MAX_DIFF);
+    match bare.unwrap_or(false) {
+        true => text.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect::<Vec<_>>().join("\n"),
+        false => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,5 +68,13 @@ mod tests {
         assert_eq!(rules, [("danger", "secret"), ("warn", "test-removed"), ("warn", "env-file")]);
         assert!(found[0]["text"].as_str().unwrap().contains("a.ts:2"));
         assert!(turn_risk_signals(vec![]).is_empty());
+
+        // A diff for the page: with the file named, or bare for one file under its own heading.
+        let one = |before: &str, after: &str| vec![FileIn { path: "SKILL.md".into(), before: Some(before.into()), after: Some(after.into()) }];
+        let full = diff_text(one("a\nb\nc\n", "a\nB\nc\n"), None);
+        assert!(full.starts_with("--- a/SKILL.md\n+++ b/SKILL.md\n@@") && full.contains("-b\n+B\n"));
+        let bare = diff_text(one("a\nb\nc\n", "a\nB\nc\n"), Some(true));
+        assert!(bare.starts_with("@@") && bare.contains("-b\n+B"));
+        assert_eq!(diff_text(one("same\n", "same\n"), Some(true)), "");
     }
 }

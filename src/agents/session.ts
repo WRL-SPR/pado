@@ -2,8 +2,7 @@
 // draws. Claude Code stays running between turns (stream-json on stdin and stdout) and asks the
 // app before using tools; Codex runs one `codex exec` per turn and resumes its thread id.
 import { agentProc, baseName, checkpoint, fs, gate, space as taskSpace, type GateFinding, type StartOptions } from "../lib/ipc";
-import { riskSignals, type ChangedFile } from "./codecheck";
-import { lineDiff } from "./updates";
+import { diffText, riskSignals, type ChangedFile } from "./codecheck";
 import { codemapEnabled } from "./codemap";
 import { setting } from "../editor/settings";
 import { optionPrefs, rememberOption } from "./prefs";
@@ -716,10 +715,9 @@ export class AgentSession {
     );
     this.turnBefore.clear();
     const id = this.nextId("c");
-    this.checkDiffs.set(
-      id,
-      files.map((f) => `--- ${f.before === null ? "/dev/null" : f.path}\n+++ ${f.after === null ? "/dev/null" : f.path}\n${lineDiff(f.before ?? "", f.after ?? "")}`).join("\n"),
-    );
+    // Kept for a cross review of this turn. Without it there is nothing to review, which the review says.
+    const diff = await diffText(files).catch(() => "");
+    if (diff) this.checkDiffs.set(id, diff);
     // If the look itself fails, the check says so rather than showing a clean result.
     const signals = await riskSignals(files).catch((e): GateFinding[] => [{ level: "warn", rule: "check-failed", text: `바뀐 파일을 살펴보지 못했어요: ${e}` }]);
     this.push({ kind: "check", id, status: "checking", files: files.length, findings: signals });

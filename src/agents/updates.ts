@@ -2,6 +2,7 @@
 // it differs, and updating goes through the same check (skills) or confirmation (MCP servers) as
 // installing did. See docs/marketplace-plan.md.
 import type { McpServer } from "../lib/ipc";
+import { diffText } from "./codecheck";
 import { latestVersion, packageOf } from "./market";
 import { addMcp, removeMcp } from "./mcp";
 import { getJson, tree, type FoundSkill, type InstalledSkill } from "./skills";
@@ -49,7 +50,7 @@ export async function checkSkillUpdate(s: InstalledSkill): Promise<SkillUpdate |
       old.has(path) ? text(src.repo, from, prefix + path) : "",
       now.has(path) ? text(src.repo, to, prefix + path) : "",
     ]);
-    files.push({ path, status, patch: a === null || b === null ? undefined : lineDiff(a, b) });
+    files.push({ path, status, patch: a === null || b === null ? undefined : await diffText([{ path, before: a, after: b }], true) });
   }
   return { name: s.name, found: { repo: src.repo, commit: to, dir: src.dir, name: s.name }, from, to, files };
 }
@@ -61,31 +62,6 @@ async function text(repo: string, commit: string, path: string): Promise<string 
   const buf = new Uint8Array(await res.arrayBuffer());
   if (buf.length > 200_000 || buf.includes(0)) return null;
   return new TextDecoder().decode(buf);
-}
-
-/** A unified-style diff by longest common subsequence of lines, with 3 lines of context. */
-export function lineDiff(a: string, b: string): string {
-  const x = a.split(/\r?\n/), y = b.split(/\r?\n/);
-  if (x.length * y.length > 4_000_000) return `@@ 너무 길어서 줄 단위 차이는 생략했어요 (${x.length}줄 → ${y.length}줄)`;
-  const n = x.length, m = y.length;
-  const lcs = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-  const ops: { t: " " | "-" | "+"; s: string; ln: number }[] = [];
-  let i = 0, j = 0;
-  while (i < n || j < m) {
-    if (i < n && j < m && x[i] === y[j]) ops.push({ t: " ", s: x[i++], ln: j++ + 1 });
-    else if (i < n && (j >= m || lcs[i + 1][j] >= lcs[i][j + 1])) ops.push({ t: "-", s: x[i++], ln: j + 1 });
-    else ops.push({ t: "+", s: y[j], ln: ++j });
-  }
-  const keep = ops.map(() => false);
-  ops.forEach((o, k) => { if (o.t !== " ") for (let d = -3; d <= 3; d++) if (ops[k + d]) keep[k + d] = true; });
-  const out: string[] = [];
-  ops.forEach((o, k) => {
-    if (!keep[k]) return;
-    if (k === 0 || !keep[k - 1]) out.push(`@@ ${o.ln}번째 줄 근처`);
-    out.push(o.t + o.s);
-  });
-  return out.join("\n");
 }
 
 export interface McpUpdate {
