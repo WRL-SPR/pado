@@ -129,17 +129,43 @@ pub const CONTEXT_CHARS: usize = 3000;
 /// A file larger than this gets no project context: nothing in the index is that large either.
 const CONTEXT_FILE_BYTES: usize = 400_000;
 
+/// The most a remembered edit carries, in characters: more than this is a paste or a reformat,
+/// not a hint of what comes next.
+const EDIT_CHARS: usize = 1200;
+
+/// What changed between two texts of one file, as the lines that differ: the first changed line
+/// (from 0), what was there, and what is there now. None when nothing changed or when too much
+/// did.
+pub fn changed_lines(before: &str, after: &str) -> Option<(u32, String, String)> {
+    if before == after {
+        return None;
+    }
+    let (was, now): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let head = was.iter().zip(&now).take_while(|(a, b)| a == b).count();
+    let tail = was[head..].iter().rev().zip(now[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (was[head..was.len() - tail].join("\n"), now[head..now.len() - tail].join("\n"));
+    if old.len() + new.len() > EDIT_CHARS || (old.is_empty() && new.is_empty()) {
+        return None;
+    }
+    Some((head as u32, old, new))
+}
+
 /// What else in the project a model should see for a cursor: the definitions of the names
 /// around it, similar code, and what was just edited, as the folder's index picks them. Each is
 /// a file name and a piece of text, the form a completion server takes beside the prefix and
 /// suffix. Empty when the file is outside the folder or too large. `text` is the file as the
-/// editor has it, saved or not. Reads files: off the window's thread.
-pub fn project_context(index: &pado_index::service::Service, root: &std::path::Path, path: &std::path::Path, text: &str, line: usize) -> Vec<(String, String)> {
+/// editor has it, saved or not. `edit`: what the user changed in this file since the last
+/// request ([`changed_lines`]), told to the index first: the strongest hint of what comes next.
+/// Reads files: off the window's thread.
+pub fn project_context(index: &pado_index::service::Service, root: &std::path::Path, path: &std::path::Path, text: &str, line: usize, edit: Option<(u32, String, String)>) -> Vec<(String, String)> {
     let Ok(rel) = path.strip_prefix(root) else { return vec![] };
     if text.len() > CONTEXT_FILE_BYTES {
         return vec![];
     }
     let rel = rel.to_string_lossy().replace('\\', "/");
+    if let Some((line, before, after)) = edit {
+        let _ = index.with_chart(root, |chart| chart.note_edit(pado_index::Edit { path: rel.clone(), line, before, after }));
+    }
     index
         .with_index(root, |index| index.context(&pado_index::Query { path: &rel, text, line, budget: CONTEXT_CHARS }))
         .unwrap_or_default()
@@ -267,12 +293,18 @@ mod tests {
         std::fs::write(root.join("src/cart.rs"), "pub fn checkout() {}\n").unwrap();
         let index = pado_index::service::Service::start().unwrap();
         // The file as the editor has it (not as it is saved), with the cursor on the call.
-        let extra = project_context(&index, &root, &root.join("src").join("cart.rs"), editing, 3);
+        let extra = project_context(&index, &root, &root.join("src").join("cart.rs"), editing, 3, None);
         assert!(extra.iter().any(|(file, text)| file == "src/price.rs" && text.contains("total_price(items: &[u32], tax: u32)")), "{extra:?}");
         assert!(extra.iter().map(|(_, text)| text.len()).sum::<usize>() <= CONTEXT_CHARS);
         // Outside the folder, or too large: nothing, and no trouble.
-        assert!(project_context(&index, &root, &std::env::temp_dir().join("elsewhere.rs"), editing, 0).is_empty());
-        assert!(project_context(&index, &root, &root.join("src/cart.rs"), &"x".repeat(CONTEXT_FILE_BYTES + 1), 0).is_empty());
+        assert!(project_context(&index, &root, &std::env::temp_dir().join("elsewhere.rs"), editing, 0, None).is_empty());
+        assert!(project_context(&index, &root, &root.join("src/cart.rs"), &"x".repeat(CONTEXT_FILE_BYTES + 1), 0, None).is_empty());
+        // What was just changed in the file goes along, marked as a change.
+        let renamed = editing.replace("checkout", "check_out");
+        let edit = changed_lines(editing, &renamed);
+        assert_eq!(edit, Some((2, "pub fn checkout(items: &[u32]) -> u32 {".to_string(), "pub fn check_out(items: &[u32]) -> u32 {".to_string())));
+        let with_edit = project_context(&index, &root, &root.join("src").join("cart.rs"), &renamed, 3, edit);
+        assert!(with_edit.iter().any(|(file, text)| file == "src/cart.rs.diff" && text.contains("-pub fn checkout(") && text.contains("+pub fn check_out(")), "{with_edit:?}");
         let (url, server)=server(json!({"content":"items, 0)"}).to_string(),200);
         let s=exchange(Stamp {path:"cart.rs".into(),revision:1,range:0..0},"total_price(".into(),"".into(),"".into(),None,extra,&url,None).unwrap();
         assert_eq!(s.replacement,"items, 0)");
@@ -280,6 +312,17 @@ mod tests {
         assert_eq!(body["input_extra"][0]["filename"],"src/price.rs");
         assert!(body["input_extra"][0]["text"].as_str().unwrap().contains("total_price"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn what_changed_is_the_lines_that_differ_and_nothing_when_it_is_too_much() {
+        assert_eq!(changed_lines("a\nb\nc\n", "a\nB\nc\n"), Some((1, "b".into(), "B".into())));
+        assert_eq!(changed_lines("a\nc\n", "a\nb\nc\n"), Some((1, "".into(), "b".into())));
+        assert_eq!(changed_lines("a\nb\nc\n", "a\nc\n"), Some((1, "b".into(), "".into())));
+        assert_eq!(changed_lines("한\n글\n", "한\n글자\n"), Some((1, "글".into(), "글자".into())));
+        assert_eq!(changed_lines("same\n", "same\n"), None);
+        assert_eq!(changed_lines("", &"x\n".repeat(EDIT_CHARS)), None, "a paste is not a hint");
+        // Repeated lines: the block between what is the same at both ends.
+        assert_eq!(changed_lines("x\nx\nx\n", "x\nx\n"), Some((2, "x".into(), "".into())));
     }
     #[test]
     fn edit_provider_receives_instruction_and_selection_separately() {

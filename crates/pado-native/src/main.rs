@@ -123,6 +123,9 @@ struct Editor {
     ai_epoch: u64,
     ai_changed: Instant,
     ai_requested: Option<ai::Stamp>,
+    /// The file and its text at the last line completion asked for, to tell the index what was
+    /// changed since. One file's text, replaced each time.
+    ai_seen: Option<(PathBuf, String)>,
     ai_prompt: Option<ai::Prompt>,
     focus: FocusHandle,
     /// The open files as tabs; the active one's text is in the fields below, the others' in `parked`.
@@ -242,6 +245,7 @@ impl Editor {
             ai_epoch: 0,
             ai_changed: Instant::now(),
             ai_requested: None,
+            ai_seen: None,
             ai_prompt: None,
             focus: cx.focus_handle(),
             tabs: Tabs::default(),
@@ -1008,17 +1012,22 @@ impl Editor {
         let suffix = text.slice(range.end..(range.end+2000).min(text.len_chars())).to_string();
         // The whole text and the cursor's line, for what the folder's index picks to go with a
         // line completion.
-        let whole = instruction.is_none().then(|| (text.to_string(), text.char_to_line(range.start.min(text.len_chars()))));
+        let whole = (instruction.is_none() && text.len_bytes() <= 400_000).then(|| (text.to_string(), text.char_to_line(range.start.min(text.len_chars()))));
         self.ai_requested = Some(stamp.clone());
+        // What was changed in this file since the last request, for the index to remember.
+        let edit = whole.as_ref().and_then(|(now, _)| self.ai_seen.as_ref().filter(|(path, _)| *path == stamp.path).and_then(|(_, was)| ai::changed_lines(was, now)));
+        if let Some((now, _)) = &whole {
+            self.ai_seen = Some((stamp.path.clone(), now.clone()));
+        }
         self.suggestion = None;
         let (send, receive) = std::sync::mpsc::channel();
         // A line completion also shows the model what the folder's index picks for this cursor:
         // the definitions of the names around it, similar code. Read off the window's thread.
         let index = self.workspace.as_ref().map(|w| w.index.clone());
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
-        let around = whole.zip(index.zip(root)).map(|((whole, line), (index, root))| (index, root, stamp.path.clone(), whole, line));
+        let around = whole.zip(index.zip(root)).map(|((whole, line), (index, root))| (index, root, stamp.path.clone(), whole, line, edit));
         std::thread::spawn(move || {
-            let extra = around.map(|(index, root, path, whole, line)| ai::project_context(&index, &root, &path, &whole, line)).unwrap_or_default();
+            let extra = around.map(|(index, root, path, whole, line, edit)| ai::project_context(&index, &root, &path, &whole, line, edit)).unwrap_or_default();
             let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction, extra));
         });
         self.ai_job = Some(receive);
@@ -1864,6 +1873,8 @@ impl Element for Lines {
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
         let ghost = ed.suggestion.as_ref().filter(|s| !s.editing).map(|s| (s.stamp.range.start, s.replacement.clone()));
+        // A suggestion for a cursor inside a line, drawn once the lines are: on a plate under it.
+        let mut floating = None;
         let palette = ui::pal();
         // The line the cursor is on is lit, unless something is selected: then the selection speaks.
         let cursor_line = (all.len() == 1 && all[0].range().is_empty()).then(|| ed.position(ed.head).0);
@@ -1930,9 +1941,17 @@ impl Element for Lines {
             }
             let _ = shaped_number.paint(point(bounds.left() + px(8.), y), height, window, cx);
             let _ = shaped.paint(point(x, y), height, window, cx);
-            if let Some((_, text)) = ghost.as_ref().filter(|(at, _)| *at == start + chars) {
+            // The suggestion, faint, where the cursor is. At a line's end it follows the text.
+            // Inside a line it goes on a plate just under the cursor instead: over the line it
+            // would hide the text that is really there.
+            if let Some((at, text)) = ghost.as_ref().filter(|(at, _)| *at >= start && *at <= start + chars && self.editor.read(cx).position(*at).0 == line) {
+                let from = shaped.x_for_index(byte_of(*at - start));
                 let ghost = window.text_system().shape_line(text.clone().into(), font_size, &[run(text.len(), 0x788496)], None);
-                let _ = ghost.paint(point(x + shaped.x_for_index(shaped.len()), y), height, window, cx);
+                if *at == start + chars {
+                    let _ = ghost.paint(point(x + from, y), height, window, cx);
+                } else {
+                    floating = Some((point(x + from, y + height), ghost));
+                }
             }
             // A cursor sits at a line's end only when it really is on this line.
             for head in all.iter().map(|s| s.head).filter(|h| focused && *h >= start && *h <= start + chars) {
@@ -1942,6 +1961,13 @@ impl Element for Lines {
                 }
             }
             shown.push((line, shaped));
+        }
+
+        if let Some((at, ghost)) = floating {
+            let plate = Bounds::new(point(at.x - px(5.), at.y), size(ghost.width + px(10.), height + px(2.)));
+            window.paint_quad(fill(Bounds::new(point(plate.origin.x - px(1.), plate.origin.y - px(1.)), size(plate.size.width + px(2.), plate.size.height + px(2.))), gpui::rgb(palette.line_strong)));
+            window.paint_quad(fill(plate, gpui::rgb(palette.raised)));
+            let _ = ghost.paint(point(at.x, at.y + px(1.)), height, window, cx);
         }
 
         // The scroll bar: where this screenful is in the file, and where its problems are.
@@ -1999,7 +2025,10 @@ impl Render for Editor {
         let selection_count = self.more.len() + 1;
         let closing = self.armed.clone();
         let ai_prompt = self.ai_prompt.as_ref().map(|p| p.text.clone());
-        let preview = self.suggestion.as_ref().map(|s| (s.editing, self.text().slice(s.stamp.range.clone()).to_string(), s.replacement.clone()));
+        // Only an edit by instruction gets the bar over the text. A line completion is drawn where
+        // the cursor is: a bar that came and went with every suggestion moved the whole text
+        // down and back up while typing.
+        let preview = self.suggestion.as_ref().filter(|s| s.editing).map(|s| (s.editing, self.text().slice(s.stamp.range.clone()).to_string(), s.replacement.clone()));
         let blame = self.git_info.as_ref().filter(|i| self.path.as_ref()==Some(&i.path) && i.epoch==self.buffer.revision() && i.line==line).and_then(|i| i.blame.as_ref()).map(|c| format!("{} · {}", c.author, c.summary));
         let history = self.git_info.as_ref().map(|i| i.history.clone()).unwrap_or_default();
         let history_patch = self.history_patch.clone();

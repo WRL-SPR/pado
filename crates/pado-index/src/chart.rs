@@ -365,6 +365,11 @@ impl Chart {
         &self.index
     }
 
+    /// Remembers an edit the user just made in the editor (the index keeps the last few).
+    pub fn note_edit(&mut self, edit: crate::Edit) {
+        self.index.note_edit(edit);
+    }
+
     pub fn visual(&mut self, goal: &str, path: &str, mode: &str, direction: &str, depth: usize) -> Result<serde_json::Value,String> {
         self.sync();
         if mode == "calls" {
