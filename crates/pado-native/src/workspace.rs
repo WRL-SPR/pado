@@ -77,6 +77,35 @@ pub fn veiled(line: &str, secret_names: &[String]) -> String {
         .join(" || ")
 }
 
+/// How many of a candidate's changed files are read for its score.
+const SCORE_FILES: usize = 50;
+
+/// A comparison's scorecard (`Workspace::scorecard`).
+pub struct ScoreTable {
+    pub names: Vec<String>,
+    pub scores: Vec<pado_board::scoring::Score>,
+    /// The candidates standing best in: risk signals, size of the change, time, tokens.
+    pub best: [Vec<usize>; 4],
+    pub ahead: Option<usize>,
+}
+
+/// The seconds a task's turns took, added up: from each request to the last thing said before
+/// the next one. Read from the items' ids, which carry the time they were made.
+fn turn_seconds(task: &Value) -> u64 {
+    let at = |item: &Value| item["id"].as_str().and_then(|id| id.strip_prefix("n-")).and_then(|ms| ms.parse::<u64>().ok());
+    let (mut total, mut began, mut last) = (0u64, None, None);
+    for item in task["state"]["items"].as_array().into_iter().flatten() {
+        let Some(time) = at(item) else { continue };
+        if item["kind"] == "user" {
+            total += began.zip(last).map_or(0, |(from, to): (u64, u64)| to.saturating_sub(from));
+            (began, last) = (Some(time), None);
+        } else {
+            last = Some(time);
+        }
+    }
+    (total + began.zip(last).map_or(0, |(from, to)| to.saturating_sub(from))) / 1000
+}
+
 /// How many agents one comparison may give the same request to.
 pub const MAX_CANDIDATES: usize = 3;
 /// Names task copies apart when several start in the same moment (a comparison's candidates).
@@ -193,6 +222,8 @@ pub struct Workspace {
     compare_group: Option<String>,
     /// Files each candidate changed in its copy, as last counted.
     pub candidate_files: HashMap<String, Option<usize>>,
+    /// What each candidate changed, as last read: {files, added, removed, found}.
+    candidate_marks: HashMap<String, Value>,
     candidates_stale: bool,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
@@ -680,6 +711,7 @@ impl Workspace {
             compare_picks: vec![],
             compare_group: None,
             candidate_files: HashMap::new(),
+            candidate_marks: HashMap::new(),
             candidates_stale: false,
             flow_run: None,
             ai_field: None,
@@ -889,15 +921,64 @@ impl Workspace {
     }
     /// Counts what each candidate with a copy changed there (asks git): off this thread.
     pub fn count_candidates(&mut self) {
-        let copies: Vec<(String, String)> = self.tasks.iter().filter(|t| t["compare"]["group"].is_string() && t["worktree"]["state"] == "open").filter_map(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["path"].as_str()?.to_string()))).filter(|(_, path)| places::in_copies(&*self.host, path)).take(60).collect();
+        // (task, the copy, where its agent works, the folder as it was when the task began)
+        let copies: Vec<(String, String, String, Option<String>)> = self.tasks.iter().filter(|t| t["compare"]["group"].is_string() && t["worktree"]["state"] == "open").filter_map(|t| {
+            let path = t["worktree"]["path"].as_str()?.to_string();
+            Some((t["id"].as_str()?.to_string(), t["agent"]["cwd"].as_str().unwrap_or(&path).to_string(), path, t["state"]["nativeSnapshot"].as_str().map(String::from)))
+        }).map(|(task, cwd, path, snapshot)| (task, path, cwd, snapshot)).filter(|(_, path, cwd, _)| places::in_copies(&*self.host, path) && places::in_copies(&*self.host, cwd)).take(60).collect();
         if copies.is_empty() {
             return;
         }
         let host = self.host.clone();
         std::thread::spawn(move || {
-            let rows: Vec<Value> = copies.into_iter().map(|(task, path)| json!([task, pado_core::worktree::unapplied(&path).ok().map(|files| files.len())])).collect();
+            let rows: Vec<Value> = copies.into_iter().map(|(task, path, cwd, snapshot)| {
+                let waiting = pado_core::worktree::unapplied(&path).ok().map(|files| files.len());
+                // What it changed since it began: how much, and what in it deserves a second look.
+                let mark = snapshot.and_then(|tree| {
+                    let changed = pado_core::checkpoint::diff(&*host, &cwd, &tree).ok()?;
+                    let looked: Vec<pado_board::check::Changed> = changed.iter().take(SCORE_FILES).map(|change| pado_board::check::Changed {
+                        path: change.path.clone(),
+                        before: if change.status == "A" { None } else { pado_core::checkpoint::read(&*host, &cwd, &tree, &change.path).ok().flatten() },
+                        after: if change.status == "D" { None } else { std::fs::read_to_string(Path::new(&cwd).join(&change.path)).ok().map(|t| t.chars().take(400_000).collect()) },
+                    }).collect();
+                    let lines = looked.iter().map(|f| pado_board::scoring::line_count(f.before.as_deref(), f.after.as_deref())).fold((0u32, 0u32), |sum, l| (sum.0 + l.added, sum.1 + l.removed));
+                    let found: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().filter(|f| matches!(f.level, pado_board::scoring::Level::Danger | pado_board::scoring::Level::Warn)).take(20).map(|f| json!([f.level == pado_board::scoring::Level::Danger, f.rule, f.text.chars().take(200).collect::<String>()])).collect();
+                    Some(json!({"files": changed.len(), "added": lines.0, "removed": lines.1, "found": found}))
+                });
+                json!([task, waiting, mark])
+            }).collect();
             host.emit("native-candidates", json!({"rows": rows}));
         });
+    }
+    /// The scorecard of the comparison a task belongs to: each candidate's numbers, the columns
+    /// each stands best in, and the one ahead on what the checks can tell. The rules are
+    /// pado-board's (`scoring`), shared with the page. Here a candidate's numbers are: risk
+    /// signals in what it changed, how much it changed, its time and its tokens; no tests are
+    /// run on a candidate and no cross review is asked, so those two say nothing.
+    pub fn scorecard(&self, id: &str) -> Option<ScoreTable> {
+        use pado_board::scoring::{self, Column};
+        let (rows, _) = self.candidates(id)?;
+        if rows.len() < 2 {
+            return None;
+        }
+        let scores: Vec<scoring::Score> = rows.iter().map(|row| {
+            let task = self.tasks.iter().find(|t| t["id"] == row.task.as_str());
+            let mark = self.candidate_marks.get(&row.task);
+            let findings = mark.and_then(|m| m["found"].as_array()).into_iter().flatten().map(|f| scoring::Finding { level: if f[0] == true { scoring::Level::Danger } else { scoring::Level::Warn }, rule: f[1].as_str().unwrap_or("").into(), text: f[2].as_str().unwrap_or("").into() }).collect();
+            let tokens = task.map(|t| &t["state"]["tokens"]).filter(|t| t.is_object());
+            scoring::score(&scoring::Candidate {
+                busy: row.status == "running" || row.status == "waiting",
+                checks: vec![scoring::Check { findings, tests: None, reviewed: false }],
+                files: mark.and_then(|m| m["files"].as_u64()).unwrap_or(0) as u32,
+                lines: mark.map(|m| scoring::Lines { added: m["added"].as_u64().unwrap_or(0) as u32, removed: m["removed"].as_u64().unwrap_or(0) as u32 }),
+                seconds: task.map_or(0, turn_seconds),
+                tokens: tokens.map(|t| t["input"].as_u64().unwrap_or(0) + t["output"].as_u64().unwrap_or(0)),
+                cached: tokens.map_or(0, |t| t["cached"].as_u64().unwrap_or(0)),
+            })
+        }).collect();
+        let best = [Column::Danger, Column::Lines, Column::Seconds, Column::Tokens].map(|col| scoring::leaders(&scores, col));
+        let ahead = scoring::ahead(&scores);
+        Some(ScoreTable { names: rows.into_iter().map(|row| row.name).collect(), ahead, best, scores })
     }
     /// Decides on a candidate: its result is brought into the open folder, uncommitted, and the
     /// comparison is marked as decided. The other candidates' copies stay until the user deletes
@@ -2808,11 +2889,15 @@ impl Workspace {
                 for row in p["rows"].as_array().into_iter().flatten() {
                     if let Some(task) = row[0].as_str() {
                         self.candidate_files.insert(task.to_string(), row[1].as_u64().map(|n| n as usize));
+                        if row[2].is_object() {
+                            self.candidate_marks.insert(task.to_string(), row[2].clone());
+                        }
                     }
                 }
                 // Only the tasks that are still there are kept.
                 let known: std::collections::HashSet<&str> = self.tasks.iter().filter_map(|t| t["id"].as_str()).collect();
                 self.candidate_files.retain(|task, _| known.contains(task.as_str()));
+                self.candidate_marks.retain(|task, _| known.contains(task.as_str()));
                 continue;
             }
             if event == "native-copies" {
@@ -3832,6 +3917,16 @@ mod tests {
         let tally = pado_board::review::tally(&[read], &[69_000], 0);
         assert_eq!((tally.reviews, tally.sent_back, tally.flagged, tally.flagged_sent_back, tally.wait_median, tally.holds), (1, 1, 1, 1, 60, 1));
     }
+    #[test]
+    fn a_tasks_time_is_its_turns_added_up() {
+        let item = |kind: &str, ms: u64| json!({"kind": kind, "id": format!("n-{ms}"), "text": ""});
+        // Two turns: 12 s and 3 s. The wait between them, and a request never answered, don't count.
+        let task = json!({"state": {"items": [item("user", 1_000), item("text", 5_000), item("notice", 13_000), item("user", 100_000), item("text", 103_900), item("user", 200_000)]}});
+        assert_eq!(turn_seconds(&task), 15);
+        assert_eq!(turn_seconds(&json!({"state": {"items": []}})), 0);
+        assert_eq!(turn_seconds(&json!({"state": {"items": [{"kind": "text", "id": "odd"}]}})), 0);
+    }
+
     #[test]
     fn secret_values_on_a_typed_line_are_shown_as_dots() {
         assert_eq!(veiled("docs = npx -y x || LOG=warn || secret API_KEY=sk-12 3", &[]), "docs = npx -y x || LOG=warn || secret API_KEY=••••• •");

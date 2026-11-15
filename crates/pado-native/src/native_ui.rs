@@ -1127,6 +1127,23 @@ impl Editor {
             let others = if chosen.is_some() { w.candidates(&id).map(|(rows, chosen)| rows.iter().filter(|row| Some(&row.task) != chosen.as_ref() && row.copy).count()).unwrap_or(0) } else { 0 };
             Some((id, rows, chosen, can_choose, others))
         });
+        // Its scorecard, as lines of text: (name, ahead, [(text, best in its column)]), and what the checks say overall.
+        let score_lines = comparison.as_ref().and_then(|(id, ..)| w.scorecard(id)).map(|table| {
+            use pado_board::scoring::duration;
+            let working = table.scores.iter().any(|s| s.busy);
+            let changed = table.scores.iter().filter(|s| s.files > 0).count();
+            let said = if working { "아직 작업 중인 후보가 있어 숫자가 바뀔 수 있어요".to_string() } else { match table.ahead { None => "검사로는 우열이 갈리지 않아요. 변경 내용을 보고 골라 주세요".to_string(), Some(i) if changed == 1 => format!("변경을 낸 후보는 {}뿐이에요", table.names[i]), Some(i) => format!("검사 기준으로 {}이(가) 앞서요", table.names[i]) } };
+            let rows: Vec<(String, bool, Vec<(String, bool)>)> = table.scores.iter().enumerate().map(|(i, s)| {
+                let cells = vec![
+                    (if s.danger + s.warn > 0 { format!("위험 {} · 주의 {}", s.danger, s.warn) } else { "위험 신호 없음".to_string() }, table.best[0].contains(&i)),
+                    (if s.files == 0 { "변경 없음".to_string() } else { match s.lines { Some(l) => format!("파일 {}개 · +{} −{}", s.files, l.added, l.removed), None => format!("파일 {}개", s.files) } }, table.best[1].contains(&i)),
+                    (if s.seconds > 0 { duration(s.seconds) } else { "–".to_string() }, table.best[2].contains(&i)),
+                    (match s.tokens { Some(n) => format!("토큰 {}{}", crate::workspace::count_text(n), if s.cached > 0 { format!(" · 캐시 {}", crate::workspace::count_text(s.cached)) } else { String::new() }), None => "토큰 –".to_string() }, table.best[3].contains(&i)),
+                ];
+                (table.names[i].clone(), table.ahead == Some(i), cells)
+            }).collect();
+            (said, rows)
+        });
         let (leftovers, leftover_note) = (w.leftovers.len(), w.leftover_note.clone());
         // The selected task's copy: (task, state, what the last bringing-in said, whether that was a problem).
         let copy = w.active().and_then(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["state"].as_str()?.to_string(), t["worktree"]["result"]["text"].as_str().unwrap_or("").to_string(), t["worktree"]["result"]["tone"] == "error")));
@@ -2150,6 +2167,12 @@ impl Editor {
                                 .child(div().text_size(px(12.)).text_color(c(if picked { p.ok } else if row.status == "error" { p.err } else { p.fg3 })).child(about))
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.selected = Some(open.clone()); } cx.notify(); }))
                         })))
+                        .when_some(score_lines, |v, (said, lines)| v.child(div().flex().flex_col().gap(px(3.)).pt(px(2.)).text_size(px(12.)).line_height(px(18.))
+                            .child(div().text_color(c(p.fg3)).child(format!("점수표 · {said}")))
+                            .children(lines.into_iter().enumerate().map(|(i, (name, lead, cells))| div().flex().flex_wrap().gap_x(px(10.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("후보 {} · {name}{}", i + 1, if lead { " · 앞섬" } else { "" })))
+                                .children(cells.into_iter().map(|(text, best)| div().text_color(c(if best { p.fg } else { p.fg3 })).when(best, |v| v.font_weight(FontWeight::SEMIBOLD)).child(text)))))
+                            .child(div().text_color(c(p.fg4)).child("굵은 칸은 그 항목에서 가장 나은 후보예요. '앞섬'은 위험 신호만 보고 정해요. 후보마다 테스트를 돌리거나 교차 검토를 하지는 않아요."))))
                         .when(can_choose || others > 0, |v| v.child(div().flex().items_center().gap(px(6.))
                             .when(can_choose, |v| v.child(ui::secondary("native-candidate-choose", "이 결과로 결정").tooltip(ui::tip("이 후보의 변경을 열린 폴더에 커밋 없이 가져와요. 다른 후보의 복사본은 그대로 두고, 지울지는 따로 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
