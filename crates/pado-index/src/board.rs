@@ -89,6 +89,36 @@ pub fn breaches(index: &Index, cwd: &Path, board: &Board, id: &str, before: &[(S
     plan::breaches(item, board, &reshaped)
 }
 
+/// What a change did to declarations that files outside the change take: one line to show, or
+/// None when nothing outside stands on what was reshaped or removed. `files` holds each changed
+/// file's path with its text before and after (None after: deleted). A file that was new says
+/// nothing, and a body changed under the same signature is not a change here.
+///
+/// Only what the index can read, and only users the index knows: it says where to look, not
+/// that something is broken.
+pub fn impact(index: &Index, files: &[(String, Option<String>, Option<String>)]) -> Option<String> {
+    let same = |a: &str, b: &str| a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
+    let (mut names, mut users): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for (path, before, after) in files.iter().take(CHANGED_LOOKED_AT) {
+        let Some(before) = before else { continue };
+        for change in work::changed(path, before, after.as_deref().unwrap_or("")).into_iter().filter(|c| c.was.is_some()) {
+            // Files changed along with it were brought up to date by the same work.
+            let outside: Vec<String> = index.users_of(path, &change.name).into_iter().filter(|user| !files.iter().any(|(changed, _, _)| same(changed, user))).map(String::from).collect();
+            if !outside.is_empty() {
+                names.push(format!("{}{}", change.name, if change.now.is_none() { " (없어짐)" } else { "" }));
+                users.extend(outside);
+            }
+        }
+    }
+    users.sort();
+    users.dedup();
+    if names.is_empty() {
+        return None;
+    }
+    let some = |list: &[String]| if list.len() > 3 { format!("{} 외 {}개", list[..3].join(", "), list.len() - 3) } else { list.join(", ") };
+    Some(format!("모양이 바뀌거나 없어진 {}을(를) 이 차례가 고치지 않은 파일 {}개가 가져다 써요: {}", some(&names), users.len(), some(&users)))
+}
+
 /// A check that no longer says what it said. An item was looked at (its tests, its report) with
 /// the folder as it was then; since then another item's work changed a file this one changed
 /// too, or a file whose declarations this one's files take. Each item passing on its own says
@@ -131,6 +161,28 @@ mod tests {
     }
     fn item(id: &str, status: Status, updated: u64, changed: &[&str]) -> Item {
         Item { id: id.into(), title: format!("일 {id}"), status, updated, changed: changed.iter().map(|c| c.to_string()).collect(), session: format!("s-{id}"), ..Default::default() }
+    }
+
+    #[test]
+    fn a_change_says_who_outside_it_stands_on_what_it_reshaped() {
+        let store_before = "export function load(root: string): string[] {\n  return [];\n}\nexport function save(root: string) {}\n";
+        let panel = "import { load } from \"./store\";\nexport function panel(root: string) {\n  return load(root);\n}\n";
+        let index = index(&[("src/store.ts", store_before), ("src/panel.ts", panel), ("src/other.ts", "export const other = 1;\n")]);
+        let change = |after: Option<&str>| vec![("src/store.ts".to_string(), Some(store_before.to_string()), after.map(String::from))];
+        // The signature of something another file takes changed: said, with who takes it.
+        let said = impact(&index, &change(Some("export function load(root: string, deep: boolean): string[] {\n  return [];\n}\nexport function save(root: string) {}\n"))).unwrap();
+        assert!(said.contains("load") && said.contains("파일 1개") && said.contains("src/panel.ts") && !said.contains("save"), "{said}");
+        // Removed altogether.
+        assert!(impact(&index, &change(None)).unwrap().contains("load (없어짐)"));
+        // Only the body changed, or something nobody else takes: nothing to say.
+        assert_eq!(impact(&index, &change(Some("export function load(root: string): string[] {\n  return [root];\n}\nexport function save(root: string) {}\n"))), None);
+        assert_eq!(impact(&index, &change(Some("export function load(root: string): string[] {\n  return [];\n}\nexport function save(root: string, now: boolean) {}\n"))), None);
+        // The user was changed in the same turn: brought up to date by the same work.
+        let mut both = change(Some("export function load(root: string, deep: boolean): string[] {\n  return [];\n}\n"));
+        both.push(("src\\panel.ts".to_string(), Some(panel.to_string()), Some(panel.replace("load(root)", "load(root, true)"))));
+        assert_eq!(impact(&index, &both), None);
+        // A new file says nothing.
+        assert_eq!(impact(&index, &[("src/new.ts".to_string(), None, Some("export const n = 1;\n".to_string()))]), None);
     }
 
     #[test]

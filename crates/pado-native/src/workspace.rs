@@ -86,13 +86,17 @@ const CHECK_OUTPUT: usize = 2000;
 /// check items have): how many files, the risk signals in them (pado-board's rules), and how the
 /// project's confirmed tests went. `None` when the turn changed nothing. Reads files and runs
 /// the tests: off the UI thread.
-fn turn_check(host: &dyn pado_core::Host, place: &str, tree: &str) -> Option<Value> {
+fn turn_check(host: &dyn pado_core::Host, index: &pado_index::service::Service, root: &Path, place: &str, tree: &str) -> Option<Value> {
     let changed = pado_core::checkpoint::diff(host, place, tree).ok()?;
     if changed.is_empty() {
         return None;
     }
     let looked = changed_texts(host, place, tree, &changed);
-    let findings: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().take(20).map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", pado_board::scoring::Level::Info => "info", pado_board::scoring::Level::Ok => "ok" }, "rule": f.rule, "text": f.text.chars().take(300).collect::<String>()})).collect();
+    // Who outside this turn's files stands on what it reshaped or removed (the open folder's index).
+    let texts: Vec<(String, Option<String>, Option<String>)> = looked.iter().map(|f| (f.path.clone(), f.before.clone(), f.after.clone())).collect();
+    let impact = index.with_index(root, |index| pado_index::board::impact(index, &texts)).ok().flatten();
+    let mut findings: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().take(20).map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", pado_board::scoring::Level::Info => "info", pado_board::scoring::Level::Ok => "ok" }, "rule": f.rule, "text": f.text.chars().take(300).collect::<String>()})).collect();
+    findings.extend(impact.map(|text| json!({"level": "warn", "rule": "impact", "text": text.chars().take(400).collect::<String>()})));
     // `tree`: the folder as the turn found it, so a cross review asked for later reads the same change.
     let mut check = json!({"files": changed.len(), "names": changed.iter().take(5).map(|c| c.path.clone()).collect::<Vec<_>>(), "findings": findings, "tree": tree});
     // The command the user confirmed for this project, and no other; none confirmed, none run.
@@ -3593,9 +3597,9 @@ impl Workspace {
                 if !failed && !stopped && !waiting && !self.board.items.iter().any(|i| i.session == id) {
                     if let (Some(root), Some(tree)) = (self.root.clone(), snapshot.clone()) {
                         let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
-                        let (host, task_id) = (self.host.clone(), id.clone());
+                        let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
                         std::thread::spawn(move || {
-                            if let Some(check) = turn_check(&*host, &place, &tree) {
+                            if let Some(check) = turn_check(&*host, &index, &root, &place, &tree) {
                                 host.emit("native-turn-check", json!({"task": task_id, "check": check}));
                             }
                         });
