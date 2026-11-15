@@ -1184,8 +1184,15 @@ impl Editor {
         // A new message, or another task: the conversation goes to its newest end.
         let seen = (selected.clone(), active.as_ref().and_then(|t| t["state"]["items"].as_array().map(|a| a.len())).unwrap_or(0) + working as usize);
         if view == View::Tasks && self.chat_seen != seen {
+            // Another task always starts at its newest end. More of the same conversation follows
+            // only when the reader is already there: someone who scrolled up to read, or to reach
+            // a button above, is left where they are.
+            let other_task = self.chat_seen.0 != seen.0;
+            let at_end = self.chat_scroll.max_offset().height + self.chat_scroll.offset().y <= px(80.);
             self.chat_seen = seen;
-            self.chat_scroll.scroll_to_bottom();
+            if other_task || at_end {
+                self.chat_scroll.scroll_to_bottom();
+            }
         }
         let chat_scroll = self.chat_scroll.clone();
         let talk = active.as_ref().map(|t| {
@@ -2966,6 +2973,14 @@ impl Editor {
                                             View::Tasks if overview => "Enter 고른 세션에 보내기 · 일하는 중이면 차례 뒤에 · Esc 편집기로",
                                             _ => "Enter 보내기 · Shift+Enter 줄바꿈 · Esc 편집기로",
                                         }))
+                                        // Stopping is always within reach: the conversation above scrolls.
+                                        .when(view == View::Tasks && !overview && working, |v| v.child(ui::secondary("native-stop-here", "멈추기").tooltip(ui::tip("이 작업의 에이전트를 멈춰요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                            if let Some(w) = this.workspace.as_mut() {
+                                                w.stop();
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }))))
                                         .child(
                                             div()
                                                 .id("native-send")
