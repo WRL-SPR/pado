@@ -365,6 +365,13 @@ impl Chart {
         &self.index
     }
 
+    /// Takes a file's text as the editor has it, saved or not. The index keeps it only while it
+    /// differs from what the folder holds: giving the folder's own text gives it back.
+    pub fn hold(&mut self, path: &str, text: &str) {
+        self.index.update(path, text);
+        self.graph = None;
+    }
+
     /// Remembers an edit the user just made in the editor (the index keeps the last few).
     pub fn note_edit(&mut self, edit: crate::Edit) {
         self.index.note_edit(edit);

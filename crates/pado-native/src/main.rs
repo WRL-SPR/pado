@@ -128,6 +128,9 @@ struct Editor {
     /// The file and its text at the last line completion asked for, to tell the index what was
     /// changed since. One file's text, replaced each time.
     ai_seen: Option<(PathBuf, String)>,
+    /// The other open files whose unsaved text the index was last given, so they can be given
+    /// back to what the folder holds once they are saved or closed.
+    ai_held: Vec<PathBuf>,
     ai_prompt: Option<ai::Prompt>,
     focus: FocusHandle,
     /// The open files as tabs; the active one's text is in the fields below, the others' in `parked`.
@@ -270,6 +273,7 @@ impl Editor {
             ai_changed: Instant::now(),
             ai_requested: None,
             ai_seen: None,
+            ai_held: vec![],
             ai_prompt: None,
             focus: cx.focus_handle(),
             tabs: Tabs::default(),
@@ -1050,6 +1054,9 @@ impl Editor {
         // The whole text and the cursor's line, for what the folder's index picks to go with a
         // line completion.
         let whole = (instruction.is_none() && text.len_bytes() <= 400_000).then(|| (text.to_string(), text.char_to_line(range.start.min(text.len_chars()))));
+        // Several lines are asked for only where a body is about to be written: nothing chosen,
+        // and the cursor on a line that holds nothing yet.
+        let lines = if instruction.is_none() && range.is_empty() && text.line(text.char_to_line(range.start.min(text.len_chars()))).chars().all(char::is_whitespace) { ai::MULTI_LINES } else { 1 };
         self.ai_requested = Some(stamp.clone());
         // What was changed in this file since the last request, for the index to remember.
         let edit = whole.as_ref().and_then(|(now, _)| self.ai_seen.as_ref().filter(|(path, _)| *path == stamp.path).and_then(|(_, was)| ai::changed_lines(was, now)));
@@ -1057,16 +1064,26 @@ impl Editor {
             self.ai_seen = Some((stamp.path.clone(), now.clone()));
         }
         self.suggestion = None;
+        // Other open files with unsaved text go to the index too (the first four of them), so
+        // what they define is seen as it is in the editor. Those given before and saved or
+        // closed since are given back to what the folder holds.
+        let mut others: Vec<(PathBuf, Option<String>)> = vec![];
+        if instruction.is_none() {
+            others = self.parked.iter().filter(|(path, doc)| **path != stamp.path && doc.buffer.dirty() && doc.buffer.text().len_bytes() <= 400_000).take(4).map(|(path, doc)| (path.clone(), Some(doc.buffer.text().to_string()))).collect();
+            let held: Vec<PathBuf> = others.iter().map(|(path, _)| path.clone()).collect();
+            others.extend(self.ai_held.iter().filter(|path| !held.contains(path)).map(|path| (path.clone(), None)));
+            self.ai_held = held;
+        }
         let editing_request = instruction.is_some();
         let (send, receive) = std::sync::mpsc::channel();
         // A line completion also shows the model what the folder's index picks for this cursor:
         // the definitions of the names around it, similar code. Read off the window's thread.
         let index = self.workspace.as_ref().map(|w| w.index.clone());
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
-        let around = whole.zip(index.zip(root)).map(|((whole, line), (index, root))| (index, root, stamp.path.clone(), whole, line, edit));
+        let around = whole.zip(index.zip(root)).map(|((whole, line), (index, root))| (index, root, stamp.path.clone(), whole, line, edit, others));
         std::thread::spawn(move || {
-            let extra = around.map(|(index, root, path, whole, line, edit)| ai::project_context(&index, &root, &path, &whole, line, edit)).unwrap_or_default();
-            let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction, extra));
+            let extra = around.map(|(index, root, path, whole, line, edit, others)| ai::project_context(&index, &root, &path, &whole, line, edit, others)).unwrap_or_default();
+            let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction, extra, lines));
         });
         self.ai_job = Some(receive);
         // Said only for an edit the user asked for. A line completion is asked for at every
@@ -2008,11 +2025,22 @@ impl Element for Lines {
             // would hide the text that is really there.
             if let Some((at, text)) = ghost.as_ref().filter(|(at, _)| *at >= start && *at <= start + chars && self.editor.read(cx).position(*at).0 == line) {
                 let from = shaped.x_for_index(byte_of(*at - start));
-                let ghost = window.text_system().shape_line(text.clone().into(), font_size, &[run(text.len(), 0x788496)], None);
+                // A suggestion of several lines: its first line where the cursor is, the rest on
+                // a plate under it, each with its own indentation.
+                let mut rows: Vec<ShapedLine> = vec![];
+                for row in text.split('\n').map(|row| row.trim_end_matches('\r')) {
+                    rows.push(window.text_system().shape_line(row.to_string().into(), font_size, &[run(row.len(), 0x788496)], None));
+                }
                 if *at == start + chars {
-                    let _ = ghost.paint(point(x + from, y), height, window, cx);
+                    let rest = rows.split_off(1.min(rows.len()));
+                    if let Some(first) = rows.first() {
+                        let _ = first.paint(point(x + from, y), height, window, cx);
+                    }
+                    if !rest.is_empty() {
+                        floating = Some((point(x, y + height), rest));
+                    }
                 } else {
-                    floating = Some((point(x + from, y + height), ghost));
+                    floating = Some((point(x + from, y + height), rows));
                 }
             }
             // A cursor sits at a line's end only when it really is on this line.
@@ -2025,11 +2053,14 @@ impl Element for Lines {
             shown.push((line, shaped));
         }
 
-        if let Some((at, ghost)) = floating {
-            let plate = Bounds::new(point(at.x - px(5.), at.y), size(ghost.width + px(10.), height + px(2.)));
+        if let Some((at, rows)) = floating {
+            let width = rows.iter().fold(px(0.), |widest, row| if row.width > widest { row.width } else { widest });
+            let plate = Bounds::new(point(at.x - px(5.), at.y), size(width + px(10.), height * rows.len() as f32 + px(2.)));
             window.paint_quad(fill(Bounds::new(point(plate.origin.x - px(1.), plate.origin.y - px(1.)), size(plate.size.width + px(2.), plate.size.height + px(2.))), gpui::rgb(palette.line_strong)));
             window.paint_quad(fill(plate, gpui::rgb(palette.raised)));
-            let _ = ghost.paint(point(at.x, at.y + px(1.)), height, window, cx);
+            for (i, row) in rows.iter().enumerate() {
+                let _ = row.paint(point(at.x, at.y + px(1.) + height * i as f32), height, window, cx);
+            }
         }
 
         // The scroll bar: where this screenful is in the file, and where its problems are.
