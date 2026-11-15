@@ -15,6 +15,7 @@ mod pty;
 mod registry;
 mod flows;
 mod scorecard;
+mod turncheck;
 mod library;
 mod skills;
 mod space;
@@ -101,6 +102,7 @@ pub fn run() {
             flows::flow_inputs,
             scorecard::score_table,
             scorecard::score_lines,
+            turncheck::turn_risk_signals,
             library::library_reveal_pack,
             agent::agent_start,
             agent::agent_send,

@@ -720,7 +720,9 @@ export class AgentSession {
       id,
       files.map((f) => `--- ${f.before === null ? "/dev/null" : f.path}\n+++ ${f.after === null ? "/dev/null" : f.path}\n${lineDiff(f.before ?? "", f.after ?? "")}`).join("\n"),
     );
-    this.push({ kind: "check", id, status: "checking", files: files.length, findings: riskSignals(files) });
+    // If the look itself fails, the check says so rather than showing a clean result.
+    const signals = await riskSignals(files).catch((e): GateFinding[] => [{ level: "warn", rule: "check-failed", text: `바뀐 파일을 살펴보지 못했어요: ${e}` }]);
+    this.push({ kind: "check", id, status: "checking", files: files.length, findings: signals });
     const impact = await this.impactFinding(files);
     if (impact) this.patchCheck(id, (c) => ({ findings: [...c.findings, impact] }));
     const info = await gate.testInfo(this.cwd).catch(() => null);
