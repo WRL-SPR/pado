@@ -232,6 +232,113 @@ pub fn advise(record: &[Outcome], title: &str, files: &[String], candidates: &[S
     rank(&Work { title, files: &files }, &agents, record).into_iter().find(|a| a.agent == chosen.candidate)
 }
 
+/// A piece of work that could start now.
+pub struct Open<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    /// The files and folders it may touch; none means it may touch anything.
+    pub files: &'a [String],
+}
+
+/// A piece of work an agent has now (being done, or waiting for the user's look).
+pub struct Busy<'a> {
+    pub id: &'a str,
+    pub agent: &'a str,
+    pub files: &'a [String],
+}
+
+/// Several pieces of work given out at once: who gets which, and what waits and why.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shared {
+    /// (work, agent), in the order the work was given.
+    pub given: Vec<(String, String)>,
+    /// (work, why it waits, in the user's words).
+    pub held: Vec<(String, String)>,
+}
+
+/// The most pieces of work started by one sharing-out.
+pub const SHARE_MOST: usize = 3;
+
+/// Gives the work that could start now to the agents that can take it, as many pieces as can
+/// run side by side: asked of `decision`'s engine, so the same rules hold as for one piece. An
+/// agent takes one piece at a time, two pieces that may touch the same files (or one with no
+/// range) do not run together, and at most [`SHARE_MOST`] start at once. Where the folder's
+/// record knows the agents apart, the better one for the kind of work gets it; where it does
+/// not, they are taken as they were given. Nothing is started here: the caller shows the result
+/// and starts what the user accepts.
+pub fn share(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String]) -> Result<Shared, String> {
+    use crate::decision::{plan, Candidate, Judge, Policy, State, Status, Task};
+    let inside = |files: &[String]| files.iter().all(|f| {
+        let f = f.replace('\\', "/");
+        !f.trim().is_empty() && !f.starts_with('/') && !f.contains(':') && !f.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    });
+    let task = |id: &str, request: &str, files: &[String], status: Status, candidate: Option<&str>| Task {
+        id: id.to_string(),
+        request: if request.trim().is_empty() { "work".into() } else { short(request, 200) },
+        context: String::new(),
+        capabilities: vec![],
+        permissions: vec![],
+        files: files.to_vec(),
+        writes: true,
+        after: vec![],
+        status,
+        attempts: 0,
+        failed_candidates: vec![],
+        candidate: candidate.map(String::from),
+        run_id: candidate.map(|_| id.to_string()),
+    };
+    let mut out = Shared::default();
+    // The engine takes sixteen pieces and sixteen agents: what is going on comes first, since
+    // new work must not collide with it.
+    let busy: Vec<&Busy> = busy.iter().filter(|b| !b.id.is_empty() && !b.agent.trim().is_empty()).take(8).collect();
+    let mut tasks: Vec<Task> = busy.iter().map(|b| task(b.id, "work", if inside(b.files) { b.files } else { &[] }, Status::Running, Some(b.agent))).collect();
+    for o in open {
+        if tasks.iter().any(|t| t.id == o.id) || o.id.is_empty() {
+            continue;
+        }
+        if !inside(o.files) {
+            out.held.push((o.id.to_string(), "범위가 폴더 안의 경로가 아니에요".into()));
+        } else if tasks.len() >= 16 {
+            out.held.push((o.id.to_string(), "한 번에 살필 수 있는 수를 넘었어요. 다음에 나눠요".into()));
+        } else {
+            tasks.push(task(o.id, o.title, o.files, Status::Pending, None));
+        }
+    }
+    let mut names: Vec<&str> = vec![];
+    for agent in agents.iter().map(String::as_str).chain(busy.iter().map(|b| b.agent)) {
+        if !agent.trim().is_empty() && !names.contains(&agent) && names.len() < 16 {
+            names.push(agent);
+        }
+    }
+    let candidates: Vec<Candidate> = names.iter().map(|agent| Candidate {
+        id: agent.to_string(),
+        agent: agent.to_string(),
+        model: "default".into(),
+        description: String::new(),
+        capabilities: vec![],
+        permissions: vec![],
+        // An agent only known from the work it has is not one to give more to.
+        available: agents.iter().any(|a| a == agent),
+        capacity: 1,
+        cost: 0,
+    }).collect();
+    let going = busy.len();
+    let state = State { revision: 0, context: String::new(), budget: 0, max_parallel: (going + SHARE_MOST).min(16), max_attempts: 1, granted: vec![], tasks, candidates };
+    let judgments = ByRecord(record).judge(&state)?;
+    // Any agent may take any work: the record only orders them where it knows something.
+    let planned = plan(&state, &judgments, &Policy { min_suitability: 0.0, min_sufficiency: 0.0 })?;
+    out.given = state.tasks.iter().filter_map(|t| planned.assignments.iter().find(|a| a.task == t.id).map(|a| (a.task.clone(), a.candidate.clone()))).collect();
+    for hold in planned.held.iter().filter(|h| !busy.iter().any(|b| b.id == h.task)) {
+        let why = if !state.candidates.iter().any(|c| c.available) {
+            "쓸 수 있는 에이전트가 없어요"
+        } else {
+            "지금은 자리가 없어요: 에이전트가 모두 일하고 있거나, 같은 파일을 건드릴 수 있는 일이 먼저 가요"
+        };
+        out.held.push((hold.task.clone(), why.into()));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +410,47 @@ mod tests {
         let level: Vec<Outcome> = (0..4).flat_map(|_| [outcome("codex", true, &[]), outcome("claude", true, &[])]).collect();
         assert!(named(&level, &who[..2]).is_none() && named(&record, &[]).is_none());
         assert_eq!(advise(&record, "", &["C:/abs.tsx".to_string(), "../up.tsx".to_string()], &who).map(|a| (a.agent, a.alike)), Some(("claude".to_string(), 0)));
+    }
+
+    /// Several pieces at once: one to an agent, no two that may touch the same files, and what
+    /// is already going on is not collided with.
+    #[test]
+    fn work_is_shared_out_to_as_many_agents_as_can_run_side_by_side() {
+        let files = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<String>>();
+        let (ui, api, docs, same, any) = (files(&["src/ui"]), files(&["src/api"]), files(&["docs"]), files(&["src/ui/panel.tsx"]), files(&[]));
+        let agents = ["codex".to_string(), "claude".to_string(), "opencode".to_string()];
+        let open = [Open { id: "a", title: "패널", files: &ui }, Open { id: "b", title: "API", files: &api }, Open { id: "c", title: "문서", files: &docs }, Open { id: "d", title: "패널 단추", files: &same }];
+        let shared = share(&[], &open, &[], &agents).unwrap();
+        // Three run side by side, each with an agent of its own; the fourth touches the first's files.
+        assert_eq!(shared.given, [("a".to_string(), "codex".to_string()), ("b".to_string(), "claude".to_string()), ("c".to_string(), "opencode".to_string())]);
+        assert_eq!(shared.held.len(), 1);
+        assert!(shared.held[0].0 == "d" && shared.held[0].1.contains("자리가 없어요"));
+        // An agent that has work takes no more, and work on the same files as what is going on waits.
+        let going = [Busy { id: "x", agent: "codex", files: &ui }];
+        let shared = share(&[], &open, &going, &agents).unwrap();
+        assert_eq!(shared.given, [("b".to_string(), "claude".to_string()), ("c".to_string(), "opencode".to_string())]);
+        assert_eq!(shared.held.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+        // Work with no range may touch anything: it goes alone.
+        let loose = [Open { id: "n", title: "아무 데나", files: &any }, Open { id: "b", title: "API", files: &api }];
+        let shared = share(&[], &loose, &[], &agents).unwrap();
+        assert_eq!(shared.given.len(), 1);
+        // The record orders the agents where it knows them: the one good at this kind of file gets it.
+        let mut record: Vec<Outcome> = (0..5).map(|_| outcome("claude", true, &["src/ui/a.tsx"])).collect();
+        record.extend((0..5).map(|_| outcome("codex", false, &["src/ui/b.tsx"])));
+        let shared = share(&record, &[Open { id: "d", title: "패널 단추", files: &same }], &[], &agents).unwrap();
+        assert_eq!(shared.given, [("d".to_string(), "claude".to_string())]);
+        // Nobody to give to, a range outside the folder, and more than can be looked at: said, not failed.
+        let shared = share(&[], &open[..1], &[], &[]).unwrap();
+        assert!(shared.given.is_empty() && shared.held[0].1.contains("에이전트가 없어요"));
+        let outside = files(&["../elsewhere"]);
+        let shared = share(&[], &[Open { id: "o", title: "밖", files: &outside }], &[], &agents).unwrap();
+        assert!(shared.given.is_empty() && shared.held[0].1.contains("폴더 안의 경로"));
+        let many: Vec<String> = (0..20).map(|n| format!("m{n}")).collect();
+        let ranges: Vec<Vec<String>> = (0..20).map(|n| files(&[&format!("part{n}")])).collect();
+        let lots: Vec<Open> = many.iter().zip(&ranges).map(|(id, files)| Open { id, title: "일", files }).collect();
+        let shared = share(&[], &lots, &[], &agents).unwrap();
+        assert_eq!((shared.given.len(), shared.held.len()), (SHARE_MOST, 17));
+        assert!(shared.held.iter().any(|(_, why)| why.contains("다음에 나눠요")));
     }
 
     #[test]

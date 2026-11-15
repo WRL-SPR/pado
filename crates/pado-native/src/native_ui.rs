@@ -1175,6 +1175,11 @@ impl Editor {
         let goal_mode = w.goal_mode;
         let planning = w.planning.is_some();
         let plan_problems = w.plan_problems.clone();
+        // Sharing the waiting work out is offered once there is something to share and someone
+        // to share it among; what was worked out is shown before anything starts.
+        let can_share = w.board.items.iter().filter(|i| i.status == "todo").count() >= 2 && w.installed.iter().filter(|(_, ready)| *ready).count() >= 2;
+        let share_pending = w.share_pending;
+        let share_view = w.share.as_ref().map(|share| (share.given.iter().map(|(_, title, agent, _)| format!("{title} → {}", crate::acp::label(agent))).collect::<Vec<_>>(), share.held.iter().map(|(title, why)| format!("{title} · {why}")).collect::<Vec<_>>()));
         let agent = w.agent.clone();
         // What it is called on screen: a registered agent's label rather than its id.
         let agent_name = crate::acp::label(&agent);
@@ -2312,7 +2317,17 @@ impl Editor {
                             if let Some(w) = this.workspace.as_mut() { w.goal_mode = true; w.ranging = None; w.returning = None; w.input = Some(ai::Prompt::default()); w.typing = true; w.adding_agent = false; }
                             window.focus(&this.native_input_focus); cx.notify();
                         })))
-                        .child(ui::secondary("native-plan-refresh", "계획 검사").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.check_plan(None) { w.error = e; } } cx.notify(); }))))
+                        .child(ui::secondary("native-plan-refresh", "계획 검사").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { if let Err(e) = w.check_plan(None) { w.error = e; } } cx.notify(); })))
+                        .when(can_share, |v| v.child(ui::secondary("native-share-out", if share_pending { "나누는 중…" } else { "한꺼번에 나누기" }).tooltip(ui::tip("지금 시작할 수 있는 일을 에이전트들에게 나눠요: 에이전트마다 하나씩, 같은 파일을 건드릴 수 있는 일은 함께 가지 않아요 (한 번에 셋까지). 누구에게 무엇이 갈지 먼저 보여 줘요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { match w.share_out() { Ok(()) => w.error.clear(), Err(e) => w.error = e } } cx.notify(); })))))
+                    .when_some(share_view, |v, (given, held)| v.child(ui::card().gap(px(6.))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(if given.is_empty() { "지금 넘길 수 있는 일이 없어요".to_string() } else { format!("이렇게 {}개를 함께 넘겨요", given.len()) }))
+                        .children(given.iter().map(|line| div().text_size(px(12.5)).line_height(px(19.)).child(line.clone())))
+                        .when(!held.is_empty(), |v| v.child(div().pt(px(2.)).text_size(px(12.)).text_color(c(p.fg3)).child(format!("기다리는 일 {}개", held.len()))))
+                        .children(held.iter().take(8).map(|line| div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg3)).child(line.clone())))
+                        .when(held.len() > 8, |v| v.child(div().text_size(px(12.)).text_color(c(p.fg4)).child(format!("… 그 밖에 {}개", held.len() - 8))))
+                        .child(div().flex().gap(px(6.)).pt(px(2.))
+                            .when(!given.is_empty(), |v| v.child(ui::primary("native-share-start", "이대로 넘기기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.error.clear(); if let Err(e) = w.share_start() { w.error = e; } } cx.notify(); }))))
+                            .child(ui::secondary("native-share-drop", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.share = None; } cx.notify(); }))))))
                     .when(goal_mode, |v| v.child(ui::muted(format!("{}에게 해도 지도를 붙여 읽기 전용으로 계획을 청해요. 만든 일은 '결정했어요'를 눌러야 시작해요.", agent))))
                     .when(planning, |v| v.child(ui::muted("계획을 기다리는 중이에요… 작업 탭에서 대화를 보거나 중지할 수 있어요.")))
                     // An item with no range is one line for all of them, and the rest stop at five cards:

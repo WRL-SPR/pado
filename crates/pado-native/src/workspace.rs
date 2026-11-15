@@ -81,6 +81,17 @@ pub fn veiled(line: &str, secret_names: &[String]) -> String {
 const REVIEW_FILES: usize = 40;
 const REVIEW_DIFF: usize = 12_000;
 
+/// The board's waiting work shared out among the agents, shown before anything starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShareOut {
+    /// The board as it was when this was worked out: it is not started on a board that changed.
+    stamp: String,
+    /// (item, its title, the agent it would go to, what Pado read of the code for it).
+    pub given: Vec<(String, String, String, String)>,
+    /// (the item's title, why it waits).
+    pub held: Vec<(String, String)>,
+}
+
 /// One changed file in the review of a task's last turn.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct ReviewFile {
@@ -511,6 +522,10 @@ pub struct Workspace {
     pub plan_problems: Vec<Value>,
     plan_stamp: String,
     plan_pending: bool,
+    /// The last sharing-out worked out and not yet started or dropped, and whether one is being
+    /// worked out now.
+    pub share: Option<ShareOut>,
+    pub share_pending: bool,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -956,6 +971,8 @@ impl Workspace {
             plan_problems: vec![],
             plan_stamp: String::new(),
             plan_pending: false,
+            share: None,
+            share_pending: false,
         };
         let registered = pado_core::registry::load(&*this.host);
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
@@ -2784,7 +2801,80 @@ impl Workspace {
     pub fn assign(&mut self, id: &str) -> Result<(), String> {
         self.check_plan(Some(id.into()))
     }
-    fn assign_checked(&mut self, id: &str, code: &str) -> Result<(), String> {
+    /// Works out who would get which of the board's waiting items if they were handed out now,
+    /// as many as can run side by side (`pado_core::dispatch::share`: one item to an agent, no
+    /// two that may touch the same files). Nothing starts: the result is shown, and
+    /// [`Self::share_start`] starts it when the user says so. Items with a session profile of
+    /// their own are left for the user to hand over, and so are those the plan check stops.
+    pub fn share_out(&mut self) -> Result<(), String> {
+        if self.share_pending || self.plan_pending {
+            return Err("계획을 검사하는 중이에요. 잠시 뒤 다시 눌러 주세요".into());
+        }
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        let board = recast::<_, pado_board::Board>(&self.board)?;
+        let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
+        let agents: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        // What is being worked on, with the agent that has it.
+        let going: Vec<(String, String, Vec<String>)> = self.board.items.iter().filter(|i| i.status == "doing" || i.status == "review").filter_map(|i| {
+            let kind = self.tasks.iter().find(|t| t["id"] == i.session.as_str()).and_then(|t| t["agent"]["kind"].as_str())?;
+            Some((i.id.clone(), kind.to_string(), i.files.clone()))
+        }).collect();
+        let record = self.dispatch.clone();
+        let (index, host) = (self.index.clone(), self.host.clone());
+        self.share_pending = true;
+        self.share = None;
+        std::thread::spawn(move || {
+            let result = index.with_index(&root, |index| -> Result<Value, String> {
+                let problems = pado_board::plan::check(&board, &pado_index::board::facts(index, &board));
+                let waiting: Vec<&pado_board::Item> = board.items.iter().filter(|i| i.status == pado_board::Status::Todo && pado_board::rules::is_ready(i, &board)).collect();
+                let mut held: Vec<Value> = vec![];
+                let mut open = vec![];
+                for item in &waiting {
+                    if !item.profile.is_empty() {
+                        held.push(json!({"id": item.id, "why": "세션 프로필이 정해진 일이에요. 카드에서 직접 넘겨 주세요"}));
+                    } else if let Some(stop) = plan_stop(&problems, &item.id) {
+                        held.push(json!({"id": item.id, "why": stop}));
+                    } else {
+                        open.push(pado_core::dispatch::Open { id: &item.id, title: &item.title, files: &item.files });
+                    }
+                }
+                let busy: Vec<pado_core::dispatch::Busy> = going.iter().map(|(id, agent, files)| pado_core::dispatch::Busy { id, agent, files }).collect();
+                let shared = pado_core::dispatch::share(&record, &open, &busy, &agents)?;
+                let given: Vec<Value> = shared.given.iter().filter_map(|(id, agent)| {
+                    let item = board.item(id)?;
+                    Some(json!({"id": id, "agent": agent, "code": pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))}))
+                }).collect();
+                held.extend(shared.held.iter().map(|(id, why)| json!({"id": id, "why": why})));
+                Ok(json!({"given": given, "held": held, "waiting": waiting.len()}))
+            }).and_then(|inner| inner);
+            host.emit("native-share", json!({"stamp": stamp, "result": result.as_ref().ok(), "error": result.as_ref().err()}));
+        });
+        Ok(())
+    }
+    /// Starts the sharing-out that was shown: each item goes to its agent as if handed over one
+    /// by one, with the board's own rules checked again for each. Returns how many started; what
+    /// could not start is said in `error` and stays on the board as it was.
+    pub fn share_start(&mut self) -> Result<usize, String> {
+        let share = self.share.take().ok_or("나눈 것이 없어요. 다시 나눠 주세요")?;
+        let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+        if stamp != share.stamp {
+            return Err("나누는 동안 작업판이 바뀌었어요. 다시 나눠 주세요".into());
+        }
+        let (mut started, mut failed) = (0, vec![]);
+        for (id, title, agent, code) in &share.given {
+            match self.assign_checked(id, code, Some(agent)) {
+                Ok(()) => started += 1,
+                Err(error) => failed.push(format!("{title}: {error}")),
+            }
+        }
+        if !failed.is_empty() {
+            self.error = failed.join(" · ");
+        }
+        Ok(started)
+    }
+    /// `agent`: the agent to give it to instead of the one chosen for new tasks (a sharing-out
+    /// names one for each item); an item's own session profile still comes first.
+    fn assign_checked(&mut self, id: &str, code: &str, agent: Option<&str>) -> Result<(), String> {
         let b: pado_board::Board =
             serde_json::from_value(serde_json::to_value(&self.board).unwrap())
                 .map_err(|e| e.to_string())?;
@@ -2826,8 +2916,13 @@ impl Workspace {
         let title: String = item.title.chars().take(28).collect();
         self.selected = None;
         let previous = std::mem::replace(&mut self.profile, item.profile.clone());
+        // For this one start only: the user's choice for new tasks is put back, and not saved over.
+        let chosen = agent.map(|agent| std::mem::replace(&mut self.agent, agent.to_string()));
         let sent = self.send(prompt);
         self.profile = previous;
+        if let Some(chosen) = chosen {
+            self.agent = chosen;
+        }
         sent?;
         // The work is known by what it is for, not by the first words of Pado's own brief.
         if let Some(task) = self.selected.clone().and_then(|id| self.tasks.iter_mut().find(|t| t["id"] == id.as_str())) {
@@ -3282,6 +3377,23 @@ impl Workspace {
                 } else { self.error = format!("계획 안내문을 만들지 못했어요: {}", p["error"]); }
                 continue;
             }
+            if event == "native-share" {
+                self.share_pending = false;
+                let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+                if p["stamp"].as_str() != Some(&stamp) {
+                    self.error = "나누는 동안 작업판이 바뀌었어요. 다시 나눠 주세요".into();
+                    continue;
+                }
+                if let Some(error) = p["error"].as_str() {
+                    self.error = format!("일을 나누지 못했어요: {error}");
+                    continue;
+                }
+                let title = |id: &str| self.board.items.iter().find(|i| i.id == id).map(|i| i.title.clone()).unwrap_or_default();
+                let given = p["result"]["given"].as_array().into_iter().flatten().filter_map(|g| Some((g["id"].as_str()?.to_string(), title(g["id"].as_str()?), g["agent"].as_str()?.to_string(), g["code"].as_str().unwrap_or("").to_string()))).collect();
+                let held = p["result"]["held"].as_array().into_iter().flatten().filter_map(|h| Some((title(h["id"].as_str()?), h["why"].as_str()?.to_string()))).collect();
+                self.share = Some(ShareOut { stamp, given, held });
+                continue;
+            }
             if event == "native-plan-check" {
                 self.plan_pending = false;
                 let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
@@ -3294,7 +3406,7 @@ impl Workspace {
                 self.plan_problems = p["result"]["problems"].as_array().cloned().unwrap_or_default();
                 if let Some(id) = p["assign"].as_str() {
                     if let Some(stop) = p["result"]["stop"].as_str() { self.error = stop.into(); }
-                    else if let Err(error) = self.assign_checked(id, p["result"]["code"].as_str().unwrap_or("")) { self.error = error; }
+                    else if let Err(error) = self.assign_checked(id, p["result"]["code"].as_str().unwrap_or(""), None) { self.error = error; }
                 }
                 continue;
             }
