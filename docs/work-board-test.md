@@ -8,7 +8,7 @@
 
 | 무엇 | 명령 | 통과 수 |
 |---|---|---|
-| 화면 쪽 규칙 | `node --test src/agents/boardLogic.test.ts src/agents/scoring.test.ts` | 24 |
+| 화면 쪽 규칙 | `node --test src/agents/boardLogic.test.ts` (점수표 규칙은 2026-11-15부터 `crates/pado-board`에만 있어요) | 22 |
 | 작업판 규칙 | `cargo test` (`crates/pado-board`에서) | 33 |
 | 코드 색인 | `cargo test` (`crates/pado-index`에서) | 30 |
 | 앱의 작업판 저장 | `cargo test board::` (`src-tauri`에서) | 7 |
