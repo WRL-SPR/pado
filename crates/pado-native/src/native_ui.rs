@@ -1554,7 +1554,10 @@ impl Editor {
         let plan_problems = w.plan_problems.clone();
         // Sharing the waiting work out is offered once there is something to share and someone
         // to share it among; what was worked out is shown before anything starts.
-        let can_share = w.board.items.iter().filter(|i| i.status == "todo").count() >= 2 && w.installed.iter().filter(|(_, ready)| *ready).count() >= 2;
+        // An item an agent stopped on with an error counts too: it can go to another agent, and
+        // one such item is reason enough to offer it.
+        let stopped_on = w.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work").count();
+        let can_share = (stopped_on >= 1 || w.board.items.iter().filter(|i| i.status == "todo").count() >= 2) && w.installed.iter().filter(|(_, ready)| *ready).count() >= 2;
         let share_pending = w.share_pending;
         let share_view = w.share.as_ref().map(|share| (share.given.iter().map(|(_, title, agent, _)| format!("{title} → {}", crate::acp::label(agent))).collect::<Vec<_>>(), share.held.iter().map(|(title, why)| format!("{title} · {why}")).collect::<Vec<_>>()));
         let agent = w.agent.clone();

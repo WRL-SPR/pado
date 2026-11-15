@@ -587,6 +587,12 @@ pub struct Workspace {
     /// worked out now.
     pub share: Option<ShareOut>,
     pub share_pending: bool,
+    /// The sharing-out being worked out was asked for by the flow's "다음 일 자동": it starts
+    /// as soon as it is known, without being shown first.
+    share_auto: bool,
+    /// (board item, agent) for each time an agent stopped with an error on an item, so the item
+    /// is not given to that agent again. Kept while the window is open, the last 200.
+    share_failed: Vec<(String, String)>,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -1070,6 +1076,8 @@ impl Workspace {
             plan_pending: false,
             share: None,
             share_pending: false,
+            share_auto: false,
+            share_failed: vec![],
         };
         let registered = pado_core::registry::load(&*this.host);
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
@@ -3005,7 +3013,20 @@ impl Workspace {
         let root = self.root.clone().ok_or("폴더 없음")?;
         let board = recast::<_, pado_board::Board>(&self.board)?;
         let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
-        let agents: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        // The agent chosen for new tasks comes first: where the record knows no difference, it is
+        // the one that gets the work, as it did before work was shared out.
+        let mut agents: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        agents.sort_by_key(|id| *id != self.agent);
+        // Who stopped on what: what was seen while this window was open, and for an item still
+        // stopped from before, the agent of the work it was given to.
+        let mut failed = self.share_failed.clone();
+        for item in self.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work") {
+            if let Some(kind) = self.tasks.iter().find(|t| t["id"] == item.session.as_str()).and_then(|t| t["agent"]["kind"].as_str()) {
+                if !failed.iter().any(|(id, agent)| *id == item.id && agent == kind) {
+                    failed.push((item.id.clone(), kind.to_string()));
+                }
+            }
+        }
         // What is being worked on, with the agent that has it.
         let going: Vec<(String, String, Vec<String>)> = self.board.items.iter().filter(|i| i.status == "doing" || i.status == "review").filter_map(|i| {
             let kind = self.tasks.iter().find(|t| t["id"] == i.session.as_str()).and_then(|t| t["agent"]["kind"].as_str())?;
@@ -3018,7 +3039,9 @@ impl Workspace {
         std::thread::spawn(move || {
             let result = index.with_index(&root, |index| -> Result<Value, String> {
                 let problems = pado_board::plan::check(&board, &pado_index::board::facts(index, &board));
-                let waiting: Vec<&pado_board::Item> = board.items.iter().filter(|i| i.status == pado_board::Status::Todo && pado_board::rules::is_ready(i, &board)).collect();
+                // What could start: items waiting with nothing in their way, and items an agent
+                // stopped on with an error, which may go to another agent.
+                let waiting: Vec<&pado_board::Item> = board.items.iter().filter(|i| (i.status == pado_board::Status::Todo && pado_board::rules::is_ready(i, &board)) || (i.status == pado_board::Status::Blocked && i.stopped == Some(pado_board::Stage::Work))).collect();
                 let mut held: Vec<Value> = vec![];
                 let mut open = vec![];
                 for item in &waiting {
@@ -3031,7 +3054,7 @@ impl Workspace {
                     }
                 }
                 let busy: Vec<pado_core::dispatch::Busy> = going.iter().map(|(id, agent, files)| pado_core::dispatch::Busy { id, agent, files }).collect();
-                let shared = pado_core::dispatch::share(&record, &open, &busy, &agents)?;
+                let shared = pado_core::dispatch::share_again(&record, &open, &busy, &agents, &failed)?;
                 let given: Vec<Value> = shared.given.iter().filter_map(|(id, agent)| {
                     let item = board.item(id)?;
                     Some(json!({"id": id, "agent": agent, "code": pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))}))
@@ -3054,9 +3077,23 @@ impl Workspace {
         }
         let (mut started, mut failed) = (0, vec![]);
         for (id, title, agent, code) in &share.given {
+            // An item an agent stopped on goes back to waiting first, as it was before it was
+            // handed over; if it cannot start after all it stays as it was.
+            let stopped = self.board.items.iter().find(|i| i.id == *id && i.status == "blocked").cloned();
+            if let Some(item) = self.board.items.iter_mut().find(|i| i.id == *id && i.status == "blocked") {
+                item.status = "todo".into();
+                item.session.clear();
+                item.reason.clear();
+                item.stopped.clear();
+            }
             match self.assign_checked(id, code, Some(agent)) {
                 Ok(()) => started += 1,
-                Err(error) => failed.push(format!("{title}: {error}")),
+                Err(error) => {
+                    if let (Some(was), Some(item)) = (stopped, self.board.items.iter_mut().find(|i| i.id == *id)) {
+                        *item = was;
+                    }
+                    failed.push(format!("{title}: {error}"));
+                }
             }
         }
         if !failed.is_empty() {
@@ -3466,19 +3503,25 @@ impl Workspace {
     /// being asked. Not past the review queue's limit, and never an item that clashes with work
     /// in progress. Here the next item gets a session of its own.
     fn hand_next(&mut self) {
-        if !self.flow.auto_next || !self.busy.is_empty() {
+        if !self.flow.auto_next {
             return;
         }
         let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) else { return };
-        let Some(next) = pado_board::rules::next_for(&board, None).map(|i| (i.id.clone(), i.title.clone())) else { return };
+        if pado_board::rules::next_for(&board, None).is_none() {
+            return;
+        }
         if pado_board::review::queue_full(&board, &flow) {
             self.note_hold();
-            self.error = format!("확인을 기다리는 일이 {}개라서 다음 일 '{}'을(를) 자동으로 넘기지 않았어요. 확인한 뒤에 넘겨 주세요.", flow.review_limit, next.1);
+            self.error = format!("확인을 기다리는 일이 {}개라서 다음 일을 자동으로 넘기지 않았어요. 확인한 뒤에 넘겨 주세요.", flow.review_limit);
             let _ = self.save_board();
             return;
         }
-        if let Err(error) = self.assign(&next.0) {
-            self.error = format!("다음 일 '{}'을(를) 넘기지 못했어요. {error}", next.1);
+        // The free places are filled by the same sharing-out the board's button asks for: one
+        // item to an agent, nothing that may touch the files of work going on.
+        match self.share_out() {
+            Ok(()) => self.share_auto = true,
+            // One is being worked out already: that one will find this item too.
+            Err(_) => {}
         }
     }
     /// Whether the next ready item is handed out when one closes. Turning it on has Pado do more
@@ -3680,6 +3723,14 @@ impl Workspace {
                 let given = p["result"]["given"].as_array().into_iter().flatten().filter_map(|g| Some((g["id"].as_str()?.to_string(), title(g["id"].as_str()?), g["agent"].as_str()?.to_string(), g["code"].as_str().unwrap_or("").to_string()))).collect();
                 let held = p["result"]["held"].as_array().into_iter().flatten().filter_map(|h| Some((title(h["id"].as_str()?), h["why"].as_str()?.to_string()))).collect();
                 self.share = Some(ShareOut { stamp, given, held });
+                // Asked for by "다음 일 자동": the user turned that on, so it starts without
+                // being shown, and what waits is not left on screen as a question.
+                if std::mem::take(&mut self.share_auto) {
+                    if let Err(error) = self.share_start() {
+                        self.error = error;
+                    }
+                    self.share = None;
+                }
                 continue;
             }
             if event == "native-plan-check" {
@@ -4353,6 +4404,7 @@ impl Workspace {
                 );
                 let run_tests = !failed && said_done && self.board.items.iter().any(|i| i.session == id && i.status == "doing" && i.tests);
                 let mut waiting = false;
+                let failed_kind = task["agent"]["kind"].as_str().unwrap_or("").to_string();
                 for item in self
                     .board
                     .items
@@ -4360,6 +4412,13 @@ impl Workspace {
                     .filter(|i| i.session == id && i.status == "doing")
                 {
                     if failed {
+                        // Remembered, so the item is not given to the same agent again. A stop
+                        // the user asked for is not the agent's failure.
+                        if !stopped && !failed_kind.is_empty() {
+                            self.share_failed.push((item.id.clone(), failed_kind.clone()));
+                            let extra = self.share_failed.len().saturating_sub(200);
+                            self.share_failed.drain(..extra);
+                        }
                         item.status = "blocked".into();
                         item.stopped = "work".into();
                         item.reason = "에이전트가 오류로 멈췄어요. 대화에서 무슨 일인지 확인해 주세요.".into();
