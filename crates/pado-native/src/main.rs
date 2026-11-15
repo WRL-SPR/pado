@@ -1006,10 +1006,21 @@ impl Editor {
         let prefix = text.slice(range.start.saturating_sub(6000)..range.start).to_string();
         let selected = text.slice(range.clone()).to_string();
         let suffix = text.slice(range.end..(range.end+2000).min(text.len_chars())).to_string();
+        // The whole text and the cursor's line, for what the folder's index picks to go with a
+        // line completion.
+        let whole = instruction.is_none().then(|| (text.to_string(), text.char_to_line(range.start.min(text.len_chars()))));
         self.ai_requested = Some(stamp.clone());
         self.suggestion = None;
         let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction)); });
+        // A line completion also shows the model what the folder's index picks for this cursor:
+        // the definitions of the names around it, similar code. Read off the window's thread.
+        let index = self.workspace.as_ref().map(|w| w.index.clone());
+        let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+        let around = whole.zip(index.zip(root)).map(|((whole, line), (index, root))| (index, root, stamp.path.clone(), whole, line));
+        std::thread::spawn(move || {
+            let extra = around.map(|(index, root, path, whole, line)| ai::project_context(&index, &root, &path, &whole, line)).unwrap_or_default();
+            let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction, extra));
+        });
         self.ai_job = Some(receive);
         self.note = "AI 제안 요청 중… 계속 편집할 수 있어요".into();
         cx.notify();
