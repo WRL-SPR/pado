@@ -2489,13 +2489,14 @@ impl Editor {
             })
             .when(view == View::Review, |v| {
                 let (some, whole) = (!review_files.is_empty(), revert_armed.as_deref() == Some(""));
+                let any_later = review_files.iter().any(|file| file.later);
                 v.child(div().flex().items_center().gap(px(6.)).child(ui::secondary("native-review-refresh", "변경 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.request_review();
                     }
                     cx.notify();
                 })))
-                .when(some, |v| v.child(ui::secondary("native-review-revert-all", if whole { "한 번 더 누르면 모두 되돌려요" } else { "차례 전체 되돌리기" }).tooltip(ui::tip("이 차례가 바꾼 파일을 모두 차례 전으로 돌려요. 바로 뒤에 취소할 수 있어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                .when(some, |v| v.child(ui::secondary("native-review-revert-all", if whole && any_later { "뒤에 고친 것도 사라져요 · 한 번 더" } else if whole { "한 번 더 누르면 모두 되돌려요" } else { "차례 전체 되돌리기" }).tooltip(ui::tip("이 차례가 바꾼 파일을 모두 차례 전으로 돌려요. 바로 뒤에 취소할 수 있어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         match w.revert_turn() {
                             Ok(()) => w.error.clear(),
@@ -2522,8 +2523,8 @@ impl Editor {
                     div().flex().flex_col().gap(px(5.))
                         .child(div().flex().items_center().gap(px(8.))
                             .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(file.path.clone()))
-                            .child(div().flex_none().text_size(px(11.5)).text_color(c(p.fg3)).child(what))
-                            .child(ui::secondary(("native-review-revert", i), if armed { "한 번 더 누르면 되돌려요" } else { "이 파일 되돌리기" }).tooltip(ui::tip(match file.status.as_str() { "A" => "이 차례가 만든 파일을 지워요. 바로 뒤에 취소할 수 있어요", "D" => "이 차례가 지운 파일을 되살려요. 바로 뒤에 취소할 수 있어요", _ => "이 파일을 차례 전의 내용으로 돌려요. 바로 뒤에 취소할 수 있어요" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            .child(div().flex_none().text_size(px(11.5)).text_color(c(if file.later { p.warn } else { p.fg3 })).child(if file.later { format!("{what} · 뒤에 또 바뀜") } else { what.to_string() }))
+                            .child(ui::secondary(("native-review-revert", i), if armed && file.later { "뒤에 고친 것도 사라져요 · 한 번 더" } else if armed { "한 번 더 누르면 되돌려요" } else { "이 파일 되돌리기" }).tooltip(ui::tip(match file.status.as_str() { "A" => "이 차례가 만든 파일을 지워요. 바로 뒤에 취소할 수 있어요", "D" => "이 차례가 지운 파일을 되살려요. 바로 뒤에 취소할 수 있어요", _ => "이 파일을 차례 전의 내용으로 돌려요. 바로 뒤에 취소할 수 있어요" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     match w.revert_file(&path) {
                                         Ok(()) => w.error.clear(),

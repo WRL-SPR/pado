@@ -146,18 +146,27 @@ pub fn restore(host: &dyn Host, root: &str, tree: &str) -> Result<Restored, Stri
     Ok(Restored { undo, files })
 }
 
-/// Puts one file back to how the snapshot `tree` has it: its old bytes, or gone when the snapshot
-/// didn't have it. `rel` is relative to the folder. Returns a snapshot of the folder as it was
-/// just before, so this can be taken back (with this same function).
-pub fn restore_file(host: &dyn Host, root: &str, tree: &str, rel: &str) -> Result<String, String> {
+/// Files that differ between two snapshots: what a turn changed, when the folder was recorded
+/// both as it began and as it ended.
+pub fn between(host: &dyn Host, root: &str, from: &str, to: &str) -> Result<Vec<FileChange>, String> {
+    let repo = repo_dir(host, root)?;
+    let out = git(&repo, root, &["diff-tree", "-r", "-z", "--no-renames", "--name-status", from, to])?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+    Ok(parts.chunks(2).filter(|c| c.len() == 2).map(|c| FileChange { status: c[0][..1].to_string(), path: c[1].to_string() }).collect())
+}
+
+/// A path relative to the folder, as a file to put back is named: inside it, with forward slashes.
+fn clean(rel: &str) -> Result<String, String> {
     let rel = rel.replace('\\', "/");
     if rel.is_empty() || rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part == ".git") {
         return Err("폴더 안의 파일만 되돌릴 수 있어요".into());
     }
-    let undo = snapshot(host, root)?;
-    let repo = repo_dir(host, root)?;
-    let _guard = LOCK.lock().unwrap();
-    pin(&repo, root, &undo);
+    Ok(rel)
+}
+
+/// One file as the snapshot `tree` has it: its old bytes, or gone when the snapshot didn't have it.
+fn put_back(repo: &Path, root: &str, tree: &str, rel: &str) -> Result<(), String> {
     let path = Path::new(root).join(&rel);
     let blob = git(&repo, root, &["cat-file", "blob", &format!("{tree}:{rel}")]);
     match blob {
@@ -174,6 +183,33 @@ pub fn restore_file(host: &dyn Host, root: &str, tree: &str, rel: &str) -> Resul
             }
         }
     }
+    Ok(())
+}
+
+/// Puts these files, and no others, back to how the snapshot `tree` has them. One snapshot of
+/// the folder as it was just before is returned with them, so the whole step can be taken back.
+pub fn restore_files(host: &dyn Host, root: &str, tree: &str, rels: &[String]) -> Result<Restored, String> {
+    let rels = rels.iter().map(|rel| clean(rel)).collect::<Result<Vec<_>, _>>()?;
+    let undo = snapshot(host, root)?;
+    let repo = repo_dir(host, root)?;
+    let _guard = LOCK.lock().unwrap();
+    pin(&repo, root, &undo);
+    for rel in &rels {
+        put_back(&repo, root, tree, rel)?;
+    }
+    Ok(Restored { undo, files: rels })
+}
+
+/// Puts one file back to how the snapshot `tree` has it: its old bytes, or gone when the snapshot
+/// didn't have it. `rel` is relative to the folder. Returns a snapshot of the folder as it was
+/// just before, so this can be taken back (with this same function).
+pub fn restore_file(host: &dyn Host, root: &str, tree: &str, rel: &str) -> Result<String, String> {
+    let rel = clean(rel)?;
+    let undo = snapshot(host, root)?;
+    let repo = repo_dir(host, root)?;
+    let _guard = LOCK.lock().unwrap();
+    pin(&repo, root, &undo);
+    put_back(&repo, root, tree, &rel)?;
     Ok(undo)
 }
 
@@ -181,6 +217,43 @@ pub fn restore_file(host: &dyn Host, root: &str, tree: &str, rel: &str) -> Resul
 mod tests {
     use super::*;
     use crate::DirHost;
+
+    /// What a turn changed is told from what changed after it, and only the turn's files go back.
+    #[test]
+    fn a_turn_is_told_from_what_came_after_it() {
+        let base = std::env::temp_dir().join(format!("pado-core-checkpoint-after-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = DirHost(base.join("data"));
+        let folder = base.join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = folder.to_string_lossy().into_owned();
+        let write = |rel: &str, text: &str| std::fs::write(folder.join(rel), text).unwrap();
+        let text = |rel: &str| std::fs::read_to_string(folder.join(rel)).ok();
+        write("agent.txt", "before");
+        write("mine.txt", "before");
+        let began = take(&host, &root).unwrap();
+        write("agent.txt", "the turn");
+        write("made.txt", "the turn");
+        let ended = take(&host, &root).unwrap();
+        // Afterwards the user writes: a file of their own, and on top of one the turn changed.
+        write("mine.txt", "the user");
+        write("made.txt", "the turn, then the user");
+        let mut own: Vec<String> = between(&host, &root, &began, &ended).unwrap().into_iter().map(|c| c.path).collect();
+        own.sort();
+        assert_eq!(own, ["agent.txt", "made.txt"]);
+        let mut later: Vec<String> = diff(&host, &root, &ended).unwrap().into_iter().map(|c| c.path).collect();
+        later.sort();
+        assert_eq!(later, ["made.txt", "mine.txt"]);
+        // Only the turn's files go back; the user's own file stays.
+        let back = restore_files(&host, &root, &began, &own).unwrap();
+        assert_eq!((text("agent.txt").as_deref(), text("made.txt"), text("mine.txt").as_deref()), (Some("before"), None, Some("the user")));
+        // And the step can be taken back whole.
+        restore(&host, &root, &back.undo).unwrap();
+        assert_eq!((text("agent.txt").as_deref(), text("made.txt").as_deref(), text("mine.txt").as_deref()), (Some("the turn"), Some("the turn, then the user"), Some("the user")));
+        assert!(restore_files(&host, &root, &began, &["../out.txt".to_string()]).is_err());
+        assert_eq!(text("agent.txt").as_deref(), Some("the turn"), "nothing is touched when a name is refused");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A turn as Pado sees it: snapshot, changes of every kind, the diff, then back and forth.
     #[test]

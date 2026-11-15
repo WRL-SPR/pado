@@ -88,6 +88,9 @@ pub struct ReviewFile {
     /// "A" added, "M" modified, "D" deleted.
     pub status: String,
     pub diff: String,
+    /// Changed again after the turn ended: putting it back also loses that later change.
+    #[serde(default)]
+    pub later: bool,
 }
 
 /// How many of a turn's changed files are read for its check, and how much of the tests'
@@ -1420,6 +1423,7 @@ impl Workspace {
                     return Err("시작 전에 중지됐어요".into());
                 }
                 task["state"]["nativeSnapshot"] = json!(snapshot);
+                task["state"]["nativeSnapshotEnd"] = Value::Null;
                 save(&*host, &root, &task)?;
                 host.emit("native-snapshot", json!({"run":run,"snapshot":snapshot}));
                 let mode = if kind == "claude" {
@@ -1824,14 +1828,14 @@ impl Workspace {
         let open_text = open.to_string_lossy().into_owned();
         // A task in a copy of its own is reviewed there: that is where its changes are. With no
         // task chosen there is no turn to show, only what the folder has not committed.
-        let picked = self.active().map(|task| task_place(&*self.host, task, &open_text).map(|place| (task["id"].clone(), task["state"]["nativeSnapshot"].as_str().map(str::to_string), PathBuf::from(place))));
-        let (task_id, snapshot, root) = match picked {
+        let picked = self.active().map(|task| task_place(&*self.host, task, &open_text).map(|place| (task["id"].clone(), task["state"]["nativeSnapshot"].as_str().map(str::to_string), task["state"]["nativeSnapshotEnd"].as_str().map(str::to_string), PathBuf::from(place))));
+        let (task_id, snapshot, ended, root) = match picked {
             Some(Ok(found)) => found,
             Some(Err(error)) => {
                 self.error = error;
                 return;
             }
-            None => (Value::Null, None, open),
+            None => (Value::Null, None, None, open),
         };
         let host = self.host.clone();
         self.view = View::Review;
@@ -1845,6 +1849,17 @@ impl Workspace {
                 }
                 let snapshot=snapshot.ok_or("이 작업에는 네이티브 체크포인트가 없어요. 기존 기록은 원본 앱에서 검토해 주세요")?;
                 let changes = pado_core::checkpoint::diff(&*host, &root_text, &snapshot)?;
+                // With the folder on record as the turn left it, the turn's files are the ones it
+                // changed. What changed only afterwards is not its, and what changed again
+                // afterwards is marked.
+                let (changes, later) = match &ended {
+                    Some(ended) => {
+                        let own: Vec<String> = pado_core::checkpoint::between(&*host, &root_text, &snapshot, ended)?.into_iter().map(|change| change.path).collect();
+                        let later: Vec<String> = pado_core::checkpoint::diff(&*host, &root_text, ended)?.into_iter().map(|change| change.path).collect();
+                        (changes.into_iter().filter(|change| own.contains(&change.path)).collect::<Vec<_>>(), later)
+                    }
+                    None => (changes, vec![]),
+                };
                 if changes.is_empty() {
                     return Ok(NO_TURN_CHANGES.into());
                 }
@@ -1852,7 +1867,7 @@ impl Workspace {
                 let files: Vec<Value> = changes.iter().take(REVIEW_FILES).filter(|change| pado_core::places::inside(&root, &root.join(&change.path))).map(|change| {
                     let one = changed_texts(&*host, &root_text, &snapshot, std::slice::from_ref(change));
                     let diff = pado_board::check::diff_text(&one, REVIEW_DIFF);
-                    json!({"path": change.path, "status": change.status, "diff": diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect::<Vec<_>>().join("\n")})
+                    json!({"path": change.path, "status": change.status, "later": later.contains(&change.path), "diff": diff.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect::<Vec<_>>().join("\n")})
                 }).collect();
                 turn = changes.iter().map(|change| change.path.clone()).collect();
                 host.emit("native-review-files", json!({"id": task_id, "files": files}));
@@ -1921,11 +1936,20 @@ impl Workspace {
             return Ok(());
         }
         let snapshot = task["state"]["nativeSnapshot"].as_str().ok_or("이 작업에는 시작할 때의 기록이 없어요")?.to_string();
+        let ended = task["state"]["nativeSnapshotEnd"].as_str().map(str::to_string);
         let open = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
         places::check_place(&*self.host, &self.places, &open)?;
         let place = task_place(&*self.host, task, &open)?;
         self.revert_armed = None;
-        let back = pado_core::checkpoint::restore(&*self.host, &place, &snapshot)?;
+        // With the turn's end on record only its own files go back: what the user changed
+        // elsewhere afterwards stays.
+        let back = match ended.as_deref() {
+            Some(ended) => {
+                let own: Vec<String> = pado_core::checkpoint::between(&*self.host, &place, &snapshot, ended)?.into_iter().map(|change| change.path).collect();
+                pado_core::checkpoint::restore_files(&*self.host, &place, &snapshot, &own)?
+            }
+            None => pado_core::checkpoint::restore(&*self.host, &place, &snapshot)?,
+        };
         if !back.files.is_empty() {
             self.note_direct(&id, false, "reverted");
         }
@@ -3387,6 +3411,19 @@ impl Workspace {
                 }
                 continue;
             }
+            if event == "native-turn-end" {
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                // Not when the task has gone on to another turn meanwhile.
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]).filter(|t| !matches!(t["state"]["status"].as_str(), Some("running" | "starting" | "waiting"))) {
+                    task["state"]["nativeSnapshotEnd"] = p["tree"].clone();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
             if event == "native-turn-check" {
                 let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
                 if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
@@ -3732,6 +3769,7 @@ impl Workspace {
                     if let Some((id, _)) = self.runs.get(run) {
                         if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == *id) {
                             task["state"]["nativeSnapshot"] = json!(s);
+                            task["state"]["nativeSnapshotEnd"] = Value::Null;
                         }
                     }
                 }
@@ -3913,6 +3951,18 @@ impl Workspace {
                         item.reason = if run_tests && item.tests { "테스트를 돌리고 바뀐 파일을 확인하는 중이에요…" } else { "바뀐 파일을 확인하는 중이에요…" }.into();
                         waiting = true;
                     }
+                }
+                // The folder as the turn left it, kept so that what changes afterwards (the user's
+                // own edits, say) is not taken for the turn's. Mostly the same tree the next turn
+                // starts from, so it costs next to nothing to keep.
+                if let (Some(root), true) = (self.root.clone(), snapshot.is_some()) {
+                    let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
+                    let (host, task_id) = (self.host.clone(), id.clone());
+                    std::thread::spawn(move || {
+                        if let Ok(tree) = pado_core::checkpoint::take(&*host, &place) {
+                            host.emit("native-turn-end", json!({"task": task_id, "tree": tree}));
+                        }
+                    });
                 }
                 // A task that isn't a board item's work gets a look of its own when its turn ends:
                 // what it changed is read for risk signals, and the project's confirmed tests run.
