@@ -1,0 +1,9 @@
+Pado experimental intent router, modified 2026-11-15.
+Base model: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+Authors: Sentence Transformers contributors; see upstream model card and attribution.
+https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+Base weights licensed under Apache License 2.0 (included in LICENSE-BASE).
+Changes: eight-class Korean intent head and LoRA fine-tuning on Pado synthetic seed data,
+merged and quantized to INT8 ONNX. This is not an upstream model release or endorsement.
+Code in this repository remains under the repository's GPL-3.0-or-later license.
+This experimental model is not approved for autonomous task execution.

@@ -1,0 +1,24 @@
+{
+  "revision": 1,
+  "context": "로컬 코드 에디터 프로젝트. 구현과 외부 문서 조사를 독립적으로 처리한다.",
+  "budget": 10,
+  "max_parallel": 2,
+  "max_attempts": 2,
+  "granted": ["write", "web"],
+  "tasks": [
+    {"id": "fix", "request": "저장할 때 발생하는 버그를 수정해줘", "context": "저장 함수에서 발생하는 오류",
+     "capabilities": ["edit"], "permissions": ["write"], "files": ["src/save.rs"], "writes": true,
+     "after": [], "status": "pending", "attempts": 0, "failed_candidates": [], "candidate": null, "run_id": null},
+    {"id": "docs", "request": "공식 문서를 검색해서 비교해줘", "context": "라이브러리의 지원 범위 조사",
+     "capabilities": ["research"], "permissions": ["web"], "files": ["docs/research.md"], "writes": true,
+     "after": [], "status": "pending", "attempts": 0, "failed_candidates": [], "candidate": null, "run_id": null}
+  ],
+  "candidates": [
+    {"id": "worker-A", "agent": "example-agent-A", "model": "example-model-fast",
+     "description": "코드 구현과 오류 수정, 기능 추가를 수행하는 개발 담당자.",
+     "capabilities": ["edit"], "permissions": ["write"], "available": true, "capacity": 1, "cost": 2},
+    {"id": "worker-B", "agent": "example-agent-B", "model": "example-model-search",
+     "description": "외부 공식 문서와 최신 자료를 검색하여 비교하는 조사 담당자.",
+     "capabilities": ["research"], "permissions": ["web"], "available": true, "capacity": 1, "cost": 1}
+  ]
+}

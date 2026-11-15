@@ -41,10 +41,27 @@ def decide(label, probability, candidates, threshold=0.8):
     import math
     if label not in LABELS or not math.isfinite(probability) or not 0 <= probability <= 1:
         return {"status": "needs_review", "reason": "invalid_prediction"}
+    if not math.isfinite(threshold) or not 0 <= threshold <= 1:
+        return {"status": "needs_review", "reason": "invalid_threshold"}
     if probability < threshold or label in {"clarify", "parallel", "recover"}:
         return {"status": "needs_review", "reason": label}
-    eligible = [c for c in candidates if c.get("available") is True
-                and label in c.get("capabilities", []) and c.get("id") and c.get("model")]
+    if not isinstance(candidates, list):
+        return {"status": "needs_review", "reason": "invalid_candidates"}
+    eligible = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        capabilities = candidate.get("capabilities")
+        if (candidate.get("available") is not True or not isinstance(capabilities, list)
+                or label not in capabilities
+                or not isinstance(candidate.get("id"), str) or not candidate["id"].strip()
+                or not isinstance(candidate.get("model"), str) or not candidate["model"].strip()):
+            continue
+        success, cost = candidate.get("success_rate", .5), candidate.get("cost", 0)
+        if (type(success) not in (int, float) or not math.isfinite(success) or not 0 <= success <= 1
+                or type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0):
+            continue
+        eligible.append(candidate)
     if not eligible:
         return {"status": "needs_review", "reason": "no_eligible_candidate"}
     # Capabilities/availability filter first, observed performance then cost.
@@ -58,13 +75,13 @@ def dependencies():
     return torch, AutoTokenizer, AutoModelForSequenceClassification
 
 
-def load_base(key):
+def load_base(key, revision=None):
     torch, tokenizer_cls, model_cls = dependencies()
-    tokenizer = tokenizer_cls.from_pretrained(MODELS[key])
+    tokenizer = tokenizer_cls.from_pretrained(MODELS[key], revision=revision)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = model_cls.from_pretrained(
-        MODELS[key], num_labels=len(LABELS), torch_dtype=torch.float32,
+        MODELS[key], revision=revision, num_labels=len(LABELS), torch_dtype=torch.float32,
         id2label=dict(enumerate(LABELS)), label2id={l: i for i, l in enumerate(LABELS)},
     )
     model.config.pad_token_id = tokenizer.pad_token_id
@@ -125,6 +142,7 @@ def train(args):
     encoder = args.model == "minilm"
     model = get_peft_model(model, LoraConfig(task_type=TaskType.SEQ_CLS, r=8, lora_alpha=16,
                                            lora_dropout=0.05,
+                                           revision=revision,
                                            target_modules=["query", "value"] if encoder else ["q_proj", "v_proj"],
                                            modules_to_save=["classifier", "pooler"] if encoder else ["score"]))
     model.to(device)
@@ -170,7 +188,8 @@ def train(args):
 def predict(args):
     torch, _, _ = dependencies()
     from peft import PeftModel
-    base, tokenizer = load_base(args.model)
+    config = json.loads((ARTIFACTS / args.model / "adapter_config.json").read_text())
+    base, tokenizer = load_base(args.model, config.get("revision"))
     model = PeftModel.from_pretrained(base, ARTIFACTS / args.model).eval()
     with torch.inference_mode():
         probs = model(**encode(tokenizer, [args.text], "cpu")).logits.softmax(-1)[0]
@@ -185,7 +204,8 @@ def benchmark(args):
     torch, _, _ = dependencies()
     from peft import PeftModel
     torch.set_num_threads(8)
-    base, tokenizer = load_base(args.model)
+    config = json.loads((ARTIFACTS / args.model / "adapter_config.json").read_text())
+    base, tokenizer = load_base(args.model, config.get("revision"))
     model = PeftModel.from_pretrained(base, ARTIFACTS / args.model).eval()
     result = evaluate(model, tokenizer, corpus()[1], "cpu")
     result["process_rss_mb"] = psutil.Process().memory_info().rss / 2**20
@@ -224,6 +244,11 @@ def self_test():
     assert decide("edit", .95, [candidate])["agent"] == "a"
     assert decide("edit", .95, [{**candidate, "available": False}])["status"] == "needs_review"
     assert decide("research", .95, [candidate])["status"] == "needs_review"
+    assert decide("edit", .95, [{**candidate, "cost": float("nan")}])["status"] == "needs_review"
+    assert decide("edit", .95, [{**candidate, "capabilities": "edit"}])["status"] == "needs_review"
+    assert decide("edit", .95, {"id": "bad"})["status"] == "needs_review"
+    better = {**candidate, "id": "b", "success_rate": .9, "cost": 1}
+    assert decide("edit", .95, [candidate, better])["agent"] == "b"
     for label, probability in [("edit", .2), ("bogus", .99), ("parallel", .99), ("edit", float("nan")), ("recover", .99)]:
         assert decide(label, probability, [candidate])["status"] == "needs_review"
     print("Corpus separation and assignment guard checks passed")
@@ -232,7 +257,7 @@ def self_test():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["train", "predict", "benchmark", "baseline", "self-test"])
-    parser.add_argument("--model", choices=MODELS, default="smol")
+    parser.add_argument("--model", choices=MODELS, default="minilm")
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--text", default="")
     parser.add_argument("--candidates")

@@ -1,0 +1,6 @@
+[
+  {"id": "example-reader", "model": "example-small", "available": true,
+   "capabilities": ["read", "research"], "success_rate": 0.8, "cost": 1},
+  {"id": "example-coder", "model": "example-code", "available": true,
+   "capabilities": ["edit", "plan", "review"], "success_rate": 0.8, "cost": 2}
+]
