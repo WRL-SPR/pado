@@ -2521,9 +2521,10 @@ impl Editor {
                     let path = file.path.clone();
                     let what = match file.status.as_str() { "A" => "새 파일", "D" => "지운 파일", _ => "고친 파일" };
                     div().flex().flex_col().gap(px(5.))
+                        // The path on a line of its own: beside the note and the button it broke in two.
+                        .child(div().font(font(ui::MONO)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(file.path.clone()))
                         .child(div().flex().items_center().gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(file.path.clone()))
-                            .child(div().flex_none().text_size(px(11.5)).text_color(c(if file.later { p.warn } else { p.fg3 })).child(if file.later { format!("{what} · 뒤에 또 바뀜") } else { what.to_string() }))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(if file.later { p.warn } else { p.fg3 })).child(if file.later { format!("{what} · 뒤에 또 바뀜") } else { what.to_string() }))
                             .child(ui::secondary(("native-review-revert", i), if armed && file.later { "뒤에 고친 것도 사라져요 · 한 번 더" } else if armed { "한 번 더 누르면 되돌려요" } else { "이 파일 되돌리기" }).tooltip(ui::tip(match file.status.as_str() { "A" => "이 차례가 만든 파일을 지워요. 바로 뒤에 취소할 수 있어요", "D" => "이 차례가 지운 파일을 되살려요. 바로 뒤에 취소할 수 있어요", _ => "이 파일을 차례 전의 내용으로 돌려요. 바로 뒤에 취소할 수 있어요" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     match w.revert_file(&path) {
