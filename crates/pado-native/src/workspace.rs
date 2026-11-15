@@ -91,13 +91,10 @@ fn turn_check(host: &dyn pado_core::Host, place: &str, tree: &str) -> Option<Val
     if changed.is_empty() {
         return None;
     }
-    let looked: Vec<pado_board::check::Changed> = changed.iter().take(CHECK_FILES).map(|change| pado_board::check::Changed {
-        path: change.path.clone(),
-        before: if change.status == "A" { None } else { pado_core::checkpoint::read(host, place, tree, &change.path).ok().flatten() },
-        after: if change.status == "D" { None } else { std::fs::read_to_string(Path::new(place).join(&change.path)).ok().map(|t| t.chars().take(400_000).collect()) },
-    }).collect();
+    let looked = changed_texts(host, place, tree, &changed);
     let findings: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().take(20).map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", pado_board::scoring::Level::Info => "info", pado_board::scoring::Level::Ok => "ok" }, "rule": f.rule, "text": f.text.chars().take(300).collect::<String>()})).collect();
-    let mut check = json!({"files": changed.len(), "names": changed.iter().take(5).map(|c| c.path.clone()).collect::<Vec<_>>(), "findings": findings});
+    // `tree`: the folder as the turn found it, so a cross review asked for later reads the same change.
+    let mut check = json!({"files": changed.len(), "names": changed.iter().take(5).map(|c| c.path.clone()).collect::<Vec<_>>(), "findings": findings, "tree": tree});
     // The command the user confirmed for this project, and no other; none confirmed, none run.
     match pado_core::testrun::run(host, place) {
         Ok(run) => check["test"] = json!({"state": "done", "command": run.command, "success": run.success, "seconds": run.seconds, "output": tail(&run.output, CHECK_OUTPUT), "timedOut": run.timed_out}),
@@ -105,6 +102,14 @@ fn turn_check(host: &dyn pado_core::Host, place: &str, tree: &str) -> Option<Val
         Err(error) => check["test"] = json!({"state": "error", "message": error.chars().take(300).collect::<String>()}),
     }
     Some(check)
+}
+/// The changed files as they were in the snapshot and as they are now (the first [`CHECK_FILES`]).
+fn changed_texts(host: &dyn pado_core::Host, place: &str, tree: &str, changed: &[pado_core::checkpoint::FileChange]) -> Vec<pado_board::check::Changed> {
+    changed.iter().take(CHECK_FILES).map(|change| pado_board::check::Changed {
+        path: change.path.clone(),
+        before: if change.status == "A" { None } else { pado_core::checkpoint::read(host, place, tree, &change.path).ok().flatten() },
+        after: if change.status == "D" { None } else { std::fs::read_to_string(Path::new(place).join(&change.path)).ok().map(|t| t.chars().take(400_000).collect()) },
+    }).collect()
 }
 /// The end of a text, where a test run's results are.
 fn tail(text: &str, most: usize) -> String {
@@ -131,12 +136,23 @@ pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
                 }
                 "주의"
             }
+            // A reviewer's note, and its saying it found nothing.
+            "info" if f["rule"].as_str().is_some_and(|r| r.starts_with("review-")) => "참고",
+            "ok" if f["rule"].as_str().is_some_and(|r| r.starts_with("review-")) => {
+                lines.push(text.to_string());
+                continue;
+            }
             _ => continue,
         };
         lines.push(format!("{word}: {text}"));
     }
     if lines.len() == 1 {
         lines.push("위험 신호는 찾지 못했어요.".into());
+    }
+    match (item["review"]["state"].as_str(), item["review"]["reviewer"].as_str().map(|r| if r == "codex" { "Codex" } else { "Claude Code" })) {
+        (Some("running"), Some(who)) => lines.push(format!("{who}가 변경을 읽는 중이에요…")),
+        (Some("error"), Some(who)) => lines.push(format!("{who}의 교차 검토를 받지 못했어요: {}", item["review"]["message"].as_str().unwrap_or(""))),
+        _ => {}
     }
     let test = &item["test"];
     match test["state"].as_str() {
@@ -165,8 +181,9 @@ const SCORE_FILES: usize = 50;
 pub struct ScoreTable {
     pub names: Vec<String>,
     pub scores: Vec<pado_board::scoring::Score>,
-    /// The candidates standing best in: tests, risk signals, size of the change, time, tokens.
-    pub best: [Vec<usize>; 5],
+    /// The candidates standing best in: tests, risk signals, size of the change, time, tokens,
+    /// cross review.
+    pub best: [Vec<usize>; 6],
     pub ahead: Option<usize>,
 }
 
@@ -306,6 +323,8 @@ pub struct Workspace {
     /// What each candidate changed, as last read: {files, added, removed, found}.
     candidate_marks: HashMap<String, Value>,
     candidates_stale: bool,
+    /// The task whose last turn another vendor's agent is reading now.
+    pub reviewing: Option<String>,
     pub flow_run: Option<FlowRun>,
     /// Which provider setting the settings view's box is taking ("fim", "edit" or "model");
     /// None when it is taking the test command.
@@ -794,6 +813,7 @@ impl Workspace {
             candidate_files: HashMap::new(),
             candidate_marks: HashMap::new(),
             candidates_stale: false,
+            reviewing: None,
             flow_run: None,
             ai_field: None,
             shell,
@@ -988,6 +1008,52 @@ impl Workspace {
             _ => Ok(()),
         }
     }
+    /// Who may read the last turn check of a task: the other vendors' agents that are installed,
+    /// when the task isn't working, that check has no review yet (or it failed) and none is being
+    /// asked for. The check's id comes with them.
+    pub fn reviewers_for(&self, id: &str) -> Option<(String, Vec<&'static str>)> {
+        if self.busy.contains_key(id) || self.reviewing.is_some() {
+            return None;
+        }
+        let task = self.tasks.iter().find(|t| t["id"] == id)?;
+        let check = task["state"]["items"].as_array()?.iter().rev().find(|i| i["kind"] == "check")?;
+        if check["tree"].as_str().is_none() || matches!(check["review"]["state"].as_str(), Some("done" | "running")) {
+            return None;
+        }
+        let kind = task["agent"]["kind"].as_str().unwrap_or("");
+        let who: Vec<&'static str> = ["claude", "codex"].into_iter().filter(|r| *r != kind && self.installed.iter().any(|(id, ready)| id == r && *ready)).collect();
+        (!who.is_empty()).then(|| (check["id"].as_str().unwrap_or("").to_string(), who))
+    }
+    /// Has another vendor's agent read what the task's last checked turn changed, read-only, and
+    /// adds what it says to that check. Uses that agent's account, once. One review at a time.
+    pub fn review_turn(&mut self, id: &str, reviewer: &str) -> Result<(), String> {
+        let (check_id, who) = self.reviewers_for(id).ok_or("지금은 교차 검토를 받을 수 없어요")?;
+        if !who.contains(&reviewer) {
+            return Err("이 작업을 한 에이전트와 다른 회사의 에이전트만 검토할 수 있어요".into());
+        }
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        let task = self.tasks.iter_mut().find(|t| t["id"] == id).ok_or("작업을 찾지 못했어요")?;
+        let place = task_place(&*self.host, task, &root)?;
+        let check = task["state"]["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["id"] == check_id.as_str())).ok_or("차례 검사를 찾지 못했어요")?;
+        let tree = check["tree"].as_str().unwrap_or("").to_string();
+        check["review"] = json!({"state": "running", "reviewer": reviewer});
+        self.reviewing = Some(id.to_string());
+        let (host, task_id, reviewer) = (self.host.clone(), id.to_string(), reviewer.to_string());
+        std::thread::spawn(move || {
+            let answer = (|| -> Result<String, String> {
+                let changed = pado_core::checkpoint::diff(&*host, &place, &tree)?;
+                if changed.is_empty() {
+                    return Err("그 차례의 변경이 지금은 남아 있지 않아요".into());
+                }
+                let diff = pado_board::check::diff_text(&changed_texts(&*host, &place, &tree, &changed), pado_core::crossreview::DIFF_LIMIT);
+                pado_core::crossreview::run(&place, &reviewer, &diff)
+            })();
+            let found: Option<Vec<Value>> = answer.as_ref().ok().map(|said| pado_board::check::review_findings(&reviewer, said).into_iter().map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", pado_board::scoring::Level::Info => "info", pado_board::scoring::Level::Ok => "ok" }, "rule": f.rule, "text": f.text})).collect());
+            host.emit("native-turn-review", json!({"task": task_id, "check": check_id, "reviewer": reviewer, "findings": found, "error": answer.err().map(|e| e.chars().take(300).collect::<String>())}));
+        });
+        Ok(())
+    }
     /// The candidates of the comparison a task belongs to, oldest first, and the one chosen.
     pub fn candidates(&self, id: &str) -> Option<(Vec<Candidate>, Option<String>)> {
         let task = self.tasks.iter().find(|t| t["id"] == id)?;
@@ -1035,7 +1101,7 @@ impl Workspace {
     /// each stands best in, and the one ahead on what the checks can tell. The rules are
     /// pado-board's (`scoring`), shared with the page. Here a candidate's numbers are: how the
     /// tests went after its turns (its turn checks), risk signals in what it changed, how much
-    /// it changed, its time and its tokens. No cross review is asked, so that says nothing.
+    /// it changed, its time and its tokens, and what a cross review of a turn found when one was asked.
     pub fn scorecard(&self, id: &str) -> Option<ScoreTable> {
         use pado_board::scoring::{self, Column};
         let (rows, _) = self.candidates(id)?;
@@ -1050,7 +1116,7 @@ impl Workspace {
             let mut checks: Vec<scoring::Check> = task.and_then(|t| t["state"]["items"].as_array()).into_iter().flatten().filter(|i| i["kind"] == "check").map(|i| scoring::Check {
                 findings: i["findings"].as_array().into_iter().flatten().map(|f| scoring::Finding { level: match f["level"].as_str() { Some("danger") => scoring::Level::Danger, Some("warn") => scoring::Level::Warn, Some("ok") => scoring::Level::Ok, _ => scoring::Level::Info }, rule: f["rule"].as_str().unwrap_or("").into(), text: f["text"].as_str().unwrap_or("").into() }).collect(),
                 tests: (i["test"]["state"] == "done").then(|| scoring::TestRun { success: i["test"]["success"] == true, timed_out: i["test"]["timedOut"] == true }),
-                reviewed: false,
+                reviewed: i["review"]["state"] == "done",
             }).collect();
             // And what its whole change holds now (the same finding counts once).
             checks.push(scoring::Check { findings, tests: None, reviewed: false });
@@ -1065,7 +1131,7 @@ impl Workspace {
                 cached: tokens.map_or(0, |t| t["cached"].as_u64().unwrap_or(0)),
             })
         }).collect();
-        let best = [Column::Tests, Column::Danger, Column::Lines, Column::Seconds, Column::Tokens].map(|col| scoring::leaders(&scores, col));
+        let best = [Column::Tests, Column::Danger, Column::Lines, Column::Seconds, Column::Tokens, Column::Review].map(|col| scoring::leaders(&scores, col));
         let ahead = scoring::ahead(&scores);
         Some(ScoreTable { names: rows.into_iter().map(|row| row.name).collect(), ahead, best, scores })
     }
@@ -2974,6 +3040,32 @@ impl Workspace {
                 self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
                 continue;
             }
+            if event == "native-turn-review" {
+                self.reviewing = None;
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    let reviewer = p["reviewer"].as_str().unwrap_or("").to_string();
+                    let rule = format!("review-{reviewer}");
+                    if let Some(check) = task["state"]["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["kind"] == "check" && i["id"] == p["check"])) {
+                        match p["findings"].as_array() {
+                            Some(found) => {
+                                let mut all: Vec<Value> = check["findings"].as_array().cloned().unwrap_or_default().into_iter().filter(|f| f["rule"] != rule.as_str()).collect();
+                                all.extend(found.iter().cloned());
+                                check["findings"] = json!(all);
+                                check["review"] = json!({"state": "done", "reviewer": reviewer});
+                            }
+                            None => check["review"] = json!({"state": "error", "reviewer": reviewer, "message": p["error"]}),
+                        }
+                    }
+                    self.candidates_stale |= task["compare"]["group"].is_string();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
             if event == "native-turn-check" {
                 let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
                 if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
@@ -4049,6 +4141,14 @@ mod tests {
         let (worst, lines) = check_lines(&failed);
         assert_eq!((worst, lines[2].as_str(), lines.last().map(String::as_str)), ("danger", "테스트 실패 (npm test)", Some("  1 failed")));
         assert_eq!(tail("abcdef", 3), "def");
+        // A cross review's findings and state are part of the card.
+        let reviewed = json!({"files": 1, "findings": [{"level": "danger", "rule": "review-codex", "text": "Codex: 빈 목록이면 터져요"}, {"level": "info", "rule": "review-codex", "text": "Codex: 이름"}], "review": {"state": "done", "reviewer": "codex"}});
+        let (worst, lines) = check_lines(&reviewed);
+        assert_eq!((worst, lines[1].as_str(), lines[2].as_str()), ("danger", "위험: Codex: 빈 목록이면 터져요", "참고: Codex: 이름"));
+        let clean = json!({"files": 1, "findings": [{"level": "ok", "rule": "review-claude", "text": "Claude Code 검토: 문제를 찾지 못했어요"}], "review": {"state": "done", "reviewer": "claude"}});
+        assert_eq!(check_lines(&clean).1[1], "Claude Code 검토: 문제를 찾지 못했어요");
+        let asking = json!({"files": 1, "findings": [], "review": {"state": "running", "reviewer": "codex"}});
+        assert!(check_lines(&asking).1.contains(&"Codex가 변경을 읽는 중이에요…".to_string()));
         // The check's own arrival, after the tests ran, is not part of the turn's time.
         let item = |kind: &str, ms: u64| json!({"kind": kind, "id": format!("n-{ms}"), "text": ""});
         assert_eq!(turn_seconds(&json!({"state": {"items": [item("user", 0), item("text", 4_000), item("check", 90_000)]}})), 4);

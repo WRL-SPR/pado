@@ -1035,6 +1035,8 @@ impl Editor {
         }
         let view = w.view;
         let active = w.active().cloned();
+        // Who may be asked to read the selected task's last checked turn.
+        let turn_reviewers = active.as_ref().and_then(|t| t["id"].as_str()).and_then(|id| w.reviewers_for(id).map(|(_, who)| (id.to_string(), who)));
         let selected = w.selected.clone();
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
@@ -1143,6 +1145,9 @@ impl Editor {
                     (if s.seconds > 0 { duration(s.seconds) } else { "–".to_string() }, table.best[3].contains(&i)),
                     (match s.tokens { Some(n) => format!("토큰 {}{}", crate::workspace::count_text(n), if s.cached > 0 { format!(" · 캐시 {}", crate::workspace::count_text(s.cached)) } else { String::new() }), None => "토큰 –".to_string() }, table.best[4].contains(&i)),
                 ]);
+                if table.scores.iter().any(|s| s.review.is_some()) {
+                    cells.push((match s.review { Some((0, 0)) => "교차 검토 문제 없음".to_string(), Some((must, should)) => format!("교차 검토 필수 {must} · 권장 {should}"), None => "교차 검토 안 함".to_string() }, table.best[5].contains(&i)));
+                }
                 (table.names[i].clone(), table.ahead == Some(i), cells)
             }).collect();
             (said, rows)
@@ -2181,7 +2186,7 @@ impl Editor {
                             .children(lines.into_iter().enumerate().map(|(i, (name, lead, cells))| div().flex().flex_wrap().gap_x(px(10.))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("후보 {} · {name}{}", i + 1, if lead { " · 앞섬" } else { "" })))
                                 .children(cells.into_iter().map(|(text, best)| div().text_color(c(if best { p.fg } else { p.fg3 })).when(best, |v| v.font_weight(FontWeight::SEMIBOLD)).child(text)))))
-                            .child(div().text_color(c(p.fg4)).child("굵은 칸은 그 항목에서 가장 나은 후보예요. '앞섬'은 테스트와 위험 신호만 보고 정해요. 테스트는 설정에서 명령을 확인해 뒀을 때 차례마다 돌려요."))))
+                            .child(div().text_color(c(p.fg4)).child("굵은 칸은 그 항목에서 가장 나은 후보예요. '앞섬'은 테스트, 위험 신호, 교차 검토만 보고 정해요. 테스트는 설정에서 명령을 확인해 뒀을 때 차례마다 돌려요."))))
                         .when(can_choose || others > 0, |v| v.child(div().flex().items_center().gap(px(6.))
                             .when(can_choose, |v| v.child(ui::secondary("native-candidate-choose", "이 결과로 결정").tooltip(ui::tip("이 후보의 변경을 열린 폴더에 커밋 없이 가져와요. 다른 후보의 복사본은 그대로 두고, 지울지는 따로 물어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
@@ -2239,6 +2244,19 @@ impl Editor {
                         }
                     })))
                 })
+                .when_some(turn_reviewers.filter(|_| !overview), |v, (task, who)| v.child(div().flex().items_center().flex_wrap().gap(px(6.))
+                    .child(div().text_size(px(12.)).text_color(c(p.fg3)).child("이 차례의 변경을 다른 회사 에이전트에게"))
+                    .children(who.into_iter().enumerate().map(|(i, reviewer)| {
+                        let task = task.clone();
+                        ui::secondary(("native-turn-review", i), if reviewer == "codex" { "Codex 검토" } else { "Claude 검토" }).tooltip(ui::tip("변경을 읽기만 하고 봐요. 그 에이전트의 사용량을 한 번 써요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = w.review_turn(&task, reviewer) {
+                                    w.error = e;
+                                }
+                            }
+                            cx.notify();
+                        }))
+                    }))))
                 // Something is happening even when nothing has been said yet.
                 .when(working && !overview, |v| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3)).child(ui::wave(40., 18.)).child(format!("{agent_name}가 일하는 중이에요…"))))
             })
