@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 
 /// The agents reached this way, by their id in Pado, with the program that speaks ACP.
-pub const AGENTS: [(&str, &str, &[&str]); 1] = [("antigravity", "agy", &["acp"])];
+pub const AGENTS: [(&str, &str, &[&str]); 2] = [("antigravity", "agy", &["acp"]), ("opencode", "opencode", &["acp"])];
 
 /// The ACP agents the user registered (`pado_core::registry`), as (id, label, command line).
 /// Kept here so the rules that only have an agent's id can tell it speaks ACP.
@@ -36,6 +36,16 @@ pub fn program(kind: &str) -> Option<(String, Vec<String>)> {
     let line = CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, _, _)| id == kind).map(|(_, _, line)| line.clone())?;
     let mut parts = pado_core::registry::split_command(&line).into_iter();
     Some((parts.next()?, parts.collect()))
+}
+
+/// The agent a word names: a built-in one by its id, or one the user registered by its id or by
+/// the label they gave it (whatever the case). For where an agent is typed, as in a profile.
+pub fn named(word: &str) -> Option<String> {
+    let word = word.trim();
+    if AGENTS.iter().any(|(id, _, _)| *id == word) {
+        return Some(word.to_string());
+    }
+    CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, label, _)| id == word || label.to_lowercase() == word.to_lowercase()).map(|(id, _, _)| id.clone())
 }
 
 /// What the agent is called on screen: the label the user gave a registered one, else its id.
@@ -69,11 +79,14 @@ pub struct Run {
     pub done: bool,
     /// The model the task asks for, by the agent's own id. None leaves the agent's choice.
     pub model: Option<String>,
+    /// The agent offers its models as a session option of this id (`configOptions`), so the
+    /// model is set through that option rather than `session/set_model`.
+    pub model_option: Option<String>,
 }
 
 impl Run {
     pub fn new(prompt: String, resume: Option<String>, read_only: bool) -> Self {
-        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false, model: None }
+        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false, model: None, model_option: None }
     }
 }
 
@@ -117,13 +130,38 @@ fn open(resume: Option<&str>, can_load: bool) -> String {
     .to_string()
 }
 
-/// The models an agent lists when a conversation opens: (id, name), at most 64.
+/// A session option of the given category ("mode", "model") among the ones an agent offers when
+/// a conversation opens (`configOptions`, the newer way to say what `modes` and `models` said):
+/// its id and its values as (value, name). Values may come in groups; they are read flat.
+pub fn option_in(result: &Value, category: &str) -> Option<(String, Vec<(String, String)>)> {
+    let short = |v: &Value| v.as_str().map(|s| s.chars().take(100).collect::<String>());
+    let option = result["configOptions"].as_array()?.iter().find(|o| o["category"] == category && o["type"] == "select")?;
+    let id = short(&option["id"]).filter(|id| !id.is_empty())?;
+    let mut values = vec![];
+    for entry in option["options"].as_array().into_iter().flatten() {
+        // A group of values, or a value.
+        let inner = entry["options"].as_array();
+        for v in inner.map(|list| list.iter().collect::<Vec<_>>()).unwrap_or_else(|| vec![entry]) {
+            if let Some(value) = short(&v["value"]).filter(|value| !value.is_empty()) {
+                values.push((value.clone(), short(&v["name"]).filter(|n| !n.is_empty()).unwrap_or(value)));
+            }
+        }
+    }
+    Some((id, values))
+}
+
+/// The models an agent lists when a conversation opens: (id, name), at most 64. Either way of
+/// saying it is read.
 pub fn models_in(result: &Value) -> Vec<(String, String)> {
     let short = |v: &Value| v.as_str().map(|s| s.chars().take(100).collect::<String>());
-    result["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| {
+    let listed: Vec<(String, String)> = result["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| {
         let id = short(&m["modelId"]).filter(|id| !id.is_empty())?;
         Some((id.clone(), short(&m["name"]).filter(|n| !n.is_empty()).unwrap_or(id)))
-    }).take(64).collect()
+    }).take(64).collect();
+    if !listed.is_empty() {
+        return listed;
+    }
+    option_in(result, "model").map(|(_, values)| values.into_iter().take(64).collect()).unwrap_or_default()
 }
 
 /// The line that opens a conversation only to hear what the agent offers (its models): no request
@@ -161,7 +199,10 @@ fn model_or_prompt(run: &mut Run) -> Step {
     match run.model.clone() {
         Some(model) => {
             run.stage = Stage::Model;
-            Step::Send(json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_model", "params": {"sessionId": run.session, "modelId": model}}).to_string())
+            Step::Send(match &run.model_option {
+                Some(option) => json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_config_option", "params": {"sessionId": run.session, "configId": option, "value": model}}),
+                None => json!({"jsonrpc": "2.0", "id": 5, "method": "session/set_model", "params": {"sessionId": run.session, "modelId": model}}),
+            }.to_string())
         }
         None => prompt(run),
     }
@@ -171,7 +212,11 @@ fn model_or_prompt(run: &mut Run) -> Step {
 fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
     // A model the agent doesn't list is not asked for: the task does not start on another
     // one. The ones it has are named, so the profile can be put right.
-    let listed: Vec<&str> = msg["result"]["models"]["availableModels"].as_array().into_iter().flatten().filter_map(|m| m["modelId"].as_str()).collect();
+    let offered = models_in(&msg["result"]);
+    let listed: Vec<&str> = offered.iter().map(|(id, _)| id.as_str()).collect();
+    if msg["result"]["models"]["availableModels"].as_array().is_none_or(|list| list.is_empty()) {
+        run.model_option = option_in(&msg["result"], "model").map(|(id, _)| id);
+    }
     if let Some(model) = run.model.as_deref().filter(|model| !listed.is_empty() && !listed.contains(model)) {
         return vec![Step::Session(session), Step::Failed(format!("이 에이전트에 {} 모델이 없어서 시작하지 않았어요. 쓸 수 있는 모델: {}", model.chars().take(80).collect::<String>(), listed.iter().take(30).copied().collect::<Vec<_>>().join(", ")))];
     }
@@ -183,6 +228,16 @@ fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
     if has(wanted) {
         run.stage = Stage::Mode;
         return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"sessionId": session, "modeId": wanted}}).to_string())];
+    }
+    // The same said as a session option: its planning value for a read-only task, its usual
+    // working value ("default", or "build" as some agents call it) for one that may change things.
+    if let Some((option, values)) = option_in(&msg["result"], "mode") {
+        let offers = |value: &str| values.iter().any(|(v, _)| v == value);
+        let wanted = if run.read_only { ["plan"].iter().find(|v| offers(v)) } else { ["default", "build"].iter().find(|v| offers(v)) };
+        if let Some(value) = wanted {
+            run.stage = Stage::Mode;
+            return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": {"sessionId": session, "configId": option, "value": value}}).to_string())];
+        }
     }
     if run.read_only {
         return vec![Step::Session(session), Step::Failed("이 에이전트에는 읽기만 하는 모드가 없어서 읽기 전용으로는 시작하지 않았어요. 수정 허용으로 바꿔서 보내 주세요.".into())];
@@ -246,7 +301,7 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
         (Some(2), Stage::Session) => {
             if let Some(error) = error_of(msg) {
                 let login = msg["error"]["code"] == -32000;
-                return vec![Step::Failed(if login { format!("로그인이 필요해요. 터미널에서 agy를 한 번 실행해 로그인한 뒤 다시 보내 주세요. ({error})") } else { format!("대화를 열지 못했어요: {error}") })];
+                return vec![Step::Failed(if login { format!("로그인이 필요해요. 터미널에서 이 에이전트에 먼저 로그인한 뒤 다시 보내 주세요 (Antigravity는 agy를 한 번 실행, OpenCode는 opencode auth login). ({error})") } else { format!("대화를 열지 못했어요: {error}") })];
             }
             let Some(session) = msg["result"]["sessionId"].as_str().map(String::from).or(run.resume.clone()) else { return vec![Step::Failed("에이전트가 대화 id를 주지 않았어요".into())] };
             run.session = Some(session.clone());
@@ -410,6 +465,33 @@ mod tests {
         // An agent that lists no models is asked anyway, with no mode to set first.
         let mut run = start("deep");
         assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}})))["method"], "session/set_model");
+        // An agent that says its modes and models as session options (OpenCode): the planning
+        // value for a read-only task, the working value otherwise, and the model through its option.
+        let options = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "a/one", "options": [{"group": "g", "name": "G", "options": [{"value": "a/one", "name": "One"}, {"value": "a/two"}]}, {"value": "b/three", "name": "Three"}]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build", "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]},
+        ]}});
+        assert_eq!(models_in(&options["result"]), [("a/one".to_string(), "One".to_string()), ("a/two".to_string(), "a/two".to_string()), ("b/three".to_string(), "Three".to_string())]);
+        let mut run = Run::new("p".into(), None, true);
+        run.stage = Stage::Session;
+        let steps = step(&mut run, &options);
+        assert!(steps.iter().any(|s| matches!(s, Step::Models(list) if list.len() == 3)));
+        assert_eq!((sent(&steps)["method"].as_str(), sent(&steps)["params"]["configId"].as_str(), sent(&steps)["params"]["value"].as_str()), (Some("session/set_config_option"), Some("mode"), Some("plan")));
+        let mut run = Run::new("p".into(), None, false);
+        run.stage = Stage::Session;
+        run.model = Some("a/two".into());
+        assert_eq!(sent(&step(&mut run, &options))["params"]["value"], "build");
+        let next = step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+        assert_eq!((sent(&next)["method"].as_str(), sent(&next)["params"]["configId"].as_str(), sent(&next)["params"]["value"].as_str()), (Some("session/set_config_option"), Some("model"), Some("a/two")));
+        // A model it doesn't offer is not asked for; an option with no planning value can't be read-only.
+        let mut run = Run::new("p".into(), None, false);
+        run.stage = Stage::Session;
+        run.model = Some("z/none".into());
+        assert!(step(&mut run, &options).iter().any(|s| matches!(s, Step::Failed(text) if text.contains("a/one, a/two, b/three"))));
+        let only_build = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "configOptions": [{"id": "mode", "category": "mode", "type": "select", "options": [{"value": "build"}]}]}});
+        let mut run = Run::new("p".into(), None, true);
+        run.stage = Stage::Session;
+        assert!(step(&mut run, &only_build).iter().any(|s| matches!(s, Step::Failed(text) if text.contains("읽기만 하는 모드"))));
         assert_eq!(program("antigravity"), Some(("agy".to_string(), vec!["acp".to_string()])));
         assert_eq!(program("claude"), None);
         // One the user registered: its command line, split as typed; gone once it is removed.
@@ -417,6 +499,9 @@ mod tests {
         set_custom(vec![("custom-1".into(), "My agent".into(), "\"C:\\tools\\my agent.exe\" acp --quiet".into())]);
         assert_eq!(program("custom-1"), Some(("C:\\tools\\my agent.exe".to_string(), vec!["acp".to_string(), "--quiet".to_string()])));
         assert_eq!((label("custom-1"), label("antigravity"), custom_ids()), ("My agent".to_string(), "antigravity".to_string(), vec!["custom-1".to_string()]));
+        // Typed by its label or its id; a built-in one by its id.
+        assert_eq!((named("my AGENT"), named("custom-1"), named("opencode"), named("nobody")), (Some("custom-1".to_string()), Some("custom-1".to_string()), Some("opencode".to_string()), None));
+        assert_eq!(program("opencode"), Some(("opencode".to_string(), vec!["acp".to_string()])));
         set_custom(vec![]);
         assert_eq!(program("custom-1"), None);
     }

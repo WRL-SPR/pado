@@ -570,10 +570,12 @@ pub fn parse_profile(line: &str) -> Result<pado_core::profiles::Profile, String>
     let shape = "이름 = 에이전트 꼴로 적어 주세요 (예: 검토자 = codex || model=gpt-5 || LOG=warn || secret API_KEY=…)";
     let mut parts = line.split(" || ");
     let (name, agent) = parts.next().and_then(|first| first.split_once('=')).map(|(n, a)| (n.trim(), a.trim())).filter(|(n, a)| !n.is_empty() && !a.is_empty()).ok_or(shape)?;
-    if !["codex", "claude"].contains(&agent) && crate::acp::program(agent).is_none() {
-        return Err(format!("에이전트는 codex, claude, {} 가운데 하나예요", crate::acp::AGENTS.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")));
-    }
-    let mut profile = pado_core::profiles::Profile { name: name.into(), agent: agent.into(), mode: "plan-only".into(), place: "folder".into(), ..Default::default() };
+    // An agent the user registered is named by its label (or its id).
+    let agent = match agent {
+        "codex" | "claude" => agent.to_string(),
+        other => crate::acp::named(other).ok_or_else(|| format!("에이전트는 codex, claude, {}, 또는 직접 등록한 에이전트의 이름이에요", crate::acp::AGENTS.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")))?,
+    };
+    let mut profile = pado_core::profiles::Profile { name: name.into(), agent, mode: "plan-only".into(), place: "folder".into(), ..Default::default() };
     for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
         let (secret, pair) = match part.strip_prefix("secret ") {
             Some(rest) => (true, rest.trim()),
@@ -819,6 +821,9 @@ impl Workspace {
             .join("dev.pado.app");
         let host = Arc::new(NativeHost { data, tx });
         // The agent chosen last time, when it is still one Pado knows.
+        // The agents the user registered are known before the kept choice is read: one of them
+        // may be the choice.
+        crate::acp::set_custom(pado_core::registry::load(&*host).custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
         let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| crate::acp::program(kind).is_some()).collect();
         let shell: String = pado_core::appstate::load(&*host).get(SHELL_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(20).collect();

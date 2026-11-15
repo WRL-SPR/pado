@@ -1383,7 +1383,7 @@ impl Editor {
                             .child(div().flex().items_center().gap(px(8.))
                                 .child(ui::dot(if using { p.ok } else { p.fg4 }))
                                 .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(m.name.clone()))
-                                .child(ui::pill(m.agent.clone(), p.fg2))
+                                .child(ui::pill(crate::acp::label(&m.agent), p.fg2))
                                 .child(ui::icon_button(("native-profile-remove", i), "x", 14., false).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.remove_profile_dialog(&gone, window, cx)))))
                             .when(!about.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(about)))
                             .child(div().flex().items_center().gap(px(8.))
