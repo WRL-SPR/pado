@@ -547,6 +547,8 @@ pub struct Workspace {
     /// New runs get the desktop tool (Cua-Driver, behind the gate): agents work desktop apps
     /// with a cursor of their own, without the user's mouse or keyboard.
     pub desktop: bool,
+    /// The desktop tool is being fetched (after the user said yes in the system's dialog).
+    pub desktop_fetching: bool,
     /// The sessions a line typed on the overview goes to.
     pub chosen: Vec<String>,
     pub agent: String,
@@ -918,7 +920,39 @@ fn save(host: &dyn Host, root: &str, task: &Value) -> Result<(), String> {
 }
 
 /// What to do when the desktop tool is asked for and no driver is there.
-pub const DESKTOP_MISSING: &str = "데스크톱 도구(Cua-Driver)를 찾지 못했어요. cua-driver.exe를 Pado 데이터 폴더의 tools\\cua-driver에 두거나, 환경 변수 PADO_CUA_DRIVER로 경로를 알려 주세요";
+pub const DESKTOP_MISSING: &str = "데스크톱 도구(Cua-Driver)가 아직 없어요. 작업 옵션의 \"받기\"로 받아 주세요";
+
+/// Fetches the desktop tool's release zip: from `url` (Cua's release on GitHub, or a test's own
+/// server), following GitHub's redirect to its download host only, and never more than
+/// [`pado_core::desktop::DOWNLOAD_MAX`]. Whether it is the release is checked by the caller.
+pub fn fetch_release(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Pado")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let ok = attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| HOSTS.contains(&h));
+            if ok && attempt.previous().len() <= 4 { attempt.follow() } else { attempt.stop() }
+        }))
+        .build()
+        .map_err(|_| "연결을 만들지 못했어요".to_string())?;
+    let response = client.get(url).send().map_err(|e| format!("받지 못했어요: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("받지 못했어요: {}", response.status()));
+    }
+    let max = pado_core::desktop::DOWNLOAD_MAX;
+    if response.content_length().is_some_and(|n| n > max) {
+        return Err("받을 파일이 너무 커요. 받지 않았어요".into());
+    }
+    let mut bytes = Vec::new();
+    response.take(max + 1).read_to_end(&mut bytes).map_err(|e| format!("받다가 끊겼어요: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err("받을 파일이 너무 커요. 받지 않았어요".into());
+    }
+    Ok(bytes)
+}
 
 impl Workspace {
     pub fn new(root: Option<PathBuf>) -> Result<Self, String> {
@@ -1078,6 +1112,7 @@ impl Workspace {
             naming_note: false,
             memory_tool: false,
             desktop: false,
+            desktop_fetching: false,
             chosen: vec![],
             snapshots: HashMap::new(),
             cancelled: HashMap::new(),
@@ -1645,6 +1680,7 @@ impl Workspace {
                 // behind the gate's relay with the desktop rules.
                 let desktop = if desktop_tool {
                     let driver = pado_core::desktop::driver(&*host).ok_or(DESKTOP_MISSING)?;
+                    pado_core::desktop::mark_used(&*host);
                     let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
                     Some(pado_core::gate::relayed_desktop(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, pado_core::desktop::command(&driver)))
                 } else {
@@ -2864,6 +2900,22 @@ impl Workspace {
     }
     /// Asks an agent what models it offers: its program is started, a conversation is opened and
     /// nothing is asked of it, and the program is ended. Up to 20 seconds.
+    /// Fetches the desktop tool and puts it in place, off the UI thread; says how it went as
+    /// `native-desktop-fetch`. Only after the user said yes in the system's own dialog.
+    pub fn fetch_desktop(&mut self) {
+        if self.desktop_fetching {
+            return;
+        }
+        self.desktop_fetching = true;
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            // A test may point at its own copy; what is put in place is still checked against the release.
+            let url = std::env::var("PADO_CUA_DRIVER_URL").ok().filter(|u| u.starts_with("http")).unwrap_or_else(|| pado_core::desktop::RELEASE_URL.to_string());
+            let done = fetch_release(&url).and_then(|zip| pado_core::desktop::install(&*host, &zip));
+            host.emit("native-desktop-fetch", json!({"error": done.err()}));
+        });
+    }
+
     pub fn read_agent_models(&mut self, kind: &str) -> Result<(), String> {
         let (program, args) = crate::acp::program(kind).ok_or("이 에이전트는 모델 목록을 알려 주지 않아요")?;
         let exe = agent_exe(&program).ok_or(format!("{} CLI를 먼저 설치하고 로그인해 주세요", crate::acp::label(kind)))?;
@@ -4173,6 +4225,18 @@ impl Workspace {
                 }
                 continue;
             }
+            if event == "native-desktop-fetch" {
+                self.desktop_fetching = false;
+                match p["error"].as_str() {
+                    Some(error) => self.error = error.into(),
+                    None => {
+                        // Fetched to be used: on for the next runs.
+                        self.desktop = true;
+                        self.error.clear();
+                    }
+                }
+                continue;
+            }
             if event == "native-models" {
                 self.models_reading = false;
                 match (p["kind"].as_str(), p["error"].as_str()) {
@@ -5112,5 +5176,40 @@ mod tests {
         assert!(output_text(&m, "claude").is_empty());
         let m = json!({"type":"item.completed","item":{"type":"agent_message","text":"안녕"}});
         assert_eq!(output_text(&m, "codex"), ["안녕"]);
+    }
+}
+
+#[cfg(test)]
+mod desktop_fetch_tests {
+    use std::io::{Read, Write};
+
+    /// A one-request server on 127.0.0.1 that answers with `reply`; returns its address.
+    fn serve(reply: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&reply);
+            }
+        });
+        format!("http://127.0.0.1:{port}/cua.zip")
+    }
+
+    #[test]
+    fn the_desktop_tool_is_fetched_within_its_limit() {
+        // What is served comes back as it was.
+        let ok = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec());
+        assert_eq!(super::fetch_release(&ok).unwrap(), b"hello");
+        // Larger than the limit: not read at all.
+        let big = serve(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pado_core::desktop::DOWNLOAD_MAX + 1).into_bytes());
+        assert!(super::fetch_release(&big).unwrap_err().contains("너무"));
+        // Not there: an error, nothing kept.
+        let missing = serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        assert!(super::fetch_release(&missing).is_err());
+        // A redirect away from GitHub's download hosts is not followed.
+        let away = serve(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/x.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        assert!(super::fetch_release(&away).is_err());
     }
 }

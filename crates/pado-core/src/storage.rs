@@ -90,6 +90,9 @@ pub enum Why {
     /// What a task's browser fetched or built for itself and will fetch again: the profile and
     /// its logins stay.
     Rebuildable,
+    /// The desktop tool Pado fetched, unused for [`crate::desktop::UNUSED_DAYS`]: fetched again
+    /// when wanted.
+    UnusedTool,
 }
 
 /// One thing a clean-up would remove.
@@ -201,6 +204,12 @@ pub fn plan(host: &dyn Host, now: SystemTime) -> Result<Vec<Removal>, String> {
             out.push(Removal { why: Why::OldSnapshots, bytes: 0, path: entry.path(), count: old });
         }
     }
+    let unused = |at: SystemTime| now.duration_since(at).is_ok_and(|age| age > Duration::from_secs(crate::desktop::UNUSED_DAYS * 24 * 3600));
+    if let (Ok(dir), Some(at)) = (crate::desktop::own_dir(host), crate::desktop::last_used(host)) {
+        if unused(at) {
+            out.push(Removal { why: Why::UnusedTool, bytes: measure(&dir).0, path: dir, count: 1 });
+        }
+    }
     Ok(out)
 }
 
@@ -252,6 +261,7 @@ pub fn clean(host: &dyn Host, plan: &[Removal]) -> Result<Cleaned, String> {
             Why::NoTask | Why::IdleTask | Why::Rebuildable => "browser",
             Why::OldLog => "gate-log",
             Why::OldSnapshots => "checkpoints",
+            Why::UnusedTool => "tools",
         });
         let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if item.path.parent() != Some(home.as_path()) || name.is_empty() || OWN_PROFILES.contains(&name.as_str()) {
@@ -259,7 +269,8 @@ pub fn clean(host: &dyn Host, plan: &[Removal]) -> Result<Cleaned, String> {
             continue;
         }
         let gone = match item.why {
-            Why::NoTask | Why::IdleTask => {
+            // A driver in use is held open and refuses the rename: left whole, like a profile.
+            Why::NoTask | Why::IdleTask | Why::UnusedTool => {
                 let aside = home.join(format!("{name}.removing"));
                 std::fs::rename(&item.path, &aside).and_then(|()| std::fs::remove_dir_all(&aside)).is_ok()
             }

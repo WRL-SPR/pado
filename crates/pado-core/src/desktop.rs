@@ -16,16 +16,94 @@ use crate::gate::{Finding, Level};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 
-/// The release Pado was checked with (docs/native-editor.md).
+/// The release Pado was checked with (docs/native-editor.md), and the one it offers to fetch.
 pub const CHECKED_VERSION: &str = "0.51.5";
+/// Where that release's Windows build is, as Cua published it.
+pub const RELEASE_URL: &str = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.51.5/cua-driver-rs-0.51.5-windows-x86_64.zip";
+/// Its SHA-256 from the release's SHA256SUMS: nothing else is ever unpacked.
+pub const RELEASE_SHA256: &str = "ea15aa5d1c6701a142a3377d023af72aa65c2a62fc862a8ad68c8700e81dce18";
+/// Its size, for the question asked before fetching it.
+pub const RELEASE_BYTES: u64 = 32_366_334;
+/// A download larger than this is given up on.
+pub const DOWNLOAD_MAX: u64 = 64 << 20;
+/// The driver Pado fetched is offered for removal (storage.rs) after this long unused.
+pub const UNUSED_DAYS: u64 = 30;
 
-/// Where the driver is: `PADO_CUA_DRIVER` (a path to `cua-driver.exe`), Pado's own tools folder
-/// (`tools/cua-driver/cua-driver.exe` under Pado's data), or where Cua's own installer puts it.
+/// Pado's own copy of the driver: one version only, replaced whole by the next.
+pub fn own_dir(host: &dyn Host) -> Result<PathBuf, String> {
+    Ok(host.data_dir()?.join("tools").join("cua-driver"))
+}
+
+/// Where the driver is: `PADO_CUA_DRIVER` (a path to `cua-driver.exe`), Pado's own copy
+/// ([`own_dir`]), or where Cua's own installer puts it.
 pub fn driver(host: &dyn Host) -> Option<PathBuf> {
     let named = std::env::var_os("PADO_CUA_DRIVER").map(PathBuf::from);
-    let own = host.data_dir().ok().map(|d| d.join("tools").join("cua-driver").join("cua-driver.exe"));
+    let own = own_dir(host).ok().map(|d| d.join("cua-driver.exe"));
     let installed = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("Cua").join("cua-driver").join("bin").join("cua-driver.exe"));
     [named, own, installed].into_iter().flatten().find(|p| p.is_file())
+}
+
+/// Notes that Pado's own copy was used now: what the storage rule goes by.
+pub fn mark_used(host: &dyn Host) {
+    if let Some(dir) = own_dir(host).ok().filter(|d| d.is_dir()) {
+        let _ = std::fs::write(dir.join(".used"), b"");
+    }
+}
+
+/// When Pado's copy was last used (or put in place, if never used).
+pub fn last_used(host: &dyn Host) -> Option<std::time::SystemTime> {
+    let dir = own_dir(host).ok().filter(|d| d.is_dir())?;
+    [dir.join(".used"), dir.join("cua-driver.exe")].iter().find_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// Whether `zip` is the release Pado offers, byte for byte.
+#[cfg(feature = "desktop-install")]
+pub fn is_release(zip: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(zip).iter().map(|b| format!("{b:02x}")).collect();
+    hex == RELEASE_SHA256
+}
+
+/// Puts the release in place as Pado's own copy, from the downloaded zip: only when it is the
+/// release Pado offers ([`is_release`]). Unpacked aside first and then swapped in whole, so a
+/// copy in use (a run holds it open) is left as it was. Nothing outside [`own_dir`] is touched:
+/// no installer runs, so no start-up task, PATH or agent setting changes. Blocking.
+#[cfg(feature = "desktop-install")]
+pub fn install(host: &dyn Host, zip: &[u8]) -> Result<PathBuf, String> {
+    if zip.len() as u64 > DOWNLOAD_MAX {
+        return Err("받은 파일이 너무 커요. 설치하지 않았어요".into());
+    }
+    if !is_release(zip) {
+        return Err("받은 파일이 Cua가 공개한 것과 달라요(SHA-256이 맞지 않아요). 설치하지 않았어요".into());
+    }
+    let target = own_dir(host)?;
+    let tools = target.parent().ok_or("도구 폴더가 없어요")?.to_path_buf();
+    let staging = tools.join("cua-driver.new");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<PathBuf, String> {
+        let file = staging.join("release.zip");
+        std::fs::write(&file, zip).map_err(|e| e.to_string())?;
+        // Windows' own tar reads zip files and refuses paths that lead out of the folder.
+        let out = crate::proc::hidden_command("tar").arg("-xf").arg(&file).arg("-C").arg(&staging).output().map_err(|e| format!("압축을 풀지 못했어요: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("압축을 풀지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let _ = std::fs::remove_file(&file);
+        // The zip holds one folder with the driver in it.
+        let inner = std::fs::read_dir(&staging).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.join("cua-driver.exe").is_file()).ok_or("받은 파일에 드라이버가 없어요")?;
+        let old = tools.join("cua-driver.old");
+        let _ = std::fs::remove_dir_all(&old);
+        if target.exists() {
+            std::fs::rename(&target, &old).map_err(|_| "데스크톱 도구가 지금 쓰이고 있어요. 에이전트의 차례가 끝난 뒤에 다시 해 주세요".to_string())?;
+        }
+        std::fs::rename(&inner, &target).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::write(target.join("VERSION"), CHECKED_VERSION).map_err(|e| e.to_string())?;
+        Ok(target.join("cua-driver.exe"))
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 /// What the driver is started with: no usage reports, no update check, no agent-written scripts,
@@ -296,5 +374,59 @@ mod tests {
         }
         // Only the last snapshots are kept.
         assert!(view.element("s00000000:1").is_none() && view.element(&format!("s{:08x}:1", 19)).is_some());
+    }
+
+    #[test]
+    fn an_unused_driver_is_offered_for_removal() {
+        use crate::storage::{Why, clean, plan};
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-desktop-unused-{}", std::process::id())));
+        let dir = own_dir(&host).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("cua-driver.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let now = std::time::SystemTime::now();
+        // Just put in place: kept.
+        assert!(!plan(&host, now).unwrap().iter().any(|r| r.why == Why::UnusedTool));
+        // Unused past the limit: offered, and removed when the user says so.
+        let later = now + std::time::Duration::from_secs((UNUSED_DAYS + 1) * 24 * 3600);
+        let offered: Vec<_> = plan(&host, later).unwrap().into_iter().filter(|r| r.why == Why::UnusedTool).collect();
+        assert_eq!(offered.len(), 1);
+        // A run marks it as used.
+        mark_used(&host);
+        assert!(last_used(&host).is_some());
+        assert_eq!(clean(&host, &offered).unwrap().removed, 1);
+        assert!(!dir.exists() && driver(&host).is_none_or(|p| !p.starts_with(&host.0)));
+        let _ = std::fs::remove_dir_all(&host.0);
+    }
+
+    #[cfg(feature = "desktop-install")]
+    #[test]
+    fn only_the_published_release_is_put_in_place() {
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-desktop-{}", std::process::id())));
+        // Anything else is refused before it touches the disk.
+        assert!(!is_release(b"not the release"));
+        assert!(install(&host, b"not the release").unwrap_err().contains("SHA-256"));
+        assert!(!own_dir(&host).unwrap().exists() && last_used(&host).is_none());
+        let _ = std::fs::remove_dir_all(&host.0);
+    }
+
+    /// With the release zip at `PADO_CUA_ZIP` (fetched beforehand): unpacks it, finds the driver,
+    /// and a second install replaces the first whole. Not run by default.
+    #[cfg(feature = "desktop-install")]
+    #[test]
+    #[ignore]
+    fn the_release_unpacks_into_pados_own_folder() {
+        let zip = std::fs::read(std::env::var("PADO_CUA_ZIP").expect("PADO_CUA_ZIP")).unwrap();
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-desktop-real-{}", std::process::id())));
+        let exe = install(&host, &zip).unwrap();
+        assert!(exe.is_file() && exe.starts_with(own_dir(&host).unwrap()));
+        assert_eq!(std::fs::read_to_string(own_dir(&host).unwrap().join("VERSION")).unwrap(), CHECKED_VERSION);
+        assert!(last_used(&host).is_some());
+        mark_used(&host);
+        install(&host, &zip).unwrap();
+        // Nothing left aside.
+        let tools = own_dir(&host).unwrap().parent().unwrap().to_path_buf();
+        assert!(!tools.join("cua-driver.new").exists() && !tools.join("cua-driver.old").exists());
+        let _ = std::fs::remove_dir_all(&host.0);
     }
 }

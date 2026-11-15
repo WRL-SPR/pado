@@ -63,9 +63,38 @@ fn part_name(name: &str) -> &str {
         "memory" => "기억 메모",
         "library" => "스킬·흐름",
         "extensions" => "확장",
+        "tools" => "도구(데스크톱 도구)",
         other => other,
     }
 }
+impl Editor {
+    /// Asks in the system's own dialog before fetching the desktop tool: what it is, from where,
+    /// how large, and what is (and isn't) changed on this computer.
+    pub fn fetch_desktop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.as_ref().is_none_or(|w| w.desktop_fetching) {
+            return;
+        }
+        let detail = format!(
+            "Cua-Driver {} (MIT, Cua AI)를 GitHub의 trycua/cua 릴리스에서 받아요. 약 {}예요.\n\nCua가 공개한 SHA-256과 같을 때만 Pado의 데이터 폴더(tools\\cua-driver)에 풀어요. 설치 프로그램은 돌리지 않아서 시작 프로그램, PATH, 다른 에이전트의 설정은 바뀌지 않아요. 쓸 때는 사용 통계와 업데이트 확인을 꺼요.\n\n{}일 넘게 쓰지 않으면 저장 공간 정리에 나와요.",
+            pado_core::desktop::CHECKED_VERSION,
+            size_text(pado_core::desktop::RELEASE_BYTES),
+            pado_core::desktop::UNUSED_DAYS
+        );
+        let answer = window.prompt(PromptLevel::Info, "데스크톱 도구를 내려받을까요?", Some(&detail), &["내려받기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        w.fetch_desktop();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
 /// What a clean-up would remove, as lines for the dialog and the settings.
 fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String> {
     use pado_core::storage::Why;
@@ -83,6 +112,9 @@ fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String> {
     }
     if of(Why::OldLog).count() > 0 {
         lines.push(format!("{}일 지난 관문 기록 {}개 ({})", pado_core::storage::GATE_LOG_DAYS, of(Why::OldLog).count(), size_text(total(Why::OldLog))));
+    }
+    if of(Why::UnusedTool).count() > 0 {
+        lines.push(format!("{}일 넘게 쓰지 않은 데스크톱 도구 ({}, 필요하면 다시 받아요)", pado_core::desktop::UNUSED_DAYS, size_text(total(Why::UnusedTool))));
     }
     if of(Why::OldSnapshots).count() > 0 {
         lines.push(format!("폴더마다 최근 {}개를 넘는 스냅샷 {}개", pado_core::storage::SNAPSHOTS_KEPT, of(Why::OldSnapshots).map(|r| r.count).sum::<usize>()));
@@ -1624,6 +1656,8 @@ impl Editor {
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
         let (gate_policy, browser_tool, desktop_tool) = (w.gate_policy(), w.browser, w.desktop);
+        // Looked for only while the options are open: whether there is a driver to turn on.
+        let (desktop_ready, desktop_fetching) = (self.chat_options && pado_core::desktop::driver(&*w.host).is_some(), w.desktop_fetching);
         let note_project = w.note_project.clone();
         let (notes, note_total, note_query, naming_note, memory_tool) = (if view == View::Memory { w.shown_notes() } else { vec![] }, w.notes.len(), w.note_query.clone(), w.naming_note, w.memory_tool);
         let asking = w.asking();
@@ -2730,7 +2764,8 @@ impl Editor {
                         .child(ui::segment("native-browser-on", "켬", browser_tool).tooltip(ui::tip("다음에 시작하는 차례부터 에이전트가 브라우저를 쓸 수 있어요 · 위험한 동작은 관문이 붙잡고 물어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.browser = true; } cx.notify(); })))))
                 .when(chat_options, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("데스크톱 도구"))
-                    .child(ui::segmented()
+                    .when(!desktop_ready, |v| v.child(ui::secondary("native-desktop-fetch", if desktop_fetching { "받는 중…" } else { "받기" }).tooltip(ui::tip("에이전트가 자기 커서로 데스크톱 앱을 다루는 도구(Cua-Driver)를 받아요 · 받기 전에 물어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.fetch_desktop_dialog(window, cx)))))
+                    .when(desktop_ready, |v| v.child(ui::segmented()
                         .child(ui::segment("native-desktop-off", "끔", !desktop_tool).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.desktop = false; } cx.notify(); })))
                         .child(ui::segment("native-desktop-on", "켬", desktop_tool).tooltip(ui::tip("다음 차례부터 에이전트가 자기 커서로 데스크톱 앱을 다뤄요(Cua-Driver) · 내 마우스와 키보드는 그대로예요 · 위험한 동작은 관문이 물어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                             if let Some(w) = this.workspace.as_mut() {
@@ -2741,7 +2776,7 @@ impl Editor {
                                 }
                             }
                             cx.notify();
-                        }))))))
+                        })))))))
                 .when(copy_ok, |v| v.child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child("새 작업이 일하는 곳"))
                     .child(ui::segmented()

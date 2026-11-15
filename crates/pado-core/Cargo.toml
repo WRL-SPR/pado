@@ -16,6 +16,9 @@ portable-pty = "0.9"
 # The agent's cursor in a task browser that is a window of its own: a DevTools connection to
 # 127.0.0.1, so no TLS (MIT/Apache-2.0). Only the native shell needs it.
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
+# Checking the desktop tool Pado fetches against its published SHA-256 (MIT/Apache-2.0).
+sha2 = { version = "0.10", optional = true }
 
 [features]
 cdp = ["dep:tungstenite"]
+desktop-install = ["dep:sha2"]
