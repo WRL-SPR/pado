@@ -475,7 +475,7 @@ impl Editor {
                 self.crlf = text.lines().next().is_some_and(|l| l.len_chars() >= 2 && l.char(l.len_chars() - 2) == '\r');
                 self.syntax = if text.len_bytes() <= ASYNC_SYNTAX_BYTES { Syntax::new(&path.to_string_lossy(), &text) } else { None };
                 self.buffer = Buffer::from_rope(text);
-                self.note = format!("{}줄{}", self.text().len_lines(), if self.syntax.is_some() { "" } else { " · 색 없음" }).into();
+                self.note = format!("{}줄{}", self.text().len_lines(), if self.syntax.is_some() { "" } else if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { " · 2MB가 넘어 색 없음" } else { " · 색 없음" }).into();
                 self.serve(&path);
                 self.stamp(&path);
                 self.path = Some(path);
@@ -562,7 +562,7 @@ impl Editor {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES && self.syntax.is_none() && self.syntax_job.is_none() && self.ai_changed.elapsed()>=Duration::from_millis(350)
+        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES && self.text().len_bytes() <= pado_editor::syntax::MAX_BYTES && self.syntax.is_none() && self.syntax_job.is_none() && self.ai_changed.elapsed()>=Duration::from_millis(350)
             && let Some(path) = &self.path {
             let stamp = (path.clone(),self.document_epoch,self.buffer.revision());
             if self.syntax_requested.as_ref()!=Some(&stamp) {

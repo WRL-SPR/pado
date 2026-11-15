@@ -78,10 +78,18 @@ fn parse(parser: &mut Parser, text: &Rope, old: Option<&Tree>) -> Option<Tree> {
     parser.parse_with_options(&mut read, old, None)
 }
 
+/// The largest text that is parsed. A syntax tree takes around sixteen times the text it is of
+/// (measured: about 163 MB for a 10 MB file), so a bigger file is drawn plain rather than
+/// taking that much memory.
+pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+
 impl Syntax {
     /// The syntax of `text`, read as the language `path` names; None for a file whose language
-    /// has no grammar here, which is drawn plain.
+    /// has no grammar here, or that is larger than [`MAX_BYTES`]: those are drawn plain.
     pub fn new(path: &str, text: &Rope) -> Option<Syntax> {
+        if text.len_bytes() > MAX_BYTES {
+            return None;
+        }
         let lang = Lang::of(path)?;
         let grammar = lang.grammar();
         let mut parser = Parser::new();
@@ -180,6 +188,17 @@ impl Syntax {
 mod tests {
     use super::*;
     use crate::Buffer;
+
+    /// A file past the limit is left plain; one just under it is parsed.
+    #[test]
+    fn a_very_large_file_is_not_parsed() {
+        let line = "const value = 1;
+";
+        let under = Rope::from_str(&line.repeat(MAX_BYTES / line.len()));
+        let over = Rope::from_str(&line.repeat(MAX_BYTES / line.len() + 1));
+        assert!(under.len_bytes() <= MAX_BYTES && over.len_bytes() > MAX_BYTES);
+        assert!(Syntax::new("a.ts", &under).is_some() && Syntax::new("a.ts", &over).is_none());
+    }
 
     /// Each coloured stretch of a line as "text:Kind".
     fn coloured(path: &str, text: &str, line: usize) -> Vec<String> {

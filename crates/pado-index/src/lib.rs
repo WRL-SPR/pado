@@ -97,8 +97,9 @@ struct File {
     /// Byte offset of each line's start.
     lines: Vec<u32>,
     symbols: Vec<Symbol>,
-    /// The tokens of each chunk, for taking the file out of the index again.
-    chunks: Vec<Vec<u64>>,
+    /// How many tokens each chunk has. The tokens themselves are not kept: they are in the
+    /// postings, and are read off the text again when the file leaves the index.
+    sizes: Vec<u16>,
 }
 
 impl File {
@@ -114,7 +115,23 @@ impl File {
 }
 
 /// A file read and parsed, not yet in the index (the part that runs in parallel).
-struct Parsed(File);
+struct Parsed(File, Vec<Vec<u64>>);
+
+/// The tokens of each chunk of a file, in order: the same every time for the same text.
+fn chunk_tokens(file: &File) -> Vec<Vec<u64>> {
+    let n = file.line_count();
+    let (mut at, mut out) = (0, vec![]);
+    loop {
+        let mut set: Vec<u64> = tokens(file.slice(at, (at + CHUNK).min(n))).into_iter().collect();
+        set.sort_unstable();
+        out.push(set);
+        if at + CHUNK >= n {
+            break;
+        }
+        at += STRIDE;
+    }
+    out
+}
 
 fn parse(parsers: &mut symbols::Parsers, path: String, text: String) -> Parsed {
     let mut lines = vec![0u32];
@@ -123,19 +140,9 @@ fn parse(parsers: &mut symbols::Parsers, path: String, text: String) -> Parsed {
         lines.pop();
     }
     let symbols = parsers.symbols(&path, &text);
-    let mut file = File { path, text, lines, symbols, chunks: vec![] };
-    let n = file.line_count();
-    let mut at = 0;
-    loop {
-        let mut set: Vec<u64> = tokens(file.slice(at, (at + CHUNK).min(n))).into_iter().collect();
-        set.sort_unstable();
-        file.chunks.push(set);
-        if at + CHUNK >= n {
-            break;
-        }
-        at += STRIDE;
-    }
-    Parsed(file)
+    let file = File { path, text, lines, symbols, sizes: vec![] };
+    let sets = chunk_tokens(&file);
+    Parsed(file, sets)
 }
 
 /// An edit the user just made, kept to show the model what they are in the middle of.
@@ -268,10 +275,20 @@ impl Index {
         for p in parsed {
             index.insert(p);
         }
+        // Lists grown one push at a time hold room they will not use: across a big folder that
+        // is a good part of the index.
+        for list in index.postings.values_mut() {
+            list.shrink_to_fit();
+        }
+        for list in index.names.values_mut() {
+            list.shrink_to_fit();
+        }
+        index.postings.shrink_to_fit();
+        index.names.shrink_to_fit();
         index
     }
 
-    fn insert(&mut self, Parsed(file): Parsed) {
+    fn insert(&mut self, Parsed(mut file, sets): Parsed) {
         self.links.take();
         self.sources.take();
         let id = match self.by_path.get(&file.path) {
@@ -288,12 +305,13 @@ impl Index {
         for (i, s) in file.symbols.iter().enumerate() {
             self.names.entry(s.name.clone()).or_default().push((id, i as u32));
         }
-        for (c, set) in file.chunks.iter().enumerate() {
+        for (c, set) in sets.iter().enumerate() {
             for t in set {
                 self.postings.entry(*t).or_default().push((id, c as u32));
             }
         }
-        self.chunks += file.chunks.len();
+        self.chunks += sets.len();
+        file.sizes = sets.iter().map(|set| set.len().min(u16::MAX as usize) as u16).collect();
         self.files[id as usize] = Some(file);
     }
 
@@ -309,7 +327,7 @@ impl Index {
                 }
             }
         }
-        let all: HashSet<u64> = file.chunks.iter().flatten().copied().collect();
+        let all: HashSet<u64> = chunk_tokens(&file).into_iter().flatten().collect();
         for t in all {
             if let Some(list) = self.postings.get_mut(&t) {
                 list.retain(|(f, _)| *f != id);
@@ -318,7 +336,7 @@ impl Index {
                 }
             }
         }
-        self.chunks -= file.chunks.len();
+        self.chunks -= file.sizes.len();
     }
 
     /// A file changed (in the editor or on disk): only that file is read again.
@@ -396,7 +414,7 @@ impl Index {
             .filter(|((f, c), _)| skip.is_none_or(|(sf, line)| *f != sf || (*c as usize * STRIDE).abs_diff(line) > CHUNK + STRIDE))
             .map(|((f, c), s)| {
                 // Long chunks match more by size alone.
-                let size = self.files[f as usize].as_ref().map_or(1, |file| file.chunks[c as usize].len()).max(1) as f32;
+                let size = self.files[f as usize].as_ref().map_or(1, |file| file.sizes[c as usize] as usize).max(1) as f32;
                 ((f, c), s / size.sqrt())
             })
             .collect();
