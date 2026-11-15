@@ -6,6 +6,7 @@
 //! Moving in module by module (ROADMAP.md, "가벼움 목표와 네이티브 전환"); what is still in
 //! `src-tauri/src` has not moved yet.
 pub mod agent;
+pub mod agentcursor;
 pub mod board;
 pub mod appstate;
 pub mod checkpoint;

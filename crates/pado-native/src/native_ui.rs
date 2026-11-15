@@ -1619,6 +1619,8 @@ impl Editor {
         let turn_retest = active.as_ref().and_then(|t| t["id"].as_str()).filter(|id| w.can_retest(id).is_some()).map(String::from);
         let retesting = active.as_ref().and_then(|t| t["id"].as_str()).is_some_and(|id| w.retesting.as_deref() == Some(id));
         let selected = w.selected.clone();
+        // The selected task's browser window, when it has one open: what the header brings forward.
+        let task_browser = selected.clone().filter(|id| pado_core::taskbrowser::open(&w.browsers).contains(id));
         let pending = w.pending.clone();
         let gate_asks = w.gate_asks();
         let (gate_policy, browser_tool) = (w.gate_policy(), w.browser);
@@ -3810,6 +3812,14 @@ impl Editor {
                                 w.typing = true; w.adding_agent = false;
                             }
                             window.focus(&this.native_input_focus);
+                            cx.notify();
+                        }))))
+                        .when_some(task_browser.filter(|_| view == View::Tasks), |v, id| v.child(ui::icon_button("native-task-browser", "globe", 15., false).tooltip(ui::tip("이 작업의 브라우저 창을 옆에 띄워요 · 에이전트가 가리키고 누르는 곳에 파란 화살표가 보여요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() {
+                                if let Err(e) = pado_core::taskbrowser::show(&w.browsers, &id) {
+                                    w.error = e;
+                                }
+                            }
                             cx.notify();
                         }))))
                         .when(view == View::Tasks, |v| v.child(ui::icon_button("chat-options", "settings", 15., chat_options).tooltip(ui::tip("작업 옵션 · 프로필 · 브라우저 · 실행 위치")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.chat_options = !this.chat_options; cx.notify(); }))))

@@ -82,6 +82,9 @@ pub fn ensure(host: &dyn Host, browsers: &Browsers, space: &str) -> Result<u16, 
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
     // A port nobody is using right now; the browser takes it a moment later.
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+    // The new window takes the keyboard from whatever had it; given back below.
+    #[cfg(windows)]
+    let had_focus = win::foreground();
     // What is started here hands over to the browser proper and ends; it is not kept.
     std::process::Command::new(program).args(args(&profile, port)).spawn().map_err(|e| format!("브라우저를 띄우지 못했어요: {e}"))?;
     let start = Instant::now();
@@ -92,7 +95,224 @@ pub fn ensure(host: &dyn Host, browsers: &Browsers, space: &str) -> Result<u16, 
         std::thread::sleep(Duration::from_millis(150));
     }
     open.insert(space.to_string(), port);
+    // The agent's cursor in its pages, for as long as this browser lives.
+    #[cfg(feature = "cdp")]
+    crate::agentcursor::watch(port);
+    // Beside Pado's window, and the keyboard back with Pado when it had it: the agent opening a
+    // browser doesn't take the user's typing away.
+    #[cfg(windows)]
+    if let Some(window) = edge_on(port).and_then(|pid| win::wait_for_window(pid, Duration::from_secs(3))) {
+        if let Some((own, frame, screen)) = win::own_window() {
+            win::place(window, beside(frame, screen), false);
+            if had_focus == Some(own) {
+                win::focus(own);
+            }
+        }
+    }
     Ok(port)
+}
+
+/// A rectangle on the screen, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Where a task browser goes beside Pado's window (`window`) on its screen's work area: in the
+/// free room to its right or left when there is enough, otherwise over the left part of Pado's
+/// window, so the task panel on its right, where the conversation is, stays in view.
+pub fn beside(window: Rect, screen: Rect) -> Rect {
+    const NARROWEST: i32 = 480;
+    const WIDEST: i32 = 1100;
+    let top = window.y.max(screen.y);
+    let height = (window.y + window.height).min(screen.y + screen.height) - top;
+    let right = screen.x + screen.width - (window.x + window.width);
+    let left = window.x - screen.x;
+    if right >= NARROWEST {
+        return Rect { x: window.x + window.width, y: top, width: right.min(WIDEST), height };
+    }
+    if left >= NARROWEST {
+        let width = left.min(WIDEST);
+        return Rect { x: window.x - width, y: top, width, height };
+    }
+    let x = window.x.max(screen.x);
+    let width = (window.width * 11 / 20).max(NARROWEST).min(screen.x + screen.width - x);
+    Rect { x, y: top, width, height }
+}
+
+/// Brings a task's open browser window forward beside Pado's window. For the user's own click
+/// (the keyboard is Pado's then, so Windows lets it hand it over).
+pub fn show(browsers: &Browsers, space: &str) -> Result<(), String> {
+    let port = browsers.0.lock().unwrap().get(space).copied().filter(|port| answers(*port)).ok_or("이 작업의 브라우저 창이 닫혀 있어요. 에이전트가 브라우저를 쓰면 다시 열려요")?;
+    #[cfg(windows)]
+    {
+        let window = edge_on(port).and_then(|pid| win::wait_for_window(pid, Duration::from_millis(500))).ok_or("브라우저 창을 찾지 못했어요")?;
+        if let Some((_, frame, screen)) = win::own_window() {
+            win::place(window, beside(frame, screen), true);
+        }
+        win::focus(window);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Err("이 운영체제에서는 아직 창을 가져오지 못해요".into())
+    }
+}
+
+/// Windows' own window calls, for placing a task browser and handing the keyboard back.
+#[cfg(windows)]
+mod win {
+    use super::Rect;
+    use std::time::{Duration, Instant};
+
+    type Hwnd = isize;
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: WinRect,
+        work: WinRect,
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(each: unsafe extern "system" fn(Hwnd, isize) -> i32, data: isize) -> i32;
+        fn GetWindowThreadProcessId(window: Hwnd, pid: *mut u32) -> u32;
+        fn IsWindowVisible(window: Hwnd) -> i32;
+        fn IsIconic(window: Hwnd) -> i32;
+        fn GetWindow(window: Hwnd, cmd: u32) -> Hwnd;
+        fn GetWindowRect(window: Hwnd, rect: *mut WinRect) -> i32;
+        fn MonitorFromWindow(window: Hwnd, flags: u32) -> isize;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn SetWindowPos(window: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn ShowWindow(window: Hwnd, cmd: i32) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn SetForegroundWindow(window: Hwnd) -> i32;
+    }
+    const GW_OWNER: u32 = 4;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SW_RESTORE: i32 = 9;
+
+    fn rect_of(window: Hwnd) -> Option<Rect> {
+        let mut r = WinRect::default();
+        // Safety: GetWindowRect writes one RECT.
+        (unsafe { GetWindowRect(window, &mut r) } != 0).then(|| Rect { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top })
+    }
+
+    /// The largest visible top-level window (not owned by another) of a process.
+    fn largest(pid: u32) -> Option<Hwnd> {
+        struct Search {
+            pid: u32,
+            best: Option<(Hwnd, i64)>,
+        }
+        unsafe extern "system" fn each(window: Hwnd, data: isize) -> i32 {
+            // Safety: `data` is the Search below, alive for the whole of EnumWindows.
+            let search = unsafe { &mut *(data as *mut Search) };
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(window, &mut pid) };
+            if pid == search.pid && unsafe { IsWindowVisible(window) } != 0 && unsafe { GetWindow(window, GW_OWNER) } == 0 {
+                if let Some(r) = rect_of(window) {
+                    let area = r.width as i64 * r.height as i64;
+                    if area > 0 && search.best.is_none_or(|(_, a)| area > a) {
+                        search.best = Some((window, area));
+                    }
+                }
+            }
+            1
+        }
+        let mut search = Search { pid, best: None };
+        // Safety: the callback only reads the windows Windows hands it and writes `search`.
+        unsafe { EnumWindows(each, &mut search as *mut Search as isize) };
+        search.best.map(|(w, _)| w)
+    }
+
+    /// The browser's window, once it has one.
+    pub fn wait_for_window(pid: u32, wait: Duration) -> Option<Hwnd> {
+        let start = Instant::now();
+        loop {
+            if let Some(w) = largest(pid) {
+                return Some(w);
+            }
+            if start.elapsed() > wait {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// This app's main window, its frame, and the work area of the screen it is on.
+    pub fn own_window() -> Option<(Hwnd, Rect, Rect)> {
+        let window = largest(std::process::id())?;
+        let frame = rect_of(window)?;
+        let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, monitor: WinRect::default(), work: WinRect::default(), flags: 0 };
+        // Safety: the size field is set, as GetMonitorInfoW requires.
+        let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info) } != 0;
+        let w = info.work;
+        ok.then_some((window, frame, Rect { x: w.left, y: w.top, width: w.right - w.left, height: w.bottom - w.top }))
+    }
+
+    /// Moves a window; brought to the top when `raise`, otherwise left where it is in the stack.
+    /// Never activates it.
+    pub fn place(window: Hwnd, r: Rect, raise: bool) {
+        unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
+            SetWindowPos(window, 0, r.x, r.y, r.width, r.height, SWP_NOACTIVATE | if raise { 0 } else { SWP_NOZORDER });
+        }
+    }
+
+    pub fn foreground() -> Option<Hwnd> {
+        Some(unsafe { GetForegroundWindow() }).filter(|w| *w != 0)
+    }
+
+    pub fn focus(window: Hwnd) {
+        unsafe { SetForegroundWindow(window) };
+    }
+}
+
+/// GET on a browser's own DevTools server (127.0.0.1 only): its targets and its endpoint.
+pub fn devtools_get(port: u16, path: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
+    // The server may keep the connection open, so read as much as Content-Length says.
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+            let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
+            if let Some(len) = len.filter(|n| data.len() >= end + 4 + n) {
+                return Ok(String::from_utf8_lossy(&data[end + 4..end + 4 + len]).into_owned());
+            }
+        }
+        // Nothing this server sends is this large.
+        if data.len() > 4 << 20 {
+            return Err("DevTools answer too large".into());
+        }
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let text = String::from_utf8_lossy(&data);
+    Ok(text.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
 }
 
 /// A light browser for work nobody watches (a flow run): Edge without a window, with a profile of
@@ -219,6 +439,25 @@ mod tests {
         assert!(ensure(&host, &browsers, "../x").is_err() && open(&browsers).is_empty());
         close(&browsers, "nothing");
         close_all(&browsers);
+    }
+
+    #[test]
+    fn a_task_browser_goes_beside_pado() {
+        let screen = Rect { x: 0, y: 0, width: 2560, height: 1400 };
+        // Room on the right: it goes there, as tall as Pado's window.
+        let small = Rect { x: 100, y: 50, width: 1400, height: 1000 };
+        assert_eq!(beside(small, screen), Rect { x: 1500, y: 50, width: 1060, height: 1000 });
+        // Room on the left only.
+        let right = Rect { x: 900, y: 0, width: 1600, height: 1400 };
+        assert_eq!(beside(right, screen), Rect { x: 0, y: 0, width: 900, height: 1400 });
+        // No room: over the left part of Pado, so the task panel on the right stays in view.
+        let full = Rect { x: 0, y: 0, width: 2560, height: 1400 };
+        assert_eq!(beside(full, screen), Rect { x: 0, y: 0, width: 1408, height: 1400 });
+        // A window partly off the screen still gets a browser on it.
+        let off = Rect { x: -200, y: -30, width: 2900, height: 1500 };
+        let r = beside(off, screen);
+        assert!(r.x >= 0 && r.y >= 0 && r.x + r.width <= 2560 && r.y + r.height <= 1400);
+        assert!(show(&Browsers::default(), "none").is_err());
     }
 
     #[cfg(windows)]

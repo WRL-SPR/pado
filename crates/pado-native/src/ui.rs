@@ -33,7 +33,7 @@ macro_rules! icons {
 icons!(
     "pado", "files", "sparkles", "layout-dashboard", "waypoints", "git-compare-arrows", "plug", "settings", "folder-open", "folder",
     "chevron-right", "chevron-down", "x", "minus", "square", "copy", "plus", "arrow-up", "search", "panel-left", "panel-right",
-    "refresh-cw", "circle-stop", "check", "terminal", "bookmark", "list-checks", "bot", "panel-bottom", "code", "message-square", "box", "lock", "pencil",
+    "refresh-cw", "circle-stop", "check", "terminal", "bookmark", "list-checks", "bot", "panel-bottom", "code", "message-square", "box", "lock", "pencil", "globe",
     "pado-chart", "pado-tasks", "pado-memory", "pado-agents", "pado-mode-code", "pado-mode-board",
     "provider-codex", "provider-claude", "provider-antigravity", "provider-opencode",
 );

@@ -122,53 +122,21 @@ const PAGE_SCRIPT: &str = r##"
     fetch("https://padobrowser.localhost/agent", { mode: "no-cors" }).catch(() => {});
   };
   for (const t of ["pointerdown", "keydown", "input", "wheel"]) addEventListener(t, agent, true);
-  // The agent's cursor: each pointer event's screen point goes to Pado, which compares it with
-  // where the real mouse is; when they differ the event was the agent's, and its cursor (and a
-  // ring on a click) is drawn there. Drawn in a closed shadow root that takes no clicks, so neither
-  // the page nor the agent's own clicks are affected; it fades when the agent stops.
-  let host = null, arrow = null, hide = 0, moved = 0;
-  const draw = (x, y, down) => {
-    if (!host) {
-      host = document.createElement("pado-agent-cursor");
-      host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
-      const root = host.attachShadow({ mode: "closed" });
-      root.innerHTML = '<style>.c{position:fixed;left:0;top:0;transition:transform .12s ease-out,opacity .3s;will-change:transform}'
-        + '.r{position:fixed;width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #3b82f6;border-radius:50%;animation:p .5s ease-out forwards}'
-        + '@keyframes p{from{transform:scale(.3);opacity:1}to{transform:scale(1.4);opacity:0}}</style>'
-        + '<svg class="c" width="22" height="22" viewBox="0 0 22 22"><path d="M3 2l14 8-6 1.5L8 18z" fill="#3b82f6" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
-      arrow = root.querySelector(".c");
-      (document.documentElement || document).appendChild(host);
-    }
-    if (!host.isConnected) document.documentElement.appendChild(host);
-    arrow.style.opacity = "1";
-    arrow.style.transform = "translate(" + x + "px," + y + "px)";
-    if (down) {
-      const r = document.createElement("div");
-      r.className = "r";
-      r.style.left = x + "px";
-      r.style.top = y + "px";
-      arrow.getRootNode().appendChild(r);
-      setTimeout(() => r.remove(), 600);
-    }
-    clearTimeout(hide);
-    hide = setTimeout(() => { arrow.style.opacity = "0"; }, 2000);
-  };
-  const pointer = (e) => {
-    const down = e.type === "pointerdown";
-    if (!down && Date.now() - moved < 40) return;
-    moved = Date.now();
-    const d = devicePixelRatio, x = e.clientX, y = e.clientY;
-    fetch("https://padobrowser.localhost/pointer?x=" + Math.round(e.screenX * d) + "&y=" + Math.round(e.screenY * d) + (down ? "&down=1" : ""))
-      .then((r) => r.text()).then((v) => { if (v === "agent") draw(x, y, down); }).catch(() => {});
-  };
-  addEventListener("pointermove", pointer, { capture: true, passive: true });
-  addEventListener("pointerdown", pointer, { capture: true, passive: true });
   window.open = (url) => {
     if (url) later("open", new URL(String(url), location.href).href);
     return null;
   };
 })();
 "##;
+
+/// How this shell's pages ask whether a pointer event was the agent's: over Pado's own scheme
+/// ([`signal`]'s `/pointer`), answered from where the real mouse is.
+const CURSOR_ASK: &str = r#"(x, y, down) => fetch("https://padobrowser.localhost/pointer?x=" + x + "&y=" + y + (down ? "&down=1" : "")).then((r) => r.text()).then((v) => v === "agent")"#;
+
+/// The page script and the agent's cursor (drawn by the rule every shell shares, pado_core::agentcursor).
+fn page_script() -> String {
+    format!("{PAGE_SCRIPT}{}", pado_core::agentcursor::page_script(CURSOR_ASK))
+}
 
 fn label(space: &str, n: u32) -> String {
     format!("browser-{space}-{n}")
@@ -263,7 +231,7 @@ fn new_tab(app: &AppHandle, space: &str, url: Option<Url>) -> Result<String, Str
         // Pado's own schemes as https://…localhost, so https pages may reach `padobrowser`.
         .use_https_scheme(true)
         .zoom_hotkeys_enabled(true)
-        .initialization_script(PAGE_SCRIPT)
+        .initialization_script(page_script())
         .on_navigation(move |url| {
             if url.scheme() == COMMAND_SCHEME {
                 let command = url.host_str().unwrap_or("").to_string();
@@ -361,40 +329,6 @@ fn follow_agent(app: &AppHandle, space: &str, tab: &str) {
     });
 }
 
-/// Where the real mouse is, in physical screen pixels. Read straight from Windows: this runs inside
-/// a page's request on the main thread, where asking Tauri would wait on that same thread.
-#[cfg(windows)]
-fn mouse_position() -> Option<(f64, f64)> {
-    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-    let mut p = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x as f64, p.y as f64))
-}
-#[cfg(not(windows))]
-fn mouse_position() -> Option<(f64, f64)> {
-    None
-}
-
-/// Whether a pointer event at physical screen point (x, y) came from automation: the user's own
-/// events happen where the mouse is, while the agent's (sent through CDP) leave it where it was.
-fn from_agent(x: f64, y: f64, mouse: Option<(f64, f64)>) -> bool {
-    mouse.is_some_and(|(mx, my)| (mx - x).abs() > 6.0 || (my - y).abs() > 6.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::from_agent;
-
-    #[test]
-    fn tells_agent_pointer_from_users() {
-        // The user's own event happens where the mouse is (give or take rounding).
-        assert!(!from_agent(500.0, 300.0, Some((502.0, 299.0))));
-        // The agent's lands elsewhere; the mouse stays put.
-        assert!(from_agent(500.0, 300.0, Some((1200.0, 40.0))));
-        // Without the mouse position nothing is drawn as the agent's.
-        assert!(!from_agent(500.0, 300.0, None));
-    }
-}
-
 /// The `padobrowser` scheme (`https://padobrowser.localhost/…` from the browser's pages): how a
 /// page tells Pado something without navigating. Only views of the Pado browser are heard.
 /// - `/agent`: input reached this tab; if it isn't the one in front, that's the agent.
@@ -424,7 +358,7 @@ pub fn signal(app: &AppHandle, webview: &str, request: &tauri::http::Request<Vec
     let query: std::collections::HashMap<&str, &str> = request.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).collect();
     let num = |k: &str| query.get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
     let (Some(x), Some(y)) = (num("x"), num("y")) else { return reply(400, "") };
-    if !from_agent(x, y, mouse_position()) {
+    if !pado_core::agentcursor::from_agent(x, y, pado_core::agentcursor::mouse_position()) {
         return reply(200, "user");
     }
     // A click by the agent in the tab in front: mark the tab as the agent's too.
@@ -589,33 +523,6 @@ pub async fn browser_go(app: AppHandle, space: String, action: String) -> Result
     .map_err(|e| e.to_string())
 }
 
-/// GET on the browser's own debugging server (127.0.0.1 only).
-fn debug_get(port: u16, path: &str) -> Result<String, String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(3))).map_err(|e| e.to_string())?;
-    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
-    // The server may keep the connection open, so read as much as Content-Length says.
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
-            let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
-            if len.is_some_and(|n| data.len() >= end + 4 + n) {
-                return Ok(String::from_utf8_lossy(&data[end + 4..end + 4 + len.unwrap()]).into_owned());
-            }
-        }
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let text = String::from_utf8_lossy(&data);
-    Ok(text.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
-}
-
 /// The developer tools for the active tab, in a window of their own. The tab's browser serves
 /// them itself on its debugging port, so Pado's own window never needs developer tools turned on
 /// in release builds. The window shows nothing else.
@@ -627,7 +534,7 @@ fn open_devtools(app: &AppHandle, space: &str) -> Result<(), String> {
         let url = b.tabs.iter().find(|t| Some(&t.id) == b.active.as_ref()).map(|t| t.url.clone()).unwrap_or_default();
         (b.port, url)
     };
-    let targets: Vec<serde_json::Value> = serde_json::from_str(&debug_get(port, "/json/list")?).map_err(|e| e.to_string())?;
+    let targets: Vec<serde_json::Value> = serde_json::from_str(&pado_core::taskbrowser::devtools_get(port, "/json/list")?).map_err(|e| e.to_string())?;
     let pages: Vec<_> = targets.iter().filter(|t| t["type"] == "page").collect();
     // Tabs can't be matched to targets by id from here; the address tells them apart.
     let target = pages.iter().find(|t| t["url"] == tab_url.as_str()).or(pages.first()).ok_or("열린 페이지가 없어요")?;
