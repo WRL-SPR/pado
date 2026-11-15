@@ -333,6 +333,17 @@ pub struct SkillCompare {
     pub versions: Vec<u32>,
     pub diff: String,
 }
+/// A skill an agent wrote for the user to take in, with what the check over it said.
+#[derive(Clone)]
+pub struct Draft {
+    pub name: String,
+    pub md: String,
+    /// (level, text) as `pado_core::skills::inspect` gave them.
+    pub checks: Vec<(String, String)>,
+}
+/// Where an agent asked to make a skill puts it: inside the open folder, where it may write.
+pub const DRAFTS: &str = ".pado/skill-drafts";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Tasks,
@@ -420,6 +431,56 @@ pub struct Workspace {
     pub agent_model: HashMap<String, String>,
     /// An agent is being asked for its models.
     pub models_reading: bool,
+    /// Which part of the agents panel is shown: 0 connections, 1 profiles, 2 extensions.
+    pub agents_tab: u8,
+    /// The chart is shown as the city of files (3D) rather than as nodes.
+    pub chart_city: bool,
+    /// The folder picked on the city (its path, "" for the top), and the folder it is narrowed to.
+    pub chart_dir: Option<String>,
+    pub chart_focus: Option<String>,
+    /// How many steps of dependency the narrowed view reaches out: 1 to 3.
+    pub chart_depth: u8,
+    /// Which dependency lines the city shows: 0 those of the building picked, 1 gathered by folder, 2 all, 3 none.
+    pub chart_links: u8,
+    /// The camera over the city, and the zoom and shift of the node picture.
+    pub chart_cam: pado_core::chartlayout::Camera,
+    pub chart_zoom: f32,
+    pub chart_pan: (f32, f32),
+    /// Where the pointer was at the last move of a drag on the chart (the drag turns or shifts it).
+    pub chart_drag: Option<(f32, f32)>,
+    /// How far the pointer has gone since the press on the chart: a press that went far was a drag, not a click.
+    pub chart_moved: f32,
+    /// The node (its id) or the file (its path) picked on the chart.
+    pub chart_picked: String,
+    /// The answer for the whole map of files; Null until asked.
+    pub city: Value,
+    city_version: u64,
+    /// The node picture's layout, kept while the same nodes and edges are shown: (key, positions).
+    pub node_layout: (u64, Vec<(f32, f32)>),
+    /// Which part of the picker is opened under its row of chips: 0 none, 1 together, 2 limit, 3 role, 4 time.
+    pub picker_more: u8,
+    /// The time a new task is allowed, in seconds; 0 is no limit. The director leaves out agents and
+    /// models whose work took longer than this on average in the folder's record.
+    pub time_limit: u64,
+    /// The library role new tasks are given when no profile says otherwise; "" is none.
+    pub role: String,
+    /// The limits the user stated for each agent's subscription.
+    pub limit_settings: HashMap<String, pado_core::limits::Setting>,
+    /// What Pado has seen each agent use, and the limits it has seen them hit (see `pado_core::limits`).
+    limit_uses: Vec<pado_core::limits::Use>,
+    limit_hits: Vec<pado_core::limits::Hit>,
+    /// Agents whose failure line said a limit was reached, until the next poll writes them down.
+    limit_seen: Vec<String>,
+    /// What each agent has said about its own windows (Claude Code's rate_limit_event, Codex's rate_limits), the last time it did.
+    limit_reported: HashMap<String, Vec<pado_core::limits::Window>>,
+    /// What the extensions tab's search results show: 0 everything, 1 skills only, 2 MCP servers only.
+    pub ext_kind: u8,
+    /// Skills an agent was asked to write into `.pado/skill-drafts`, read and checked, not yet taken in.
+    pub drafts: Vec<Draft>,
+    /// The picker for the agent, model and effort a new task starts with is open.
+    pub picking: bool,
+    /// The reasoning effort chosen for an agent (Codex only), by the agent's id. None leaves it to the CLI.
+    pub agent_effort: HashMap<String, String>,
     /// The agents panel's box is taking a GitHub address to fetch a skill from.
     pub fetching_skill: bool,
     pub skill_stage: SkillStage,
@@ -551,6 +612,11 @@ const MARKETS_KEY: &str = "pado.marketSources";
 const SHELL_KEY: &str = "pado.native.shell";
 /// Where the model chosen for an agent is kept (the agent's id follows).
 const MODEL_KEY: &str = "pado.native.model.";
+const EFFORT_KEY: &str = "pado.native.effort.";
+/// The times the picker offers, in seconds: five minutes, a quarter of an hour, half an hour, an hour.
+pub const TIME_LIMITS: [u64; 4] = [300, 900, 1800, 3600];
+const TIME_LIMIT_KEY: &str = "pado.native.time-limit";
+const ROLE_KEY: &str = "pado.native.role";
 /// Every agent the app can start and whether its program is there: the two with a CLI of their
 /// own, the ones reached over ACP, then the ACP agents the user registered.
 fn installed_agents() -> Vec<(String, bool)> {
@@ -851,7 +917,11 @@ impl Workspace {
         // may be the choice.
         crate::acp::set_custom(pado_core::registry::load(&*host).custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
-        let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| crate::acp::program(kind).is_some()).collect();
+        let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| kind == "claude" || crate::acp::program(kind).is_some()).collect();
+        let efforts_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(EFFORT_KEY)?.to_string(), value.as_str()?.to_string()))).filter(|(kind, effort)| kind == "codex" && ["low", "medium", "high"].contains(&effort.as_str())).collect();
+        let (limit_settings, limit_uses, limit_hits) = (pado_core::limits::settings(&*host), pado_core::limits::load_uses(&*host), pado_core::limits::load_hits(&*host));
+        let time_limit = pado_core::appstate::load(&*host).get(TIME_LIMIT_KEY).and_then(|v| v.as_u64()).filter(|s| TIME_LIMITS.contains(s)).unwrap_or(0);
+        let role: String = pado_core::appstate::load(&*host).get(ROLE_KEY).and_then(|v| v.as_str()).filter(|r| pado_core::library::valid_name(r)).unwrap_or("").to_string();
         let shell: String = pado_core::appstate::load(&*host).get(SHELL_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(20).collect();
         // The providers chosen in settings, for the editor's suggestions and instructed edits.
         {
@@ -929,6 +999,33 @@ impl Workspace {
             agent_models: HashMap::new(),
             agent_model: models_kept,
             models_reading: false,
+            agents_tab: 0,
+            chart_city: false,
+            chart_links: 0,
+            chart_dir: None,
+            chart_focus: None,
+            chart_depth: 1,
+            chart_cam: pado_core::chartlayout::Camera::default(),
+            chart_zoom: 1.0,
+            chart_pan: (0.0, 0.0),
+            chart_drag: None,
+            chart_moved: 0.0,
+            chart_picked: String::new(),
+            city: Value::Null,
+            city_version: 0,
+            node_layout: (0, vec![]),
+            picker_more: 0,
+            time_limit,
+            role,
+            limit_settings,
+            limit_uses,
+            limit_hits,
+            limit_seen: vec![],
+            limit_reported: HashMap::new(),
+            ext_kind: 0,
+            drafts: vec![],
+            picking: false,
+            agent_effort: efforts_kept,
             fetching_skill: false,
             skill_stage: SkillStage::Idle,
             skill_note: String::new(),
@@ -1414,6 +1511,9 @@ impl Workspace {
         let memory_tool = self.memory_tool;
         // The model chosen for this agent, used when the task's profile names none.
         let own_model = self.agent_model.get(&kind).cloned();
+        let own_effort = self.agent_effort.get(&kind).cloned();
+        // The role given to a task with no profile: the one chosen for new tasks.
+        let own_role = Some(self.role.clone()).filter(|r| !r.is_empty());
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
@@ -1439,6 +1539,11 @@ impl Workspace {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err("시작 전에 중지됐어요".into());
                 }
+                // The role the work is given, kept with the task so the record can say how it went with it.
+                let role_name = prepared.as_ref().map(|p| p.profile.role.clone()).filter(|r| !r.is_empty()).or_else(|| own_role.clone().filter(|_| prepared.is_none()));
+                if let Some(name) = &role_name {
+                    task["state"]["role"] = json!(name);
+                }
                 task["state"]["nativeSnapshot"] = json!(snapshot);
                 task["state"]["nativeSnapshotEnd"] = Value::Null;
                 save(&*host, &root, &task)?;
@@ -1458,9 +1563,14 @@ impl Workspace {
                 let acp = crate::acp::program(&kind);
                 let mut args = match &acp {
                     Some((_, args)) => args.clone(),
-                    None => agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)), options.and_then(|o|o.get("effort").map(String::as_str)))?,
+                    None => agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)).or_else(|| own_model.as_deref().filter(|_| prepared.is_none())), options.and_then(|o|o.get("effort").map(String::as_str)).or_else(|| own_effort.as_deref().filter(|_| prepared.is_none())))?,
                 };
-                let prompt = if resume.is_none() { format!("{}{}", prepared.as_ref().map(|p|p.role.as_str()).unwrap_or(""), prompt) } else { prompt };
+                let role_preamble = match (&prepared, &own_role) {
+                    (Some(p), _) => p.role.clone(),
+                    (None, Some(name)) => pado_core::profiles::role_text(&*host, name)?,
+                    (None, None) => String::new(),
+                };
+                let prompt = if resume.is_none() { format!("{role_preamble}{prompt}") } else { prompt };
                 let capability = index.client_env(Path::new(&root))?;
                 let exe = std::env::current_exe()
                     .map_err(|e| e.to_string())?
@@ -2100,6 +2210,47 @@ impl Workspace {
     fn library_at(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
         Ok((pado_core::library::dir(&*self.host)?, pado_core::library::skill_roots()?))
     }
+    /// Reads the skills an agent wrote into the open folder's drafts folder and checks each one.
+    /// Only plain folders and files are read (a link could point anywhere), and nothing is taken in.
+    pub fn read_drafts(&mut self) {
+        let Some(root) = self.root.clone() else {
+            self.error = "폴더를 먼저 열어 주세요".into();
+            return;
+        };
+        let mut found = vec![];
+        if let Ok(read) = std::fs::read_dir(root.join(DRAFTS)) {
+            for entry in read.flatten().take(50) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) || !pado_core::library::valid_name(&name) {
+                    continue;
+                }
+                let file = entry.path().join("SKILL.md");
+                let plain = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() as usize <= pado_core::library::MAX_BYTES);
+                let Some(md) = plain.then(|| std::fs::read_to_string(&file).ok()).flatten() else { continue };
+                let checks = pado_core::skills::inspect(&[("SKILL.md".to_string(), md.clone())], None).into_iter().map(|c| (c.level, c.text)).collect();
+                found.push(Draft { name, md, checks });
+            }
+        }
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        self.error = if found.is_empty() { format!("{DRAFTS} 에 만들어 둔 스킬이 아직 없어요") } else { String::new() };
+        self.drafts = found;
+    }
+    /// Takes a checked draft into the library. A draft the check marked dangerous is refused; the
+    /// shell asks the user in the system's own dialog before it calls this.
+    pub fn take_draft(&mut self, name: &str) -> Result<(), String> {
+        let draft = self.drafts.iter().find(|d| d.name == name).cloned().ok_or("그 초안을 찾지 못했어요")?;
+        if draft.checks.iter().any(|(level, _)| level == "danger") {
+            return Err("검사에서 위험 표시가 있어 등록하지 않아요. 초안을 고친 뒤 다시 읽어 주세요".into());
+        }
+        let (root, roots) = self.library_at()?;
+        if root.join(name).exists() {
+            return Err("같은 이름의 스킬이 이미 있어요".into());
+        }
+        pado_core::library::save(&root, &roots, name, &draft.md, None)?;
+        self.drafts.retain(|d| d.name != name);
+        self.reload_library();
+        Ok(())
+    }
     pub fn reload_library(&mut self) {
         match self.library_at().and_then(|(root, roots)| pado_core::library::list(&root, &roots)) {
             Ok(list) => self.library = list,
@@ -2535,6 +2686,40 @@ impl Workspace {
             );
         });
     }
+    /// Asks for the whole map of the folder's files, for the city picture.
+    pub fn query_city(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        self.city_version += 1;
+        let version = self.city_version;
+        let (index, host) = (self.index.clone(), self.host.clone());
+        std::thread::spawn(move || {
+            let result = index.with_chart(&root, |c| c.visual("", "", "structure", "", 0)).and_then(|v| v);
+            host.emit("native-city", json!({"version": version, "result": result.unwrap_or_else(|e| json!({"error": e}))}));
+        });
+    }
+    /// A drag of the chart by `dx`, `dy` pixels: it turns the city, or shifts the nodes.
+    pub fn chart_turn(&mut self, dx: f32, dy: f32) {
+        self.chart_moved += dx.abs() + dy.abs();
+        if self.chart_city {
+            self.chart_cam = self.chart_cam.dragged(dx, dy);
+        } else {
+            self.chart_pan = (self.chart_pan.0 + dx, self.chart_pan.1 + dy);
+        }
+    }
+    /// Zooms the chart by a factor.
+    pub fn chart_zoom_by(&mut self, by: f32) {
+        if self.chart_city {
+            self.chart_cam = self.chart_cam.zoomed(by);
+        } else {
+            self.chart_zoom = (self.chart_zoom * by).clamp(0.4, 5.0);
+        }
+    }
+    /// Back to the first view.
+    pub fn chart_reset(&mut self) {
+        self.chart_cam = pado_core::chartlayout::Camera::default();
+        self.chart_zoom = 1.0;
+        self.chart_pan = (0.0, 0.0);
+    }
     /// One replaceable in-memory report; stale board/root results are discarded.
     pub fn check_plan(&mut self, assign: Option<String>) -> Result<(), String> {
         if self.plan_pending { return Err("계획을 검사하는 중이에요. 잠시 뒤 넘겨 주세요".into()); }
@@ -2635,6 +2820,13 @@ impl Workspace {
     pub fn choose_model(&mut self, kind: &str, model: &str) {
         let kept = if model.is_empty() { self.agent_model.remove(kind); Value::Null } else { self.agent_model.insert(kind.into(), model.into()); json!(model) };
         if let Err(error) = pado_core::appstate::set(&*self.host, format!("{MODEL_KEY}{kind}"), kept) {
+            self.error = error;
+        }
+    }
+    /// Chooses how hard Codex thinks for new tasks ("" leaves it to the CLI), and keeps the choice.
+    pub fn choose_effort(&mut self, kind: &str, effort: &str) {
+        let kept = if effort.is_empty() { self.agent_effort.remove(kind); Value::Null } else { self.agent_effort.insert(kind.into(), effort.into()); json!(effort) };
+        if let Err(error) = pado_core::appstate::set(&*self.host, format!("{EFFORT_KEY}{kind}"), kept) {
             self.error = error;
         }
     }
@@ -2958,9 +3150,16 @@ impl Workspace {
         // The model the task ran on: its profile's, else the one chosen for the agent.
         let model = task["state"]["profile"]["id"].as_str().and_then(|id| self.profiles.iter().find(|p| p.id == id)).and_then(|p| p.options.get("model").cloned()).or_else(|| self.agent_model.get(&agent).cloned()).unwrap_or_default();
         let tokens = &task["state"]["tokens"];
-        let outcome = pado_core::dispatch::Outcome { at: now(), agent, model, title: title.to_string(), files, good, how: how.to_string(), bounces, seconds: turn_seconds(task), tokens: tokens["input"].as_u64().unwrap_or(0) + tokens["output"].as_u64().unwrap_or(0), risks };
+        let role = task["state"]["role"].as_str().unwrap_or("").to_string();
+        let outcome = pado_core::dispatch::Outcome { role, at: now(), agent, model, title: title.to_string(), files, good, how: how.to_string(), bounces, seconds: turn_seconds(task), tokens: tokens["input"].as_u64().unwrap_or(0) + tokens["output"].as_u64().unwrap_or(0), risks };
         match pado_core::dispatch::record(&*self.host, &root, outcome.clone()) {
             Ok(()) => {
+                // What the agent was seen to use also counts toward its limit, whatever the folder.
+                match pado_core::limits::note_use(&*self.host, &outcome.agent, outcome.at, outcome.tokens) {
+                    Ok(Some(used)) => self.limit_uses.push(used),
+                    Ok(None) => {}
+                    Err(error) => self.error = error,
+                }
                 self.dispatch.push(outcome);
                 let extra = self.dispatch.len().saturating_sub(pado_core::dispatch::KEEP);
                 self.dispatch.drain(..extra);
@@ -2987,6 +3186,92 @@ impl Workspace {
     pub fn advice_plain(&self) -> Option<(String, u32, u32)> {
         let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
         pado_core::dispatch::advise(&self.dispatch, "", &[], &candidates).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+    }
+    /// An agent said it hit its limit: written down with what Pado had seen it use before, which
+    /// is what a limit is learned from.
+    fn note_limit_hit(&mut self, agent: &str) {
+        let hours = self.limit_settings.get(agent).map(|s| s.hours).filter(|h| *h > 0).unwrap_or(pado_core::limits::DEFAULT_HOURS);
+        match pado_core::limits::note_hit(&*self.host, &self.limit_uses, agent, now(), hours) {
+            Ok(Some(hit)) => self.limit_hits.push(hit),
+            Ok(None) => {}
+            Err(error) => self.error = error,
+        }
+    }
+    /// An agent's limit and how much of it is used, from what the user said or what Pado has seen.
+    pub fn limit_status(&self, agent: &str) -> Option<pado_core::limits::Status> {
+        let reported = self.limit_reported.get(agent).map(Vec::as_slice).unwrap_or(&[]);
+        pado_core::limits::status(reported, self.limit_settings.get(agent), &self.limit_hits, &self.limit_uses, agent, now())
+    }
+    /// The windows the agent itself has reported that have not started over, shortest first.
+    pub fn limit_windows(&self, agent: &str) -> Vec<pado_core::limits::Window> {
+        let t = now();
+        let mut windows: Vec<_> = self.limit_reported.get(agent).into_iter().flatten().filter(|w| w.resets_at.is_none_or(|at| at > t)).cloned().collect();
+        windows.sort_by_key(|w| w.hours);
+        windows
+    }
+    /// States an agent's limit (0 tokens takes it back); `hours` is one of `limits::HOURS`.
+    pub fn choose_limit(&mut self, agent: &str, tokens: u64, hours: u64) {
+        let setting = pado_core::limits::Setting { tokens, hours };
+        let kept = (tokens > 0).then_some(&setting);
+        match pado_core::limits::set_setting(&*self.host, agent, kept) {
+            Ok(()) => {
+                if tokens > 0 { self.limit_settings.insert(agent.to_string(), setting); } else { self.limit_settings.remove(agent); }
+            }
+            Err(error) => self.error = error,
+        }
+    }
+    /// What the folder's record says of each agent and model it has seen, for the picker: how often
+    /// the work was taken as it came, and the mean tokens and seconds.
+    pub fn record_stats(&self) -> Vec<pado_core::dispatch::Stat> {
+        pado_core::dispatch::stats(&self.dispatch)
+    }
+    /// Chooses the time new tasks are allowed (0 for none), and keeps the choice.
+    pub fn choose_time_limit(&mut self, seconds: u64) {
+        let seconds = if TIME_LIMITS.contains(&seconds) { seconds } else { 0 };
+        self.time_limit = seconds;
+        let kept = if seconds == 0 { Value::Null } else { json!(seconds) };
+        if let Err(error) = pado_core::appstate::set(&*self.host, TIME_LIMIT_KEY.into(), kept) {
+            self.error = error;
+        }
+    }
+    /// Chooses the library role new tasks are given ("" for none), and keeps the choice. A profile's own role comes first.
+    pub fn choose_role(&mut self, name: &str) {
+        let name = if pado_core::library::valid_name(name) { name } else { "" };
+        self.role = name.to_string();
+        let kept = if name.is_empty() { Value::Null } else { json!(name) };
+        if let Err(error) = pado_core::appstate::set(&*self.host, ROLE_KEY.into(), kept) {
+            self.error = error;
+        }
+    }
+    /// How work with each role went for an agent in this folder: (role, outcomes, good ones).
+    pub fn role_stats(&self, agent: &str) -> Vec<(String, u32, u32)> {
+        let mut out: Vec<(String, u32, u32)> = vec![];
+        for o in self.dispatch.iter().filter(|o| o.agent == agent && !o.role.is_empty()) {
+            match out.iter_mut().find(|(r, ..)| *r == o.role) {
+                Some(row) => { row.1 += 1; row.2 += u32::from(o.good); }
+                None => out.push((o.role.clone(), 1, u32::from(o.good))),
+            }
+        }
+        out
+    }
+    /// The roles in the library, by name.
+    pub fn role_names(&self) -> Vec<String> {
+        self.library.iter().filter(|p| p.kind == "role").map(|p| p.name.clone()).collect()
+    }
+    /// Who the director would give a new task to, by agent and model, from this folder's record
+    /// with the cost of each and what is left under each agent's limit weighed. Advice only.
+    pub fn advised(&self) -> pado_core::dispatch::Advised {
+        use pado_core::dispatch::Pick;
+        let ready: Vec<&String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id).collect();
+        // The engine takes sixteen: each agent on its own choice first, then the models each is known to have.
+        let mut picks: Vec<Pick> = ready.iter().map(|id| Pick { agent: (*id).clone(), model: String::new() }).collect();
+        for id in &ready {
+            let models: Vec<String> = if id.as_str() == "claude" { ["opus", "sonnet", "haiku"].map(String::from).to_vec() } else { self.agent_models.get(*id).map(|m| m.iter().map(|(model, _)| model.clone()).collect()).unwrap_or_default() };
+            picks.extend(models.into_iter().map(|model| Pick { agent: (*id).clone(), model }));
+        }
+        picks.truncate(16);
+        let room = ready.iter().filter_map(|id| self.limit_status(id).map(|s| ((*id).clone(), (1.0 - s.ratio()).clamp(0.0, 1.0)))).collect();
+        pado_core::dispatch::advise_picks(&self.dispatch, "", &[], &picks, &room, (self.time_limit > 0).then_some(self.time_limit), &self.role_names())
     }
     /// Who the folder's record would give a board item to, when it says enough: the agent as it
     /// is called on screen, and how many of its pieces of work were taken as they came. Advice
@@ -3281,6 +3566,9 @@ impl Workspace {
         board::board_save(&*self.host, &self.places, root, self.board.clone())
     }
     pub fn poll(&mut self) -> bool {
+        for kind in std::mem::take(&mut self.limit_seen) {
+            self.note_limit_hit(&kind);
+        }
         let mut changed = false;
         // A candidate's run ended, or a result was brought in: its count is old.
         if std::mem::take(&mut self.candidates_stale) {
@@ -3451,6 +3739,12 @@ impl Workspace {
                     .filter_map(|v| Some((v[0].as_str()?.into(), v[1].as_bool()?)))
                     .collect();
                 self.dispatch = p["root"].as_str().map(|root| pado_core::dispatch::load(&*self.host, root)).unwrap_or_default();
+                continue;
+            }
+            if event == "native-city" {
+                if p["version"].as_u64() == Some(self.city_version) {
+                    self.city = p["result"].clone();
+                }
                 continue;
             }
             if event == "native-chart" {
@@ -3901,6 +4195,12 @@ impl Workspace {
                 else {
                     continue;
                 };
+                // An agent that says how much of its limit is used: kept as it said it.
+                if let Some(windows) = pado_core::limits::reported_in(&message, now()) {
+                    if let Some((_, kind)) = self.runs.get(run) {
+                        self.limit_reported.insert(kind.clone(), windows);
+                    }
+                }
                 // An agent that speaks ACP: its line becomes things to do (acp.rs).
                 if let Some(turn) = self.acp.get_mut(run) {
                     use crate::acp::Step;
@@ -3964,6 +4264,11 @@ impl Workspace {
                     task["state"]["status"] = json!("error");
                     // Said once: Codex tells the same failure in two lines, one of them without a text.
                     let said = error_text(&message);
+                    if pado_core::limits::is_limit_message(&said) {
+                        if let Some(kind) = task["agent"]["kind"].as_str() {
+                            self.limit_seen.push(kind.to_string());
+                        }
+                    }
                     let repeated = task["state"]["items"].as_array().and_then(|items| items.last()).is_some_and(|last| last["text"].as_str() == Some(said.as_str()));
                     if !said.is_empty() && !repeated {
                         append(task, text_item(&said, "notice"));

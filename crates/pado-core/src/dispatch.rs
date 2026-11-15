@@ -54,6 +54,8 @@ pub struct Outcome {
     pub tokens: u64,
     /// Warnings and dangers its checks raised.
     pub risks: u32,
+    /// The role from the library the work was given, "" for none.
+    pub role: String,
 }
 
 fn file(host: &dyn Host, root: &str) -> Result<PathBuf, String> {
@@ -70,6 +72,7 @@ pub fn record(host: &dyn Host, root: &str, mut outcome: Outcome) -> Result<(), S
     outcome.model = short(&outcome.model, 100);
     outcome.title = short(&outcome.title, 200);
     outcome.how = short(&outcome.how, 40);
+    outcome.role = short(&outcome.role, 64);
     outcome.files = outcome.files.iter().take(MAX_FILES).map(|f| short(&f.replace('\\', "/"), 200)).collect();
     if outcome.agent.is_empty() {
         return Err("누가 한 일인지 없는 기록은 남기지 않아요".into());
@@ -202,6 +205,63 @@ impl crate::decision::Judge for ByRecord<'_> {
         }
         Ok(Judgments { basis: state.clone(), scorer: "record".into(), sufficiency, scores })
     }
+}
+
+/// What the record says of one agent on one model: how often its work was taken as it came, and
+/// what that cost on average in tokens and seconds. The numbers a chooser that weighs cost needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stat {
+    pub agent: String,
+    /// "" when no model was named.
+    pub model: String,
+    pub seen: u32,
+    pub good: u32,
+    /// The mean over the outcomes that reported any; 0 when none did.
+    pub avg_tokens: u64,
+    pub avg_seconds: u64,
+}
+
+/// The record by (agent, model), most seen first. Outcomes that reported no tokens or no time
+/// leave that mean to the ones that did, so an agent that reports nothing does not look free.
+pub fn stats(record: &[Outcome]) -> Vec<Stat> {
+    let mut out: Vec<(Stat, u64, u32, u64, u32)> = Vec::new();
+    for o in record.iter().filter(|o| !o.agent.is_empty()) {
+        let at = match out.iter().position(|(s, ..)| s.agent == o.agent && s.model == o.model) {
+            Some(at) => at,
+            None => {
+                out.push((Stat { agent: o.agent.clone(), model: o.model.clone(), seen: 0, good: 0, avg_tokens: 0, avg_seconds: 0 }, 0, 0, 0, 0));
+                out.len() - 1
+            }
+        };
+        let (stat, tokens, with_tokens, seconds, with_seconds) = &mut out[at];
+        stat.seen += 1;
+        stat.good += o.good as u32;
+        if o.tokens > 0 {
+            *tokens += o.tokens;
+            *with_tokens += 1;
+        }
+        if o.seconds > 0 {
+            *seconds += o.seconds;
+            *with_seconds += 1;
+        }
+    }
+    let mut stats: Vec<Stat> = out
+        .into_iter()
+        .map(|(mut s, tokens, with_tokens, seconds, with_seconds)| {
+            s.avg_tokens = if with_tokens > 0 { tokens / with_tokens as u64 } else { 0 };
+            s.avg_seconds = if with_seconds > 0 { seconds / with_seconds as u64 } else { 0 };
+            s
+        })
+        .collect();
+    stats.sort_by(|a, b| b.seen.cmp(&a.seen).then_with(|| a.agent.cmp(&b.agent)).then_with(|| a.model.cmp(&b.model)));
+    stats
+}
+
+/// Tokens the record shows an agent using since `since` (ms since 1970). Only what Pado ran and
+/// saw reported: work done with the agent outside Pado, and the subscription's own limit, are
+/// not in it.
+pub fn spent_since(record: &[Outcome], agent: &str, since: u64) -> u64 {
+    record.iter().filter(|o| o.agent == agent && o.at >= since).map(|o| o.tokens).sum()
 }
 
 /// Who the folder's record would give one piece of work to, when it says enough: asked of
@@ -339,6 +399,266 @@ pub fn share(record: &[Outcome], open: &[Open], busy: &[Busy], agents: &[String]
     Ok(out)
 }
 
+/// Tokens as people say them: 1,234 below ten thousand, 1.2만 above.
+pub fn tokens_text(tokens: u64) -> String {
+    if tokens < 10_000 {
+        return format!("{tokens}");
+    }
+    let tenths = tokens / 1000;
+    if tenths % 10 == 0 { format!("{}만", tenths / 10) } else { format!("{}.{}만", tenths / 10, tenths % 10) }
+}
+
+/// Seconds as 45초, 3분, 3분 20초.
+pub fn seconds_text(seconds: u64) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s}초"),
+        (m, 0) => format!("{m}분"),
+        (m, s) => format!("{m}분 {s}초"),
+    }
+}
+
+/// One thing to give work to: an agent on a model ("" is the agent's own choice of model).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Pick {
+    pub agent: String,
+    pub model: String,
+}
+
+/// What the chooser says of the pick it chose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickAdvice {
+    pub pick: Pick,
+    /// How likely it is to finish in one go, 0 to 1, as the record says (before cost was weighed).
+    pub score: f64,
+    /// Its outcomes on this model (or on the agent, when the model has none), and the good ones.
+    pub seen: u32,
+    pub good: u32,
+    pub alike: u32,
+    pub alike_good: u32,
+    /// What it costs here on average; 0 when unknown.
+    pub avg_tokens: u64,
+    pub avg_seconds: u64,
+    /// A cheaper pick stood in for one with the same standing: the one it stood in for.
+    pub instead_of: Option<Pick>,
+    /// A role from the library the record says does well with it, when it does clearly.
+    pub role: Option<RoleAdvice>,
+    pub why: String,
+}
+
+/// A role the record says went well with a pick: how its work went with the role, and without.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleAdvice {
+    pub name: String,
+    pub seen: u32,
+    pub good: u32,
+    /// The same agent's work given with no role.
+    pub bare_seen: u32,
+    pub bare_good: u32,
+}
+
+/// The choice, and the picks left out: those with no room under their agent's limit, and those
+/// whose work took longer on average than the time allowed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Advised {
+    pub best: Option<PickAdvice>,
+    pub left_out: Vec<Pick>,
+    /// With the mean seconds the record shows for each.
+    pub too_slow: Vec<(Pick, u64)>,
+}
+
+/// An agent with less than this share of its limit free is not offered the work.
+pub const MIN_ROOM: f64 = 0.05;
+/// Standings closer than this count as the same, and the cheaper pick takes the work.
+const SAME_STANDING: f64 = 0.05;
+/// How many imagined outcomes at the agent's level a model starts with.
+const PRIOR_WEIGHT: f64 = 2.0;
+
+struct Tally {
+    seen: u32,
+    good: u32,
+    alike: u32,
+    alike_good: u32,
+    weight: f64,
+    won: f64,
+}
+
+fn tally<'a>(record: impl Iterator<Item = &'a Outcome>, wanted: &BTreeSet<String>) -> Tally {
+    let mut t = Tally { seen: 0, good: 0, alike: 0, alike_good: 0, weight: 0.0, won: 0.0 };
+    for o in record {
+        let same = !wanted.is_empty() && !kinds(&o.files).is_disjoint(wanted);
+        let w = if same { ALIKE_WEIGHT } else { 1.0 };
+        t.seen += 1;
+        t.weight += w;
+        if o.good {
+            t.good += 1;
+            t.won += w;
+        }
+        if same {
+            t.alike += 1;
+            t.alike_good += u32::from(o.good);
+        }
+    }
+    t
+}
+
+/// A pick's standing: how its past work went on its model, starting from how its agent's went
+/// (so a model nobody has tried yet is as good as its agent, not a stranger). Work on the same
+/// kinds of files weighs more, as in [`rank`].
+fn standing(work: &Work, pick: &Pick, record: &[Outcome]) -> (f64, Tally, u32) {
+    let wanted = kinds(work.files);
+    let agent = tally(record.iter().filter(|o| o.agent == pick.agent), &wanted);
+    let prior = (agent.won + 1.0) / (agent.weight + 2.0);
+    let own = tally(record.iter().filter(|o| o.agent == pick.agent && o.model == pick.model), &wanted);
+    let score = (own.won + PRIOR_WEIGHT * prior) / (own.weight + PRIOR_WEIGHT);
+    (score, own, agent.seen)
+}
+
+/// The mean tokens a pick costs, from the record: its own, else its agent's, else 0 (unknown).
+fn expected(stats: &[Stat], pick: &Pick) -> (u64, u64) {
+    let own = stats.iter().find(|s| s.agent == pick.agent && s.model == pick.model).filter(|s| s.avg_tokens > 0);
+    let (mut tokens, mut seconds, mut n) = (0u64, 0u64, 0u64);
+    if let Some(s) = own {
+        return (s.avg_tokens, s.avg_seconds);
+    }
+    for s in stats.iter().filter(|s| s.agent == pick.agent && s.avg_tokens > 0) {
+        tokens += s.avg_tokens;
+        seconds += s.avg_seconds;
+        n += 1;
+    }
+    if n == 0 { (0, 0) } else { (tokens / n, seconds / n) }
+}
+
+fn candidate_id(p: &Pick) -> String {
+    format!("{}|{}", p.agent, p.model)
+}
+
+/// A judge for the engine that counts the record by agent and model. Its standings are rounded to
+/// steps of [`SAME_STANDING`], so picks that stand about the same are level to the engine, which
+/// then takes the cheaper (it minimizes cost among equals). What it takes as enough to name
+/// someone: the best pick's agent has [`ENOUGH_SEEN`] outcomes and leads every other agent's
+/// picks by [`CLEAR_LEAD`]. Picks with no room are not looked at for that.
+struct ByRecordPicks<'a>(&'a [Outcome]);
+
+impl crate::decision::Judge for ByRecordPicks<'_> {
+    fn judge(&self, state: &crate::decision::State) -> Result<crate::decision::Judgments, String> {
+        use crate::decision::{Judgments, Score, Sufficiency};
+        let (mut scores, mut sufficiency) = (vec![], vec![]);
+        for task in &state.tasks {
+            let work = Work { title: &task.request, files: &task.files };
+            let mut standings: Vec<(&crate::decision::Candidate, f64, u32)> = vec![];
+            for c in &state.candidates {
+                let pick = Pick { agent: c.agent.clone(), model: if c.model == "default" { String::new() } else { c.model.clone() } };
+                let (score, _, agent_seen) = standing(&work, &pick, self.0);
+                let level = (score / SAME_STANDING).round() * SAME_STANDING;
+                scores.push(Score { task: task.id.clone(), candidate: c.id.clone(), suitability: level.clamp(0.0, 1.0) });
+                if c.available {
+                    standings.push((c, score, agent_seen));
+                }
+            }
+            standings.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let enough = standings.first().is_some_and(|(first, score, seen)| {
+                *seen >= ENOUGH_SEEN && standings.iter().filter(|(c, ..)| c.agent != first.agent).all(|(_, other, _)| score - other >= CLEAR_LEAD)
+            });
+            sufficiency.push(Sufficiency { task: task.id.clone(), sufficient: if enough { 1.0 } else { 0.0 } });
+        }
+        Ok(Judgments { basis: state.clone(), scorer: "record-by-model".into(), sufficiency, scores })
+    }
+}
+
+/// A role that did clearly better for an agent than work given with none: at least
+/// [`ENOUGH_SEEN`] outcomes with it, and a standing [`CLEAR_LEAD`] above that of work with no
+/// role (each counted with an imagined good and bad outcome). Only roles still in the library.
+fn role_for(record: &[Outcome], agent: &str, roles: &[String]) -> Option<RoleAdvice> {
+    let standing = |seen: u32, good: u32| (good as f64 + 1.0) / (seen as f64 + 2.0);
+    let count = |role: &str| {
+        let of: Vec<&Outcome> = record.iter().filter(|o| o.agent == agent && o.role == role).collect();
+        (of.len() as u32, of.iter().filter(|o| o.good).count() as u32)
+    };
+    let (bare_seen, bare_good) = count("");
+    let mut best: Option<RoleAdvice> = None;
+    for name in roles.iter().filter(|r| !r.is_empty()) {
+        let (seen, good) = count(name);
+        if seen < ENOUGH_SEEN || standing(seen, good) - standing(bare_seen, bare_good) < CLEAR_LEAD {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| standing(seen, good) > standing(b.seen, b.good)) {
+            best = Some(RoleAdvice { name: name.clone(), seen, good, bare_seen, bare_good });
+        }
+    }
+    best
+}
+
+/// Who the folder's record would give a piece of work to, by agent and model, with what each
+/// costs and what is left under each agent's limit weighed: a pick whose agent has under
+/// [`MIN_ROOM`] of its limit free is left out, and among picks that stand about the same the one
+/// that costs fewer tokens takes it. `room` is the share of an agent's limit still free (0 to 1)
+/// where something says it. Advice only; the engine's constraints apply as everywhere else.
+pub fn advise_picks(record: &[Outcome], title: &str, files: &[String], picks: &[Pick], room: &std::collections::HashMap<String, f64>, max_seconds: Option<u64>, roles: &[String]) -> Advised {
+    use crate::decision::{plan, Candidate, Judge, Policy, State, Status, Task};
+    let files: Vec<String> = files.iter().map(|f| f.replace('\\', "/")).filter(|f| !f.trim().is_empty() && !f.starts_with('/') && !f.contains(':') && !f.split('/').any(|part| part.is_empty() || part == "..")).collect();
+    let mut unique: Vec<Pick> = vec![];
+    for p in picks.iter().filter(|p| !p.agent.trim().is_empty()) {
+        if !unique.contains(p) && unique.len() < 16 {
+            unique.push(p.clone());
+        }
+    }
+    let stats = stats(record);
+    let has_room = |p: &Pick| room.get(&p.agent).is_none_or(|r| *r >= MIN_ROOM);
+    // Longer on average than the time allowed; a pick with no time in the record is not guessed at.
+    let slow = |p: &Pick| max_seconds.and_then(|max| Some(expected(&stats, p).1).filter(|secs| *secs > max));
+    let left_out: Vec<Pick> = unique.iter().filter(|p| !has_room(p)).cloned().collect();
+    let too_slow: Vec<(Pick, u64)> = unique.iter().filter(|p| has_room(p)).filter_map(|p| slow(p).map(|secs| (p.clone(), secs))).collect();
+    let open = |p: &Pick| has_room(p) && slow(p).is_none();
+    if unique.is_empty() {
+        return Advised { best: None, left_out, too_slow };
+    }
+    let state = State {
+        revision: 0,
+        context: String::new(),
+        budget: u64::MAX / 4,
+        max_parallel: 1,
+        max_attempts: 1,
+        granted: vec![],
+        tasks: vec![Task { id: "work".into(), request: if title.trim().is_empty() { "work".into() } else { short(title, 200) }, context: String::new(), capabilities: vec![], permissions: vec![], files: files.clone(), writes: false, after: vec![], status: Status::Pending, attempts: 0, failed_candidates: vec![], candidate: None, run_id: None }],
+        candidates: unique.iter().map(|p| Candidate { id: candidate_id(p), agent: p.agent.clone(), model: if p.model.is_empty() { "default".into() } else { p.model.clone() }, description: String::new(), capabilities: vec![], permissions: vec![], available: open(p), capacity: 1, cost: expected(&stats, p).0 }).collect(),
+    };
+    let none = || Advised { best: None, left_out: left_out.clone(), too_slow: too_slow.clone() };
+    let Ok(judgments) = ByRecordPicks(record).judge(&state) else { return none() };
+    let Ok(done) = plan(&state, &judgments, &Policy { min_suitability: 0.0, min_sufficiency: 0.5 }) else { return none() };
+    let Some(chosen) = done.assignments.into_iter().next() else { return none() };
+    let Some(pick) = unique.iter().find(|p| candidate_id(p) == chosen.candidate).cloned() else { return none() };
+    let work = Work { title, files: &files };
+    let (score, own, agent_seen) = standing(&work, &pick, record);
+    let (avg_tokens, avg_seconds) = expected(&stats, &pick);
+    // The pick that stood highest before cost was weighed, when that is not this one.
+    // Of those that stand as high, the one that costs most: the one the cheaper pick stood in for.
+    let top = unique.iter().filter(|p| open(p)).map(|p| (p, standing(&work, p, record).0)).max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(expected(&stats, a.0).0.cmp(&expected(&stats, b.0).0)));
+    let instead_of = top.filter(|(p, top_score)| **p != pick && *top_score >= score && expected(&stats, p).0 > avg_tokens && avg_tokens > 0).map(|(p, _)| p.clone());
+    let (seen, good) = if own.seen > 0 { (own.seen, own.good) } else { (agent_seen, 0) };
+    let mut why = if own.seen > 0 {
+        format!("이 모델로는 이 폴더에서 {}건 중 {}건을 한 번에 끝냈어요", own.seen, own.good)
+    } else {
+        "이 모델은 이 폴더에서 아직 안 써 봐서, 에이전트 전체의 기록으로 봤어요".to_string()
+    };
+    if own.alike > 0 {
+        why.push_str(&format!(" · 비슷한 파일의 일은 {}건 중 {}건", own.alike, own.alike_good));
+    }
+    if avg_tokens > 0 {
+        why.push_str(&format!(" · 평균 {} 토큰", tokens_text(avg_tokens)));
+        if avg_seconds > 0 {
+            why.push_str(&format!("·{}", seconds_text(avg_seconds)));
+        }
+    }
+    if let Some(other) = &instead_of {
+        why.push_str(&format!(" · {}와 거의 비슷하면서 토큰이 적어서 골랐어요", if other.model.is_empty() { other.agent.clone() } else { format!("{} {}", other.agent, other.model) }));
+    }
+    let role = role_for(record, &pick.agent, roles);
+    if let Some(r) = &role {
+        why.push_str(&format!(" · 역할 {}을 붙였을 땐 {}건 중 {}건", r.name, r.seen, r.good));
+    }
+    Advised { best: Some(PickAdvice { pick, score, seen, good: if own.seen > 0 { own.good } else { good }, alike: own.alike, alike_good: own.alike_good, avg_tokens, avg_seconds, instead_of, role, why }), left_out, too_slow }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +785,174 @@ mod tests {
         assert!(score("c1") > 0.9 && score("c2") == 0.5 && judged.basis == state && judged.scorer == "record");
         assert_eq!(judged.sufficiency[0].sufficient, 1.0);
         assert_eq!(ByRecord(&[]).judge(&state).unwrap().sufficiency[0].sufficient, 0.0);
+    }
+
+    #[test]
+    fn the_record_by_model_with_what_it_cost() {
+        let mut a = outcome("claude", true, &[]);
+        a.model = "sonnet".into();
+        a.tokens = 10_000;
+        a.seconds = 60;
+        a.at = 100;
+        let mut b = a.clone();
+        b.good = false;
+        b.tokens = 20_000;
+        b.seconds = 0;
+        b.at = 200;
+        let mut c = outcome("claude", true, &[]);
+        c.model = "opus".into();
+        c.tokens = 50_000;
+        c.seconds = 180;
+        c.at = 300;
+        let silent = outcome("codex", true, &[]);
+        let all = [a, b, c, silent];
+        let stats = stats(&all);
+        // Most seen first; a missing time is left out of the mean, not counted as nothing.
+        assert_eq!((stats[0].agent.as_str(), stats[0].model.as_str(), stats[0].seen, stats[0].good, stats[0].avg_tokens, stats[0].avg_seconds), ("claude", "sonnet", 2, 1, 15_000, 60));
+        assert_eq!((stats[1].model.as_str(), stats[1].avg_tokens, stats[1].avg_seconds), ("opus", 50_000, 180));
+        // An agent that reported nothing is 0, which the screen shows as unknown, not as free.
+        assert_eq!((stats[2].agent.as_str(), stats[2].avg_tokens, stats[2].avg_seconds), ("codex", 0, 0));
+        assert_eq!(spent_since(&all, "claude", 150), 70_000);
+        assert_eq!(spent_since(&all, "claude", 0), 80_000);
+        assert_eq!(spent_since(&all, "nobody", 0), 0);
+    }
+
+    fn with(agent: &str, model: &str, good: bool, tokens: u64) -> Outcome {
+        Outcome { agent: agent.into(), model: model.into(), good, tokens, seconds: 60, ..Default::default() }
+    }
+    fn pick(agent: &str, model: &str) -> Pick {
+        Pick { agent: agent.into(), model: model.into() }
+    }
+    fn nobody() -> std::collections::HashMap<String, f64> {
+        std::collections::HashMap::new()
+    }
+
+    #[test]
+    fn the_cheaper_model_takes_work_it_does_about_as_well() {
+        let mut record = vec![];
+        for _ in 0..4 {
+            record.push(with("claude", "opus", true, 50_000));
+            record.push(with("claude", "sonnet", true, 10_000));
+        }
+        let picks = [pick("claude", "opus"), pick("claude", "sonnet"), pick("codex", "")];
+        let advised = advise_picks(&record, "", &[], &picks, &nobody(), None, &[]);
+        let best = advised.best.expect("the record says enough");
+        assert_eq!(best.pick, pick("claude", "sonnet"));
+        assert_eq!(best.instead_of, Some(pick("claude", "opus")));
+        assert!(best.why.contains("토큰이 적어서"), "{}", best.why);
+        assert_eq!((best.avg_tokens, best.seen, best.good), (10_000, 4, 4));
+        assert!(advised.left_out.is_empty());
+    }
+
+    #[test]
+    fn a_clear_lead_in_quality_beats_a_lower_cost() {
+        let mut record = vec![];
+        for _ in 0..4 {
+            record.push(with("claude", "opus", true, 50_000));
+        }
+        record.push(with("claude", "sonnet", true, 10_000));
+        for _ in 0..3 {
+            record.push(with("claude", "sonnet", false, 10_000));
+        }
+        let picks = [pick("claude", "opus"), pick("claude", "sonnet"), pick("codex", "")];
+        let best = advise_picks(&record, "", &[], &picks, &nobody(), None, &[]).best.unwrap();
+        assert_eq!(best.pick, pick("claude", "opus"));
+        assert_eq!(best.instead_of, None);
+    }
+
+    #[test]
+    fn an_agent_with_no_room_left_is_left_out_and_the_next_is_named() {
+        let mut record = vec![];
+        for i in 0..4 {
+            record.push(with("claude", "sonnet", true, 10_000));
+            // Codex has done about half as well here.
+            record.push(with("codex", "", i % 2 == 0, 20_000));
+        }
+        let picks = [pick("claude", "sonnet"), pick("claude", "opus"), pick("codex", "")];
+        // Nothing said about room: claude's record is clearly the better.
+        assert_eq!(advise_picks(&record, "", &[], &picks, &nobody(), None, &[]).best.unwrap().pick, pick("claude", "sonnet"));
+        // Claude's window is nearly used up.
+        let mut room = nobody();
+        room.insert("claude".into(), 0.02);
+        let advised = advise_picks(&record, "", &[], &picks, &room, None, &[]);
+        assert_eq!(advised.best.unwrap().pick, pick("codex", ""));
+        assert_eq!(advised.left_out, vec![pick("claude", "sonnet"), pick("claude", "opus")]);
+        // Everyone out of room: nobody is named, and the picks that were left out say so.
+        room.insert("codex".into(), 0.0);
+        let advised = advise_picks(&record, "", &[], &picks, &room, None, &[]);
+        assert!(advised.best.is_none());
+        assert_eq!(advised.left_out.len(), 3);
+    }
+
+    #[test]
+    fn a_model_nobody_tried_is_as_good_as_its_agent_and_too_little_record_names_nobody() {
+        let mut record = vec![];
+        for _ in 0..4 {
+            record.push(with("claude", "", true, 10_000));
+        }
+        // The new model has no record of its own: it stands where its agent stands, and costs what its agent costs.
+        let picks = [pick("claude", ""), pick("claude", "haiku"), pick("codex", "")];
+        let best = advise_picks(&record, "", &[], &picks, &nobody(), None, &[]).best.unwrap();
+        assert_eq!(best.pick.agent, "claude");
+        // Two outcomes are too few to name anyone.
+        assert!(advise_picks(&record[..2], "", &[], &picks, &nobody(), None, &[]).best.is_none());
+        // Nothing to choose among.
+        assert_eq!(advise_picks(&record, "", &[], &[], &nobody(), None, &[]), Advised { best: None, left_out: vec![], too_slow: vec![] });
+    }
+
+    #[test]
+    fn work_that_takes_longer_than_the_time_allowed_is_left_out() {
+        let mut record = vec![];
+        for _ in 0..4 {
+            let mut slow = with("claude", "opus", true, 50_000);
+            slow.seconds = 600;
+            record.push(slow);
+            let mut quick = with("claude", "sonnet", true, 30_000);
+            quick.seconds = 90;
+            record.push(quick);
+        }
+        for i in 0..4 {
+            record.push(with("codex", "", i % 2 == 0, 20_000));
+        }
+        let picks = [pick("claude", "opus"), pick("claude", "sonnet"), pick("codex", "")];
+        // Ten minutes allowed: opus averages exactly ten, which is not over.
+        let all = advise_picks(&record, "", &[], &picks, &nobody(), Some(600), &[]);
+        assert!(all.too_slow.is_empty());
+        // Five minutes: opus is left out, with the time the record shows for it.
+        let advised = advise_picks(&record, "", &[], &picks, &nobody(), Some(300), &[]);
+        assert_eq!(advised.too_slow, vec![(pick("claude", "opus"), 600)]);
+        assert_eq!(advised.best.unwrap().pick, pick("claude", "sonnet"));
+        // A pick with no time in the record is not guessed at: codex stays, though its seconds are 60.
+        assert!(!advised.too_slow.iter().any(|(p, _)| p.agent == "codex"));
+        // One minute: sonnet is out too, and so is opus; codex (60 seconds) is all that is left.
+        let tight = advise_picks(&record, "", &[], &picks, &nobody(), Some(60), &[]);
+        assert_eq!(tight.too_slow.len(), 2);
+        assert_eq!(tight.best.unwrap().pick, pick("codex", ""));
+    }
+
+    #[test]
+    fn a_role_is_named_only_when_it_did_clearly_better_than_none() {
+        let role = |agent: &str, role: &str, good: bool| Outcome { agent: agent.into(), role: role.into(), good, ..Default::default() };
+        let mut record = vec![];
+        // With the reviewer role: 4 of 4. With none: 2 of 6.
+        for _ in 0..4 {
+            record.push(role("claude", "reviewer", true));
+        }
+        for i in 0..6 {
+            record.push(role("claude", "", i < 2));
+        }
+        let roles = ["reviewer".to_string(), "planner".to_string()];
+        let advice = role_for(&record, "claude", &roles).expect("clearly better");
+        assert_eq!((advice.name.as_str(), advice.seen, advice.good, advice.bare_seen, advice.bare_good), ("reviewer", 4, 4, 6, 2));
+        // A role that is no longer in the library is not named, and another agent has its own record.
+        assert!(role_for(&record, "claude", &["planner".to_string()]).is_none());
+        assert!(role_for(&record, "codex", &roles).is_none());
+        // Too few with the role, or no better than none: not named.
+        assert!(role_for(&record[..2], "claude", &roles).is_none());
+        let mut even = vec![];
+        for i in 0..8 {
+            even.push(role("claude", if i % 2 == 0 { "reviewer" } else { "" }, i % 4 < 2));
+        }
+        assert!(role_for(&even, "claude", &roles).is_none());
     }
 }
