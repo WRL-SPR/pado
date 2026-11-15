@@ -134,6 +134,52 @@ fn tail(text: &str, most: usize) -> String {
     text.chars().skip(count.saturating_sub(most)).collect()
 }
 
+/// How much of a conversation is drawn: its last items, and of a run of tool uses its last few.
+pub const TALK_ITEMS: usize = 80;
+pub const TALK_TOOLS: usize = 3;
+
+/// Who a row of the conversation is from.
+pub const TALK_AGENT: u8 = 0;
+pub const TALK_USER: u8 = 1;
+/// A turn check: nothing found, a warning, a danger.
+pub const TALK_CHECK: u8 = 2;
+/// A run of the agent's tool uses, folded into one row.
+pub const TALK_TOOLS_ROW: u8 = 5;
+
+/// A task's conversation as rows to draw, oldest first: what was said, the turn checks, and the
+/// agent's tool uses (the notices that start with "· ") folded so that a long run of them shows
+/// as its count and its last few. Only the last [`TALK_ITEMS`] items are read.
+pub fn talk_rows(items: &[Value]) -> Vec<(u8, String)> {
+    let mut rows: Vec<(u8, String)> = vec![];
+    let mut tools: Vec<&str> = vec![];
+    let fold = |tools: &mut Vec<&str>, rows: &mut Vec<(u8, String)>| {
+        if tools.is_empty() {
+            return;
+        }
+        let shown: Vec<String> = tools.iter().rev().take(TALK_TOOLS).rev().map(|line| line.chars().take(200).collect()).collect();
+        let head = if tools.len() > TALK_TOOLS { format!("도구 사용 {}번 · 마지막 {TALK_TOOLS}개\n", tools.len()) } else { String::new() };
+        rows.push((TALK_TOOLS_ROW, format!("{head}{}", shown.join("\n"))));
+        tools.clear();
+    };
+    for item in &items[items.len().saturating_sub(TALK_ITEMS)..] {
+        if item["kind"] == "check" {
+            fold(&mut tools, &mut rows);
+            let (worst, lines) = check_lines(item);
+            rows.push((TALK_CHECK + match worst { "danger" => 2, "warn" => 1, _ => 0 }, lines.join("\n")));
+            continue;
+        }
+        let Some(text) = item["text"].as_str() else { continue };
+        if item["kind"] == "notice" && text.starts_with("· ") && !text.contains('\n') {
+            tools.push(text);
+            continue;
+        }
+        fold(&mut tools, &mut rows);
+        rows.push((if item["kind"] == "user" { TALK_USER } else { TALK_AGENT }, text.chars().take(4000).collect()));
+    }
+    fold(&mut tools, &mut rows);
+    rows
+}
+
 /// A check item as lines to show: the worst level in it ("danger", "warn" or "ok") and the lines.
 pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
     let mut worst = "ok";
@@ -1042,6 +1088,10 @@ impl Workspace {
             return None;
         }
         let task = self.tasks.iter().find(|t| t["id"] == id)?;
+        // A task whose copy is gone has nothing left to read.
+        if task["worktree"]["state"] == "removed" {
+            return None;
+        }
         let check = task["state"]["items"].as_array()?.iter().rev().find(|i| i["kind"] == "check")?;
         if check["tree"].as_str().is_none() || matches!(check["review"]["state"].as_str(), Some("done" | "running")) {
             return None;
@@ -4216,6 +4266,25 @@ mod tests {
         // The check's own arrival, after the tests ran, is not part of the turn's time.
         let item = |kind: &str, ms: u64| json!({"kind": kind, "id": format!("n-{ms}"), "text": ""});
         assert_eq!(turn_seconds(&json!({"state": {"items": [item("user", 0), item("text", 4_000), item("check", 90_000)]}})), 4);
+    }
+
+    #[test]
+    fn a_conversation_is_rows_with_tool_uses_folded() {
+        let item = |kind: &str, text: &str| json!({"kind": kind, "id": "n-1", "text": text});
+        let mut items = vec![item("user", "고쳐 줘"), item("notice", "· File a.ts")];
+        items.extend((0..6).map(|i| item("notice", &format!("· Run step {i}"))));
+        items.extend([item("text", "다 했어요"), item("notice", "멈췄어요."), item("notice", "· File b.ts"), json!({"kind": "check", "id": "n-2", "files": 1, "findings": [{"level": "warn", "rule": "ci", "text": "CI"}]})]);
+        let rows = talk_rows(&items);
+        let kinds: Vec<u8> = rows.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [TALK_USER, TALK_TOOLS_ROW, TALK_AGENT, TALK_AGENT, TALK_TOOLS_ROW, TALK_CHECK + 1]);
+        // Seven tool uses: their count and the last three. A notice that isn't a tool use stays a row.
+        assert_eq!(rows[1].1, "도구 사용 7번 · 마지막 3개\n· Run step 3\n· Run step 4\n· Run step 5");
+        assert_eq!((rows[3].1.as_str(), rows[4].1.as_str()), ("멈췄어요.", "· File b.ts"));
+        // Only the end of a long conversation is read.
+        let long: Vec<Value> = (0..TALK_ITEMS + 30).map(|i| item("text", &i.to_string())).collect();
+        let rows = talk_rows(&long);
+        assert_eq!((rows.len(), rows[0].1.as_str()), (TALK_ITEMS, "30"));
+        assert!(talk_rows(&[]).is_empty());
     }
 
     #[test]

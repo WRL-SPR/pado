@@ -1189,15 +1189,8 @@ impl Editor {
         }
         let chat_scroll = self.chat_scroll.clone();
         let talk = active.as_ref().map(|t| {
-            t["state"]["items"].as_array().into_iter().flatten().rev().take(12).collect::<Vec<_>>().into_iter().rev()
-                // (who: 0 the agent, 1 the user, 2 a turn check with nothing found, 3 one with a warning, 4 one with a danger; the text)
-                .filter_map(|item| if item["kind"] == "check" {
-                    let (worst, lines) = crate::workspace::check_lines(item);
-                    Some((match worst { "danger" => 4u8, "warn" => 3, _ => 2 }, lines.join("\n")))
-                } else {
-                    item["text"].as_str().map(|s| (u8::from(item["kind"] == "user"), s.chars().take(4000).collect::<String>()))
-                })
-                .collect::<Vec<_>>()
+            // (who: the agent, the user, a turn check by its worst level, a folded run of tool uses; the text)
+            crate::workspace::talk_rows(t["state"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]))
         });
         let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
             .when(loading, |v| v.child(ui::muted("읽는 중…")))
@@ -2233,7 +2226,10 @@ impl Editor {
                 })
                 .when_some(talk.filter(|_| !overview), |v, talk| {
                     v.child(div().pt(px(10.)).border_t_1().border_color(c(p.line)).flex().flex_col().gap(px(10.)).children(talk.into_iter().map(|(user, text)| {
-                        if user >= 2 {
+                        if user == crate::workspace::TALK_TOOLS_ROW {
+                            // What the agent did with its tools: small and quiet, the newest last.
+                            div().flex().flex_col().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg3)).children(text.lines().map(|l| div().whitespace_nowrap().overflow_hidden().child(l.to_string())))
+                        } else if user >= 2 {
                             // A turn check: what Pado saw in the changes, apart from what the agent said.
                             let (line, ink) = match user { 4 => (p.err_line, p.err), 3 => (p.warn_line, p.warn), _ => (p.line, p.fg3) };
                             let mut lines = text.lines().map(String::from).collect::<Vec<_>>().into_iter();
