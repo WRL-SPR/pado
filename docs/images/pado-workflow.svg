@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" role="img" aria-labelledby="title desc">
+  <title id="title">Pado 작업 흐름</title>
+  <desc id="desc">프로젝트를 열고, 에이전트에게 작업을 맡기고, 결과를 검토하는 흐름을 보여 주는 개념도</desc>
+  <rect width="1200" height="330" rx="24" fill="#202826"/>
+  <path d="M0 268 C250 180 390 365 640 268 S1000 180 1200 245 V330 H0Z" fill="#2b3934"/>
+  <text x="52" y="54" fill="#f3eee3" font-family="sans-serif" font-size="22" font-weight="700">PADO WORKFLOW</text>
+  <text x="52" y="82" fill="#b9c8bd" font-family="sans-serif" font-size="15">From a project to changes you can review</text>
+  <g font-family="sans-serif">
+    <rect x="50" y="113" width="310" height="156" rx="16" fill="#f4f0e6"/>
+    <circle cx="84" cy="147" r="16" fill="#d8e6dc"/><text x="84" y="152" text-anchor="middle" fill="#31564a" font-size="14" font-weight="700">1</text>
+    <text x="110" y="153" fill="#243630" font-size="22" font-weight="700">프로젝트 열기</text>
+    <text x="74" y="194" fill="#53665c" font-size="16">파일을 읽고 편집하며</text><text x="74" y="219" fill="#53665c" font-size="16">에이전트와 도구를 연결해요</text>
+    <rect x="445" y="113" width="310" height="156" rx="16" fill="#f4f0e6"/>
+    <circle cx="479" cy="147" r="16" fill="#d8e6dc"/><text x="479" y="152" text-anchor="middle" fill="#31564a" font-size="14" font-weight="700">2</text>
+    <text x="505" y="153" fill="#243630" font-size="22" font-weight="700">작업 맡기기</text>
+    <text x="469" y="194" fill="#53665c" font-size="16">작업을 요청하고 진행 상황을</text><text x="469" y="219" fill="#53665c" font-size="16">작업판과 세션에서 살펴봐요</text>
+    <rect x="840" y="113" width="310" height="156" rx="16" fill="#f4f0e6"/>
+    <circle cx="874" cy="147" r="16" fill="#f5d8cb"/><text x="874" y="152" text-anchor="middle" fill="#9b4e35" font-size="14" font-weight="700">3</text>
+    <text x="900" y="153" fill="#243630" font-size="22" font-weight="700">결과 검토하기</text>
+    <text x="864" y="194" fill="#53665c" font-size="16">변경과 검증 결과를 확인하고</text><text x="864" y="219" fill="#53665c" font-size="16">수락하거나 다시 작업해요</text>
+  </g>
+  <g fill="none" stroke="#de9674" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M382 191h40m-9-8 9 8-9 8"/><path d="M777 191h40m-9-8 9 8-9 8"/></g>
+</svg>
