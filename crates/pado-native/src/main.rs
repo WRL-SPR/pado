@@ -28,7 +28,7 @@ use std::time::Instant;
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, TitlebarOptions, UTF16Selection,
+    PathPromptOptions, Pixels, PromptLevel, Point, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, TitlebarOptions, UTF16Selection,
     Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
 use pado_editor::buffer::Done;
@@ -44,7 +44,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
     ]
 );
 
@@ -470,7 +470,14 @@ impl Editor {
     /// text with unsaved edits is left alone and the user is told.
     fn follow_disk(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else { return };
-        let Ok(now) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return };
+        let Ok(now) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+            // Gone from disk since Pado read it: the text stays, and saving puts the file back.
+            if self.on_disk.remove(&path).is_some() && !path.exists() {
+                self.note = "이 파일이 밖에서 지워졌어요. 저장하면 지금 내용으로 다시 만들어요".into();
+                cx.notify();
+            }
+            return;
+        };
         if self.on_disk.get(&path).is_none_or(|seen| *seen == now) {
             return;
         }
@@ -558,7 +565,13 @@ impl Editor {
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf()).filter(|r| path.starts_with(r)).unwrap_or_else(|| project_root(path));
         let (send, receive) = std::sync::mpsc::channel();
         let starting = launch.clone();
+        let used = pado_core::servers::of_language(launch.language);
         std::thread::spawn(move || {
+            // Written down so a server nobody starts any more can be offered for removal.
+            if let Some(id) = used {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                pado_core::servers::note_used(&servers, id, now);
+            }
             let _ = send.send(Client::start(&starting, &root, Duration::from_secs(30)));
         });
         self.starting = Some((launch, receive));
@@ -1129,7 +1142,47 @@ impl Editor {
             if !prompt.text.trim().is_empty() { self.start_ai(Some(prompt.text), cx); }
             return cx.notify();
         }
-        self.insert(if self.crlf { "\r\n" } else { "\n" }, cx);
+        if self.workspace_input_mut().is_some() || self.ai_prompt.is_some() {
+            return self.insert(if self.crlf { "\r\n" } else { "\n" }, cx);
+        }
+        // Each new line keeps its line's indentation, one step in after an opening bracket
+        // (`pado_editor::edit::enter`).
+        let prefs = theme::editor_prefs();
+        let unit = if prefs.insert_spaces { " ".repeat(prefs.tab_size as usize) } else { "\t".to_string() };
+        let newline = if self.crlf { "\r\n" } else { "\n" };
+        let python = self.path.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "py" || e == "pyi"));
+        let sels = cursors::normalize(self.sels());
+        let main = sels.iter().position(|s| s.head == self.head).unwrap_or(sels.len().saturating_sub(1));
+        let text = self.text();
+        let mut back = vec![];
+        let edits: Vec<(Range<usize>, String)> = sels.iter().map(|s| {
+            let r = s.range();
+            let (first, last) = (text.char_to_line(r.start), text.char_to_line(r.end));
+            let before = text.slice(text.line_to_char(first)..r.start).to_string();
+            let after = text.slice(r.end..text.line_to_char(last) + text.line(last).len_chars()).to_string();
+            let (new, at) = pado_editor::edit::enter(&before, after.trim_end_matches(['\r', '\n']), &unit, newline, python);
+            back.push(new.chars().count() - at);
+            (r, new)
+        }).collect();
+        let mut done = self.buffer.edit_many(&edits);
+        // The cursor goes where the edit says, not always to the end of what went in.
+        for (cursor, back) in done.cursors.iter_mut().zip(&back) {
+            *cursor -= back;
+        }
+        self.settle(done, main, cx);
+    }
+    /// Moves the cursor to the bracket that goes with the one beside it.
+    fn go_to_bracket(&mut self, _: &GoToBracket, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_input_mut().is_some() || self.ai_prompt.is_some() { return; }
+        match pado_editor::edit::matching_bracket(self.text(), self.head) {
+            Some((_, partner)) => {
+                self.set_sels(vec![Sel::caret(partner)], partner);
+                self.goal_col = None;
+                self.reveal();
+            }
+            None => self.note = "커서 옆에 짝을 찾을 괄호가 없어요".into(),
+        }
+        cx.notify();
     }
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) { self.insert("\n",cx); }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
@@ -1729,6 +1782,113 @@ impl Editor {
         .detach();
     }
 
+    /// The folder the tree shows, where files are made, renamed and deleted.
+    fn tree_root(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+        if root.is_none() {
+            self.note = "폴더를 먼저 열어 주세요".into();
+            cx.notify();
+        }
+        root
+    }
+    /// Makes a new, empty file where the system's dialog says, in the folder of the file being
+    /// shown (or the tree's top), and opens it.
+    fn new_file(&mut self, _: &NewFile, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.tree_root(cx) else { return };
+        let dir = self.path.as_ref().and_then(|p| p.parent()).filter(|d| d.starts_with(&root)).map(PathBuf::from).unwrap_or_else(|| root.clone());
+        let picked = cx.prompt_for_new_path(&dir, None);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = picked.await {
+                this.update(cx, |this, cx| match pado_editor::files::create(&root, &path) {
+                    Ok(()) => {
+                        if let Some(tree) = &mut this.tree {
+                            tree.refresh();
+                        }
+                        this.load(path, cx);
+                    }
+                    Err(error) => {
+                        this.note = error.into();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+    /// Gives the file being shown the name picked in the system's dialog. Saved first, so what
+    /// moves is what is shown.
+    fn rename_file(&mut self, _: &RenameFile, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.tree_root(cx) else { return };
+        let Some(path) = self.path.clone() else {
+            self.note = "이름을 바꿀 파일을 먼저 열어 주세요".into();
+            return cx.notify();
+        };
+        if self.buffer.dirty() {
+            self.note = "저장한 뒤에 이름을 바꿔 주세요 (Ctrl+S)".into();
+            return cx.notify();
+        }
+        let dir = path.parent().map(PathBuf::from).unwrap_or_else(|| root.clone());
+        let name = file_name(&path);
+        let picked = cx.prompt_for_new_path(&dir, Some(name.as_str()));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(to))) = picked.await {
+                this.update(cx, |this, cx| match pado_editor::files::rename(&root, &path, &to) {
+                    // Closed under the old name and opened under the new one: the text is the same.
+                    Ok(()) => {
+                        if let Some(index) = this.tabs.position(&path) {
+                            this.finish_close(index, cx);
+                        }
+                        if let Some(tree) = &mut this.tree {
+                            tree.refresh();
+                        }
+                        this.load(to, cx);
+                    }
+                    Err(error) => {
+                        this.note = error.into();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+    /// Deletes the file being shown, after the system's own dialog says yes.
+    fn delete_file(&mut self, _: &DeleteFile, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.tree_root(cx) else { return };
+        let Some(path) = self.path.clone() else {
+            self.note = "지울 파일을 먼저 열어 주세요".into();
+            return cx.notify();
+        };
+        let unsaved = if self.buffer.dirty() { "\n저장하지 않은 변경도 함께 사라져요." } else { "" };
+        let detail = format!("{}\n\n휴지통으로 가지 않고 바로 지워요. git에 커밋한 파일이면 git으로 되살릴 수 있어요.{unsaved}", path.display());
+        let answer = window.prompt(PromptLevel::Warning, &format!("{}을(를) 지울까요?", file_name(&path)), Some(&detail), &["지우기", "취소"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| match pado_editor::files::delete(&root, &path) {
+                    Ok(()) => {
+                        if let Some(index) = this.tabs.position(&path) {
+                            this.finish_close(index, cx);
+                        }
+                        this.on_disk.remove(&path);
+                        if let Some(tree) = &mut this.tree {
+                            tree.refresh();
+                        }
+                        this.note = format!("{}을(를) 지웠어요", file_name(&path)).into();
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.note = error.into();
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Puts the line that far down the scroll bar at the top.
     fn scroll_to_y(&mut self, y: Pixels) {
         let Some(bounds) = self.bounds else { return };
@@ -2195,6 +2355,10 @@ impl Render for Editor {
                 .text_size(px(12.5))
                 .child(ui::panel_header().child(ui::panel_title(root))
                     .child(div().flex_1())
+                    .child(ui::ghost("tree-new-file", "새 파일").tooltip(ui::tip("지금 파일이 있는 폴더에 새 파일 만들기 (Ctrl+Alt+N)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.new_file(&NewFile, window, cx))))
+                    .when(self.path.is_some(), |v| v
+                        .child(ui::ghost("tree-rename-file", "이름").tooltip(ui::tip("지금 파일의 이름 바꾸기 (F2)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.rename_file(&RenameFile, window, cx))))
+                        .child(ui::ghost("tree-delete-file", "지우기").tooltip(ui::tip("지금 파일 지우기 (확인 창을 거쳐요)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.delete_file(&DeleteFile, window, cx)))))
                     .child(ui::ghost("tree-view", if self.structure_view { "구조" } else { "파일" }).tooltip(ui::tip("폴더 이름 표시 전환 (구조 / 실제 이름)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
@@ -2447,6 +2611,10 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::file_history))
                     .on_action(cx.listener(Self::delete))
                     .on_action(cx.listener(Self::enter)).on_action(cx.listener(Self::newline))
+                    .on_action(cx.listener(Self::go_to_bracket))
+                    .on_action(cx.listener(Self::new_file))
+                    .on_action(cx.listener(Self::rename_file))
+                    .on_action(cx.listener(Self::delete_file))
                     .on_action(cx.listener(Self::tab))
                     .on_action(cx.listener(Self::left))
                     .on_action(cx.listener(Self::right))
@@ -2617,6 +2785,9 @@ fn main() {
             KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
             KeyBinding::new("ctrl-s", Save, Some("Editor")),
             KeyBinding::new("ctrl-o", Open, Some("Editor")),
+            KeyBinding::new("ctrl-shift-\\", GoToBracket, Some("Editor")),
+            KeyBinding::new("ctrl-alt-n", NewFile, Some("Editor")),
+            KeyBinding::new("f2", RenameFile, Some("Editor")),
             KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
             KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),

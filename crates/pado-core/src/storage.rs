@@ -27,6 +27,10 @@ pub const SNAPSHOTS_KEPT: usize = 100;
 /// missing: its components and its caches. Measured on 2026-11-14, these were about 65MB of each
 /// task's 70MB profile; the cookies and logins (in `Default`) were the small rest.
 const REBUILDABLE: &[&str] = &["WidevineCdm", "component_crx_cache", "Subresource Filter", "GrShaderCache", "ShaderCache", "GraphiteDawnCache", "Speech Recognition", "hyphen-data", "BrowserMetrics", "PKIMetadata", "OriginTrials", "ZxcvbnData", "TrustTokenKeyCommitments", "OnDeviceHeadSuggestModel", "optimization_guide_model_store", "Crashpad"];
+/// What a browser keeps per profile (`Default`, `Profile 1`…) and fills again as pages are
+/// visited: its page, script and graphics caches. Cleared only while no browser has the data
+/// folder open, so a running one never finds them gone under it.
+const PROFILE_CACHES: &[&str] = &["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "Service Worker/CacheStorage", "Service Worker/ScriptCache"];
 /// Less than this in a profile isn't worth a line in the plan.
 const WORTH_CLEARING: u64 = 1024 * 1024;
 /// Browser profiles that belong to the user rather than to a task: never touched here.
@@ -75,6 +79,118 @@ pub fn usage(host: &dyn Host) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
+/// The parts of the data folder kept per open folder, each in a subfolder named by
+/// [`crate::folders::folder_key`].
+const PER_FOLDER: &[&str] = &["tasks", "boards", "worktrees", "checkpoints", "trials"];
+
+/// How much room Pado keeps for one open folder.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FolderUse {
+    /// The folder, as the user opened it; empty when Pado can't tell which folder it was (one the
+    /// user no longer has on the list, or a task copy's own snapshots left behind).
+    pub folder: String,
+    /// The name it is kept under.
+    pub key: String,
+    pub bytes: u64,
+    /// What it is made of: tasks, its board, copies, snapshots, trials, and the tasks' browser profiles
+    /// ("browser"), biggest first.
+    pub parts: Vec<Part>,
+}
+
+/// The ways a folder's name may have been written when its data was named: as the user picked
+/// it, and without the long-path prefix Windows puts on a resolved name.
+fn spellings(folder: &str) -> Vec<String> {
+    let plain = folder.strip_prefix(r"\\?\").unwrap_or(folder);
+    let mut out = vec![folder.to_string(), plain.to_string()];
+    out.dedup();
+    out
+}
+
+/// How much room Pado keeps for each open folder, biggest first. A folder is named from the
+/// folders the user picked (`trusted-folders.json`), or else from where one of its tasks worked.
+/// Walks every file, like [`usage`]: off the UI thread, and only when asked.
+pub fn by_folder(host: &dyn Host) -> Result<Vec<FolderUse>, String> {
+    let base = host.data_dir()?;
+    let picked: Vec<String> = std::fs::read_to_string(base.join("trusted-folders.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut names = std::collections::HashMap::new();
+    for folder in &picked {
+        for spelled in spellings(folder) {
+            names.entry(crate::folders::folder_key(&spelled)).or_insert_with(|| spelled.clone());
+            names.entry(crate::folders::legacy_folder_key(&spelled)).or_insert_with(|| spelled.clone());
+        }
+    }
+    let mut found: std::collections::BTreeMap<String, FolderUse> = Default::default();
+    let mut add = |key: &str, part: &str, bytes: u64, files: u64| {
+        if bytes == 0 {
+            return;
+        }
+        let entry = found.entry(key.to_string()).or_insert_with(|| FolderUse { folder: String::new(), key: key.to_string(), bytes: 0, parts: vec![] });
+        entry.bytes += bytes;
+        match entry.parts.iter_mut().find(|p| p.name == part) {
+            Some(p) => (p.bytes, p.files) = (p.bytes + bytes, p.files + files),
+            None => entry.parts.push(Part { name: part.to_string(), bytes, files }),
+        }
+    };
+    for part in PER_FOLDER {
+        for entry in std::fs::read_dir(base.join(part)).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                let (bytes, files) = measure(&entry.path());
+                add(&entry.file_name().to_string_lossy(), part, bytes, files);
+            }
+        }
+    }
+    // A task's browser profile belongs to the folder its task is kept for; one whose task is gone
+    // is in the total (and in the clean-up plan) but in no folder here.
+    let mut worked_in = std::collections::HashMap::new();
+    for folder in std::fs::read_dir(base.join("tasks")).into_iter().flatten().flatten() {
+        let key = folder.file_name().to_string_lossy().into_owned();
+        for file in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+            let path = file.path();
+            let Some(id) = path.extension().is_some_and(|e| e == "json").then(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())).flatten() else { continue };
+            let profile = base.join("browser").join(&id);
+            if !OWN_PROFILES.contains(&id.as_str()) && profile.is_dir() {
+                let (bytes, files) = measure(&profile);
+                add(&key, "browser", bytes, files);
+            }
+            if !names.contains_key(&key) && !worked_in.contains_key(&key) {
+                let cwd = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["agent"]["cwd"].as_str().map(String::from));
+                // Only a place that is named by this key: a task in a copy worked elsewhere.
+                if let Some(cwd) = cwd.filter(|c| spellings(c).iter().any(|s| crate::folders::folder_key(s) == key || crate::folders::legacy_folder_key(s) == key)) {
+                    worked_in.insert(key.clone(), cwd);
+                }
+            }
+        }
+    }
+    let mut out: Vec<FolderUse> = found
+        .into_values()
+        .map(|mut f| {
+            f.folder = names.get(&f.key).or_else(|| worked_in.get(&f.key)).cloned().unwrap_or_default();
+            f.parts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
+            f
+        })
+        .collect();
+    // The same folder may be kept under both its names (one an earlier version used).
+    out.sort_by(|a, b| a.folder.cmp(&b.folder));
+    let mut merged: Vec<FolderUse> = vec![];
+    for f in out {
+        match merged.last_mut().filter(|m| !f.folder.is_empty() && m.folder == f.folder) {
+            Some(m) => {
+                m.bytes += f.bytes;
+                for part in f.parts {
+                    match m.parts.iter_mut().find(|p| p.name == part.name) {
+                        Some(p) => (p.bytes, p.files) = (p.bytes + part.bytes, p.files + part.files),
+                        None => m.parts.push(part),
+                    }
+                }
+                m.parts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
+            }
+            None => merged.push(f),
+        }
+    }
+    merged.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.folder.cmp(&b.folder)));
+    Ok(merged)
+}
+
 /// Why something may go.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -90,6 +206,11 @@ pub enum Why {
     /// What a task's browser fetched or built for itself and will fetch again: the profile and
     /// its logins stay.
     Rebuildable,
+    /// A language server or tool nobody started for [`crate::servers::UNUSED_DAYS`]. It installs
+    /// again with a click.
+    UnusedServer,
+    /// A tool's version an earlier Pado installed and this one doesn't use.
+    OldVersion,
     /// The desktop tool Pado fetched, unused for [`crate::desktop::UNUSED_DAYS`]: fetched again
     /// when wanted.
     UnusedTool,
@@ -113,6 +234,32 @@ fn older_than(path: &Path, now: SystemTime, days: u64) -> bool {
     std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > Duration::from_secs(days * 24 * 3600)))
 }
 
+/// Whether a browser has the WebView2 data folder `ebwebview` open: it holds its `lockfile` open
+/// then, and Windows won't delete a file in use. One left by a browser that has closed goes.
+fn in_use(ebwebview: &Path) -> bool {
+    let lock = ebwebview.join("lockfile");
+    lock.exists() && std::fs::remove_file(&lock).is_err()
+}
+
+/// In a WebView2 data folder, what the browser fetches or builds again: its components, and its
+/// profiles' caches unless a browser has the folder open.
+fn webview_rebuildable(ebwebview: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let open = in_use(ebwebview);
+    for entry in std::fs::read_dir(ebwebview).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if REBUILDABLE.contains(&entry.file_name().to_string_lossy().as_ref()) {
+            out.push(path);
+        } else if !open && path.join("Preferences").is_file() {
+            out.extend(PROFILE_CACHES.iter().map(|c| path.join(c)).filter(|c| c.is_dir()));
+        }
+    }
+    out
+}
+
 /// The folders inside a browser profile that hold only what the browser fetches again.
 fn rebuildable(profile: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
@@ -126,8 +273,8 @@ fn rebuildable(profile: &Path) -> Vec<PathBuf> {
                 if !path.is_dir() {
                     continue;
                 }
-                if dir.file_name().is_some_and(|n| n == "EBWebView") && REBUILDABLE.contains(&entry.file_name().to_string_lossy().as_ref()) {
-                    out.push(path);
+                if entry.file_name() == "EBWebView" {
+                    out.extend(webview_rebuildable(&path));
                 } else {
                     next.push(path);
                 }
@@ -216,6 +363,18 @@ pub fn plan(host: &dyn Host, now: SystemTime) -> Result<Vec<Removal>, String> {
             out.push(Removal { why: Why::OldLog, bytes: measure(&path).0, path, count: 1 });
         }
     }
+    let servers = base.join("servers");
+    let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    for server in crate::servers::unused(&servers, now_ms) {
+        let path = servers.join(server.dir);
+        out.push(Removal { why: Why::UnusedServer, bytes: measure(&path).0, path, count: 1 });
+    }
+    let current = format!("v{}", crate::servers::GITHUB_MCP_VERSION);
+    for entry in std::fs::read_dir(servers.join("github-mcp-server")).into_iter().flatten().flatten() {
+        if entry.path().is_dir() && entry.file_name().to_string_lossy() != current {
+            out.push(Removal { why: Why::OldVersion, bytes: measure(&entry.path()).0, path: entry.path(), count: 1 });
+        }
+    }
     for entry in std::fs::read_dir(base.join("checkpoints")).into_iter().flatten().flatten() {
         let old = snapshots(&entry.path()).len().saturating_sub(SNAPSHOTS_KEPT);
         if old > 0 {
@@ -259,6 +418,25 @@ pub fn clear_rebuildable(host: &dyn Host) -> Result<Cleaned, String> {
     Ok(done)
 }
 
+/// Clears the compatibility screen's own WebView2 caches while that screen isn't open (its
+/// cookies and storage stay). Only the native app calls this: the compatibility app's own
+/// window would be starting on that folder as it runs.
+pub fn clear_compat_caches(host: &dyn Host) -> Result<Cleaned, String> {
+    let base = host.data_dir()?;
+    let mut done = Cleaned::default();
+    let compat = webview_rebuildable(&base.join("EBWebView"));
+    let before: u64 = compat.iter().map(|dir| measure(dir).0).sum();
+    if before >= WORTH_CLEARING {
+        for dir in &compat {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let freed = before.saturating_sub(compat.iter().map(|dir| measure(dir).0).sum());
+        done.removed += usize::from(freed > 0);
+        done.bytes += freed;
+    }
+    Ok(done)
+}
+
 /// What a clean-up did.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Cleaned {
@@ -276,14 +454,27 @@ pub fn clean(host: &dyn Host, plan: &[Removal]) -> Result<Cleaned, String> {
     let base = host.data_dir()?;
     let mut done = Cleaned::default();
     for item in plan {
-        let home = base.join(match item.why {
-            Why::NoTask | Why::IdleTask | Why::Rebuildable | Why::SignedIn => "browser",
-            Why::OldLog => "gate-log",
-            Why::OldSnapshots => "checkpoints",
-            Why::UnusedTool => "tools",
-        });
+        let servers = base.join("servers");
+        if item.why == Why::UnusedServer {
+            // Only one of the servers Pado installs, at its own place.
+            let gone = crate::servers::INSTALLED.iter().find(|s| servers.join(s.dir) == item.path).map(|s| crate::servers::remove(&servers, s.id));
+            match gone {
+                Some(Ok(())) => (done.removed, done.bytes) = (done.removed + 1, done.bytes + item.bytes),
+                _ => done.kept.push(item.path.display().to_string()),
+            }
+            continue;
+        }
+        let home = match item.why {
+            Why::NoTask | Why::IdleTask | Why::Rebuildable | Why::SignedIn => base.join("browser"),
+            Why::OldLog => base.join("gate-log"),
+            Why::OldSnapshots => base.join("checkpoints"),
+            Why::OldVersion => servers.join("github-mcp-server"),
+            Why::UnusedTool => base.join("tools"),
+            Why::UnusedServer => unreachable!(),
+        };
         let name = item.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if item.path.parent() != Some(home.as_path()) || name.is_empty() || OWN_PROFILES.contains(&name.as_str()) {
+        let kept_version = item.why == Why::OldVersion && name == format!("v{}", crate::servers::GITHUB_MCP_VERSION);
+        if item.path.parent() != Some(home.as_path()) || name.is_empty() || OWN_PROFILES.contains(&name.as_str()) || kept_version {
             done.kept.push(item.path.display().to_string());
             continue;
         }
@@ -305,6 +496,8 @@ pub fn clean(host: &dyn Host, plan: &[Removal]) -> Result<Cleaned, String> {
                 continue;
             }
             Why::OldLog => std::fs::remove_file(&item.path).is_ok(),
+            Why::OldVersion => std::fs::remove_dir_all(&item.path).is_ok(),
+            Why::UnusedServer => unreachable!(),
             Why::OldSnapshots => {
                 let old: Vec<PathBuf> = snapshots(&item.path).into_iter().skip(SNAPSHOTS_KEPT).collect();
                 let all = old.iter().all(|r| std::fs::remove_file(r).is_ok());
@@ -415,6 +608,85 @@ mod tests {
         assert_eq!(snapshots(&base.join("checkpoints/ffff")).len(), SNAPSHOTS_KEPT);
         // Nothing left to do.
         assert!(plan(&host, much_later).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Each open folder's tasks, copies, snapshots and its tasks' browser profiles are counted
+    /// for it, under the name the user knows it by.
+    #[test]
+    fn room_is_told_per_folder() {
+        let base = std::env::temp_dir().join(format!("pado-storage-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = DirHost(base.clone());
+        let (one, two, gone) = ("/work/one", "/work/two", "/work/gone");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("trusted-folders.json"), serde_json::to_string(&[one]).unwrap()).unwrap();
+        let key = crate::folders::folder_key;
+        // One: picked by the user; a task with a browser profile, a copy, snapshots.
+        write(&base.join("tasks").join(key(one)).join("t1.json"), 100);
+        write(&base.join("browser/t1/Default/Cookies"), 5000);
+        write(&base.join("worktrees").join(key(one)).join("c1/a.txt"), 3000);
+        write(&base.join("checkpoints").join(key(one)).join("objects/x"), 2000);
+        // Data an earlier version kept under the old name counts for the same folder.
+        write(&base.join("checkpoints").join(crate::folders::legacy_folder_key(one)).join("objects/y"), 400);
+        // Two: not on the list, named from where its task worked.
+        std::fs::create_dir_all(base.join("tasks").join(key(two))).unwrap();
+        std::fs::write(base.join("tasks").join(key(two)).join("t2.json"), serde_json::json!({"agent": {"cwd": two}}).to_string()).unwrap();
+        // Gone: nothing says which folder it was.
+        write(&base.join("checkpoints").join(key(gone)).join("objects/z"), 700);
+        // The user's own profile and a profile without a task are in no folder.
+        write(&base.join("browser/personal/Default/Cookies"), 9000);
+        write(&base.join("browser/orphan/Default/Cookies"), 9000);
+
+        let folders = by_folder(&host).unwrap();
+        let seen: Vec<(&str, u64)> = folders.iter().map(|f| (f.folder.as_str(), f.bytes)).collect();
+        let two_bytes = std::fs::metadata(base.join("tasks").join(key(two)).join("t2.json")).unwrap().len();
+        assert_eq!(seen, [(one, 10_500), ("", 700), (two, two_bytes)]);
+        let parts: Vec<(&str, u64)> = folders[0].parts.iter().map(|p| (p.name.as_str(), p.bytes)).collect();
+        assert_eq!(parts, [("browser", 5000), ("worktrees", 3000), ("checkpoints", 2400), ("tasks", 100)]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The compatibility screen's caches clear themselves while it is closed; an old tool version
+    /// and a server nobody started for a month are offered, and go when the user says yes.
+    #[test]
+    fn webview_caches_old_tools_and_unused_servers() {
+        let base = std::env::temp_dir().join(format!("pado-storage-servers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = DirHost(base.clone());
+        let web = base.join("EBWebView");
+        write(&web.join("Default/Preferences"), 10);
+        write(&web.join("Default/Cookies"), 10);
+        write(&web.join("Default/Cache/Cache_Data/data_1"), 2 * 1024 * 1024);
+        write(&web.join("Default/Code Cache/js/x"), 1024);
+        write(&web.join("lockfile"), 0);
+        // The lock left by a closed screen goes; its caches go and its cookies stay.
+        assert_eq!(clear_rebuildable(&host).unwrap(), Cleaned::default(), "not the task browsers' part");
+        let auto = clear_compat_caches(&host).unwrap();
+        assert_eq!(auto.removed, 1);
+        assert!(web.join("Default/Cookies").is_file() && !web.join("Default/Cache").exists() && !web.join("Default/Code Cache").exists());
+
+        let day = 24 * 3600 * 1000;
+        let servers = base.join("servers");
+        write(&servers.join("github-mcp-server/v1.0.0/github-mcp-server.exe"), 500);
+        write(&servers.join(format!("github-mcp-server/v{}/github-mcp-server.exe", crate::servers::GITHUB_MCP_VERSION)), 500);
+        write(&servers.join("csharp-ls/csharp-ls.exe"), 700);
+        let now = SystemTime::now();
+        let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        crate::servers::note_used(&servers, "python", now_ms - 40 * day);
+        let planned = plan(&host, now).unwrap();
+        let seen: Vec<(Why, String)> = planned.iter().map(|r| (r.why, r.path.file_name().unwrap().to_string_lossy().into_owned())).collect();
+        assert_eq!(seen, [(Why::UnusedServer, "csharp-ls".to_string()), (Why::OldVersion, "v1.0.0".to_string())]);
+        // A plan naming the version in use, or a server's folder somewhere else, removes nothing.
+        let wrong = [
+            Removal { why: Why::OldVersion, path: servers.join(format!("github-mcp-server/v{}", crate::servers::GITHUB_MCP_VERSION)), bytes: 1, count: 1 },
+            Removal { why: Why::UnusedServer, path: base.join("csharp-ls"), bytes: 1, count: 1 },
+        ];
+        assert_eq!(clean(&host, &wrong).unwrap().kept.len(), 2);
+        let done = clean(&host, &planned).unwrap();
+        assert_eq!((done.removed, done.bytes), (2, 1200));
+        assert!(!servers.join("csharp-ls").exists() && !servers.join("github-mcp-server/v1.0.0").exists());
+        assert!(servers.join(format!("github-mcp-server/v{}", crate::servers::GITHUB_MCP_VERSION)).is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 

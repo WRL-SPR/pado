@@ -44,7 +44,7 @@ const MAX_CARRIED_BYTES: u64 = 64 * 1024;
 /// task runs there (a dev server, tests) finds its settings. Only ignored ones: an untracked file
 /// git would list comes back with the task's result, and these must not. Not from dependency or
 /// build folders, not links, not big ones. They go away with the copy.
-fn carry_settings(top: &str, copy: &std::path::Path) -> Vec<String> {
+pub(crate) fn carry_settings(top: &str, copy: &std::path::Path) -> Vec<String> {
     let Ok(Ok(listed)) = git(top, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(glob)**/.env", ":(glob)**/.env.*"], None).map(ok) else { return vec![] };
     let mut carried = vec![];
     for rel in listed.split('\0').filter(|p| !p.is_empty()) {
@@ -143,7 +143,7 @@ pub fn git(dir: &str, args: &[&str], input: Option<&[u8]>) -> Result<Output, Str
     child.wait_with_output().map_err(|e| e.to_string())
 }
 
-fn ok(out: Output) -> Result<String, String> {
+pub(crate) fn ok(out: Output) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -182,12 +182,23 @@ pub fn create(host: &dyn Host, root: &str, name: &str) -> Result<Worktree, Strin
 
 /// Brings everything the task changed since `base` into the open folder, without committing.
 pub fn apply(root: &str, path: &str, base: &str) -> Result<Applied, String> {
+    let (files, conflicts) = bring(root, path, base)?;
+    if files.is_empty() {
+        return Ok(Applied { files, conflicts, base: base.to_string() });
+    }
+    Ok(Applied { files, conflicts, base: mark_applied(path)? })
+}
+
+/// Writes what the task changed in its copy `path` since `base` into the working files of the
+/// checkout `root` belongs to: the changed files and the ones left with conflict markers. The copy
+/// is not marked as brought in, so this also serves to try the work out somewhere else first.
+pub(crate) fn bring(root: &str, path: &str, base: &str) -> Result<(Vec<String>, Vec<String>), String> {
     // Patch paths are relative to the repository's top folder.
     let root = ok(git(root, &["rev-parse", "--show-toplevel"], None)?)?;
     ok(git(path, &["add", "--all"], None)?)?;
     let files = lines(&ok(git(path, &["diff", "--cached", "--name-only", base], None)?)?);
     if files.is_empty() {
-        return Ok(Applied { files, conflicts: vec![], base: base.to_string() });
+        return Ok((files, vec![]));
     }
     let patch = git(path, &["diff", "--cached", "--binary", base], None)?;
     if !patch.status.success() {
@@ -195,7 +206,7 @@ pub fn apply(root: &str, path: &str, base: &str) -> Result<Applied, String> {
     }
     // A clean apply leaves the index alone; only when the folder moved on do we need a merge.
     if git(&root, &["apply", "--whitespace=nowarn", "-"], Some(&patch.stdout))?.status.success() {
-        return Ok(Applied { files, conflicts: vec![], base: mark_applied(path)? });
+        return Ok((files, vec![]));
     }
     // File by file: patch what still applies, three-way merge the rest. (`apply --3way` would
     // refuse files with uncommitted changes, which is exactly the state after an earlier apply.)
@@ -214,7 +225,7 @@ pub fn apply(root: &str, path: &str, base: &str) -> Result<Applied, String> {
             conflicts.push(file.clone());
         }
     }
-    Ok(Applied { files, conflicts, base: mark_applied(path)? })
+    Ok((files, conflicts))
 }
 
 /// Worktrees of this folder left from an earlier run (tasks only live while the app runs). Ones

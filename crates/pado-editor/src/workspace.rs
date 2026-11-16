@@ -79,6 +79,18 @@ impl Tabs {
         Some(closed)
     }
 
+    /// A file or folder was given a new path: its tab, and the tabs of files inside it, follow,
+    /// staying where they were along the top.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        for path in &mut self.paths {
+            if same(path, from) {
+                *path = to.to_path_buf();
+            } else if let Ok(rest) = path.strip_prefix(from) {
+                *path = to.join(rest);
+            }
+        }
+    }
+
     /// The tab `by` places along, going round at the ends.
     pub fn step(&mut self, by: isize) -> Option<&Path> {
         let n = self.paths.len() as isize;
@@ -316,6 +328,18 @@ mod tests {
         assert_eq!(t.step(1).map(|p| p.to_path_buf()), Some(PathBuf::from("b")));
         assert_eq!(t.step(-3).map(|p| p.to_path_buf()), Some(PathBuf::from("c")));
         assert_eq!(t.step(1).map(|p| p.to_path_buf()), Some(PathBuf::from("a")));
+    }
+
+    #[test]
+    fn tabs_follow_a_rename() {
+        let mut tabs = Tabs::default();
+        for p in ["/p/src/a.rs", "/p/src/deep/b.rs", "/p/c.rs"] {
+            tabs.open(Path::new(p));
+        }
+        tabs.renamed(Path::new("/p/src"), Path::new("/p/lib"));
+        tabs.renamed(Path::new("/p/c.rs"), Path::new("/p/d.rs"));
+        assert_eq!(tabs.paths(), [PathBuf::from("/p/lib/a.rs"), PathBuf::from("/p/lib/deep/b.rs"), PathBuf::from("/p/d.rs")]);
+        assert_eq!(tabs.active(), Some(Path::new("/p/d.rs")));
     }
 
     #[test]

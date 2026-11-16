@@ -29,12 +29,14 @@ pub mod proc;
 pub mod profiles;
 pub mod pty;
 pub mod registry;
+pub mod servers;
 pub mod skills;
 pub mod space;
 pub mod storage;
 pub mod taskbrowser;
 pub mod taskstore;
 pub mod testrun;
+pub mod trial;
 pub mod url;
 pub mod worktree;
 

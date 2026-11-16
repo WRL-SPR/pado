@@ -375,6 +375,8 @@ pub struct Workspace {
     /// What Pado keeps on disk and what a clean-up would remove, as last measured. Measured only
     /// when asked: it walks every file.
     pub storage: Option<(Vec<pado_core::storage::Part>, Vec<pado_core::storage::Removal>)>,
+    /// The same room, told per open folder, biggest first.
+    pub storage_folders: Vec<pado_core::storage::FolderUse>,
     /// The open folder's task copies, as last looked at (Settings).
     pub copy_survey: Option<Vec<CopyRow>>,
     pub surveying: bool,
@@ -716,7 +718,7 @@ fn task_place(host: &dyn Host, task: &Value, root: &str) -> Result<String, Strin
         return Ok(root.into());
     }
     match task["worktree"]["state"].as_str() {
-        Some("open" | "applying") if places::in_copies(host, cwd) && Path::new(cwd).is_dir() => Ok(cwd.into()),
+        Some("open" | "applying" | "trying") if places::in_copies(host, cwd) && Path::new(cwd).is_dir() => Ok(cwd.into()),
         Some("removed") => Err("이 작업의 복사본은 지웠어요. 대화는 볼 수 있지만 이어서 일하지는 못해요".into()),
         _ => Err("이 작업은 다른 폴더에서 한 일이에요. 그 폴더를 열어 이어가 주세요".into()),
     }
@@ -1020,6 +1022,7 @@ impl Workspace {
             together: None,
             checking_together: false,
             storage: None,
+            storage_folders: vec![],
             measuring: false,
             cleaned: String::new(),
             mcp: vec![],
@@ -1132,11 +1135,14 @@ impl Workspace {
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         this.mcp = registered.mcp;
         this.reload_library();
-        // What task browsers fetched for themselves is cleared as the app starts: it comes back
-        // when wanted and nothing else is touched (`storage::clear_rebuildable`).
+        // What task browsers and the compatibility screen fetched for themselves is cleared as the
+        // app starts: it comes back when wanted and nothing else is touched
+        // (`storage::clear_rebuildable`, `storage::clear_compat_caches`).
         let host = this.host.clone();
         std::thread::spawn(move || {
-            if let Ok(done) = pado_core::storage::clear_rebuildable(&*host) {
+            let compat = pado_core::storage::clear_compat_caches(&*host).unwrap_or_default();
+            if let Ok(mut done) = pado_core::storage::clear_rebuildable(&*host) {
+                done.bytes += compat.bytes;
                 if done.bytes > 0 {
                     host.emit("native-storage-auto", json!({"bytes": done.bytes, "profiles": done.removed}));
                 }
@@ -1784,7 +1790,7 @@ impl Workspace {
                 kind: t["agent"]["kind"].as_str().unwrap_or("").to_string(),
                 status: if self.pending.as_ref().is_some_and(|p| p["run"].as_str().is_some_and(|run| self.runs.get(run).is_some_and(|(owner, _)| *owner == id))) { "waiting".into() } else if self.busy.contains_key(&id) { "running".into() } else { t["state"]["status"].as_str().filter(|s| *s == "error").unwrap_or("idle").to_string() },
                 profile: t["state"]["profile"]["name"].as_str().unwrap_or("").to_string(),
-                copy: matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "new")),
+                copy: matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "trying" | "new")),
                 job: self.board.items.iter().find(|item| item.session == id && matches!(item.status.as_str(), "doing" | "review")).map(|item| item.title.chars().take(80).collect()).unwrap_or_default(),
                 now,
                 tokens: tokens["input"].as_u64().map(|input| (input, tokens["output"].as_u64().unwrap_or(0), tokens["cached"].as_u64().unwrap_or(0))),
@@ -1995,7 +2001,7 @@ impl Workspace {
         if self.busy.contains_key(id) {
             return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
         }
-        if self.tasks.iter().any(|t| t["id"] == id && matches!(t["worktree"]["state"].as_str(), Some("open" | "applying"))) {
+        if self.tasks.iter().any(|t| t["id"] == id && matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "trying"))) {
             return Err("이 작업의 복사본이 남아 있어요. 먼저 가져오거나 복사본을 지워 주세요".into());
         }
         let root = self
@@ -3441,7 +3447,8 @@ impl Workspace {
         std::thread::spawn(move || {
             let parts = pado_core::storage::usage(&*host).unwrap_or_default();
             let plan = pado_core::storage::plan(&*host, SystemTime::now()).unwrap_or_default();
-            host.emit("native-storage", json!({"parts": parts, "plan": plan}));
+            let folders = pado_core::storage::by_folder(&*host).unwrap_or_default();
+            host.emit("native-storage", json!({"parts": parts, "plan": plan, "folders": folders}));
         });
     }
     /// Looks at the open folder's task copies: how much room each takes and whether it holds
@@ -3493,7 +3500,8 @@ impl Workspace {
             let done = pado_core::storage::clean(&*host, &plan);
             let parts = pado_core::storage::usage(&*host).unwrap_or_default();
             let left = pado_core::storage::plan(&*host, SystemTime::now()).unwrap_or_default();
-            host.emit("native-storage", json!({"parts": parts, "plan": left, "cleaned": done.as_ref().ok(), "error": done.as_ref().err()}));
+            let folders = pado_core::storage::by_folder(&*host).unwrap_or_default();
+            host.emit("native-storage", json!({"parts": parts, "plan": left, "folders": folders, "cleaned": done.as_ref().ok(), "error": done.as_ref().err()}));
         });
     }
     /// How many items have finished work in the folder that hasn't been committed for them: what a
@@ -3630,7 +3638,9 @@ impl Workspace {
         let session = self.board.items.iter().find(|i| i.id == id).map(|i| i.session.clone()).unwrap_or_default();
         let in_copy = self.tasks.iter().any(|t| t["id"] == session.as_str() && t["worktree"]["state"] == "open");
         if in_copy {
-            match self.bring_copy(&session, Some(id)) {
+            // With a confirmed test command, the work is first tried with the folder as it stands.
+            let tried = if self.tests.command.is_some() { self.try_copy(&session, id) } else { self.bring_copy(&session, Some(id)) };
+            match tried {
                 Ok(()) => return true,
                 Err(error) => self.copy_trouble(id, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}")),
             }
@@ -3638,6 +3648,63 @@ impl Workspace {
         }
         self.commit_item(id);
         false
+    }
+    /// Before a closed item's copy comes into the folder: its work is put together with the folder
+    /// as it stands in a checkout of its own, and the confirmed tests run there
+    /// (`pado_core::trial`). The answer comes back as an event; only work that passes is brought in.
+    fn try_copy(&mut self, id: &str, item: &str) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        let (root, path, base, _) = self.copy_of(id)?;
+        self.patch_copy(id, json!({"state": "trying", "result": null}));
+        let (host, id, item) = (self.host.clone(), id.to_string(), item.to_string());
+        std::thread::spawn(move || {
+            let payload = match pado_core::trial::run(&*host, &root, &path, &base) {
+                Ok(trial) => json!({"task": id, "item": item, "trial": trial}),
+                Err(error) => json!({"task": id, "item": item, "error": error}),
+            };
+            host.emit("native-trial", payload);
+        });
+        Ok(())
+    }
+    /// What a trial found decides whether the closed item's work comes into the folder.
+    fn tried_copy(&mut self, p: &Value) {
+        let (Some(id), Some(item)) = (p["task"].as_str().map(str::to_string), p["item"].as_str().map(str::to_string)) else { return };
+        self.patch_copy(&id, json!({"state": "open"}));
+        let trial = &p["trial"];
+        let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", ");
+        let keep = "열린 폴더는 그대로예요. 돌려보내거나, 그래도 가져오려면 작업의 '원래 폴더로 가져오기'를 눌러 주세요.";
+        let test = &trial["test"];
+        let trouble = if let Some(error) = p["error"].as_str() {
+            Some(format!("열린 폴더와 합쳐 보지 못했어요: {}. {keep}", error.chars().take(300).collect::<String>()))
+        } else if trial["conflicts"].as_array().is_some_and(|c| !c.is_empty()) {
+            Some(format!("열린 폴더와 합치면 충돌이 생겨요: {}. {keep}", names(&trial["conflicts"])))
+        } else if test["timed_out"] == true {
+            Some(format!("열린 폴더와 합쳐 본 상태에서 테스트가 시간 안에 끝나지 않았어요 ({}). {keep}", test["command"].as_str().unwrap_or("")))
+        } else if test.is_object() && test["success"] != true {
+            let output = test["output"].as_str().unwrap_or("");
+            let tail: String = output.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+            Some(format!("열린 폴더와 합쳐 본 상태에서 테스트가 실패했어요 ({}). {keep}\n{tail}", test["command"].as_str().unwrap_or("")))
+        } else {
+            None
+        };
+        if let Some(why) = trouble {
+            self.copy_trouble(&item, why);
+            return;
+        }
+        if test.is_object() {
+            if let Some(i) = self.board.items.iter_mut().find(|i| i.id == item) {
+                let line = format!("합친 뒤 테스트 통과 ({}초)", test["seconds"].as_u64().unwrap_or(0));
+                i.checked = if i.checked.is_empty() { line } else { format!("{}, {line}", i.checked) };
+            }
+            if let Err(error) = self.save_board() {
+                self.error = error;
+            }
+        }
+        if let Err(error) = self.bring_copy(&id, Some(&item)) {
+            self.copy_trouble(&item, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}"));
+        }
     }
     /// A closed item whose work could not be brought in whole waits for the user again.
     fn copy_trouble(&mut self, id: &str, why: String) {
@@ -3878,8 +3945,8 @@ impl Workspace {
                 self.leftovers = p["leftovers"].as_array().into_iter().flatten().filter_map(|w| Some((w[0].as_str()?.to_string(), w[1].as_str()?.to_string()))).collect();
                 self.leftover_note.clear();
                 self.copy_new &= self.copy_ok;
-                // An apply that was running when the app closed did not finish.
-                for task in self.tasks.iter_mut().filter(|t| t["worktree"]["state"] == "applying") {
+                // An apply or a trial that was running when the app closed did not finish.
+                for task in self.tasks.iter_mut().filter(|t| matches!(t["worktree"]["state"].as_str(), Some("applying" | "trying"))) {
                     task["worktree"]["state"] = json!("open");
                 }
                 self.installed = p["installed"]
@@ -4022,6 +4089,7 @@ impl Workspace {
             if event == "native-storage" {
                 self.measuring = false;
                 self.storage = Some((serde_json::from_value(p["parts"].clone()).unwrap_or_default(), serde_json::from_value(p["plan"].clone()).unwrap_or_default()));
+                self.storage_folders = serde_json::from_value(p["folders"].clone()).unwrap_or_default();
                 if let Ok(done) = serde_json::from_value::<pado_core::storage::Cleaned>(p["cleaned"].clone()) {
                     self.cleaned = format!("{}개를 지워 {} 비웠어요.{}", done.removed, crate::native_ui::size_text(done.bytes), if done.kept.is_empty() { String::new() } else { format!(" 쓰는 중이라 남긴 것 {}개.", done.kept.len()) });
                 }
@@ -4282,6 +4350,10 @@ impl Workspace {
                     task["worktree"] = p["worktree"].clone();
                     task["agent"]["cwd"] = p["cwd"].clone();
                 }
+                continue;
+            }
+            if event == "native-trial" {
+                self.tried_copy(&p);
                 continue;
             }
             if event == "native-copy-applied" {

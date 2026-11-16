@@ -108,10 +108,17 @@ pub struct Run {
 /// command the user confirmed runs; there is no way to name one here.
 pub fn run(host: &dyn Host, cwd: &str) -> Result<Run, String> {
     let command = commands(host).get(&project_key(cwd)).cloned().filter(|c| !c.is_empty()).ok_or("확인한 테스트 명령이 없어요")?;
-    run_command(command, cwd, std::time::Duration::from_secs(LIMIT_SECONDS))
+    run_command(command, cwd, &[], std::time::Duration::from_secs(LIMIT_SECONDS))
 }
 
-fn run_command(command: String, cwd: &str, limit: std::time::Duration) -> Result<Run, String> {
+/// [`run`] with some variables added to the command's environment (where a trial copy finds the
+/// folder's build output). Still only the stored command, still for the project of `cwd`.
+pub fn run_with(host: &dyn Host, cwd: &str, envs: &[(String, String)]) -> Result<Run, String> {
+    let command = commands(host).get(&project_key(cwd)).cloned().filter(|c| !c.is_empty()).ok_or("확인한 테스트 명령이 없어요")?;
+    run_command(command, cwd, envs, std::time::Duration::from_secs(LIMIT_SECONDS))
+}
+
+fn run_command(command: String, cwd: &str, envs: &[(String, String)], limit: std::time::Duration) -> Result<Run, String> {
     let start = std::time::Instant::now();
     let mut shell = if cfg!(windows) {
         let mut c = hidden_command("cmd");
@@ -125,6 +132,7 @@ fn run_command(command: String, cwd: &str, limit: std::time::Duration) -> Result
     let mut child = shell
         .current_dir(cwd)
         .env("CI", "1")
+        .envs(envs.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -221,7 +229,7 @@ mod tests {
     fn a_run_past_its_time_is_stopped() {
         let project = folder("slow");
         let slow = if cfg!(windows) { "ping -n 20 127.0.0.1" } else { "sleep 20" };
-        let run = run_command(slow.into(), &project.to_string_lossy(), std::time::Duration::from_millis(600)).unwrap();
+        let run = run_command(slow.into(), &project.to_string_lossy(), &[], std::time::Duration::from_millis(600)).unwrap();
         assert!(run.timed_out && !run.success && run.seconds < 10);
         let _ = std::fs::remove_dir_all(&project);
     }

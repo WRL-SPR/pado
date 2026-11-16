@@ -59,6 +59,7 @@ fn part_name(name: &str) -> &str {
         "tasks" => "작업 기록",
         "boards" => "작업판",
         "worktrees" => "작업 복사본",
+        "trials" => "합쳐 보기 복사본",
         "gate-log" => "관문 기록",
         "memory" => "기억 메모",
         "library" => "스킬·흐름",
@@ -112,6 +113,12 @@ fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String> {
     }
     if of(Why::OldLog).count() > 0 {
         lines.push(format!("{}일 지난 관문 기록 {}개 ({})", pado_core::storage::GATE_LOG_DAYS, of(Why::OldLog).count(), size_text(total(Why::OldLog))));
+    }
+    if of(Why::UnusedServer).count() > 0 {
+        lines.push(format!("{}일 넘게 쓰지 않은 언어 서버 {}개 ({}, 필요하면 다시 설치해요)", pado_core::servers::UNUSED_DAYS, of(Why::UnusedServer).count(), size_text(total(Why::UnusedServer))));
+    }
+    if of(Why::OldVersion).count() > 0 {
+        lines.push(format!("지금 쓰지 않는 예전 버전의 도구 {}개 ({})", of(Why::OldVersion).count(), size_text(total(Why::OldVersion))));
     }
     if of(Why::SignedIn).count() > 0 {
         lines.push(format!("Edge가 내 계정으로 저절로 로그인한 작업 브라우저 프로필 {}개 ({}, 동기화된 비밀번호·기록이 들어 있을 수 있어요)", of(Why::SignedIn).count(), size_text(total(Why::SignedIn))));
@@ -1681,6 +1688,7 @@ impl Editor {
         let tests = w.tests.clone();
         let (commits, reviewer) = (w.board.commit, w.flow.cross_review.clone());
         let (storage, measuring, cleaned) = (w.storage.clone().filter(|_| view == View::Settings), w.measuring, w.cleaned.clone());
+        let storage_folders = w.storage_folders.clone();
         let (copy_survey, surveying, copy_note, copies_done) = (w.copy_survey.clone().filter(|_| view == View::Settings), w.surveying, w.copy_note.clone(), w.copies_done().len());
         let returning = w.returning.clone().filter(|_| w.view == View::Board && ranging.is_none());
         // Which item the box is about, and what it is being asked.
@@ -2886,6 +2894,7 @@ impl Editor {
                                 "removed" => "복사본을 지웠어요. 대화는 그대로 볼 수 있어요.",
                                 "new" => "시작하면 따로 복사본을 만들어 거기서 일해요.",
                                 "applying" => "원래 폴더로 가져오는 중이에요…",
+                                "trying" => "가져오기 전에 열린 폴더와 합쳐 테스트를 돌리는 중이에요…",
                                 _ => "이 작업은 따로 복사본에서 일해요. 열린 폴더는 가져올 때까지 그대로예요.",
                             })))
                         .when(!said.is_empty(), |v| v.child(div().text_size(px(12.)).line_height(px(18.)).text_color(c(if problem { p.warn } else { p.ok })).child(said)))
@@ -3637,6 +3646,16 @@ impl Editor {
                                         div().flex().flex_col().gap(px(3.)).text_size(px(12.)).line_height(px(18.))
                                             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("모두 {}", size_text(total))))
                                             .children(parts.iter().take(6).map(|part| div().flex().gap(px(8.)).text_color(c(p.fg2)).child(div().flex_1().min_w(px(0.)).child(part_name(&part.name).to_string())).child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(size_text(part.bytes)))))
+                                            .when(!storage_folders.is_empty(), |v| v.child(div().pt(px(6.)).font_weight(FontWeight::SEMIBOLD).child("폴더별")))
+                                            .children(storage_folders.iter().take(6).map(|f| {
+                                                let name = if f.folder.is_empty() { "어느 폴더인지 모름".to_string() } else { f.folder.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(f.folder.as_str()).to_string() };
+                                                let made_of = f.parts.iter().take(2).map(|part| format!("{} {}", part_name(&part.name), size_text(part.bytes))).collect::<Vec<_>>().join(" · ");
+                                                div().flex().gap(px(8.)).text_color(c(p.fg2))
+                                                    .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                                                        .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(name))
+                                                        .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(px(11.)).text_color(c(p.fg3)).child(if f.folder.is_empty() { made_of } else { format!("{} · {made_of}", f.folder) })))
+                                                    .child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(size_text(f.bytes)))
+                                            }))
                                             .child(div().pt(px(4.)).text_color(c(if lines.is_empty() { p.fg3 } else { p.warn })).child(if lines.is_empty() { "지워도 되는 것을 찾지 못했어요.".to_string() } else { format!("지워도 되는 것: {}", lines.join(" · ")) }))
                                     }
                                 })

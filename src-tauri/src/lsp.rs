@@ -38,14 +38,7 @@ fn servers(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// The npm packages Pado installs for a server, into the servers folder.
 fn npm_packages(server: &str) -> Option<&'static [&'static str]> {
-    Some(match server {
-        // TypeScript 7 (the native Go compiler) has its own language server built in.
-        "typescript" => &["typescript@7"],
-        "eslint" => &["vscode-langservers-extracted@4"],
-        "tailwind" => &["@tailwindcss/language-server"],
-        "python" => &["basedpyright"],
-        _ => return None,
-    })
+    pado_core::servers::npm_packages(server)
 }
 
 /// How a server is started, when it is installed: program and arguments, from its id alone.
@@ -119,6 +112,9 @@ pub fn lsp_start(
         return Err("열린 폴더에서만 언어 서버를 시작할 수 있어요.".into());
     }
     let (command, args) = server_launch(&app, &server)?.ok_or("언어 서버가 설치되어 있지 않습니다.")?;
+    // Written down so a server nobody starts any more can be offered for removal.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    pado_core::servers::note_used(&servers(&app)?, &server, now);
     let mut cmd = hidden_command(&command);
     cmd.args(&args)
         .current_dir(&cwd)
