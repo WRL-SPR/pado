@@ -2,7 +2,35 @@
 use crate::i18n;
 use super::*;
 
+/// Whether `file` was written since the time last seen in `written`, which then holds the new
+/// one. A file not there has not changed.
+fn written_since(file: &Path, written: &mut Option<std::time::SystemTime>) -> bool {
+    let Ok(now) = std::fs::metadata(file).and_then(|m| m.modified()) else { return false };
+    written.replace(now) != Some(now)
+}
+
 impl Workspace {
+    /// While the board is on screen it is read again when its file was written since: a lead or
+    /// a worker changes it over the team MCP (`pado_core::team_mcp`) from a process of its own.
+    /// Looked at every two seconds. True when what is shown changed.
+    pub fn follow_board(&mut self) -> bool {
+        if self.view != View::Board || !self.open || self.board_looked.elapsed() < std::time::Duration::from_secs(2) {
+            return false;
+        }
+        self.board_looked = std::time::Instant::now();
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return false };
+        let file = pado_core::folders::folder_dir(&self.host.data.join("boards"), &root).join("board.json");
+        if !written_since(&file, &mut self.board_written) {
+            return false;
+        }
+        match board::board_load(&*self.host, &self.places, root) {
+            Ok(loaded) if loaded.board != self.board => {
+                self.board = loaded.board;
+                true
+            }
+            _ => false,
+        }
+    }
     /// One replaceable in-memory report; stale board/root results are discarded.
     pub fn check_plan(&mut self, assign: Option<String>) -> Result<(), String> {
         if self.plan_pending { return Err(i18n::t("work.board.plan_checking").into()); }
@@ -713,5 +741,28 @@ mod outcome_tests {
         let kept = pado_core::dispatch::load(&host, "C:/folder");
         assert_eq!((kept.len(), kept[0].how.as_str(), kept[0].good), (1, "auto-approved", true));
         let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+
+    #[test]
+    fn a_board_file_written_again_is_seen_once() {
+        let dir = std::env::temp_dir().join(format!("pado-w10-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("board.json");
+        let mut written = None;
+        assert!(!written_since(&file, &mut written), "no file yet");
+        std::fs::write(&file, "{}").unwrap();
+        assert!(written_since(&file, &mut written));
+        assert!(!written_since(&file, &mut written), "the same write twice");
+        // Another process writes it: a later time than the one seen.
+        let later = std::fs::metadata(&file).unwrap().modified().unwrap() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        assert!(written_since(&file, &mut written));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

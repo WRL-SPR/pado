@@ -427,6 +427,10 @@ pub struct Workspace {
     /// What each candidate changed, as last read: {files, added, removed, found}.
     candidate_marks: HashMap<String, Value>,
     candidates_stale: bool,
+    /// When the board's file was last looked at for another process's writes, and the time it
+    /// said it was written then (`follow_board`).
+    board_looked: std::time::Instant,
+    board_written: Option<std::time::SystemTime>,
     /// The task whose last turn another vendor's agent is reading now.
     pub reviewing: Option<String>,
     /// The task whose tests are being run again now.
@@ -1089,6 +1093,8 @@ impl Workspace {
             candidate_files: HashMap::new(),
             candidate_marks: HashMap::new(),
             candidates_stale: false,
+            board_looked: std::time::Instant::now(),
+            board_written: None,
             reviewing: None,
             retesting: None,
             dispatch: vec![],

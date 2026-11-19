@@ -899,7 +899,7 @@ impl Workspace {
         for kind in std::mem::take(&mut self.limit_seen) {
             self.note_limit_hit(&kind);
         }
-        let mut changed = false;
+        let mut changed = self.follow_board();
         // A candidate's run ended, or a result was brought in: its count is old.
         if std::mem::take(&mut self.candidates_stale) {
             self.count_candidates();
