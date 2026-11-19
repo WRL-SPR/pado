@@ -1,0 +1,62 @@
+{
+  "languages": {
+    "en": {
+      "requests": 6,
+      "selected_models": [
+        "Qwen2.5-Coder-7B-Instruct"
+      ],
+      "top1_agreement_with_english": 1.0,
+      "mean_probability_drift": 0.0,
+      "mean_embedding_cosine": 1.0
+    },
+    "es": {
+      "requests": 6,
+      "selected_models": [
+        "Qwen2.5-Coder-7B-Instruct"
+      ],
+      "top1_agreement_with_english": 1.0,
+      "mean_probability_drift": 0.06650979071855545,
+      "mean_embedding_cosine": 0.7371344566345215
+    },
+    "fr": {
+      "requests": 6,
+      "selected_models": [
+        "Qwen2.5-Coder-7B-Instruct"
+      ],
+      "top1_agreement_with_english": 1.0,
+      "mean_probability_drift": 0.05816790089011192,
+      "mean_embedding_cosine": 0.788665771484375
+    },
+    "ja": {
+      "requests": 6,
+      "selected_models": [
+        "Qwen2.5-Coder-7B-Instruct"
+      ],
+      "top1_agreement_with_english": 1.0,
+      "mean_probability_drift": 0.09001383930444717,
+      "mean_embedding_cosine": 0.62504643201828
+    },
+    "ko": {
+      "requests": 6,
+      "selected_models": [
+        "Qwen2.5-Coder-7B-Instruct"
+      ],
+      "top1_agreement_with_english": 1.0,
+      "mean_probability_drift": 0.06888798624277115,
+      "mean_embedding_cosine": 0.6412346363067627
+    },
+    "zh": {
+      "requests": 6,
+      "selected_models": [
+        "Qwen2.5-Coder-7B-Instruct"
+      ],
+      "top1_agreement_with_english": 1.0,
+      "mean_probability_drift": 0.075679250061512,
+      "mean_embedding_cosine": 0.7585927844047546
+    }
+  },
+  "groups": 6,
+  "translations": "assistant-authored, not independently reviewed",
+  "label_policy": "English outcomes were not copied as observed success labels for translations.",
+  "limits": "Consistency only, not multilingual coding success. If English picks the same model for every request, agreement is weak evidence. Small translated test-derived diagnostic, not a final benchmark."
+}

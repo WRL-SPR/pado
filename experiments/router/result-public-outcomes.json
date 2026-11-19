@@ -1,0 +1,160 @@
+{
+  "base": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "revision": "e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
+  "encoder_frozen": true,
+  "languages": "multilingual backbone; observed outcomes are English",
+  "models": [
+    "DeepHermes-3-Llama-3-8B-Preview",
+    "DeepSeek-R1-0528-Qwen3-8B",
+    "DeepSeek-R1-Distill-Qwen-7B",
+    "Fin-R1",
+    "GLM-Z1-9B-0414",
+    "Intern-S1-mini",
+    "Llama-3.1-8B-Instruct",
+    "Llama-3.1-8B-UltraMedical",
+    "Llama-3.1-Nemotron-Nano-8B-v1",
+    "MiMo-7B-RL-0530",
+    "MiniCPM4.1-8B",
+    "NVIDIA-Nemotron-Nano-9B-v2",
+    "OpenThinker3-7B",
+    "Qwen2.5-Coder-7B-Instruct",
+    "Qwen3-8B",
+    "cogito-v1-preview-llama-8B",
+    "gemma-2-9b-it",
+    "glm-4-9b-chat",
+    "granite-3.3-8b-instruct",
+    "internlm3-8b-instruct"
+  ],
+  "fixed_model": "Qwen2.5-Coder-7B-Instruct",
+  "validation_selected_step": 11,
+  "temperature": 1.0,
+  "max_chunk_tokens": 120,
+  "max_request_tokens": 8192,
+  "source": {
+    "repository": "NPULH/LLMRouterBench",
+    "revision": "b95870f9e60c589e82f7972c91ffa8de9ca89f85",
+    "archive_sha256": "b79f8cde1a6f029c2efa663a3a3b6f7748defb22341fe59f328cebef6648c8f1",
+    "archive_bytes": 1283503080,
+    "excluded_domain": "Windows-specific tasks",
+    "multilingual_support_required": true,
+    "licenses": {
+      "benchmark_contributions": "MIT",
+      "humaneval": "MIT",
+      "mbpp": "CC-BY-4.0"
+    }
+  },
+  "data_fingerprint": "4dd442b2eb5cb878a805f11a1b35e4202fba5c3ee2a730dbca5ebba151e42398",
+  "splits": {
+    "train": 897,
+    "validation": 121,
+    "test": 116
+  },
+  "validation": {
+    "queries": 121,
+    "complete_queries": 121,
+    "routed_success_complete": 0.7355371713638306,
+    "fixed_success_complete": 0.7685950398445129,
+    "oracle_success_complete": 0.942148745059967,
+    "brier": 0.2262013852596283,
+    "cost_aware_success_complete": 0.7254902124404907,
+    "fixed_success_on_same_cost_aware_queries": 0.7843137383460999,
+    "cost_aware_queries": 51,
+    "recorded_cost": {
+      "routed": {
+        "coverage": 5,
+        "mean": 5.41592e-05
+      },
+      "fixed": {
+        "coverage": 0,
+        "mean": null
+      },
+      "cost_aware": {
+        "coverage": 51,
+        "mean": 6.53580980392157e-05
+      }
+    },
+    "note": "Cost-aware route is an estimate using train-only mean costs; quality comparison uses complete cases."
+  },
+  "test": {
+    "queries": 116,
+    "complete_queries": 116,
+    "routed_success_complete": 0.75,
+    "fixed_success_complete": 0.75,
+    "oracle_success_complete": 0.9353448152542114,
+    "brier": 0.22799812257289886,
+    "cost_aware_success_complete": 0.6891891956329346,
+    "fixed_success_on_same_cost_aware_queries": 0.7837837934494019,
+    "cost_aware_queries": 37,
+    "recorded_cost": {
+      "routed": {
+        "coverage": 6,
+        "mean": 4.370866666666667e-05
+      },
+      "fixed": {
+        "coverage": 0,
+        "mean": null
+      },
+      "cost_aware": {
+        "coverage": 37,
+        "mean": 5.8540189189189175e-05
+      }
+    },
+    "note": "Cost-aware route is an estimate using train-only mean costs; quality comparison uses complete cases."
+  },
+  "retrieval": {
+    "validation_selected_k": 128,
+    "validation_selected_prior_strength": 2,
+    "validation": {
+      "queries": 121,
+      "complete_queries": 121,
+      "routed_success_complete": 0.7355371713638306,
+      "fixed_success_complete": 0.7685950398445129,
+      "oracle_success_complete": 0.942148745059967,
+      "brier": 0.21957640558846067,
+      "cost_aware_success_complete": 0.7368420958518982,
+      "fixed_success_on_same_cost_aware_queries": 0.7631579041481018,
+      "cost_aware_queries": 76,
+      "recorded_cost": {
+        "routed": {
+          "coverage": 20,
+          "mean": 6.2737e-05
+        },
+        "fixed": {
+          "coverage": 0,
+          "mean": null
+        },
+        "cost_aware": {
+          "coverage": 76,
+          "mean": 8.701626315789475e-05
+        }
+      },
+      "note": "Cost-aware route is an estimate using train-only mean costs; quality comparison uses complete cases."
+    },
+    "test": {
+      "queries": 116,
+      "complete_queries": 116,
+      "routed_success_complete": 0.7284482717514038,
+      "fixed_success_complete": 0.75,
+      "oracle_success_complete": 0.9353448152542114,
+      "brier": 0.21878547006267443,
+      "cost_aware_success_complete": 0.7307692170143127,
+      "fixed_success_on_same_cost_aware_queries": 0.7692307829856873,
+      "cost_aware_queries": 65,
+      "recorded_cost": {
+        "routed": {
+          "coverage": 10,
+          "mean": 6.374100000000001e-05
+        },
+        "fixed": {
+          "coverage": 0,
+          "mean": null
+        },
+        "cost_aware": {
+          "coverage": 65,
+          "mean": 5.456887692307693e-05
+        }
+      },
+      "note": "Cost-aware route is an estimate using train-only mean costs; quality comparison uses complete cases."
+    }
+  }
+}

@@ -1,0 +1,270 @@
+{
+  "groups": 1134,
+  "splits": {
+    "train": 897,
+    "validation": 121,
+    "test": 116
+  },
+  "observed_attempts": 23087,
+  "models": [
+    "DeepHermes-3-Llama-3-8B-Preview",
+    "DeepSeek-R1-0528-Qwen3-8B",
+    "DeepSeek-R1-Distill-Qwen-7B",
+    "Fin-R1",
+    "GLM-Z1-9B-0414",
+    "Intern-S1-mini",
+    "Llama-3.1-8B-Instruct",
+    "Llama-3.1-8B-UltraMedical",
+    "Llama-3.1-Nemotron-Nano-8B-v1",
+    "MiMo-7B-RL-0530",
+    "MiniCPM4.1-8B",
+    "NVIDIA-Nemotron-Nano-9B-v2",
+    "OpenThinker3-7B",
+    "Qwen2.5-Coder-7B-Instruct",
+    "Qwen3-8B",
+    "cogito-v1-preview-llama-8B",
+    "gemma-2-9b-it",
+    "glm-4-9b-chat",
+    "gpt-4.1",
+    "gpt-5-chat",
+    "granite-3.3-8b-instruct",
+    "internlm3-8b-instruct"
+  ],
+  "excluded": {
+    "windows": 0,
+    "invalid": 1
+  },
+  "members": [
+    {
+      "member": "bench-release/humaneval/test/DeepHermes-3-Llama-3-8B-Preview/humaneval-test-DeepHermes-3-Llama-3-8B-Preview-20251005_084230.json",
+      "dataset": "humaneval",
+      "model": "DeepHermes-3-Llama-3-8B-Preview"
+    },
+    {
+      "member": "bench-release/humaneval/test/DeepSeek-R1-Distill-Qwen-7B/humaneval-test-DeepSeek-R1-Distill-Qwen-7B-20250920_084305.json",
+      "dataset": "humaneval",
+      "model": "DeepSeek-R1-Distill-Qwen-7B"
+    },
+    {
+      "member": "bench-release/humaneval/test/gpt-4.1/humaneval-test-gpt-4.1-20251013_220533.json",
+      "dataset": "humaneval",
+      "model": "gpt-4.1"
+    },
+    {
+      "member": "bench-release/humaneval/test/Qwen2.5-Coder-7B-Instruct/humaneval-test-Qwen2.5-Coder-7B-Instruct-20251012_034614.json",
+      "dataset": "humaneval",
+      "model": "Qwen2.5-Coder-7B-Instruct"
+    },
+    {
+      "member": "bench-release/humaneval/test/Llama-3.1-8B-Instruct/humaneval-test-Llama-3.1-8B-Instruct-20250917_101228.json",
+      "dataset": "humaneval",
+      "model": "Llama-3.1-8B-Instruct"
+    },
+    {
+      "member": "bench-release/humaneval/test/MiniCPM4.1-8B/humaneval-test-MiniCPM4.1-8B-20251007_075116.json",
+      "dataset": "humaneval",
+      "model": "MiniCPM4.1-8B"
+    },
+    {
+      "member": "bench-release/humaneval/test/MiMo-7B-RL-0530/humaneval-test-MiMo-7B-RL-0530-20251008_160551.json",
+      "dataset": "humaneval",
+      "model": "MiMo-7B-RL-0530"
+    },
+    {
+      "member": "bench-release/humaneval/test/OpenThinker3-7B/humaneval-test-OpenThinker3-7B-20251009_034653.json",
+      "dataset": "humaneval",
+      "model": "OpenThinker3-7B"
+    },
+    {
+      "member": "bench-release/humaneval/test/internlm3-8b-instruct/humaneval-test-internlm3-8b-instruct-20251006_130848.json",
+      "dataset": "humaneval",
+      "model": "internlm3-8b-instruct"
+    },
+    {
+      "member": "bench-release/humaneval/test/Fin-R1/humaneval-test-Fin-R1-20250916_093853.json",
+      "dataset": "humaneval",
+      "model": "Fin-R1"
+    },
+    {
+      "member": "bench-release/humaneval/test/cogito-v1-preview-llama-8B/humaneval-test-cogito-v1-preview-llama-8B-20251004_052357.json",
+      "dataset": "humaneval",
+      "model": "cogito-v1-preview-llama-8B"
+    },
+    {
+      "member": "bench-release/humaneval/test/glm-4-9b-chat/humaneval-test-glm-4-9b-chat-20251003_155902.json",
+      "dataset": "humaneval",
+      "model": "glm-4-9b-chat"
+    },
+    {
+      "member": "bench-release/humaneval/test/GLM-Z1-9B-0414/humaneval-test-GLM-Z1-9B-0414-20251006_180551.json",
+      "dataset": "humaneval",
+      "model": "GLM-Z1-9B-0414"
+    },
+    {
+      "member": "bench-release/humaneval/test/Llama-3.1-Nemotron-Nano-8B-v1/humaneval-test-Llama-3.1-Nemotron-Nano-8B-v1-20250930_114505.json",
+      "dataset": "humaneval",
+      "model": "Llama-3.1-Nemotron-Nano-8B-v1"
+    },
+    {
+      "member": "bench-release/humaneval/test/Intern-S1-mini/humaneval-test-Intern-S1-mini-20251011_074142.json",
+      "dataset": "humaneval",
+      "model": "Intern-S1-mini"
+    },
+    {
+      "member": "bench-release/humaneval/test/gemma-2-9b-it/humaneval-test-gemma-2-9b-it-20250916_124728.json",
+      "dataset": "humaneval",
+      "model": "gemma-2-9b-it"
+    },
+    {
+      "member": "bench-release/humaneval/test/Llama-3.1-8B-UltraMedical/humaneval-test-Llama-3.1-8B-UltraMedical-20250916_144234.json",
+      "dataset": "humaneval",
+      "model": "Llama-3.1-8B-UltraMedical"
+    },
+    {
+      "member": "bench-release/humaneval/test/Qwen3-8B/humaneval-test-Qwen3-8B-20250919_090408.json",
+      "dataset": "humaneval",
+      "model": "Qwen3-8B"
+    },
+    {
+      "member": "bench-release/humaneval/test/granite-3.3-8b-instruct/humaneval-test-granite-3.3-8b-instruct-20251004_113325.json",
+      "dataset": "humaneval",
+      "model": "granite-3.3-8b-instruct"
+    },
+    {
+      "member": "bench-release/humaneval/test/DeepSeek-R1-0528-Qwen3-8B/humaneval-test-DeepSeek-R1-0528-Qwen3-8B-20251004_171835.json",
+      "dataset": "humaneval",
+      "model": "DeepSeek-R1-0528-Qwen3-8B"
+    },
+    {
+      "member": "bench-release/humaneval/test/gpt-5-chat/humaneval-test-gpt-5-chat-20251013_220339.json",
+      "dataset": "humaneval",
+      "model": "gpt-5-chat"
+    },
+    {
+      "member": "bench-release/humaneval/test/NVIDIA-Nemotron-Nano-9B-v2/humaneval-test-NVIDIA-Nemotron-Nano-9B-v2-20251005_170139.json",
+      "dataset": "humaneval",
+      "model": "NVIDIA-Nemotron-Nano-9B-v2"
+    },
+    {
+      "member": "bench-release/mbpp/test/DeepHermes-3-Llama-3-8B-Preview/mbpp-test-DeepHermes-3-Llama-3-8B-Preview-20251005_103136.json",
+      "dataset": "mbpp",
+      "model": "DeepHermes-3-Llama-3-8B-Preview"
+    },
+    {
+      "member": "bench-release/mbpp/test/DeepSeek-R1-Distill-Qwen-7B/mbpp-test-DeepSeek-R1-Distill-Qwen-7B-20250920_132403.json",
+      "dataset": "mbpp",
+      "model": "DeepSeek-R1-Distill-Qwen-7B"
+    },
+    {
+      "member": "bench-release/mbpp/test/Qwen2.5-Coder-7B-Instruct/mbpp-test-Qwen2.5-Coder-7B-Instruct-20251012_043950.json",
+      "dataset": "mbpp",
+      "model": "Qwen2.5-Coder-7B-Instruct"
+    },
+    {
+      "member": "bench-release/mbpp/test/Llama-3.1-8B-Instruct/mbpp-test-Llama-3.1-8B-Instruct-20250917_110632.json",
+      "dataset": "mbpp",
+      "model": "Llama-3.1-8B-Instruct"
+    },
+    {
+      "member": "bench-release/mbpp/test/MiniCPM4.1-8B/mbpp-test-MiniCPM4.1-8B-20251008_122817.json",
+      "dataset": "mbpp",
+      "model": "MiniCPM4.1-8B"
+    },
+    {
+      "member": "bench-release/mbpp/test/MiMo-7B-RL-0530/mbpp-test-MiMo-7B-RL-0530-20251008_173325.json",
+      "dataset": "mbpp",
+      "model": "MiMo-7B-RL-0530"
+    },
+    {
+      "member": "bench-release/mbpp/test/OpenThinker3-7B/mbpp-test-OpenThinker3-7B-20251009_111444.json",
+      "dataset": "mbpp",
+      "model": "OpenThinker3-7B"
+    },
+    {
+      "member": "bench-release/mbpp/test/internlm3-8b-instruct/mbpp-test-internlm3-8b-instruct-20251006_151307.json",
+      "dataset": "mbpp",
+      "model": "internlm3-8b-instruct"
+    },
+    {
+      "member": "bench-release/mbpp/test/Fin-R1/mbpp-test-Fin-R1-20250916_115938.json",
+      "dataset": "mbpp",
+      "model": "Fin-R1"
+    },
+    {
+      "member": "bench-release/mbpp/test/cogito-v1-preview-llama-8B/mbpp-test-cogito-v1-preview-llama-8B-20251004_071056.json",
+      "dataset": "mbpp",
+      "model": "cogito-v1-preview-llama-8B"
+    },
+    {
+      "member": "bench-release/mbpp/test/glm-4-9b-chat/mbpp-test-glm-4-9b-chat-20251004_040903.json",
+      "dataset": "mbpp",
+      "model": "glm-4-9b-chat"
+    },
+    {
+      "member": "bench-release/mbpp/test/GLM-Z1-9B-0414/mbpp-test-GLM-Z1-9B-0414-20251006_234626.json",
+      "dataset": "mbpp",
+      "model": "GLM-Z1-9B-0414"
+    },
+    {
+      "member": "bench-release/mbpp/test/Llama-3.1-Nemotron-Nano-8B-v1/mbpp-test-Llama-3.1-Nemotron-Nano-8B-v1-20250930_131353.json",
+      "dataset": "mbpp",
+      "model": "Llama-3.1-Nemotron-Nano-8B-v1"
+    },
+    {
+      "member": "bench-release/mbpp/test/Intern-S1-mini/mbpp-test-Intern-S1-mini-20250923_084852.json",
+      "dataset": "mbpp",
+      "model": "Intern-S1-mini"
+    },
+    {
+      "member": "bench-release/mbpp/test/gemma-2-9b-it/mbpp-test-gemma-2-9b-it-20250916_132535.json",
+      "dataset": "mbpp",
+      "model": "gemma-2-9b-it"
+    },
+    {
+      "member": "bench-release/mbpp/test/Llama-3.1-8B-UltraMedical/mbpp-test-Llama-3.1-8B-UltraMedical-20251011_053021.json",
+      "dataset": "mbpp",
+      "model": "Llama-3.1-8B-UltraMedical"
+    },
+    {
+      "member": "bench-release/mbpp/test/Qwen3-8B/mbpp-test-Qwen3-8B-20250919_132029.json",
+      "dataset": "mbpp",
+      "model": "Qwen3-8B"
+    },
+    {
+      "member": "bench-release/mbpp/test/granite-3.3-8b-instruct/mbpp-test-granite-3.3-8b-instruct-20251005_071328.json",
+      "dataset": "mbpp",
+      "model": "granite-3.3-8b-instruct"
+    },
+    {
+      "member": "bench-release/mbpp/test/DeepSeek-R1-0528-Qwen3-8B/mbpp-test-DeepSeek-R1-0528-Qwen3-8B-20251004_235947.json",
+      "dataset": "mbpp",
+      "model": "DeepSeek-R1-0528-Qwen3-8B"
+    },
+    {
+      "member": "bench-release/mbpp/test/NVIDIA-Nemotron-Nano-9B-v2/mbpp-test-NVIDIA-Nemotron-Nano-9B-v2-20251010_130619.json",
+      "dataset": "mbpp",
+      "model": "NVIDIA-Nemotron-Nano-9B-v2"
+    }
+  ],
+  "source": {
+    "repository": "NPULH/LLMRouterBench",
+    "revision": "b95870f9e60c589e82f7972c91ffa8de9ca89f85",
+    "archive_sha256": "b79f8cde1a6f029c2efa663a3a3b6f7748defb22341fe59f328cebef6648c8f1",
+    "archive_bytes": 1283503080,
+    "excluded_domain": "Windows-specific tasks",
+    "multilingual_support_required": true,
+    "licenses": {
+      "benchmark_contributions": "MIT",
+      "humaneval": "MIT",
+      "mbpp": "CC-BY-4.0"
+    }
+  },
+  "feature_fields": [
+    "request"
+  ],
+  "outcome_fields": [
+    "successes",
+    "attempts",
+    "costs"
+  ]
+}

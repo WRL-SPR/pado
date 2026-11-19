@@ -1,0 +1,44 @@
+[
+  {"id":"06bf66e2598332c7a63216841e42c9968ac9818103f56ee9363e59b8fd493d74","texts":{
+    "en":"Write a function to check whether the given string starts and ends with the same character or not using regex.",
+    "ko":"정규식을 사용해 주어진 문자열의 첫 문자와 마지막 문자가 같은지 확인하는 함수를 작성해줘.",
+    "ja":"正規表現を使って、与えられた文字列の最初と最後の文字が同じかどうかを確認する関数を書いてください。",
+    "zh":"请编写一个函数，使用正则表达式检查给定字符串的首尾字符是否相同。",
+    "es":"Escribe una función que use una expresión regular para comprobar si una cadena empieza y termina con el mismo carácter.",
+    "fr":"Écris une fonction utilisant une expression régulière pour vérifier si une chaîne commence et se termine par le même caractère."}},
+  {"id":"076887cc76c756bbf3c0ceee2feea3743dba5d08908bd2c47b0a1b7926c8ae48","texts":{
+    "en":"Write a function to concatenate the given two tuples to a nested tuple.",
+    "ko":"주어진 두 튜플을 중첩 튜플로 결합하는 함수를 작성해줘.",
+    "ja":"与えられた2つのタプルを入れ子のタプルに結合する関数を書いてください。",
+    "zh":"请编写一个函数，将给定的两个元组合并成嵌套元组。",
+    "es":"Escribe una función que combine dos tuplas dadas en una tupla anidada.",
+    "fr":"Écris une fonction qui combine deux tuples donnés en un tuple imbriqué."}},
+  {"id":"08e4b706de8495f7437506bc7d98a8fd89e0dbda555730365f600d7a02fae5de","texts":{
+    "en":"Write a function to get the n largest items from a dataset.",
+    "ko":"데이터 집합에서 가장 큰 항목 n개를 구하는 함수를 작성해줘.",
+    "ja":"データ集合から大きい順にn個の要素を取り出す関数を書いてください。",
+    "zh":"请编写一个函数，获取数据集中最大的 n 个元素。",
+    "es":"Escribe una función que obtenga los n elementos más grandes de un conjunto de datos.",
+    "fr":"Écris une fonction qui extrait les n plus grands éléments d'un ensemble de données."}},
+  {"id":"0ab2c01e84bd2408a4f69e7ef774abce5c8625237f6f1e1af7e68e3d53154d74","texts":{
+    "en":"Write a function to replace all occurrences of spaces, commas, or dots with a colon in the given string by using regex.",
+    "ko":"정규식을 사용해 주어진 문자열의 모든 공백, 쉼표, 마침표를 콜론으로 바꾸는 함수를 작성해줘.",
+    "ja":"正規表現を使い、与えられた文字列中のすべての空白、コンマ、ピリオドをコロンに置き換える関数を書いてください。",
+    "zh":"请编写一个函数，使用正则表达式将给定字符串中的所有空格、逗号和句点替换为冒号。",
+    "es":"Escribe una función que use una expresión regular para reemplazar todos los espacios, comas y puntos de una cadena por dos puntos.",
+    "fr":"Écris une fonction utilisant une expression régulière pour remplacer tous les espaces, virgules et points d'une chaîne par des deux-points."}},
+  {"id":"10b10b6a294359f221599e1712ee25e941fe6392ed21a42d4704143124feba4e","texts":{
+    "en":"Write a function to find number of odd elements in the given list using lambda function.",
+    "ko":"람다 함수를 사용해 주어진 리스트에서 홀수 원소의 개수를 구하는 함수를 작성해줘.",
+    "ja":"ラムダ関数を使って、与えられたリスト中の奇数の要素数を求める関数を書いてください。",
+    "zh":"请编写一个函数，使用 lambda 函数计算给定列表中奇数元素的数量。",
+    "es":"Escribe una función que use una función lambda para contar los elementos impares de una lista.",
+    "fr":"Écris une fonction utilisant une fonction lambda pour compter les éléments impairs d'une liste."}},
+  {"id":"1d9fb6285a7366737b0d32c0dc107b982a8c09200976a8e20f32d89992924e3c","texts":{
+    "en":"Write a python function to count the occcurences of an element in a tuple.",
+    "ko":"튜플에서 특정 원소가 나타나는 횟수를 세는 Python 함수를 작성해줘.",
+    "ja":"タプル内で特定の要素が出現する回数を数えるPython関数を書いてください。",
+    "zh":"请编写一个 Python 函数，统计元组中某个元素出现的次数。",
+    "es":"Escribe una función de Python que cuente cuántas veces aparece un elemento en una tupla.",
+    "fr":"Écris une fonction Python qui compte le nombre d'occurrences d'un élément dans un tuple."}}
+]

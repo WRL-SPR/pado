@@ -1,0 +1,4 @@
+-r requirements.txt
+requests==2.34.2
+ijson==3.6.0
+numpy==2.5.4
