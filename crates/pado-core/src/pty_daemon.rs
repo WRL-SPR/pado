@@ -265,7 +265,10 @@ impl Daemon {
         });
         let mut trusted = false;
         for line in BufReader::new(stream).lines() {
-            let Ok(req) = serde_json::from_str::<Request>(&line?) else { continue };
+            // A window whose process ended mid-line (on Windows a reset, not an end) is gone too:
+            // the loop ends, and what follows it still runs.
+            let Ok(line) = line else { break };
+            let Ok(req) = serde_json::from_str::<Request>(&line) else { continue };
             // The first line must give the token; anything else and the connection ends.
             if !trusted {
                 if req.token != self.token {
@@ -528,6 +531,58 @@ mod tests {
         daemon.join().unwrap().unwrap();
         assert!(!way_in_file(&data).exists());
         assert!(Client::connect(&data).is_err());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_window_cut_off_mid_read_leaves_its_shell_unattached() {
+        let data = std::env::temp_dir().join(format!("pado-pty-daemon-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let d = data.clone();
+        let daemon = std::thread::spawn(move || run(&d, Duration::from_millis(1500)));
+        let mut way = None;
+        for _ in 0..100 {
+            if let Some(w) = std::fs::read_to_string(way_in_file(&data)).ok().and_then(|t| serde_json::from_str::<WayIn>(&t).ok()) {
+                way = Some(w);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let way = way.expect("the daemon wrote where it listens");
+        // A window starts a shell, then its connection fails to read: what a window whose process
+        // ended looks like when the end comes as an error rather than as the end of the stream.
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let mut window = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+        writeln!(window, "{}", serde_json::json!({ "token": way.token })).unwrap();
+        // An id of its own, apart from the other daemon test that may run beside it.
+        writeln!(window, "{}", serde_json::json!({ "token": way.token, "op": "spawn", "id": "cut-1", "cwd": data.to_string_lossy(), "command": "echo cut-marker", "shell": shell, "title": "t", "cols": 80, "rows": 24 })).unwrap();
+        window.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut first = String::new();
+        BufReader::new(window.try_clone().unwrap()).read_line(&mut first).unwrap();
+        window.write_all(&[0xff, 0xfe, 0x0a]).unwrap();
+        drop(window);
+
+        // The next window finds the shell kept and attached to no one, and can take it back.
+        let mut c = Client::connect(&data).unwrap();
+        let mut seen = String::new();
+        let mut attached = usize::MAX;
+        // The daemon hears of the failed read on its own time; under a loaded test run, a while.
+        for _ in 0..200 {
+            c.list().unwrap();
+            if let Event::List(list) = wait(&mut c, &mut seen, |e, _| matches!(e, Event::List(_))) {
+                attached = list.iter().find(|s| s.id == "cut-1").map(|s| s.attached).unwrap_or(usize::MAX);
+                if attached == 0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(attached, 0, "the cut-off window still counts as attached");
+        c.attach("cut-1").unwrap();
+        wait(&mut c, &mut seen, |_, s| s.contains("cut-marker"));
+        c.kill_all().unwrap();
+        wait(&mut c, &mut seen, |e, _| matches!(e, Event::Exit { .. }));
+        daemon.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&data);
     }
 
