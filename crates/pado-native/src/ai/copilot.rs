@@ -3,6 +3,7 @@
 //! It is started at the first request and spoken to over stdio in the language-server framing
 //! `pado-lsp` already reads and writes. Signing in is the server's own business (it uses the
 //! account the user signed in with elsewhere); Pado only says when it is needed.
+use crate::i18n;
 use std::{
     io::Write,
     sync::{Mutex, mpsc::{self, Receiver}},
@@ -17,10 +18,10 @@ pub fn checked_program(text: &str) -> Result<String, String> {
     let path = std::path::Path::new(text);
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if !name.starts_with("copilot-language-server") {
-        return Err("copilot-language-server 프로그램의 전체 경로를 적어 주세요 (Pado는 내려받지 않아요)".into());
+        return Err(i18n::t("ai.copilot.path").into());
     }
     if !path.is_file() {
-        return Err("그 경로에 프로그램이 없어요".into());
+        return Err(i18n::t("ai.copilot.missing").into());
     }
     Ok(text.to_string())
 }
@@ -48,8 +49,8 @@ impl Drop for Session {
 
 impl Session {
     fn start(program: &str) -> Result<Session, Failure> {
-        let mut child = pado_core::proc::hidden_command(program).arg("--stdio").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_| Failure::Unavailable("Copilot 언어 서버를 시작하지 못했어요".into()))?;
-        let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else { return Err(Failure::Unavailable("Copilot 언어 서버와 이어지지 않았어요".into())) };
+        let mut child = pado_core::proc::hidden_command(program).arg("--stdio").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_| Failure::Unavailable(i18n::t("ai.copilot.spawn_failed").into()))?;
+        let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else { return Err(Failure::Unavailable(i18n::t("ai.copilot.no_pipe").into())) };
         let (said, replies) = mpsc::channel();
         std::thread::spawn(move || {
             let mut output = std::io::BufReader::new(output);
@@ -59,7 +60,7 @@ impl Session {
                 }
             }
         });
-        let send = Box::new(move |msg: &Value| input.write_all(&pado_lsp::frame(msg)).and_then(|_| input.flush()).map_err(|_| "Copilot 언어 서버가 끝났어요".to_string()));
+        let send = Box::new(move |msg: &Value| input.write_all(&pado_lsp::frame(msg)).and_then(|_| input.flush()).map_err(|_| i18n::t("ai.copilot.ended").to_string()));
         let mut session = Session { send, replies, next: 1, version: 0, child: Some(child) };
         session.open()?;
         Ok(session)
@@ -88,12 +89,12 @@ impl Session {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 let _ = self.notify("$/cancelRequest", json!({"id": id}));
-                return Err(Failure::Unavailable("Copilot이 제때 답하지 않았어요".into()));
+                return Err(Failure::Unavailable(i18n::t("ai.copilot.timeout").into()));
             }
             let msg = match self.replies.recv_timeout(left.min(Duration::from_millis(50))) {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Unavailable("Copilot 언어 서버가 끝났어요".into())),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Unavailable(i18n::t("ai.copilot.ended").into())),
             };
             if msg["method"].is_string() {
                 if !msg["id"].is_null() {
@@ -151,9 +152,9 @@ pub fn failure_of(error: &Value) -> Failure {
     if message.contains("quota") || message.contains("rate limit") || message.contains("limit reached") || message.contains("too many requests") {
         Failure::Limited(None)
     } else if message.contains("not signed in") || message.contains("notsignedin") || message.contains("not authorized") {
-        Failure::Other("Copilot에 로그인이 필요해요 (VS Code 등에서 한 번 로그인해 두면 같은 계정을 써요)".into())
+        Failure::Other(i18n::t("ai.copilot.login").into())
     } else {
-        Failure::Other("Copilot이 제안하지 못했어요".into())
+        Failure::Other(i18n::t("ai.copilot.no_suggestion").into())
     }
 }
 
@@ -202,7 +203,7 @@ impl CompletionProvider for Copilot {
         let Some((_, session)) = kept.as_mut() else { return Err(Failure::Cancelled) };
         let answer = session.suggest(req, cancel);
         // A server that ended is started again next time.
-        if matches!(&answer, Err(Failure::Unavailable(why)) if why.contains("끝났어요")) {
+        if matches!(&answer, Err(Failure::Unavailable(why)) if why == i18n::t("ai.copilot.ended")) {
             *kept = None;
         }
         answer

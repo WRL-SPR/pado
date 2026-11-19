@@ -550,7 +550,7 @@ impl Editor {
                     chain_rows.push(div().flex().items_center().gap(px(12.))
                         .child(ui::dot(if resting { p.warn } else { p.ok }))
                         .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                            .child(div().font_weight(FontWeight::MEDIUM).child(format!("{}. {label}{}", i + 1, if link.remote() { i18n::t("settings.ai.remote") } else { i18n::t("settings.ai.local") })))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(format!("{}. {}{}", i + 1, i18n::core(&label), if link.remote() { i18n::t("settings.ai.remote") } else { i18n::t("settings.ai.local") })))
                             .child(div().text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(detail)))
                         .when(!completion_env && i > 0, |v| v.child(ui::ghost(("native-ai-chain-up", i), i18n::t("settings.ai.up.btn")).tooltip(ui::tip(i18n::t("settings.ai.up.tip"))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             if let Some(w) = this.workspace.as_mut() && let Err(e) = w.raise_completion(i) { w.error = e; }

@@ -591,7 +591,7 @@ impl Editor {
                         if pado_core::desktop::driver(&*w.host).is_some() {
                             w.desktop = true;
                         } else {
-                            w.error = crate::workspace::DESKTOP_MISSING.into();
+                            w.error = crate::workspace::desktop_missing().into();
                         }
                     }
                     cx.notify();

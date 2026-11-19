@@ -1,11 +1,12 @@
 //! The work board: planning, handing items out, sharing out, checking finished work together, approving and closing.
+use crate::i18n;
 use super::*;
 
 impl Workspace {
     /// One replaceable in-memory report; stale board/root results are discarded.
     pub fn check_plan(&mut self, assign: Option<String>) -> Result<(), String> {
-        if self.plan_pending { return Err("계획을 검사하는 중이에요. 잠시 뒤 넘겨 주세요".into()); }
-        let root = self.root.clone().ok_or("폴더 없음")?;
+        if self.plan_pending { return Err(i18n::t("work.board.plan_checking").into()); }
+        let root = self.root.clone().ok_or(i18n::t("work.tasks.no_folder"))?;
         let board = recast::<_, pado_board::Board>(&self.board)?;
         let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
         let (index, host) = (self.index.clone(), self.host.clone());
@@ -22,9 +23,9 @@ impl Workspace {
         Ok(())
     }
     pub fn plan_goal(&mut self, goal: String) -> Result<(), String> {
-        if self.planning.is_some() { return Err("계획을 기다리는 중이에요".into()); }
-        if goal.trim().is_empty() || goal.len() > 8192 { return Err("목표는 1~8192바이트로 적어 주세요".into()); }
-        let root = self.root.clone().ok_or("폴더 없음")?;
+        if self.planning.is_some() { return Err(i18n::t("work.board.planning").into()); }
+        if goal.trim().is_empty() || goal.len() > 8192 { return Err(i18n::t("work.board.goal_size").into()); }
+        let root = self.root.clone().ok_or(i18n::t("work.tasks.no_folder"))?;
         let (index, host) = (self.index.clone(), self.host.clone());
         let token = format!("brief-{}", now());
         self.planning = Some(token.clone());
@@ -36,26 +37,26 @@ impl Workspace {
     }
     pub fn add_contract(&mut self, n: usize) -> Result<(), String> {
         let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
-        if stamp != self.plan_stamp { return Err("작업판이 바뀌었어요. 계획을 다시 검사해 주세요".into()); }
-        let problem = self.plan_problems.get(n).ok_or("계획을 다시 검사해 주세요")?;
+        if stamp != self.plan_stamp { return Err(i18n::t("work.board.board_changed").into()); }
+        let problem = self.plan_problems.get(n).ok_or(i18n::t("work.board.check_again"))?;
         let contract = &problem["contract"];
-        if contract.is_null() || self.board.items.len() >= 200 { return Err("선언 일을 만들 수 없어요 (최대 200개)".into()); }
+        if contract.is_null() || self.board.items.len() >= 200 { return Err(i18n::t("work.board.contract_full").into()); }
         let ids: Vec<String> = serde_json::from_value(problem["items"].clone()).map_err(|e| e.to_string())?;
-        if ids.iter().any(|id| !self.board.items.iter().any(|i| &i.id == id && i.status == "todo")) { return Err("이미 시작한 일은 기다리게 할 수 없어요".into()); }
+        if ids.iter().any(|id| !self.board.items.iter().any(|i| &i.id == id && i.status == "todo")) { return Err(i18n::t("work.board.already_started").into()); }
         let id = format!("contract-{}", now());
-        let item = board::Item { id: id.clone(), title: contract["title"].as_str().unwrap_or("").into(), goal: contract["goal"].as_str().unwrap_or("").into(), files: serde_json::from_value(contract["files"].clone()).unwrap_or_default(), tests: true, output: "정한 선언의 목록".into(), status: "todo".into(), ..Default::default() };
+        let item = board::Item { id: id.clone(), title: contract["title"].as_str().unwrap_or("").into(), goal: contract["goal"].as_str().unwrap_or("").into(), files: serde_json::from_value(contract["files"].clone()).unwrap_or_default(), tests: true, output: i18n::t("work.board.contract_output").into(), status: "todo".into(), ..Default::default() };
         for other in self.board.items.iter_mut().filter(|i| ids.contains(&i.id)) { other.after.push(id.clone()); }
         self.board.items.insert(0, item);
         self.save_board()
     }
     pub fn decide(&mut self, id: &str) -> Result<(), String> {
-        let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or("시작 전의 일이 없어요")?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or(i18n::t("work.board.no_todo"))?;
         item.decision = false;
         self.save_board()
     }
     /// Only after the user approved these ids in the system dialog.
     pub fn clear_done(&mut self, root: &Path, ids: &[String]) -> Result<(), String> {
-        if self.root.as_deref() != Some(root) { return Err("폴더가 바뀌었어요. 정리하지 않았어요".into()); }
+        if self.root.as_deref() != Some(root) { return Err(i18n::t("work.board.folder_changed").into()); }
         let next = board::without_items(self.board.clone(), ids, true)?;
         let previous = std::mem::replace(&mut self.board, next);
         if let Err(error) = self.save_board() { self.board = previous; return Err(error); }
@@ -65,14 +66,14 @@ impl Workspace {
     }
     pub fn add_board(&mut self, title: String) -> Result<(), String> {
         if self.board.items.len() >= 200 || title.trim().is_empty() {
-            return Err("할 일을 확인해 주세요 (최대 200개)".into());
+            return Err(i18n::t("work.board.check_items").into());
         }
         let id = format!("native-{}", now());
         self.board.items.push(board::Item {
             id,
             title: title.chars().take(100).collect(),
             goal: title,
-            manual: "네이티브 변경 검토에서 사용자가 확인".into(),
+            manual: i18n::t("work.board.manual").into(),
             status: "todo".into(),
             ..Default::default()
         });
@@ -82,14 +83,14 @@ impl Workspace {
     /// then, and changing it afterwards would judge the work by a rule it was never given.
     pub fn set_range(&mut self, id: &str, text: &str) -> Result<(), String> {
         let files = parse_range(text)?;
-        let root = self.root.clone().ok_or("폴더 없음")?;
+        let root = self.root.clone().ok_or(i18n::t("work.tasks.no_folder"))?;
         // A range that names nothing in the folder would let every change count as outside it.
         if let Some(missing) = files.iter().find(|f| !root.join(f).exists()) {
-            return Err(format!("'{missing}'이(가) 폴더에 없어요. 새로 만들 파일이면 그 파일이 들어갈 폴더를 적어 주세요"));
+            return Err(i18n::tr!("work.board.missing_path", missing = missing));
         }
-        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or(i18n::t("work.board.no_item"))?;
         if item.status != "todo" {
-            return Err("넘기기 전의 일만 범위를 바꿀 수 있어요".into());
+            return Err(i18n::t("work.board.range_todo_only").into());
         }
         item.files = files;
         self.save_board()
@@ -97,16 +98,16 @@ impl Workspace {
     /// Keeps the folder's test command. **Called only after the user said yes in the system's own
     /// dialog** (`Editor::settings_submit`); None turns tests off and needs no dialog.
     pub fn set_test_command(&mut self, command: Option<&str>) -> Result<(), String> {
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         pado_core::testrun::store(&*self.host, &root, command)?;
         self.tests = pado_core::testrun::info(&*self.host, &root);
         Ok(())
     }
     /// Whether an item is done only once the tests pass. Only before it is handed out.
     pub fn toggle_tests(&mut self, id: &str) -> Result<(), String> {
-        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or(i18n::t("work.board.no_item"))?;
         if item.status != "todo" {
-            return Err("넘기기 전의 일만 바꿀 수 있어요".into());
+            return Err(i18n::t("work.board.todo_only").into());
         }
         item.tests = !item.tests;
         self.save_board()
@@ -121,9 +122,9 @@ impl Workspace {
     /// their own are left for the user to hand over, and so are those the plan check stops.
     pub fn share_out(&mut self) -> Result<(), String> {
         if self.share_pending || self.plan_pending {
-            return Err("계획을 검사하는 중이에요. 잠시 뒤 다시 눌러 주세요".into());
+            return Err(i18n::t("work.board.plan_checking_again").into());
         }
-        let root = self.root.clone().ok_or("폴더 없음")?;
+        let root = self.root.clone().ok_or(i18n::t("work.tasks.no_folder"))?;
         let board = recast::<_, pado_board::Board>(&self.board)?;
         let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
         // The agent chosen for new tasks comes first: where the record knows no difference, it is
@@ -167,7 +168,7 @@ impl Workspace {
                 let mut open = vec![];
                 for item in &waiting {
                     if !item.profile.is_empty() {
-                        held.push(json!({"id": item.id, "why": "세션 프로필이 정해진 일이에요. 카드에서 직접 넘겨 주세요"}));
+                        held.push(json!({"id": item.id, "why": i18n::t("work.board.share_held")}));
                     } else if let Some(stop) = plan_stop(&problems, &item.id) {
                         held.push(json!({"id": item.id, "why": stop}));
                     } else {
@@ -196,10 +197,10 @@ impl Workspace {
     /// by one, with the board's own rules checked again for each. Returns how many started; what
     /// could not start is said in `error` and stays on the board as it was.
     pub fn share_start(&mut self) -> Result<usize, String> {
-        let share = self.share.take().ok_or("나눈 것이 없어요. 다시 나눠 주세요")?;
+        let share = self.share.take().ok_or(i18n::t("work.board.share_none"))?;
         let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
         if stamp != share.stamp {
-            return Err("나누는 동안 작업판이 바뀌었어요. 다시 나눠 주세요".into());
+            return Err(i18n::t("work.tasks.share_changed").into());
         }
         let (mut started, mut failed) = (0, vec![]);
         for (id, title, agent, code) in &share.given {
@@ -235,9 +236,9 @@ impl Workspace {
                 .map_err(|e| e.to_string())?;
         let f: pado_board::Flow = serde_json::from_value(serde_json::to_value(&self.flow).unwrap())
             .map_err(|e| e.to_string())?;
-        let item = b.item(id).ok_or("할 일이 없어요")?;
+        let item = b.item(id).ok_or(i18n::t("work.board.no_item"))?;
         if !item.profile.is_empty() {
-            let profile = self.profiles.iter().find(|p| p.id == item.profile).ok_or("이 일의 세션 프로필이 없어요. 프로필을 다시 골라 주세요")?;
+            let profile = self.profiles.iter().find(|p| p.id == item.profile).ok_or(i18n::t("work.board.profile_missing"))?;
             native_profile(profile)?;
         }
         // A copy starts at the folder's latest commit. Work the board closed without committing
@@ -245,13 +246,13 @@ impl Workspace {
         // while it commits what it closes.
         let in_copy = if item.profile.is_empty() { self.copy_new } else { self.profiles.iter().any(|p| p.id == item.profile && p.place == "copy") };
         if in_copy && !self.board.commit {
-            return Err("작업판의 일을 따로 복사본에서 하려면 설정에서 \"끝나면 그 일의 파일만 커밋\"을 켜 주세요. 복사본은 최근 커밋에서 시작해서, 커밋하지 않은 앞선 일의 결과를 보지 못해요.".into());
+            return Err(i18n::t("work.board.copy_needs_commit").into());
         }
         if !pado_board::rules::is_ready(item, &b) {
-            return Err("선행 작업이나 결정을 먼저 완료해 주세요".into());
+            return Err(i18n::t("work.board.after_first").into());
         }
         if !pado_board::rules::clashes(item, &b).is_empty() {
-            return Err("진행 중인 일과 파일 범위가 겹쳐요".into());
+            return Err(i18n::t("work.board.overlaps").into());
         }
         if f.review_limit > 0
             && b.items
@@ -262,12 +263,12 @@ impl Workspace {
         {
             self.note_hold();
             let _ = self.save_board();
-            return Err(format!("확인을 기다리는 일이 {}개예요. 먼저 그것들을 확인해 주세요.", f.review_limit));
+            return Err(i18n::tr!("work.board.review_full", review_limit = f.review_limit));
         }
         // What Pado read of the code beforehand goes with the item, so the worker starts from the
         // right files instead of searching for them: its range's outlines, or with no range the
         // route for the goal's words.
-        let prompt = pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code, ..Default::default() }, &f);
+        let prompt = i18n::core_lines(&pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code, ..Default::default() }, &f));
         let title: String = item.title.chars().take(28).collect();
         self.selected = None;
         let previous = std::mem::replace(&mut self.profile, item.profile.clone());
@@ -306,7 +307,7 @@ impl Workspace {
         self.review_item(id);
         self.open_multibuffer()?;
         let found = self.multibuffer.as_mut().is_some_and(|m| m.jump(path, line));
-        if found { Ok(()) } else { Err(format!("{path}은(는) 그 일의 마지막 차례 변경에 없어요")) }
+        if found { Ok(()) } else { Err(i18n::tr!("work.board.not_in_turn", path = path)) }
     }
     /// Goes to the work an item was done in and reads what it changed.
     pub fn review_item(&mut self, id: &str) {
@@ -418,9 +419,9 @@ impl Workspace {
                 Value::Null
             } else {
                 match pado_core::testrun::run(&*host, &root_text) {
-                    Ok(run) if run.timed_out => json!({"line": format!("테스트가 시간 안에 끝나지 않았어요 ({})", run.command), "failed": true}),
-                    Ok(run) if run.success => json!({"line": format!("테스트 통과 ({}, {}초)", run.command, run.seconds), "failed": false}),
-                    Ok(run) => json!({"line": format!("테스트 실패 ({})", run.command), "failed": true, "output": run.output.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>()}),
+                    Ok(run) if run.timed_out => json!({"line": i18n::tr!("work.board.tests_timeout", command = run.command), "failed": true}),
+                    Ok(run) if run.success => json!({"line": i18n::tr!("work.board.tests_pass", command = run.command, seconds = run.seconds), "failed": false}),
+                    Ok(run) => json!({"line": i18n::tr!("work.board.tests_fail", command = run.command), "failed": true, "output": run.output.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>()}),
                     Err(error) => json!({"line": error, "failed": true}),
                 }
             };
@@ -434,14 +435,14 @@ impl Workspace {
         (tally.reviews > 0 || tally.holds > 0).then_some(tally)
     }
     pub fn approve(&mut self, id: &str) -> Result<(), String> {
-        if self.board.items.iter().find(|i| i.id == id).ok_or("할 일이 없어요")?.status != "review" {
-            return Err("확인 대기 중인 일만 완료할 수 있어요".into());
+        if self.board.items.iter().find(|i| i.id == id).ok_or(i18n::t("work.board.no_item"))?.status != "review" {
+            return Err(i18n::t("work.board.review_only").into());
         }
         self.note_review(id, false);
-        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or(i18n::t("work.board.no_item"))?;
         item.status = "done".into();
         item.reason = String::new();
-        item.checked = if item.checked.is_empty() { "사용자가 확인".into() } else { format!("{}, 사용자가 확인", item.checked) };
+        item.checked = if item.checked.is_empty() { i18n::t("work.board.checked_by_user").into() } else { i18n::tr!("work.board.checked_also_user", checked = item.checked) };
         item.stopped = String::new();
         item.signals.clear();
         item.waiting = 0;
@@ -456,24 +457,24 @@ impl Workspace {
     pub fn send_back(&mut self, id: &str, why: &str) -> Result<(), String> {
         let why = why.trim();
         if why.is_empty() {
-            return Err("무엇이 잘못됐는지 적어 주세요".into());
+            return Err(i18n::t("work.board.return_empty").into());
         }
-        let item = self.board.items.iter().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        let item = self.board.items.iter().find(|i| i.id == id).ok_or(i18n::t("work.board.no_item"))?;
         if item.status != "review" {
-            return Err("확인을 기다리는 일만 돌려보낼 수 있어요".into());
+            return Err(i18n::t("work.board.return_review_only").into());
         }
         let session = item.session.clone();
         if !self.tasks.iter().any(|t| t["id"] == session.as_str()) {
-            return Err("이 일을 맡았던 작업이 없어요".into());
+            return Err(i18n::t("work.board.return_no_task").into());
         }
         if self.busy.contains_key(&session) {
-            return Err("그 작업의 에이전트가 아직 일하는 중이에요".into());
+            return Err(i18n::t("work.board.return_busy").into());
         }
-        let text = format!("{} 사용자가 확인했는데 아직 끝나지 않았어요: {}\n고친 뒤 마지막 줄에 `결과: `를 다시 적어 주세요.", pado_board::rules::tag(id), why.chars().take(2000).collect::<String>());
+        let text = i18n::tr!("work.board.return_text", v = pado_board::rules::tag(id), v2 = why.chars().take(2000).collect::<String>());
         self.note_review(id, true);
         self.selected = Some(session);
         self.send(text)?;
-        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or(i18n::t("work.board.no_item"))?;
         item.status = "doing".into();
         item.reason = String::new();
         item.bounces = 0;
@@ -497,7 +498,7 @@ impl Workspace {
         }
         if pado_board::review::queue_full(&board, &flow) {
             self.note_hold();
-            self.error = format!("확인을 기다리는 일이 {}개라서 다음 일을 자동으로 넘기지 않았어요. 확인한 뒤에 넘겨 주세요.", flow.review_limit);
+            self.error = i18n::tr!("work.board.auto_next_held", review_limit = flow.review_limit);
             let _ = self.save_board();
             return;
         }
@@ -512,11 +513,11 @@ impl Workspace {
     /// Whether the next ready item is handed out when one closes. Turning it on has Pado do more
     /// on its own: `confirmed` says the user has just agreed to that in the system's own dialog.
     pub fn set_auto_next(&mut self, on: bool, confirmed: bool) -> Result<(), String> {
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         let mut flow = board::board_load(&*self.host, &self.places, root.clone())?.flow;
         flow.auto_next = on;
         let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
-        self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
+        self.flow = saved.ok_or(i18n::t("work.board.flow_confirm"))?;
         Ok(())
     }
     /// An item the board closed by its rules, nobody asked: kept as an outcome like one the user
@@ -542,7 +543,7 @@ impl Workspace {
             let tried = if self.tests.command.is_some() { self.try_copy(&session, id) } else { self.bring_copy(&session, Some(id)) };
             match tried {
                 Ok(()) => return true,
-                Err(error) => self.copy_trouble(id, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}")),
+                Err(error) => self.copy_trouble(id, i18n::tr!("work.board.copy_apply_failed", error = error)),
             }
             return true;
         }
@@ -554,7 +555,7 @@ impl Workspace {
     /// (`pado_core::trial`). The answer comes back as an event; only work that passes is brought in.
     pub(super) fn try_copy(&mut self, id: &str, item: &str) -> Result<(), String> {
         if self.busy.contains_key(id) {
-            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+            return Err(i18n::t("work.tasks.stop_first").into());
         }
         let (root, path, base, _) = self.copy_of(id)?;
         self.patch_copy(id, json!({"state": "trying", "result": null}));
@@ -574,18 +575,18 @@ impl Workspace {
         self.patch_copy(&id, json!({"state": "open"}));
         let trial = &p["trial"];
         let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", ");
-        let keep = "열린 폴더는 그대로예요. 돌려보내거나, 그래도 가져오려면 작업의 '원래 폴더로 가져오기'를 눌러 주세요.";
+        let keep = i18n::t("work.board.trial_keep");
         let test = &trial["test"];
         let trouble = if let Some(error) = p["error"].as_str() {
-            Some(format!("열린 폴더와 합쳐 보지 못했어요: {}. {keep}", error.chars().take(300).collect::<String>()))
+            Some(i18n::tr!("work.board.trial_failed", v = error.chars().take(300).collect::<String>(), keep = keep))
         } else if trial["conflicts"].as_array().is_some_and(|c| !c.is_empty()) {
-            Some(format!("열린 폴더와 합치면 충돌이 생겨요: {}. {keep}", names(&trial["conflicts"])))
+            Some(i18n::tr!("work.board.trial_conflicts", names = names(&trial["conflicts"]), keep = keep))
         } else if test["timed_out"] == true {
-            Some(format!("열린 폴더와 합쳐 본 상태에서 테스트가 시간 안에 끝나지 않았어요 ({}). {keep}", test["command"].as_str().unwrap_or("")))
+            Some(i18n::tr!("work.board.trial_timeout", v = test["command"].as_str().unwrap_or(""), keep = keep))
         } else if test.is_object() && test["success"] != true {
             let output = test["output"].as_str().unwrap_or("");
             let tail: String = output.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
-            Some(format!("열린 폴더와 합쳐 본 상태에서 테스트가 실패했어요 ({}). {keep}\n{tail}", test["command"].as_str().unwrap_or("")))
+            Some(i18n::tr!("work.board.trial_tests_failed", v = test["command"].as_str().unwrap_or(""), keep = keep, tail = tail))
         } else {
             None
         };
@@ -595,7 +596,7 @@ impl Workspace {
         }
         if test.is_object() {
             if let Some(i) = self.board.items.iter_mut().find(|i| i.id == item) {
-                let line = format!("합친 뒤 테스트 통과 ({}초)", test["seconds"].as_u64().unwrap_or(0));
+                let line = i18n::tr!("work.board.trial_pass", v = test["seconds"].as_u64().unwrap_or(0));
                 i.checked = if i.checked.is_empty() { line } else { format!("{}, {line}", i.checked) };
             }
             if let Err(error) = self.save_board() {
@@ -603,7 +604,7 @@ impl Workspace {
             }
         }
         if let Err(error) = self.bring_copy(&id, Some(&item)) {
-            self.copy_trouble(&item, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}"));
+            self.copy_trouble(&item, i18n::tr!("work.board.copy_apply_failed", error = error));
         }
     }
     /// A closed item whose work could not be brought in whole waits for the user again.
@@ -627,7 +628,7 @@ impl Workspace {
         if !self.board.commit || item.status != "done" || !item.commit.is_empty() || files.is_empty() {
             return;
         }
-        let (host, places, id, message) = (self.host.clone(), self.places.clone(), id.to_string(), format!("{} (Pado 작업판)", item.title));
+        let (host, places, id, message) = (self.host.clone(), self.places.clone(), id.to_string(), i18n::tr!("work.board.task_title", title = item.title));
         std::thread::spawn(move || {
             let root_text = root.to_string_lossy().to_string();
             let done = board::board_commit(&*host, &places, root_text.clone(), files, message);
@@ -646,20 +647,20 @@ impl Workspace {
     /// Turning it on or changing the reader checks more and needs no asking. Turning it off
     /// checks less: `confirmed` says the user has just agreed to that in the system's own dialog.
     pub fn set_cross_review(&mut self, reviewer: &str, confirmed: bool) -> Result<(), String> {
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         // From what is stored, not from memory: only this one setting changes, so the dialog the
         // user answered was about everything that is being loosened.
         let mut flow = board::board_load(&*self.host, &self.places, root.clone())?.flow;
         flow.cross_review = reviewer.into();
         let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
-        self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
+        self.flow = saved.ok_or(i18n::t("work.board.flow_confirm"))?;
         Ok(())
     }
     pub(super) fn save_board(&self) -> Result<(), String> {
         let root = self
             .root
             .as_ref()
-            .ok_or("폴더 없음")?
+            .ok_or(i18n::t("work.tasks.no_folder"))?
             .to_string_lossy()
             .to_string();
         board::board_save_merging(&*self.host, &self.places, root, self.board.clone()).map(|_| ())

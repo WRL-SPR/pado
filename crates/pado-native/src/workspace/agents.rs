@@ -1,4 +1,5 @@
 //! Agents and what they are given: skills and their library, MCP servers, flows, marketplaces, profiles, models, limits and the folder's record.
+use crate::i18n;
 use super::*;
 
 impl Workspace {
@@ -9,7 +10,7 @@ impl Workspace {
     /// Only plain folders and files are read (a link could point anywhere), and nothing is taken in.
     pub fn read_drafts(&mut self) {
         let Some(root) = self.root.clone() else {
-            self.error = "폴더를 먼저 열어 주세요".into();
+            self.error = i18n::t("editor.folder.open_first").into();
             return;
         };
         let mut found = vec![];
@@ -27,19 +28,19 @@ impl Workspace {
             }
         }
         found.sort_by(|a, b| a.name.cmp(&b.name));
-        self.error = if found.is_empty() { format!("{DRAFTS} 에 만들어 둔 스킬이 아직 없어요") } else { String::new() };
+        self.error = if found.is_empty() { i18n::tr!("work.agents.drafts.none", DRAFTS = DRAFTS) } else { String::new() };
         self.drafts = found;
     }
     /// Takes a checked draft into the library. A draft the check marked dangerous is refused; the
     /// shell asks the user in the system's own dialog before it calls this.
     pub fn take_draft(&mut self, name: &str) -> Result<(), String> {
-        let draft = self.drafts.iter().find(|d| d.name == name).cloned().ok_or("그 초안을 찾지 못했어요")?;
+        let draft = self.drafts.iter().find(|d| d.name == name).cloned().ok_or(i18n::t("work.agents.drafts.not_found"))?;
         if draft.checks.iter().any(|(level, _)| level == "danger") {
-            return Err("검사에서 위험 표시가 있어 등록하지 않아요. 초안을 고친 뒤 다시 읽어 주세요".into());
+            return Err(i18n::t("work.agents.drafts.danger").into());
         }
         let (root, roots) = self.library_at()?;
         if root.join(name).exists() {
-            return Err("같은 이름의 스킬이 이미 있어요".into());
+            return Err(i18n::t("work.agents.skill.exists").into());
         }
         pado_core::library::save(&root, &roots, name, &draft.md, None)?;
         self.drafts.retain(|d| d.name != name);
@@ -57,20 +58,20 @@ impl Workspace {
         let (root, roots) = self.library_at()?;
         let recording = self.naming_flow && self.recording_flow;
         let (name, about) = match recording {
-            true => name.split_once("||").map(|(name, about)| (name.trim(), about.trim())).ok_or("이름 || 설명 꼴로 적어 주세요 (예: checkout || 장바구니에 담고 결제 화면까지 가요)")?,
+            true => name.split_once("||").map(|(name, about)| (name.trim(), about.trim())).ok_or(i18n::t("work.agents.flow.name_format"))?,
             false => (name.trim(), ""),
         };
         if pado_core::library::valid_name(name) && root.join(name).exists() {
-            return Err("같은 이름이 이미 있어요".into());
+            return Err(i18n::t("work.agents.name.exists").into());
         }
         if recording {
             // What the gate saw the task's agent do in its browser; a secret field's value was
             // never kept there. The draft is opened for the user to check before any run.
-            let task = self.selected.clone().ok_or("\"대화\"에서 작업을 하나 고른 뒤에 해 주세요. 그 작업의 브라우저 동작으로 만들어요")?;
+            let task = self.selected.clone().ok_or(i18n::t("work.agents.flow.choose_task"))?;
             let steps = pado_core::gate::steps(&self.gate, &task);
             let draft = pado_core::flows::draft(name, about, &steps)?;
             pado_core::library::save(&root, &roots, name, &draft.skill_md, Some(&draft.flow_js))?;
-            self.skill_note = format!("\"{name}\" 흐름을 만들었어요 ({}단계, 입력값 {}개). 초안이니 flow.js의 단계가 맞는지 확인한 뒤에 실행해 주세요.", steps.len().min(pado_core::flows::MAX_DRAFT_STEPS), draft.inputs.len() + 1);
+            self.skill_note = i18n::tr!("work.agents.flow.recorded", name = name, v = steps.len().min(pado_core::flows::MAX_DRAFT_STEPS), v2 = draft.inputs.len() + 1);
         } else if self.naming_flow {
             let (md, js) = pado_core::library::flow_template(name);
             pado_core::library::save(&root, &roots, name, &md, Some(&js))?;
@@ -87,16 +88,16 @@ impl Workspace {
     pub fn export_skill(&mut self, name: &str, on: bool, force: bool) -> Result<(), String> {
         let (root, roots) = self.library_at()?;
         if !force && self.library.iter().any(|p| p.name == name && p.changed_outside) {
-            return Err("에이전트 폴더의 사본이 바깥에서 고쳐졌어요".into());
+            return Err(i18n::t("work.agents.copy.changed_outside").into());
         }
         let done = pado_core::library::export(&root, &roots, name, on, force);
         self.reload_library();
-        done.map_err(|e| if e == "changed" { "에이전트 폴더의 사본이 바깥에서 고쳐졌어요".into() } else { e })
+        done.map_err(|e| if e == "changed" { i18n::t("work.agents.copy.changed_outside").into() } else { e })
     }
     /// Brings back the version before this one, as a new version: nothing is lost by it.
     pub fn rollback_skill(&mut self, name: &str) -> Result<(), String> {
         let (root, _) = self.library_at()?;
-        let last = pado_core::library::versions(&root, name)?.last().copied().ok_or("이전 버전이 없어요")?;
+        let last = pado_core::library::versions(&root, name)?.last().copied().ok_or(i18n::t("work.agents.no_older"))?;
         self.rollback_skill_to(name, last)
     }
     /// Brings back any earlier version, as a new version: nothing is lost by it.
@@ -112,7 +113,7 @@ impl Workspace {
     pub fn compare_skill(&mut self, name: &str, version: Option<u32>) -> Result<(), String> {
         let (root, _) = self.library_at()?;
         let versions = pado_core::library::versions(&root, name)?;
-        let version = version.or(versions.last().copied()).ok_or("이전 버전이 없어요")?;
+        let version = version.or(versions.last().copied()).ok_or(i18n::t("work.agents.no_older"))?;
         let diff = pado_core::library::compare(&root, name, version)?;
         self.skill_compare = Some(SkillCompare { name: name.into(), version, versions, diff });
         Ok(())
@@ -125,12 +126,12 @@ impl Workspace {
         let (name, about) = text.split_once("||").unwrap_or((text, ""));
         let (name, about) = (name.trim(), about.trim());
         if !pado_core::library::valid_name(name) {
-            return Err("팩 이름은 영문, 숫자, -, _만 쓸 수 있어요".into());
+            return Err(i18n::t("work.agents.pack.name_rule").into());
         }
-        let about = if about.is_empty() { format!("{name} 절차 모음") } else { about.chars().take(300).collect() };
+        let about = if about.is_empty() { i18n::tr!("work.agents.pack.about", name = name) } else { about.chars().take(300).collect() };
         let dest = pado_core::library::packs_dir()?.join(name);
         pado_core::library::pack_into(&root, &self.pack_picked, name, &about, &dest)?;
-        self.skill_note = format!("절차 {}개를 {}에 팩으로 내보냈어요. GitHub에 올리는 것과 라이선스는 직접 해 주세요(README에 적어 뒀어요).", self.pack_picked.len(), dest.display());
+        self.skill_note = i18n::tr!("work.agents.pack.done", n = self.pack_picked.len(), v = dest.display());
         self.packing = false;
         self.pack_picked.clear();
         Ok(dest.join("README.md"))
@@ -139,11 +140,11 @@ impl Workspace {
     /// to check, with what it would change; nothing is written by this.
     pub fn check_skill_update(&mut self, name: &str) -> Result<(), String> {
         let (root, _) = self.library_at()?;
-        let origin = pado_core::library::origin(&root, name).ok_or("이 절차를 가져온 곳을 알 수 없어요")?;
+        let origin = pado_core::library::origin(&root, name).ok_or(i18n::t("work.agents.origin.unknown"))?;
         let name = name.to_string();
         self.skill_note.clear();
-        self.skill_work(format!("{name}의 새 버전을 확인하는 중…"), move || {
-            let found = crate::skillfetch::find(&origin.repo)?.into_iter().find(|f| f.dir == origin.dir).ok_or("저장소에 이 스킬의 폴더가 이제 없어요.")?;
+        self.skill_work(i18n::tr!("work.agents.newer.checking", name = name), move || {
+            let found = crate::skillfetch::find(&origin.repo)?.into_iter().find(|f| f.dir == origin.dir).ok_or(i18n::t("work.agents.newer.gone"))?;
             // Fetched even when the repository hasn't moved: what is here may have been edited or
             // rolled back since, and then the same commit is still a change.
             let moved = found.commit != origin.commit;
@@ -151,7 +152,7 @@ impl Workspace {
             // It comes in under the name it has here, whatever it calls itself now.
             newer.name = name.clone();
             if pado_core::library::diff_with(&root, &newer).is_empty() {
-                return Ok(SkillStage::Done(format!("{name}: {}", if moved { "저장소는 바뀌었지만 이 스킬은 지금 내용과 같아요." } else { "가져온 그대로이고, 저장소도 바뀌지 않았어요." })));
+                return Ok(SkillStage::Done(format!("{name}: {}", if moved { i18n::t("work.agents.newer.same_moved") } else { i18n::t("work.agents.newer.same") })));
             }
             Ok(SkillStage::Review(Box::new(newer)))
         });
@@ -171,10 +172,10 @@ impl Workspace {
         let address = address.trim().to_string();
         pado_core::skills::parse_github(&address)?;
         self.skill_note.clear();
-        self.skill_work("저장소에서 스킬을 찾는 중…".into(), move || {
+        self.skill_work(i18n::t("work.agents.fetch.searching").into(), move || {
             let found = crate::skillfetch::find(&address)?;
             match found.len() {
-                0 => Err("이 주소에서 SKILL.md가 있는 폴더를 찾지 못했어요.".into()),
+                0 => Err(i18n::t("work.agents.fetch.none").into()),
                 1 => crate::skillfetch::review(&found[0]).map(|c| SkillStage::Review(Box::new(c))),
                 _ => Ok(SkillStage::Choose(found)),
             }
@@ -196,12 +197,12 @@ impl Workspace {
                     Err(error) => failed.push(format!("{} ({error})", server.name)),
                 }
             }
-            let mut note = if pinned.is_empty() { "버전을 고정해 등록한 npx·uvx 서버가 없어요.".to_string() } else if newer.is_empty() { format!("확인한 {}개가 모두 최신이에요.", pinned.len() - failed.len()) } else { format!("새 버전이 있는 서버 {}개.", newer.len()) };
+            let mut note = if pinned.is_empty() { i18n::t("work.agents.updates.none_pinned").to_string() } else if newer.is_empty() { i18n::tr!("work.agents.updates.all_latest", n = pinned.len() - failed.len()) } else { i18n::tr!("work.agents.updates.newer", n = newer.len()) };
             if total > pinned.len() && !pinned.is_empty() {
-                note.push_str(&format!(" 직접 적은 명령이나 원격 서버 {}개는 확인하지 않아요.", total - pinned.len()));
+                note.push_str(&i18n::tr!("work.agents.updates.skipped", n = total - pinned.len()));
             }
             if !failed.is_empty() {
-                note.push_str(&format!(" 확인하지 못한 것: {}", failed.join(", ")));
+                note.push_str(&i18n::tr!("work.agents.updates.failed", v = failed.join(", ")));
             }
             let _ = send.send((newer, note));
         });
@@ -210,11 +211,11 @@ impl Workspace {
     }
     /// What registering a server at a newer version would run, with the lines a confirmation shows.
     pub fn mcp_update_plan(&self, id: &str, to: &str) -> Result<(pado_core::registry::NewMcp, Vec<String>), String> {
-        let server = self.mcp.iter().find(|m| m.id == id).ok_or("그 서버가 목록에 없어요")?;
-        let p = pado_core::market::pinned(server).ok_or("버전을 고정한 패키지가 아니에요")?;
+        let server = self.mcp.iter().find(|m| m.id == id).ok_or(i18n::t("work.agents.mcp.not_listed"))?;
+        let p = pado_core::market::pinned(server).ok_or(i18n::t("work.agents.mcp.not_pinned"))?;
         let new = pado_core::market::at_version(server, &p, to)?;
         let (_, checked, lines) = pado_core::registry::check_new(vec![], vec![new])?;
-        Ok((checked.into_iter().next().ok_or("등록할 명령이 없어요")?, lines))
+        Ok((checked.into_iter().next().ok_or(i18n::t("work.agents.mcp.nothing"))?, lines))
     }
     /// Registers the newer version and then takes the old entry off, its secrets carried over.
     /// **Called after the system's own dialog showed the new command** (`Editor::mcp_update_dialog`).
@@ -243,18 +244,18 @@ impl Workspace {
     /// (`Editor::mcp_submit`) when it isn't there yet.
     pub fn run_flow(&mut self, name: &str, input: &str, download: bool) -> Result<(), String> {
         if self.flow_run.as_ref().is_some_and(|run| run.done.is_none()) {
-            return Err("흐름이 이미 돌고 있어요. 끝난 뒤에 다시 해 주세요".into());
+            return Err(i18n::t("work.agents.flow.running").into());
         }
-        let task = self.selected.clone().ok_or("흐름은 작업의 브라우저에서 돌려요. \"대화\"에서 작업을 하나 고른 뒤 실행해 주세요")?;
+        let task = self.selected.clone().ok_or(i18n::t("work.agents.flow.choose_run_task"))?;
         let (library, _) = self.library_at()?;
         let flow = pado_core::flows::flow_file(&library, name)?;
         let input = pado_core::flows::parse_input(input)?;
         let dir = pado_core::flows::runner_dir(&*self.host)?;
         if !download && !pado_core::flows::installed(&dir) {
-            return Err("흐름 실행기를 먼저 내려받아야 해요".into());
+            return Err(i18n::t("work.agents.flow.runner_first").into());
         }
         let (host, gate, browsers, unwatched) = (self.host.clone(), self.gate.clone(), self.browsers.clone(), self.flow_unwatched);
-        self.flow_run = Some(FlowRun { name: if unwatched { format!("{name} (보지 않고)") } else { name.into() }, steps: vec![], done: None });
+        self.flow_run = Some(FlowRun { name: if unwatched { i18n::tr!("work.agents.flow.unwatched", name = name) } else { name.into() }, steps: vec![], done: None });
         std::thread::spawn(move || {
             let done = (|| -> Result<Value, String> {
                 let script = pado_core::flows::ensure_runner(&dir)?;
@@ -276,10 +277,10 @@ impl Workspace {
     pub fn search_mcp(&mut self, query: &str) -> Result<(), String> {
         let query = query.trim().to_string();
         if query.is_empty() {
-            return Err("찾을 말을 적어 주세요 (예: github, postgres)".into());
+            return Err(i18n::t("work.agents.mcp.search_empty").into());
         }
         let (send, receive) = std::sync::mpsc::channel();
-        self.mcp_search = McpSearch::Loading(format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()));
+        self.mcp_search = McpSearch::Loading(i18n::tr!("work.agents.mcp.searching", v = query.chars().take(40).collect::<String>()));
         let markets = self.markets.clone();
         std::thread::spawn(move || {
             // The servers the marketplaces' plugins carry, then the registry's. A marketplace
@@ -301,12 +302,12 @@ impl Workspace {
     pub fn needs_lines(needs: &[pado_core::market::Need]) -> Vec<String> {
         needs.iter().map(|n| {
             let how = match (n.kind, n.secret) {
-                ("arg", _) => format!("명령 끝(\" || \" 앞)에 {}", n.name),
-                ("header", true) | ("env", true) => format!("줄 끝에 \" || secret {}=값\"", n.name),
-                _ => format!("줄 끝에 \" || {}=값\"", n.name),
+                ("arg", _) => i18n::tr!("work.agents.mcp.need_arg", name = n.name),
+                ("header", true) | ("env", true) => i18n::tr!("work.agents.mcp.need_secret", name = n.name),
+                _ => i18n::tr!("work.agents.mcp.need_env", name = n.name),
             };
             let about = if n.about.is_empty() { String::new() } else { format!(" · {}", n.about) };
-            format!("{}{how}{about}", if n.required { "꼭: " } else { "필요하면: " })
+            format!("{}{how}{about}", if n.required { i18n::t("work.agents.mcp.required") } else { i18n::t("work.agents.mcp.optional") })
         }).collect()
     }
     /// Looks for skills: Pado's suggestions that match, then GitHub repositories tagged as agent
@@ -321,7 +322,7 @@ impl Workspace {
         }
         let markets = self.markets.clone();
         let host = self.host.clone();
-        self.skill_work(if query.is_empty() { "마켓플레이스를 읽는 중…".to_string() } else { format!("\"{}\" 찾는 중…", query.chars().take(40).collect::<String>()) }, move || {
+        self.skill_work(if query.is_empty() { i18n::t("work.agents.market.reading").to_string() } else { i18n::tr!("work.agents.mcp.searching", v = query.chars().take(40).collect::<String>()) }, move || {
             let mut found = pado_core::skills::picks(&query);
             // A marketplace that can't be read doesn't hide the others; it is said in a line.
             let mut missed = Vec::new();
@@ -334,11 +335,11 @@ impl Workspace {
             if !query.is_empty() {
                 match crate::skillfetch::search(&query) {
                     Ok(repos) => found.extend(repos),
-                    Err(error) => missed.push(format!("GitHub 검색 ({error})")),
+                    Err(error) => missed.push(i18n::tr!("work.agents.search.github_failed", error = error)),
                 }
             }
             if !missed.is_empty() {
-                host.emit("native-skill-note", json!({"note": format!("읽지 못한 곳: {}", missed.join(", "))}));
+                host.emit("native-skill-note", json!({"note": i18n::tr!("work.agents.search.missed", v = missed.join(", "))}));
             }
             Ok(SkillStage::Results(found))
         });
@@ -350,17 +351,17 @@ impl Workspace {
     pub fn add_market(&mut self, address: &str) -> Result<(), String> {
         let repo = pado_core::skills::parse_github(address)?.repo;
         if self.markets.iter().any(|m| m.eq_ignore_ascii_case(&repo)) {
-            return Err("이미 있는 출처예요".into());
+            return Err(i18n::t("work.agents.market.exists").into());
         }
         if self.markets.len() >= pado_core::skills::MAX_MARKETS {
-            return Err(format!("출처는 {}곳까지 둬요. 쓰지 않는 것을 빼 주세요", pado_core::skills::MAX_MARKETS));
+            return Err(i18n::tr!("work.agents.market.too_many", v = pado_core::skills::MAX_MARKETS));
         }
         self.skill_note.clear();
         let host = self.host.clone();
-        self.skill_work(format!("{repo}을(를) 읽는 중…"), move || {
+        self.skill_work(i18n::tr!("work.agents.market.reading_repo", repo = repo), move || {
             let listed = crate::skillfetch::marketplace(&repo, true)?.skills;
             if listed.is_empty() {
-                return Err("이 저장소의 marketplace.json에서 스킬을 찾지 못했어요.".into());
+                return Err(i18n::t("work.agents.market.no_skills").into());
             }
             host.emit("native-market-added", json!({"repo": repo}));
             Ok(SkillStage::Results(listed))
@@ -377,15 +378,15 @@ impl Workspace {
     pub fn open_hit(&mut self, hit: pado_core::skills::Hit) -> Result<(), String> {
         let Some(dir) = hit.dir else { return self.find_skill(&hit.repo) };
         self.skill_note.clear();
-        self.skill_work(format!("{} 받아서 검사하는 중…", hit.title), move || {
-            let found = crate::skillfetch::find(&hit.repo)?.into_iter().find(|f| f.dir == dir).ok_or("저장소에 이 스킬의 폴더가 이제 없어요.")?;
+        self.skill_work(i18n::tr!("work.agents.fetch.checking_title", title = hit.title), move || {
+            let found = crate::skillfetch::find(&hit.repo)?.into_iter().find(|f| f.dir == dir).ok_or(i18n::t("work.agents.newer.gone"))?;
             crate::skillfetch::review(&found).map(|c| SkillStage::Review(Box::new(c)))
         });
         Ok(())
     }
     /// Fetches one of the skills found into memory and checks it.
     pub fn review_skill(&mut self, found: pado_core::skills::Found) {
-        self.skill_work(format!("{} 받아서 검사하는 중…", found.name), move || crate::skillfetch::review(&found).map(|c| SkillStage::Review(Box::new(c))));
+        self.skill_work(i18n::tr!("work.agents.fetch.checking_name", name = found.name), move || crate::skillfetch::review(&found).map(|c| SkillStage::Review(Box::new(c))));
     }
     pub(super) fn skill_work(&mut self, text: String, work: impl FnOnce() -> Result<SkillStage, String> + Send + 'static) {
         let (send, receive) = std::sync::mpsc::channel();
@@ -412,8 +413,8 @@ impl Workspace {
             rule: "skill-check".into(),
             text: k.text.clone(),
         }).collect();
-        pado_core::gate::report(&*self.host, "skill".into(), format!("{} 가져오기", c.name), c.source.clone(), None, findings);
-        self.skill_note = format!("{}을(를) 라이브러리에 가져왔어요.{} \"에이전트에게 보이기\"를 켜면 에이전트가 써요.", c.name, if kept > 0 { " 전에 있던 내용은 이전 버전으로 남겼어요." } else { "" });
+        pado_core::gate::report(&*self.host, "skill".into(), i18n::tr!("work.agents.import.gate", name = c.name), c.source.clone(), None, findings);
+        self.skill_note = i18n::tr!("work.agents.import.done", name = c.name, v = if kept > 0 { i18n::t("work.agents.import.kept") } else { "" });
         self.skill_stage = SkillStage::Idle;
         self.reload_library();
         Ok(())
@@ -437,10 +438,10 @@ impl Workspace {
     /// Takes a registered agent off the list. Its tasks stay and can be read; they can't go on.
     pub fn remove_agent(&mut self, id: &str) -> Result<(), String> {
         if !crate::acp::custom_ids().iter().any(|known| known == id) {
-            return Err("직접 등록한 에이전트만 지울 수 있어요".into());
+            return Err(i18n::t("work.agents.agent.only_custom").into());
         }
         if self.tasks.iter().any(|t| t["agent"]["kind"] == id && t["id"].as_str().is_some_and(|task| self.busy.contains_key(task))) {
-            return Err("이 에이전트가 일하는 중이에요. 먼저 멈춰 주세요".into());
+            return Err(i18n::t("work.agents.agent.busy").into());
         }
         let registered = pado_core::registry::remove(&*self.host, id)?;
         self.sync_agents(registered.custom);
@@ -514,8 +515,8 @@ impl Workspace {
     }
 
     pub fn read_agent_models(&mut self, kind: &str) -> Result<(), String> {
-        let (program, args) = crate::acp::program(kind).ok_or("이 에이전트는 모델 목록을 알려 주지 않아요")?;
-        let exe = agent_exe(&program).ok_or(format!("{} CLI를 먼저 설치하고 로그인해 주세요", crate::acp::label(kind)))?;
+        let (program, args) = crate::acp::program(kind).ok_or(i18n::t("work.agents.models.unsupported"))?;
+        let exe = agent_exe(&program).ok_or(i18n::tr!("work.tasks.install_first", v = crate::acp::label(kind)))?;
         let cwd = self.root.clone().unwrap_or_else(std::env::temp_dir);
         let (host, kind) = (self.host.clone(), kind.to_string());
         self.models_reading = true;
@@ -523,7 +524,7 @@ impl Workspace {
             let asked = (|| -> Result<Vec<(String, String)>, String> {
                 use std::io::{BufRead, Write};
                 let mut child = pado_core::proc::hidden_command(&exe).args(args).current_dir(&cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
-                let (mut input, output) = (child.stdin.take().ok_or("에이전트에 말을 걸지 못했어요")?, child.stdout.take().ok_or("에이전트의 답을 읽지 못했어요")?);
+                let (mut input, output) = (child.stdin.take().ok_or(i18n::t("work.agents.models.no_stdin"))?, child.stdout.take().ok_or(i18n::t("work.agents.models.no_stdout"))?);
                 let (send, receive) = mpsc::channel();
                 let cwd = cwd.to_string_lossy().into_owned();
                 std::thread::spawn(move || {
@@ -533,7 +534,7 @@ impl Workspace {
                         for line in std::io::BufReader::new(output).lines().take(400) {
                             let msg: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).unwrap_or(Value::Null);
                             if !msg["error"].is_null() && (msg["id"] == 1 || msg["id"] == 2) {
-                                return Err(if msg["error"]["code"] == -32000 { "로그인이 필요해요. 터미널에서 한 번 실행해 로그인해 주세요.".to_string() } else { msg["error"]["message"].as_str().unwrap_or("에이전트가 거절했어요").chars().take(300).collect() });
+                                return Err(if msg["error"]["code"] == -32000 { i18n::t("work.agents.models.login").to_string() } else { msg["error"]["message"].as_str().unwrap_or(i18n::t("work.agents.models.refused")).chars().take(300).collect() });
                             }
                             if msg["id"] == 1 && !msg["result"].is_null() {
                                 writeln!(input, "{}", crate::acp::open_to_ask(&cwd)).map_err(|e| e.to_string())?;
@@ -542,10 +543,10 @@ impl Workspace {
                                 return Ok(crate::acp::models_in(&msg["result"]));
                             }
                         }
-                        Err("에이전트가 모델 목록을 알려 주지 않았어요".into())
+                        Err(i18n::t("work.tasks.no_models").into())
                     })());
                 });
-                let answer = receive.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| Err("에이전트가 20초 안에 답하지 않았어요".into()));
+                let answer = receive.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| Err(i18n::t("work.agents.models.timeout").into()));
                 let _ = child.kill();
                 let _ = child.wait();
                 answer
@@ -567,17 +568,17 @@ impl Workspace {
     /// shown them in the system's own dialog and the user said yes** (`Editor::profile_submit`).
     pub fn add_profile(&mut self, profile: pado_core::profiles::Profile, confirmed: bool) -> Result<(), String> {
         let saved = if confirmed { pado_core::profiles::save(&Confirmed(&*self.host), profile) } else { pado_core::profiles::save(&*self.host, profile) }?;
-        self.took_profiles(saved.ok_or("환경 변수는 확인 창을 거쳐야 저장해요")?);
+        self.took_profiles(saved.ok_or(i18n::t("work.agents.profile.env_confirm"))?);
         Ok(())
     }
     /// Changes how a profile works: read again from the file (the screen's copy has no values),
     /// changed, and saved. The variables stay as they are, so nothing needs asking.
     pub fn edit_profile(&mut self, id: &str, change: impl FnOnce(&mut pado_core::profiles::Profile)) -> Result<(), String> {
-        let mut profile = pado_core::profiles::load_checked(&*self.host)?.into_iter().find(|p| p.id == id).ok_or("세션 프로필을 찾지 못했어요")?;
+        let mut profile = pado_core::profiles::load_checked(&*self.host)?.into_iter().find(|p| p.id == id).ok_or(i18n::t("work.agents.profile.not_found"))?;
         change(&mut profile);
         native_profile(&profile)?;
         let saved = pado_core::profiles::save(&*self.host, profile)?;
-        self.took_profiles(saved.ok_or("환경 변수가 바뀌는 수정은 여기서 하지 않아요")?);
+        self.took_profiles(saved.ok_or(i18n::t("work.agents.profile.env_change"))?);
         Ok(())
     }
     /// The role after the one a profile has, among the library's roles; after the last, none.
@@ -601,7 +602,7 @@ impl Workspace {
             self.profiles.iter().position(|p|p.id == current).and_then(|n|self.profiles.get(n+1)).map(|p|p.id.clone()).unwrap_or_default()
         };
         if let Some(id) = item {
-            let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or("시작 전의 일만 프로필을 바꿀 수 있어요")?;
+            let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or(i18n::t("work.agents.profile.todo_only"))?;
             item.profile = next;
             self.save_board()
         } else { self.choose_profile(&next); Ok(()) }

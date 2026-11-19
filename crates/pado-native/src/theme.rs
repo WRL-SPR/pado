@@ -1,4 +1,5 @@
 //! Pado's existing Ink/Paper assets, shared with the legacy UI rather than a new visual language.
+use crate::i18n;
 use pado_editor::Kind;
 use serde_json::Value;
 use std::{
@@ -79,7 +80,7 @@ fn color_from(theme: &Value, key: &str, fallback: u32) -> u32 {
 fn read_settings(file: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(file) {
         Ok(s) => serde_json::from_str::<Value>(&s)
-            .map_err(|_| "기존 설정을 읽지 못해 덮어쓰지 않았어요".to_string()),
+            .map_err(|_| i18n::t("settings.file.unreadable").to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
         Err(e) => Err(e.to_string()),
     }
@@ -142,7 +143,7 @@ pub fn set_editor_prefs(data: &Path, mut prefs: EditorPrefs) -> Result<(), Strin
     let mut settings = read_settings(&file)?;
     let object = settings
         .as_object_mut()
-        .ok_or("설정 형식이 올바르지 않아요")?;
+        .ok_or(i18n::t("settings.file.bad_format"))?;
     object.insert("editor.fontSize".into(), serde_json::json!(prefs.font_size));
     object.insert("editor.lineHeight".into(), serde_json::json!(prefs.line_height));
     object.insert("editor.tabSize".into(), serde_json::json!(prefs.tab_size));
@@ -172,7 +173,7 @@ pub fn toggle(data: &Path) -> Result<(), String> {
     let mut settings = read_settings(&file)?;
     let object = settings
         .as_object_mut()
-        .ok_or("설정 형식이 올바르지 않아요")?;
+        .ok_or(i18n::t("settings.file.bad_format"))?;
     let paper = !PAPER.load(Ordering::Relaxed);
     object.insert(
         "workbench.colorTheme".into(),

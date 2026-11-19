@@ -181,7 +181,10 @@ impl Editor {
                 let decide_id = id.clone();
                 let decision = item.decision;
                 let needs_tests = item.tests;
-                let (mut look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
+                let (look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
+                // pado-board writes the report in Korean; the screen's language comes in here.
+                let mut look: Vec<_> = look.into_iter().map(|(line, anchor)| (i18n::core(&line).into_owned(), anchor)).collect();
+                let rest: Vec<String> = rest.iter().map(|line| i18n::core(line).into_owned()).collect();
                 // What later work did to this item's check comes first: it is the newest news.
                 if let Some(said) = stale_of.get(&item.id) {
                     look.splice(0..0, said.iter().map(|line| (line.clone(), None)));
@@ -209,7 +212,7 @@ impl Editor {
                     // What it may touch: said before it goes out, and held to afterwards.
                     .when_some(range, |v, range| v.child(div().flex().items_start().gap(px(6.)).font(font(ui::MONO)).text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg3)).child(ui::icon("folder", 13., p.fg4).mt(px(2.))).child(div().flex_1().min_w(px(0.)).child(range))))
                     .when(!item.result.is_empty(), |v| v.child(div().text_size(px(12.5)).text_color(c(p.fg2)).child(item.result)))
-                    .when(!item.reason.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(if waiting { p.warn } else { p.fg3 })).child(item.reason)))
+                    .when(!item.reason.is_empty(), |v| v.child(div().text_size(px(12.)).text_color(c(if waiting { p.warn } else { p.fg3 })).child(i18n::core(&item.reason).into_owned())))
                     // The report: where to look first, then what was checked.
                     .when(!look.is_empty(), |v| v.child(div().flex().flex_col().gap(px(3.)).pt(px(2.))
                         .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg3)).child(i18n::t("board.look_first")))

@@ -200,23 +200,57 @@ pub fn core(text: &str) -> Cow<'_, str> {
     if lang() == Lang::Ko {
         return Cow::Borrowed(text);
     }
-    for (key, ko) in core_lines() {
-        if let Some(args) = matches(ko, text) {
-            let pairs: Vec<(&str, &str)> = args.iter().map(|(n, v)| (*n, *v)).collect();
-            return Cow::Owned(tf(key, &pairs));
-        }
-    }
-    Cow::Borrowed(text)
+    core_in(text, 8).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
-/// The `core.*` keys, longest Korean first so a line matches its most particular form.
-fn core_lines() -> &'static [(&'static str, &'static str)] {
+/// `core` for each line of a block pado-core or pado-board wrote for an agent: the start-up
+/// bundle, the file change notice, the recent context. A line nothing matches (the user's own
+/// words, a file's) stays as it is.
+pub fn core_lines(text: &str) -> String {
+    if lang() == Lang::Ko {
+        return text.to_string();
+    }
+    text.split('\n').map(|line| core(line)).collect::<Vec<_>>().join("\n")
+}
+
+/// The line in English, when a `core.*` template matches it. A `{sub_...}` value is itself
+/// looked up, `depth` levels down, so a reason made of two of pado-board's phrases reads whole.
+fn core_in(text: &str, depth: u8) -> Option<String> {
+    for (key, ko) in core_templates() {
+        let Some(args) = matches(ko, text) else { continue };
+        let values: Vec<Cow<str>> = args
+            .iter()
+            .map(|(name, value)| match name.starts_with("sub_") && depth > 0 {
+                true => core_in(value, depth - 1).map_or(Cow::Borrowed(*value), Cow::Owned),
+                false => Cow::Borrowed(*value),
+            })
+            .collect();
+        let pairs: Vec<(&str, &str)> = args.iter().zip(&values).map(|((name, _), value)| (*name, value.as_ref())).collect();
+        return Some(tf(key, &pairs));
+    }
+    None
+}
+
+/// The `core.*` keys, the most particular first: the one with the most fixed text.
+fn core_templates() -> &'static [(&'static str, &'static str)] {
     static LINES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
     LINES.get_or_init(|| {
         let mut lines: Vec<_> = catalogue(Lang::Ko).iter().filter(|(k, _)| k.starts_with("core.")).map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        lines.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        let fixed = |template: &str| template.len() - names_in(template).iter().map(|n| n.len() + 2).sum::<usize>();
+        lines.sort_by_key(|(k, v)| (std::cmp::Reverse(fixed(v)), *k));
         lines
     })
+}
+
+fn names_in(template: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { break };
+        out.push(&rest[open + 1..open + close]);
+        rest = &rest[open + close + 1..];
+    }
+    out
 }
 
 /// The values of `template`'s `{names}` when `text` is that template filled in.
@@ -235,10 +269,12 @@ fn matches<'t>(template: &'t str, text: &'t str) -> Option<Vec<(&'t str, &'t str
     let mut out = vec![];
     for (i, name) in names.iter().enumerate() {
         let next = pieces[i + 1];
-        let end = if next.is_empty() {
-            if i + 1 == names.len() { at.len() } else { return None }
-        } else {
-            at.find(next)?
+        // The last value runs to the template's own end, so a `)` inside it isn't taken for the closing one.
+        let end = match (next.is_empty(), i + 1 == names.len()) {
+            (true, true) => at.len(),
+            (true, false) => return None,
+            (false, true) => at.strip_suffix(next)?.len(),
+            (false, false) => at.find(next)?,
         };
         if end == 0 {
             return None;
@@ -525,6 +561,57 @@ mod tests {
         assert_eq!(fmt::number(999), "999");
         assert_eq!(fmt::bytes(3 * 1024 * 1024), "3MB");
         assert_eq!(fmt::percent(0.545), "54.5%");
+    }
+
+    /// What pado-board and pado-core write for an agent or a card, as they write it today, comes
+    /// out with no Korean left but the user's own words.
+    #[test]
+    fn what_the_shared_crates_write_reads_in_english() {
+        use pado_board::{Item, rules};
+        choose(Choice::En);
+        let item = Item { id: "a1".into(), title: "Fix login".into(), goal: "Fix the login".into(), output: "a line".into(), files: vec!["src".into()], tests: true, manual: "looks right".into(), after: vec!["b".into()], ..Default::default() };
+        let before = Item { id: "b".into(), title: "Earlier".into(), ..Default::default() };
+        let board = pado_board::Board { commit: true, items: vec![item.clone(), before], ..Default::default() };
+        let brief = rules::brief(&item, &board, &rules::Bundle { progress: &["did x".into()], commits: &["abc fix".into()], test_command: None, code: "" }, &Default::default());
+        let english = core_lines(&brief);
+        assert!(!korean(&english), "{english}");
+        assert!(english.starts_with("[Pado Work Board a1] Fix login") && english.contains("`Result: `") && english.contains("the project's tests pass (Pado runs them) / the user checks: looks right"), "{english}");
+
+        let flow = pado_board::Flow::default();
+        let long = rules::Reply::Done("x".repeat(flow.result_limit as usize + 1));
+        for verdict in [
+            rules::judge(&item, Some(&long), &rules::Tests::None, &[], &flow, &[]),
+            rules::judge(&item, Some(&rules::Reply::Done("ok".into())), &rules::Tests::Fail { command: "npm test".into(), output: String::new() }, &[], &flow, &[]),
+            rules::judge(&Item { bounces: 9, ..item.clone() }, Some(&rules::Reply::Done("ok".into())), &rules::Tests::Fail { command: "npm test".into(), output: String::new() }, &[], &flow, &[]),
+            rules::judge(&item, Some(&rules::Reply::Done("ok".into())), &rules::Tests::None, &[], &flow, &[]),
+            rules::judge(&Item { tests: false, ..item.clone() }, Some(&rules::Reply::Done("ok".into())), &rules::Tests::None, &["위험: x".into()], &flow, &[]),
+        ] {
+            let text = format!("{verdict:?}");
+            let lines: Vec<String> = match verdict {
+                rules::Verdict::Bounce { text, checked, .. } => vec![text, checked],
+                rules::Verdict::Blocked { reason, .. } => vec![reason],
+                rules::Verdict::Review { checked, reason, .. } => vec![checked, reason],
+                _ => vec![],
+            };
+            for line in lines {
+                let english = core(&line);
+                assert!(!korean(&english), "{text}\n→ {english}");
+            }
+        }
+
+        let notice = pado_core::filenotify::preamble(&[pado_core::filenotify::Notice { path: "src/a.rs".into(), by: "t".into(), lines: vec![(3, 5)] }]);
+        let english = core_lines(&notice);
+        assert!(!korean(&english), "{english}");
+        let mut ring = pado_core::activity::ActivityRing::default();
+        ring.record_edit(1, "src/b.rs", &[(1, 2)]);
+        ring.record_command(1, "npm test", Some(1), "FAIL");
+        let place = pado_core::activity::Place { path: "src/a.rs".into(), line: 7, selection: Some((7, 9)) };
+        let block = pado_core::activity::build_context_block(&ring, 2, Some(&place), &[pado_core::activity::Diagnostic { line: 7, message: "mismatched types".into() }]);
+        let english = core_lines(&block);
+        assert!(!korean(&english), "{english}");
+        assert!(english.starts_with("[Pado recent context:") && english.ends_with("[/Pado recent context]"), "{english}");
+        choose(Choice::Ko);
+        assert_eq!(core_lines(&block), block);
     }
 
     #[test]

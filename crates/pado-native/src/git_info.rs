@@ -1,4 +1,5 @@
 //! Read-only Git inspection, always called by a worker. No repository files are written.
+use crate::i18n;
 use std::{io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, Default)]
@@ -23,22 +24,22 @@ fn git(dir: &Path, args: &[&str], input: Option<String>) -> Result<String, Strin
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().map_err(|_| "Git을 실행하지 못했어요".to_string())?;
+    let mut child = command.spawn().map_err(|_| i18n::t("git.spawn_failed").to_string())?;
     let writer = input.and_then(|text| child.stdin.take().map(|mut pipe| std::thread::spawn(move || { let _ = pipe.write_all(text.as_bytes()); })));
-    let stdout = child.stdout.take().ok_or("Git 출력 연결 실패")?;
+    let stdout = child.stdout.take().ok_or(i18n::t("git.no_stdout"))?;
     let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = stdout.take(512*1024+1).read_to_end(&mut bytes); bytes });
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if started.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(10)),
-            _ => { let _ = child.kill(); let _ = child.wait(); break Err("Git 조회 시간 초과"); }
+            _ => { let _ = child.kill(); let _ = child.wait(); break Err(i18n::t("git.timeout")); }
         }
     };
     if let Some(writer) = writer { let _ = writer.join(); }
     let bytes = reader.join().unwrap_or_default();
-    if !status.map_err(str::to_string)?.success() { return Err("Git 기록이 없거나 추적하지 않는 파일이에요".into()); }
-    if bytes.len() > 512*1024 { return Err("Git 결과가 너무 커요".into()); }
+    if !status.map_err(str::to_string)?.success() { return Err(i18n::t("git.untracked").into()); }
+    if bytes.len() > 512*1024 { return Err(i18n::t("git.too_big").into()); }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -46,7 +47,7 @@ pub fn parse_blame(text: &str) -> Option<Commit> {
     let sha = text.lines().next()?.split_whitespace().next()?;
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     let mut commit = Commit { sha: sha.into(), ..Default::default() };
-    if sha.bytes().all(|b| b == b'0') { commit.author = "아직 커밋 안 함".into(); return Some(commit); }
+    if sha.bytes().all(|b| b == b'0') { commit.author = i18n::t("git.uncommitted").into(); return Some(commit); }
     for line in text.lines().skip(1).take_while(|l| !l.starts_with('\t')) {
         if let Some(author) = line.strip_prefix("author ") { commit.author = author.into(); }
         if let Some(summary) = line.strip_prefix("summary ") { commit.summary = summary.into(); }
@@ -67,9 +68,9 @@ pub fn inspect(path: PathBuf, epoch: u64, line: usize, text: String) -> Info {
 }
 
 pub fn patch(path: &Path, sha: &str) -> Result<String, String> {
-    if sha.len()!=40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("잘못된 커밋 ID".into()); }
-    let dir = path.parent().ok_or("파일 경로가 아니에요")?;
-    let name = path.file_name().ok_or("파일 경로가 아니에요")?.to_string_lossy();
+    if sha.len()!=40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(i18n::t("git.bad_sha").into()); }
+    let dir = path.parent().ok_or(i18n::t("git.not_a_file"))?;
+    let name = path.file_name().ok_or(i18n::t("git.not_a_file"))?.to_string_lossy();
     git(dir, &["show", "--no-ext-diff", "--no-textconv", "--format=medium", sha, "--", &name], None)
 }
 

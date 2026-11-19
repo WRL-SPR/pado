@@ -1124,7 +1124,7 @@ impl Editor {
             i18n::tr!("editor.ai.jump", v = line + 1)
         });
         let keys = if s.target.is_some() { i18n::t("editor.ai.keys_jump") } else { i18n::t("editor.ai.keys") };
-        i18n::tr!("editor.ai.note", v = jump.unwrap_or_default(), keys = keys, provider = s.provider, shown = counts.shown)
+        i18n::tr!("editor.ai.note", v = jump.unwrap_or_default(), keys = keys, provider = i18n::core(&s.provider), shown = counts.shown)
     }
     fn start_ai(&mut self, instruction: Option<String>, cx: &mut Context<Self>) {
         if self.ai_job.is_some() { self.note = i18n::t("editor.ai.busy").into(); return cx.notify(); }

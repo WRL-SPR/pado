@@ -1,6 +1,7 @@
 //! Fill-in-the-middle providers: the code before and after the cursor goes, what belongs between
 //! comes back. llama.cpp's own `/infill`, and the OpenAI-compatible `/v1/completions` that
 //! Ollama, LM Studio and vLLM serve.
+use crate::i18n;
 use std::time::Duration;
 use serde_json::{Value, json};
 use super::provider::{CancelToken, CompletionKind, CompletionProvider, CompletionReply, CompletionReq, Failure};
@@ -33,7 +34,7 @@ impl CompletionProvider for Infill {
             body["input_extra"] = req.extra.iter().map(|(filename, text)| json!({"filename": filename, "text": text})).collect();
         }
         let value = super::provider::post(&self.url, &body, None, TIMEOUT, cancel)?;
-        let text = value.get("content").and_then(Value::as_str).ok_or(Failure::Other("AI 응답에 코드가 없어요".into()))?;
+        let text = value.get("content").and_then(Value::as_str).ok_or(Failure::Other(i18n::t("ai.no_code").into()))?;
         Ok(CompletionReply { text: text.to_string(), kind: CompletionKind::Insert })
     }
 }

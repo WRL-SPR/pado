@@ -1,6 +1,7 @@
 //! What every inline-completion provider is to the editor: one request in, one suggestion out,
 //! given up when the user types on. The providers are tried in the order the settings give, and
 //! one that says it is out of requests is passed over until it said to come back.
+use crate::i18n;
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -195,7 +196,7 @@ pub fn resting(label: &str) -> Option<Instant> {
 /// Asks the providers in order and gives the first suggestion, with who gave it. A provider off
 /// this computer does not get a sensitive file, nor the pieces of other files that look so.
 pub fn complete_chain(chain: &[Box<dyn CompletionProvider>], req: &CompletionReq, cancel: &CancelToken) -> Result<(String, CompletionReply), String> {
-    let mut why = String::from("AI 제공자가 제안하지 않았어요");
+    let mut why = String::from(i18n::t("ai.why.none"));
     let mut kept: Option<CompletionReq> = None;
     for provider in chain {
         let label = provider.label();
@@ -203,12 +204,12 @@ pub fn complete_chain(chain: &[Box<dyn CompletionProvider>], req: &CompletionReq
             return Err(String::new());
         }
         if resting(&label).is_some() {
-            why = format!("{label}: 한도 닿음");
+            why = i18n::tr!("ai.why.limited", label = label);
             continue;
         }
         let asked = if provider.remote() {
             if req.sensitive {
-                why = "민감한 파일이라 외부 제공자에 보내지 않았어요".into();
+                why = i18n::t("ai.why.sensitive").into();
                 continue;
             }
             kept.get_or_insert_with(|| CompletionReq { extra: req.extra.iter().filter(|(name, text)| !super::sensitive(name, text)).cloned().collect(), ..req.clone() })
@@ -221,7 +222,7 @@ pub fn complete_chain(chain: &[Box<dyn CompletionProvider>], req: &CompletionReq
             Err(Failure::Limited(wait)) => {
                 RESTING.lock().unwrap_or_else(|e| e.into_inner()).insert(label.clone(), Instant::now() + wait.unwrap_or(LIMITED_WAIT).min(Duration::from_secs(3600)));
                 stats::limited(&label);
-                why = format!("{label}: 한도 닿음");
+                why = i18n::tr!("ai.why.limited", label = label);
             }
             Err(Failure::Unavailable(message) | Failure::Other(message)) => why = message,
         }
@@ -268,20 +269,20 @@ fn take_off(cancel: &CancelToken) -> Option<Flight> {
 /// Posts JSON and reads JSON back: https anywhere, http only to this computer, at most 128 KB of
 /// answer. The provider's own error text is not passed on (it may hold what it was sent).
 pub fn post(url: &str, body: &Value, key: Option<&str>, timeout: Duration, cancel: &CancelToken) -> Result<Value, Failure> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| Failure::Other("AI 제공자 주소가 올바르지 않아요".into()))?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| Failure::Other(i18n::t("ai.bad_url").into()))?;
     // Explicit remote configuration must still protect code and credentials in transit.
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && super::local(&parsed)) {
-        return Err(Failure::Other("HTTP는 로컬 제공자에서만 사용할 수 있어요".into()));
+        return Err(Failure::Other(i18n::t("ai.http_local_only").into()));
     }
     if cancel.cancelled() {
         return Err(Failure::Cancelled);
     }
-    let Some(_flight) = take_off(cancel) else { return Err(Failure::Unavailable("이전 AI 요청이 아직 끝나지 않았어요".into())) };
+    let Some(_flight) = take_off(cancel) else { return Err(Failure::Unavailable(i18n::t("ai.busy").into())) };
     let mut call = client().post(parsed).timeout(timeout).json(body);
     if let Some(key) = key {
         call = call.bearer_auth(key);
     }
-    let response = call.send().map_err(|_| Failure::Unavailable("AI 제공자 연결 실패 또는 시간 초과".into()))?;
+    let response = call.send().map_err(|_| Failure::Unavailable(i18n::t("ai.unavailable").into()))?;
     if cancel.cancelled() {
         return Err(Failure::Cancelled);
     }
@@ -291,14 +292,14 @@ pub fn post(url: &str, body: &Value, key: Option<&str>, timeout: Duration, cance
         return Err(Failure::Limited(wait));
     }
     if !response.status().is_success() {
-        return Err(Failure::Other(format!("AI 제공자가 오류를 반환했어요 ({status})")));
+        return Err(Failure::Other(i18n::tr!("ai.status", status = status)));
     }
     let mut bytes = Vec::new();
-    response.take(128 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| Failure::Other("AI 응답을 읽지 못했어요".into()))?;
+    response.take(128 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| Failure::Other(i18n::t("ai.unreadable").into()))?;
     if bytes.len() > 128 * 1024 {
-        return Err(Failure::Other("AI 응답이 너무 커요".into()));
+        return Err(Failure::Other(i18n::t("ai.too_big").into()));
     }
-    serde_json::from_slice(&bytes).map_err(|_| Failure::Other("AI 응답이 JSON이 아니에요".into()))
+    serde_json::from_slice(&bytes).map_err(|_| Failure::Other(i18n::t("ai.not_json").into()))
 }
 
 /// Asks a plain completion endpoint to go on from `prompt`: OpenAI's shape (`/v1/completions`,
@@ -318,7 +319,7 @@ pub fn raw_completion(url: &str, model: &str, prompt: &str, suffix: Option<&str>
     }
     let value = post(url, &body, None, timeout, cancel)?;
     let text = if openai { value.pointer("/choices/0/text") } else { value.get("content") };
-    text.and_then(Value::as_str).map(str::to_string).ok_or(Failure::Other("AI 응답에 코드가 없어요".into()))
+    text.and_then(Value::as_str).map(str::to_string).ok_or(Failure::Other(i18n::t("ai.no_code").into()))
 }
 
 /// How each provider has done, kept on this computer only and shown in the settings: suggestions

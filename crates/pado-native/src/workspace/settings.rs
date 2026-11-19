@@ -1,4 +1,5 @@
 //! Settings: the gate's policy, providers, the shell, the model picker, time limits, and what Pado keeps on disk.
+use crate::i18n;
 use super::*;
 use crate::ai::provider::{Kind, Link};
 
@@ -16,7 +17,7 @@ impl Workspace {
     /// change that asks less or no longer blocks.
     pub fn set_gate_policy(&mut self, next: pado_core::gate::Policy, confirmed: bool) -> Result<(), String> {
         if pado_core::gate::loosens(&self.gate_policy(), &next) && !confirmed {
-            return Err("확인이 필요한 변경이에요".into());
+            return Err(i18n::t("work.board.flow_confirm").into());
         }
         pado_core::gate::policy_store(&*self.host, &next)
     }
@@ -39,7 +40,7 @@ impl Workspace {
             "fim" => { provider.fim_url = kept.clone(); "pado.ai.fim_url" }
             "edit" => { provider.edit_url = kept.clone(); "pado.ai.edit_url" }
             "model" => { provider.edit_model = kept.clone(); "pado.ai.edit_model" }
-            _ => return Err("알 수 없는 설정이에요".into()),
+            _ => return Err(i18n::t("work.settings.unknown").into()),
         };
         pado_core::appstate::set(&*self.host, key.into(), if kept.is_empty() { Value::Null } else { json!(kept) })?;
         crate::ai::set_provider(provider);
@@ -80,10 +81,10 @@ impl Workspace {
     pub fn add_completion(&mut self, link: Link) -> Result<(), String> {
         let mut chain = self.shown_chain();
         if chain.contains(&link) {
-            return Err("이미 있는 제공자예요".into());
+            return Err(i18n::t("work.settings.provider_exists").into());
         }
         if chain.len() >= crate::ai::provider::CHAIN_MOST {
-            return Err(format!("제공자는 {}개까지예요", crate::ai::provider::CHAIN_MOST));
+            return Err(i18n::tr!("work.settings.provider_limit", v = crate::ai::provider::CHAIN_MOST));
         }
         chain.push(link);
         self.keep_chain(chain)?;
@@ -114,9 +115,9 @@ impl Workspace {
     pub fn longer_agent(&self) -> Result<(String, String, String, Vec<String>, PathBuf), String> {
         let label = crate::acp::label(&self.agent);
         let Some((program, args)) = crate::acp::program(&self.agent) else {
-            return Err(format!("더 길게 제안(Alt+\\)은 ACP 에이전트(Antigravity, OpenCode, 직접 등록한 에이전트)로만 해요. 지금 고른 {label}는 쓰지 않아요 · 에이전트 화면에서 바꿀 수 있어요"));
+            return Err(i18n::tr!("work.settings.longer_acp_only", label = label));
         };
-        let exe = agent_exe(&program).ok_or(format!("{label} CLI를 먼저 설치하고 로그인해 주세요"))?;
+        let exe = agent_exe(&program).ok_or(i18n::tr!("work.settings.install_first", label = label))?;
         Ok((self.agent.clone(), label, exe, args, self.root.clone().unwrap_or_else(std::env::temp_dir)))
     }
     /// Chooses the shell new terminals start, and keeps the choice for the next run.
@@ -217,7 +218,7 @@ impl Workspace {
             gone += 1;
             bytes += size;
         }
-        self.copy_note = format!("복사본 {gone}개를 지워 {} 비웠어요. 대화는 그대로예요.{}", crate::native_ui::size_text(bytes), if kept > 0 { format!(" {kept}개는 그 사이 바뀌었거나 지우지 못해서 남겼어요.") } else { String::new() });
+        self.copy_note = i18n::tr!("work.settings.copies_cleaned", gone = gone, v = crate::native_ui::size_text(bytes), v2 = if kept > 0 { i18n::tr!("work.settings.copies_kept", kept = kept) } else { String::new() });
         self.survey_copies();
     }
     /// Removes what the last measurement said may go. **Called only after the user said yes in

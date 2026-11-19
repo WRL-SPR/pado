@@ -1,4 +1,5 @@
 //! Native workbench state. Reuses pado-core stores/processes and pado-index; no webview bridge.
+use crate::i18n;
 use pado_core::{Confirm, Host, agent, board, places};
 use serde_json::{Value, json};
 use std::{
@@ -180,7 +181,7 @@ pub fn talk_rows(items: &[Value]) -> Vec<(u8, String)> {
             return;
         }
         let shown: Vec<String> = tools.iter().rev().take(TALK_TOOLS).rev().map(|line| line.chars().take(200).collect()).collect();
-        let head = if tools.len() > TALK_TOOLS { format!("도구 사용 {}번 · 마지막 {TALK_TOOLS}개\n", tools.len()) } else { String::new() };
+        let head = if tools.len() > TALK_TOOLS { i18n::tr!("work.tools_head", n = tools.len(), TALK_TOOLS = TALK_TOOLS) } else { String::new() };
         rows.push((TALK_TOOLS_ROW, format!("{head}{}", shown.join("\n"))));
         tools.clear();
     };
@@ -208,22 +209,22 @@ pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
     let mut worst = "ok";
     let names: Vec<&str> = item["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let files = item["files"].as_u64().unwrap_or(0);
-    let mut lines = vec![format!("차례 검사 · 바뀐 파일 {files}개{}", if names.is_empty() { String::new() } else { format!(": {}{}", names.join(", "), if files as usize > names.len() { " …" } else { "" }) })];
+    let mut lines = vec![i18n::tr!("work.turn.title", files = files, v = if names.is_empty() { String::new() } else { format!(": {}{}", names.join(", "), if files as usize > names.len() { " …" } else { "" }) })];
     for f in item["findings"].as_array().into_iter().flatten() {
         let (level, text) = (f["level"].as_str().unwrap_or(""), f["text"].as_str().unwrap_or(""));
         let word = match level {
             "danger" => {
                 worst = "danger";
-                "위험"
+                i18n::t("dialog.skill_add.level_danger")
             }
             "warn" => {
                 if worst == "ok" {
                     worst = "warn";
                 }
-                "주의"
+                i18n::t("dialog.skill_add.level_warn")
             }
             // A reviewer's note, and its saying it found nothing.
-            "info" if f["rule"].as_str().is_some_and(|r| r.starts_with("review-")) => "참고",
+            "info" if f["rule"].as_str().is_some_and(|r| r.starts_with("review-")) => i18n::t("dialog.skill_add.level_note"),
             "ok" if f["rule"].as_str().is_some_and(|r| r.starts_with("review-")) => {
                 lines.push(text.to_string());
                 continue;
@@ -233,11 +234,11 @@ pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
         lines.push(format!("{word}: {text}"));
     }
     if lines.len() == 1 {
-        lines.push("위험 신호는 찾지 못했어요.".into());
+        lines.push(i18n::t("work.turn.no_risk").into());
     }
     match (item["review"]["state"].as_str(), item["review"]["reviewer"].as_str().map(|r| if r == "codex" { "Codex" } else { "Claude Code" })) {
-        (Some("running"), Some(who)) => lines.push(format!("{who}가 변경을 읽는 중이에요…")),
-        (Some("error"), Some(who)) => lines.push(format!("{who}의 교차 검토를 받지 못했어요: {}", item["review"]["message"].as_str().unwrap_or(""))),
+        (Some("running"), Some(who)) => lines.push(i18n::tr!("work.turn.reviewing", who = who)),
+        (Some("error"), Some(who)) => lines.push(i18n::tr!("work.turn.review_failed", who = who, v = item["review"]["message"].as_str().unwrap_or(""))),
         _ => {}
     }
     let test = &item["test"];
@@ -246,16 +247,16 @@ pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
             if worst == "ok" {
                 worst = "warn";
             }
-            lines.push(format!("테스트가 제시간에 끝나지 않았어요 ({})", test["command"].as_str().unwrap_or("")));
+            lines.push(i18n::tr!("work.turn.tests_timeout", v = test["command"].as_str().unwrap_or("")));
         }
-        Some("done") if test["success"] == true => lines.push(format!("테스트 통과 ({}, {})", test["command"].as_str().unwrap_or(""), pado_board::scoring::duration(test["seconds"].as_u64().unwrap_or(0)))),
+        Some("done") if test["success"] == true => lines.push(i18n::tr!("work.turn.tests_pass", v = test["command"].as_str().unwrap_or(""), v2 = pado_board::scoring::duration(test["seconds"].as_u64().unwrap_or(0)))),
         Some("done") => {
             worst = "danger";
-            lines.push(format!("테스트 실패 ({})", test["command"].as_str().unwrap_or("")));
+            lines.push(i18n::tr!("work.turn.tests_fail", v = test["command"].as_str().unwrap_or("")));
             lines.extend(test["output"].as_str().unwrap_or("").lines().rev().filter(|l| !l.trim().is_empty()).take(6).collect::<Vec<_>>().into_iter().rev().map(|l| format!("  {}", l.chars().take(160).collect::<String>())));
         }
-        Some("error") => lines.push(format!("테스트를 돌리지 못했어요: {}", test["message"].as_str().unwrap_or(""))),
-        _ => lines.push("테스트는 돌리지 않았어요 (설정에서 테스트 명령을 확인해 두면 차례마다 돌려요).".into()),
+        Some("error") => lines.push(i18n::tr!("work.turn.tests_error", v = test["message"].as_str().unwrap_or(""))),
+        _ => lines.push(i18n::t("work.turn.tests_none").into()),
     }
     (worst, lines)
 }
@@ -681,10 +682,10 @@ fn agent_exe(program: &str) -> Option<String> {
 /// The same stop the old board's planStop presents, before starting a worker.
 fn native_profile(profile: &pado_core::profiles::Profile) -> Result<(), String> {
     let acp = crate::acp::program(&profile.agent).is_some();
-    if !acp && !["claude", "codex"].contains(&profile.agent.as_str()) { return Err("이 프로필의 에이전트는 네이티브에 아직 연결되지 않았어요".into()); }
+    if !acp && !["claude", "codex"].contains(&profile.agent.as_str()) { return Err(i18n::t("work.profile.not_native").into()); }
     // An agent reached over ACP takes a model (by its own id) in the conversation, and nothing else.
     if profile.options.iter().any(|(key,value)| !value.is_empty() && key != "model" && !(!acp && profile.agent == "codex" && key == "effort")) {
-        return Err("이 프로필에 네이티브가 아직 적용하지 못하는 옵션이 있어요. 건너뛰지 않고 멈췄어요".into());
+        return Err(i18n::t("work.profile.unsupported").into());
     }
     Ok(())
 }
@@ -697,20 +698,20 @@ fn profile_mode(agent: &str, mode: &str) -> Result<String, String> {
     match mode {
         "plan-only" => Ok("read-only".into()),
         "quick" | "plan" => Ok("workspace-write".into()),
-        _ => Err("알 수 없는 프로필 작업 방식".into()),
+        _ => Err(i18n::t("work.profile.unknown_mode").into()),
     }
 }
 /// A new profile as typed in the agents panel: `name = agent`, then after " || " each: `model=…`,
 /// `effort=…`, a variable `NAME=value`, or a secret one `secret NAME=value`. It starts reading
 /// only, in the open folder; the card's switches change that.
 pub fn parse_profile(line: &str) -> Result<pado_core::profiles::Profile, String> {
-    let shape = "이름 = 에이전트 꼴로 적어 주세요 (예: 검토자 = codex || model=gpt-5 || LOG=warn || secret API_KEY=…)";
+    let shape = i18n::t("work.profile.shape");
     let mut parts = line.split(" || ");
     let (name, agent) = parts.next().and_then(|first| first.split_once('=')).map(|(n, a)| (n.trim(), a.trim())).filter(|(n, a)| !n.is_empty() && !a.is_empty()).ok_or(shape)?;
     // An agent the user registered is named by its label (or its id).
     let agent = match agent {
         "codex" | "claude" => agent.to_string(),
-        other => crate::acp::named(other).ok_or_else(|| format!("에이전트는 codex, claude, {}, 또는 직접 등록한 에이전트의 이름이에요", crate::acp::AGENTS.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")))?,
+        other => crate::acp::named(other).ok_or_else(|| i18n::tr!("work.profile.agent_names", v = crate::acp::AGENTS.iter().map(|(id, _, _)| *id).collect::<Vec<_>>().join(", ")))?,
     };
     let mut profile = pado_core::profiles::Profile { name: name.into(), agent, mode: "plan-only".into(), place: "folder".into(), ..Default::default() };
     for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
@@ -718,7 +719,7 @@ pub fn parse_profile(line: &str) -> Result<pado_core::profiles::Profile, String>
             Some(rest) => (true, rest.trim()),
             None => (false, part),
         };
-        let (key, value) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).ok_or("뒤에는 model=값, effort=값, 변수=값을 적어요 (비밀값은 앞에 secret)")?;
+        let (key, value) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).ok_or(i18n::t("work.profile.options"))?;
         if !secret && ["model", "effort"].contains(&key) {
             profile.options.insert(key.into(), value.into());
         } else {
@@ -733,9 +734,9 @@ fn plan_stop(problems: &[pado_board::plan::Problem], id: &str) -> Option<String>
     problems.iter().find(|p| p.blocks_start && p.items.iter().any(|i| i == id)).map(|p| p.text.clone())
 }
 fn planned_items(answer: &str, existing: usize, at: u64) -> Result<Vec<board::Item>, String> {
-    if answer.len() > 128 * 1024 { return Err("계획 답이 128KiB를 넘었어요".into()); }
+    if answer.len() > 128 * 1024 { return Err(i18n::t("work.plan.too_big").into()); }
     let drafts = pado_board::plan::parse_plan(answer)?;
-    if existing + drafts.len() > 200 { return Err("작업판은 200개까지예요. 계획을 추가하지 않았어요".into()); }
+    if existing + drafts.len() > 200 { return Err(i18n::t("work.plan.board_full").into()); }
     let ids: Vec<String> = (0..drafts.len()).map(|n| format!("plan-{at}-{n}")).collect();
     Ok(drafts.into_iter().enumerate().map(|(n, d)| board::Item { id: ids[n].clone(), title: d.title, goal: d.goal, files: d.files, after: d.after.into_iter().map(|n| ids[n-1].clone()).collect(), tests: d.tests, output: d.output, decision: true, status: "todo".into(), updated: at, ..Default::default() }).collect())
 }
@@ -747,8 +748,8 @@ fn task_place(host: &dyn Host, task: &Value, root: &str) -> Result<String, Strin
     }
     match task["worktree"]["state"].as_str() {
         Some("open" | "applying" | "trying") if places::in_copies(host, cwd) && Path::new(cwd).is_dir() => Ok(cwd.into()),
-        Some("removed") => Err("이 작업의 복사본은 지웠어요. 대화는 볼 수 있지만 이어서 일하지는 못해요".into()),
-        _ => Err("이 작업은 다른 폴더에서 한 일이에요. 그 폴더를 열어 이어가 주세요".into()),
+        Some("removed") => Err(i18n::t("work.resume.removed").into()),
+        _ => Err(i18n::t("work.resume.elsewhere").into()),
     }
 }
 fn now() -> u64 {
@@ -797,7 +798,7 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
         // The process has ended, so there is no more to wait for: a person reads what it said.
         None => {
             let said = answer.split_whitespace().collect::<Vec<_>>().join(" ");
-            wait(&mut out, Stage::Result, said, "에이전트가 `결과:` 줄 없이 멈췄어요. 대화를 보고 이어서 시키거나 직접 확인해 주세요.".into(), "결과 줄 없음".into());
+            wait(&mut out, Stage::Result, said, i18n::t("work.verdict.no_result").into(), i18n::t("work.verdict.no_result_short").into());
             return (out, None);
         }
         Some(Reply::Blocked(_)) => rules::judge(&out, reply.as_ref(), &Tests::None, &[], flow, &[]),
@@ -819,7 +820,7 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
                     out.ran.push(Stage::Review);
                     (said.iter().filter(|f| f.level == pado_board::scoring::Level::Danger).map(|f| f.text.clone()).collect(), said)
                 }
-                Some(Err(why)) => (vec![format!("검토를 하지 못했어요 ({})", why.chars().take(160).collect::<String>())], &[]),
+                Some(Err(why)) => (vec![i18n::tr!("work.verdict.review_failed", v = why.chars().take(160).collect::<String>())], &[]),
                 None => (vec![], &[]),
             };
             let all: Vec<pado_board::scoring::Finding> = found.iter().chain(reviewed).cloned().collect();
@@ -829,8 +830,8 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
             let outside = pado_board::review::outside(&seen);
             let bare: Vec<&str> = untested.iter().map(String::as_str).filter(|f| seen.changed.iter().any(|c| c == f)).collect();
             if !bare.is_empty() {
-                let shown = if bare.len() > 5 { format!("{} 외 {}개", bare[..5].join(", "), bare.len() - 5) } else { bare.join(", ") };
-                out.signals.push(format!("주의: 바뀐 코드를 다루는 테스트를 찾지 못했어요: {shown}"));
+                let shown = if bare.len() > 5 { i18n::tr!("agents.store.listed_more", v = bare[..5].join(", "), v2 = bare.len() - 5) } else { bare.join(", ") };
+                out.signals.push(i18n::tr!("work.verdict.no_tests", shown = shown));
                 out.signals.truncate(10);
             }
             rules::hold_untested(rules::hold_outside(judged, &outside), &seen, &bare)
@@ -847,9 +848,9 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
         Verdict::Bounce { text, checked, at } => {
             out.bounces += 1;
             out.stopped = Some(at);
-            out.reason = format!("돌려보냈어요 ({}/{}): {checked}", out.bounces, flow.bounce_limit);
+            out.reason = i18n::tr!("work.verdict.sent_back", bounces = out.bounces, bounce_limit = flow.bounce_limit, checked = i18n::core(&checked));
             out.checked = checked;
-            return (out, Some(text));
+            return (out, Some(i18n::core(&text).into_owned()));
         }
         Verdict::Review { result, reason, checked, at } => wait(&mut out, at, result, reason, checked),
         // Nothing asked for a person and every check ran: the item is done.
@@ -861,7 +862,7 @@ pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_bo
             out.checked = checked;
             out.waiting = 0;
         }
-        Verdict::Done { result, checked } => wait(&mut out, Stage::Danger, result, "바뀐 파일을 읽지 못해 위험 신호 검사를 하지 못했어요. 변경을 직접 확인해 주세요.".into(), checked),
+        Verdict::Done { result, checked } => wait(&mut out, Stage::Danger, result, i18n::t("work.verdict.unread").into(), checked),
     }
     (out, None)
 }
@@ -878,17 +879,17 @@ pub fn parse_range(text: &str) -> Result<Vec<String>, String> {
             continue;
         }
         if path.starts_with('/') || path.contains(':') || path.split('/').any(|part| part == "..") {
-            return Err(format!("'{}'은(는) 범위로 쓸 수 없어요. 폴더 안의 경로를 적어 주세요 (예: src/store.ts, src/ui)", raw.trim()));
+            return Err(i18n::tr!("work.range.bad", v = raw.trim()));
         }
         if path.chars().count() > 200 {
-            return Err("경로가 너무 길어요".into());
+            return Err(i18n::t("work.range.too_long").into());
         }
         if !out.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
             out.push(path);
         }
     }
     if out.len() > 20 {
-        return Err("범위는 20개까지 적을 수 있어요. 폴더로 묶어 주세요".into());
+        return Err(i18n::t("work.range.too_many").into());
     }
     Ok(out)
 }
@@ -944,13 +945,15 @@ fn save(host: &dyn Host, root: &str, task: &Value) -> Result<(), String> {
     pado_core::taskstore::save(
         host,
         root,
-        task["id"].as_str().ok_or("작업 id 없음")?,
+        task["id"].as_str().ok_or(i18n::t("work.tasks.no_task_id"))?,
         &task.to_string(),
     )
 }
 
 /// What to do when the desktop tool is asked for and no driver is there.
-pub const DESKTOP_MISSING: &str = "데스크톱 도구(Cua-Driver)가 아직 없어요. 작업 옵션의 \"받기\"로 받아 주세요";
+pub fn desktop_missing() -> &'static str {
+    i18n::t("work.desktop_missing")
+}
 
 /// Fetches the desktop tool's release zip: from `url` (Cua's release on GitHub, or a test's own
 /// server), following GitHub's redirect to its download host only, and never more than
@@ -967,19 +970,19 @@ pub fn fetch_release(url: &str) -> Result<Vec<u8>, String> {
             if ok && attempt.previous().len() <= 4 { attempt.follow() } else { attempt.stop() }
         }))
         .build()
-        .map_err(|_| "연결을 만들지 못했어요".to_string())?;
-    let response = client.get(url).send().map_err(|e| format!("받지 못했어요: {e}"))?;
+        .map_err(|_| i18n::t("work.fetch.no_client").to_string())?;
+    let response = client.get(url).send().map_err(|e| i18n::tr!("work.fetch.failed", e = e))?;
     if !response.status().is_success() {
-        return Err(format!("받지 못했어요: {}", response.status()));
+        return Err(i18n::tr!("work.fetch.failed_status", status = response.status()));
     }
     let max = pado_core::desktop::DOWNLOAD_MAX;
     if response.content_length().is_some_and(|n| n > max) {
-        return Err("받을 파일이 너무 커요. 받지 않았어요".into());
+        return Err(i18n::t("work.fetch.too_big").into());
     }
     let mut bytes = Vec::new();
-    response.take(max + 1).read_to_end(&mut bytes).map_err(|e| format!("받다가 끊겼어요: {e}"))?;
+    response.take(max + 1).read_to_end(&mut bytes).map_err(|e| i18n::tr!("work.fetch.cut", e = e))?;
     if bytes.len() as u64 > max {
-        return Err("받을 파일이 너무 커요. 받지 않았어요".into());
+        return Err(i18n::t("work.fetch.too_big").into());
     }
     Ok(bytes)
 }
@@ -989,7 +992,7 @@ impl Workspace {
         let (tx, rx) = mpsc::sync_channel(256);
         let data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .ok_or("앱 데이터 폴더를 찾지 못했어요")?
+            .ok_or(i18n::t("work.no_app_data"))?
             .join("dev.pado.app");
         let host = Arc::new(NativeHost { data, tx });
         // The agent chosen last time, when it is still one Pado knows.
@@ -1194,7 +1197,7 @@ impl Workspace {
     }
     pub fn set_root(&mut self, root: PathBuf) -> Result<(), String> {
         if !self.busy.is_empty() {
-            return Err("실행 중인 작업을 멈춘 뒤 폴더를 바꿔 주세요".into());
+            return Err(i18n::t("work.folder.stop_first").into());
         }
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         #[cfg(windows)]
@@ -1283,7 +1286,7 @@ impl Workspace {
         let dir = pado_core::memory::dir(&*self.host)?;
         let note = pado_core::memory::save(&dir, pado_core::memory::Note { kind: "note".into(), title: title.trim().into(), source: "user".into(), ..Default::default() })?;
         self.reload_notes();
-        pado_core::memory::path(&dir, &note.id).ok_or_else(|| "메모 파일을 찾지 못했어요".into())
+        pado_core::memory::path(&dir, &note.id).ok_or_else(|| i18n::t("work.memory.no_file").into())
     }
     pub fn note_path(&self, id: &str) -> Option<PathBuf> {
         pado_core::memory::path(&pado_core::memory::dir(&*self.host).ok()?, id)
@@ -1406,8 +1409,11 @@ fn add_usage(task: &mut Value, usage: &Value) {
     task["state"]["tokens"] = json!({"input": had("input") + input, "output": had("output") + output, "cached": had("cached") + cached});
 }
 
-/// "1.2만", "3,400": short enough for a card.
+/// "1.2만" (or "12k"), "3,400": short enough for a card.
 pub fn count_text(n: u64) -> String {
+    if n >= 10_000 && i18n::lang() == i18n::Lang::En {
+        return if n >= 100_000 { format!("{}k", n / 1000) } else { format!("{:.1}k", n as f64 / 1000.) };
+    }
     if n >= 100_000 {
         format!("{}만", n / 10_000)
     } else if n >= 10_000 {
@@ -1440,11 +1446,11 @@ pub struct Asking {
 /// Where a path an agent names lies: (what to call it, whether that deserves a second look).
 fn path_place(path: &Path, root: Option<&Path>, copy: Option<&Path>) -> (String, bool) {
     if copy.is_some_and(|c| places::inside(c, path)) {
-        ("이 작업의 복사본 안".into(), false)
+        (i18n::t("work.place.copy").into(), false)
     } else if root.is_some_and(|r| places::inside(r, path)) {
-        ("열린 폴더 안".into(), copy.is_some())
+        (i18n::t("work.place.folder").into(), copy.is_some())
     } else {
-        ("열린 폴더 밖".into(), true)
+        (i18n::t("work.place.outside").into(), true)
     }
 }
 
@@ -1483,7 +1489,7 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     if w.loading || !w.error.is_empty() {
-        return Err(format!("작업 공간 읽기 실패: {}", w.error));
+        return Err(i18n::tr!("work.verify.workspace_failed", error = w.error));
     }
     let tasks = w.tasks.len();
     let items = w.board.items.len();
@@ -1493,10 +1499,10 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     if w.chart["error"].is_string() || w.chart.is_null() {
-        return Err(format!("해도 검증 실패: {}", w.chart));
+        return Err(i18n::tr!("work.verify.chart_failed", chart = w.chart));
     }
     if with_agent {
-        w.send("네이티브 연결 검증입니다. 파일 수정과 셸 명령 없이 chart MCP의 chart_calls(name: add, direction: incoming)와 chart_trace(from: total, to: add)를 사용하고 호출 위치를 한 문장으로 알려 주세요.".into())?;
+        w.send(i18n::t("work.verify.prompt").into())?;
         let run = std::time::Instant::now();
         while !w.busy.is_empty() && run.elapsed() < std::time::Duration::from_secs(120) {
             w.poll();
@@ -1504,9 +1510,9 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
         }
         if !w.busy.is_empty() {
             w.stop();
-            return Err("에이전트 왕복 시간 초과".into());
+            return Err(i18n::t("work.verify.timeout").into());
         }
-        let task = w.active().ok_or("에이전트 작업이 없어요")?;
+        let task = w.active().ok_or(i18n::t("work.verify.no_task"))?;
         if task["state"]["status"] == "error" {
             return Err(task["state"]["items"].to_string());
         }
@@ -1517,7 +1523,7 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
             .rev()
             .find(|i| i["kind"] == "text")
             .and_then(|i| i["text"].as_str())
-            .ok_or("에이전트 응답이 없어요")?;
+            .ok_or(i18n::t("work.verify.no_answer"))?;
         return Ok(
             json!({"stored_tasks_loaded":tasks,"board_items_loaded":items,"graph_nodes":w.chart["nodes"].as_array().map(Vec::len),"agent_reply":reply,"gui_verified":false}),
         );
@@ -1531,7 +1537,7 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
 /// After it, parts set apart by " || " give it variables (headers, for a remote one):
 /// "KEY=value", or "secret KEY=value" for one kept in Credential Manager instead of the list.
 pub fn parse_mcp(line: &str) -> Result<pado_core::registry::NewMcp, String> {
-    let shape = "이름 = 명령 꼴로 적어 주세요 (예: docs = npx -y @acme/docs-mcp || LOG=warn || secret API_KEY=…)";
+    let shape = i18n::t("work.mcp.shape");
     let mut parts = line.split(" || ");
     let (name, what) = parts.next().and_then(|first| first.split_once('=')).map(|(n, w)| (n.trim(), w.trim())).filter(|(n, w)| !n.is_empty() && !w.is_empty()).ok_or(shape)?;
     let remote = what.starts_with("http://") || what.starts_with("https://");
@@ -1541,9 +1547,9 @@ pub fn parse_mcp(line: &str) -> Result<pado_core::registry::NewMcp, String> {
             Some(rest) => (true, rest.trim()),
             None => (false, part),
         };
-        let (key, value) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).ok_or("변수는 이름=값 꼴로 적어 주세요 (비밀값은 앞에 secret)")?;
+        let (key, value) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).ok_or(i18n::t("work.mcp.var_shape"))?;
         if named.insert(key.to_string(), value.to_string()).is_some() {
-            return Err(format!("{key}를 두 번 적었어요"));
+            return Err(i18n::tr!("work.mcp.twice", key = key));
         }
         if secret {
             secrets.push(key.to_string());

@@ -268,12 +268,12 @@ impl Editor {
                 div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(ui::RADIUS)).bg(c(if danger { p.err_bg } else { p.warn_bg })).border_1().border_color(c(if danger { p.err_line } else { p.warn_line }))
                     .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(if danger { p.err } else { p.warn })).child(if report.subject.starts_with("흐름:") { i18n::t("ui.gate.flow_title") } else if report.kind == "desktop" { i18n::t("ui.gate.desktop_title") } else { i18n::t("ui.gate.browser_title") }))
                     .child(div().text_size(px(12.)).text_color(c(p.fg2)).child(i18n::tr!("ui.gate.task", title = title)))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(report.subject.chars().take(200).collect::<String>()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(i18n::core(&report.subject).chars().take(200).collect::<String>()))
                     .when(!report.place.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(report.place.chars().take(300).collect::<String>())))
                     .children(report.findings.iter().take(8).map(|f| {
                         div().flex().items_start().gap(px(6.)).text_size(px(12.)).line_height(px(18.))
                             .child(ui::dot(match f.level { Level::Danger => p.err, Level::Warn => p.warn, _ => p.fg4 }).mt(px(6.)))
-                            .child(div().flex_1().min_w(px(0.)).child(f.text.chars().take(300).collect::<String>()))
+                            .child(div().flex_1().min_w(px(0.)).child(i18n::core(&f.text).chars().take(300).collect::<String>()))
                     }))
                     .child(div().flex().flex_wrap().items_center().gap(px(6.))
                         .child((if danger { ui::destructive(("native-gate-allow", i), i18n::t("ui.gate.allow_danger.btn")) } else { ui::primary(("native-gate-allow", i), i18n::t("ui.gate.allow.btn")) }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {

@@ -1,4 +1,5 @@
 //! Tasks: sending to agents, sessions and their queues, task copies, comparisons, the gate's questions, and what comes back from running work (`poll`).
+use crate::i18n;
 use super::*;
 
 /// The setting that puts the user's recent work before a message (`pado_core::activity`); on
@@ -41,7 +42,7 @@ impl Workspace {
             Some((place, errors)) => (Some(place), errors.as_slice()),
             None => (None, &[][..]),
         };
-        pado_core::activity::build_context_block(&self.activity, now(), place, errors)
+        i18n::core_lines(&pado_core::activity::build_context_block(&self.activity, now(), place, errors))
     }
     /// Turns the recent-work block on or off, and keeps the choice.
     pub fn set_recent_context(&mut self, on: bool) {
@@ -97,17 +98,17 @@ impl Workspace {
     /// results can be put side by side and one brought into the folder. No profile is applied.
     pub(super) fn start_compare(&mut self, prompt: String) -> Result<(), String> {
         if !self.copy_ok {
-            return Err("비교는 후보마다 복사본이 필요해요. 커밋이 있는 git 저장소에서만 할 수 있어요".into());
+            return Err(i18n::t("work.tasks.compare.needs_git").into());
         }
         if !self.writable {
-            return Err("비교는 에이전트가 복사본의 파일을 고쳐야 해요. \"수정 허용\"을 고른 뒤 보내 주세요".into());
+            return Err(i18n::t("work.tasks.compare.needs_write").into());
         }
         let picks: Vec<String> = self.compare_picks.iter().filter(|kind| self.installed.iter().any(|(id, ready)| id == *kind && *ready)).cloned().collect();
         if picks.len() < 2 {
-            return Err("비교할 에이전트를 둘 이상 골라 주세요".into());
+            return Err(i18n::t("work.tasks.compare.two").into());
         }
         if self.tasks.len() + picks.len() > 200 {
-            return Err("작업이 200개예요. 기존 작업을 정리해 주세요".into());
+            return Err(i18n::t("work.tasks.too_many").into());
         }
         let group = format!("cmp-{:x}", now());
         let (agent, profile, copy_new) = (self.agent.clone(), std::mem::take(&mut self.profile), self.copy_new);
@@ -134,7 +135,7 @@ impl Workspace {
         match (started.len(), trouble) {
             (0, Some(error)) => Err(error),
             (_, Some(error)) => {
-                self.error = format!("후보 {}개만 시작했어요: {error}", started.len());
+                self.error = i18n::tr!("work.tasks.compare.some_started", n = started.len(), error = error);
                 Ok(())
             }
             _ => Ok(()),
@@ -225,15 +226,15 @@ impl Workspace {
     /// comparison is marked as decided. The other candidates' copies stay until the user deletes
     /// them (`drop_other_candidates`, after the system's own dialog).
     pub fn choose_candidate(&mut self, id: &str) -> Result<(), String> {
-        let (rows, chosen) = self.candidates(id).ok_or("비교하는 작업이 아니에요")?;
+        let (rows, chosen) = self.candidates(id).ok_or(i18n::t("work.tasks.compare.not_trial"))?;
         if chosen.is_some() {
-            return Err("이미 결과를 골랐어요".into());
+            return Err(i18n::t("work.tasks.compare.already").into());
         }
         self.copy_of(id)?;
         if self.busy.contains_key(id) {
-            return Err("이 후보는 아직 일하는 중이에요".into());
+            return Err(i18n::t("work.tasks.compare.still_working").into());
         }
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         for row in &rows {
             if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == row.task) {
                 task["compare"]["chosen"] = json!(id);
@@ -273,27 +274,27 @@ impl Workspace {
     /// results are judged in the open folder.
     pub(super) fn send_bounded(&mut self, prompt: String, limit: usize, may_copy: bool) -> Result<(), String> {
         if prompt.trim().is_empty() || prompt.len() > limit {
-            return Err(format!("요청을 {limit}바이트 안으로 적어 주세요"));
+            return Err(i18n::tr!("work.tasks.request_too_long", limit = limit));
         }
         if self.loading {
-            return Err("저장된 작업을 읽고 있어요".into());
+            return Err(i18n::t("work.tasks.loading").into());
         }
         let root = self
             .root
             .as_ref()
-            .ok_or("프로젝트 폴더를 먼저 열어 주세요")?
+            .ok_or(i18n::t("work.tasks.open_project_first"))?
             .to_string_lossy()
             .to_string();
         places::check_place(&*self.host, &self.places, &root)?;
         if self.selected_busy() {
-            return Err("작업이 진행 중이에요".into());
+            return Err(i18n::t("work.tasks.running").into());
         }
         if self.selected.is_none() {
             if self.tasks.len() >= 200 {
-                return Err("작업이 200개예요. 기존 작업을 정리해 주세요".into());
+                return Err(i18n::t("work.tasks.too_many").into());
             }
             let profile = if self.profile.is_empty() { None } else {
-                let profile = self.profiles.iter().find(|p| p.id == self.profile).ok_or("세션 프로필을 찾지 못했어요. 폴더를 다시 열어 주세요")?;
+                let profile = self.profiles.iter().find(|p| p.id == self.profile).ok_or(i18n::t("work.tasks.profile_missing"))?;
                 native_profile(profile)?;
                 Some(profile)
             };
@@ -301,7 +302,7 @@ impl Workspace {
             let kind = profile.map(|p| p.agent.as_str()).unwrap_or(&self.agent);
             let copy = may_copy && profile.map(|p| p.place == "copy").unwrap_or(self.copy_new);
             if copy && !self.copy_ok {
-                return Err("따로 복사본은 커밋이 있는 git 저장소에서만 만들 수 있어요".into());
+                return Err(i18n::t("work.tasks.copy_needs_git").into());
             }
             let id = format!("native-{}-{}", std::process::id(), now());
             self.tasks.insert(0,json!({"v":1,"id":id,"title":prompt.chars().take(28).collect::<String>(),"createdAt":now(),"agent":{"kind":kind,"cwd":root},"state":{"items":[],"status":"idle","profile":profile.map(|p|json!({"id":p.id,"name":p.name})),"mode":profile_mode.unwrap_or_else(|| if self.writable{"workspace-write".into()}else{"read-only".into()}),"changes":[],"log":[]}}));
@@ -324,7 +325,7 @@ impl Workspace {
         };
         // Before the message, for the agent only: what other tasks changed in files this one
         // read, and (for the user's own messages) what the user did lately.
-        let notices = pado_core::filenotify::preamble(&self.files.drain_notices(&id));
+        let notices = i18n::core_lines(&pado_core::filenotify::preamble(&self.files.drain_notices(&id)));
         let recent = if team.is_none() { self.recent_block() } else { String::new() };
         let space_env = self.space_env(&id);
         let task = self.tasks.iter_mut().find(|t| t["id"] == id).unwrap();
@@ -336,14 +337,14 @@ impl Workspace {
         let new_copy = task["worktree"]["state"] == "new";
         if !["claude", "codex"].contains(&kind.as_str()) && crate::acp::program(&kind).is_none() {
             return Err(
-                "이 에이전트의 네이티브 연결은 아직 없어요. 기존 기록은 보존돼요".into(),
+                i18n::t("work.tasks.no_native_link").into(),
             );
         }
         if !task["state"]["changes"]
             .as_array()
             .is_none_or(|v| v.is_empty())
         {
-            return Err("기존 변경 검토가 남은 작업은 먼저 기존 앱에서 확인해 주세요".into());
+            return Err(i18n::t("work.tasks.legacy_review").into());
         }
         append(task, text_item(&prompt, "user"));
         task["state"]["status"] = json!("starting");
@@ -375,7 +376,7 @@ impl Workspace {
                 let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
                 if let Some(p) = &prepared {
                     native_profile(&p.profile)?;
-                    if p.profile.agent != kind { return Err("프로필의 에이전트가 바뀌었어요. 새 작업으로 시작해 주세요".into()); }
+                    if p.profile.agent != kind { return Err(i18n::t("work.tasks.profile_agent_changed").into()); }
                 }
                 let first_env = profile_id.as_ref().map(|id| pado_core::profiles::env_of(&*host, id)).transpose()?.unwrap_or_default();
                 let mut task = initial_task;
@@ -385,7 +386,7 @@ impl Workspace {
                     task["worktree"] = json!({"path": made.path, "base": made.base, "state": "open", "applied": 0});
                     if !made.carried.is_empty() {
                         // Said on the copy's card: these hold settings (often keys) the agent there can read.
-                        task["worktree"]["result"] = json!({"tone": "info", "text": format!("git이 모르는 설정 파일 {}개를 복사본에 넣었어요: {}. 복사본을 지우면 함께 지워져요.", made.carried.len(), made.carried.join(", "))});
+                        task["worktree"]["result"] = json!({"tone": "info", "text": i18n::tr!("work.tasks.copied_untracked", n = made.carried.len(), v = made.carried.join(", "))});
                     }
                     task["agent"]["cwd"] = json!(made.cwd);
                     host.emit("native-copy", json!({"task": task["id"], "worktree": task["worktree"], "cwd": made.cwd}));
@@ -393,7 +394,7 @@ impl Workspace {
                 }
                 let snapshot = pado_core::checkpoint::take(&*host, &place)?;
                 if cancelled.load(Ordering::Relaxed) {
-                    return Err("시작 전에 중지됐어요".into());
+                    return Err(i18n::t("work.tasks.stopped_before_start").into());
                 }
                 // The role the work is given, kept with the task so the record can say how it went with it.
                 let role_name = prepared.as_ref().map(|p| p.profile.role.clone()).filter(|r| !r.is_empty()).or_else(|| own_role.clone().filter(|_| prepared.is_none()));
@@ -435,7 +436,7 @@ impl Workspace {
                 // The task's own ports, when it works in a copy (`space::env`).
                 let mut env = space_env;
                 if exe.contains('\'') {
-                    return Err("실행 경로에 작은따옴표가 있어요".into());
+                    return Err(i18n::t("work.tasks.quote_in_path").into());
                 }
                 // Pado's read-only chart, then the servers the user registered and left on. The
                 // chart's capability and any stored secret go by environment, never on a command
@@ -478,7 +479,7 @@ impl Workspace {
                 // The desktop tool, when asked for: one driver for this run, gone when it ends,
                 // behind the gate's relay with the desktop rules.
                 let desktop = if desktop_tool {
-                    let driver = pado_core::desktop::driver(&*host).ok_or(DESKTOP_MISSING)?;
+                    let driver = pado_core::desktop::driver(&*host).ok_or(desktop_missing())?;
                     pado_core::desktop::mark_used(&*host);
                     let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
                     Some(pado_core::gate::relayed_desktop(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, pado_core::desktop::command(&driver)))
@@ -516,7 +517,7 @@ impl Workspace {
                     Some((program, _)) => agent_exe(program),
                     None => agent::on_path(kind.as_str()),
                 }
-                .ok_or(format!("{} CLI를 먼저 설치하고 로그인해 주세요", crate::acp::label(&kind)))?;
+                .ok_or(i18n::tr!("work.tasks.install_first", v = crate::acp::label(&kind)))?;
                 // The turn's state is in place before the agent's first line can arrive.
                 if acp.is_some() {
                     host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty()).or(own_model.as_ref().filter(|_| prepared.is_none()))}));
@@ -536,7 +537,7 @@ impl Workspace {
                 )?;
                 if cancelled.load(Ordering::Relaxed) {
                     agent::kill(&state, &run);
-                    return Err("중지됐어요".into());
+                    return Err(i18n::t("work.tasks.stopped").into());
                 }
                 let message = if acp.is_some() {
                     crate::acp::initialize()
@@ -587,7 +588,7 @@ impl Workspace {
             let tokens = &t["state"]["tokens"];
             Some(SessionCard {
                 n: i + 1,
-                title: t["title"].as_str().unwrap_or("작업").chars().take(60).collect(),
+                title: t["title"].as_str().unwrap_or(i18n::t("ui.memory.kind.task")).chars().take(60).collect(),
                 kind: t["agent"]["kind"].as_str().unwrap_or("").to_string(),
                 status: if self.pending.as_ref().is_some_and(|p| p["run"].as_str().is_some_and(|run| self.runs.get(run).is_some_and(|(owner, _)| *owner == id))) { "waiting".into() } else if self.busy.contains_key(&id) { "running".into() } else { t["state"]["status"].as_str().filter(|s| *s == "error").unwrap_or("idle").to_string() },
                 profile: t["state"]["profile"]["name"].as_str().unwrap_or("").to_string(),
@@ -617,10 +618,10 @@ impl Workspace {
         let chosen: Vec<usize> = cards.iter().filter(|c| c.chosen).map(|c| c.n).collect();
         let (to, text) = pado_board::rules::route(&text, &numbers, &chosen);
         if text.is_empty() {
-            return Err("보낼 말을 적어 주세요".into());
+            return Err(i18n::t("work.tasks.send.empty").into());
         }
         if to.is_empty() {
-            return Err("보낼 세션을 고르거나 @번호로 적어 주세요 (예: @2 테스트 돌려 줘)".into());
+            return Err(i18n::t("work.tasks.send.choose").into());
         }
         let (mut sent, mut waiting, mut failed) = (vec![], vec![], vec![]);
         for n in to {
@@ -632,12 +633,12 @@ impl Workspace {
             }
         }
         if !failed.is_empty() {
-            return Err(format!("보내지 못했어요. {}", failed.join(" / ")));
+            return Err(i18n::tr!("work.tasks.send.failed", v = failed.join(" / ")));
         }
         Ok(match (sent.is_empty(), waiting.is_empty()) {
-            (false, true) => format!("{}에 보냈어요", sent.join(", ")),
-            (true, false) => format!("{}은(는) 일하는 중이라 차례 뒤에 전해요", waiting.join(", ")),
-            _ => format!("{}에 보냈고, {}은(는) 차례 뒤에 전해요", sent.join(", "), waiting.join(", ")),
+            (false, true) => i18n::tr!("work.tasks.send.sent", v = sent.join(", ")),
+            (true, false) => i18n::tr!("work.tasks.send.queued", v = waiting.join(", ")),
+            _ => i18n::tr!("work.tasks.send.both", v = sent.join(", "), v2 = waiting.join(", ")),
         })
     }
     /// Sends to one session without leaving the one on screen. True when it was put in line
@@ -645,12 +646,12 @@ impl Workspace {
     pub(super) fn tell(&mut self, id: &str, text: &str) -> Result<bool, String> {
         if self.busy.contains_key(id) {
             if text.len() > 16000 {
-                return Err("요청을 16000바이트 안으로 적어 주세요".into());
+                return Err(i18n::t("work.tasks.send.too_long").into());
             }
-            let task = self.tasks.iter_mut().find(|t| t["id"] == id).ok_or("세션이 없어요")?;
+            let task = self.tasks.iter_mut().find(|t| t["id"] == id).ok_or(i18n::t("work.tasks.send.no_session"))?;
             let mut queue = task["state"]["queued"].as_array().cloned().unwrap_or_default();
             if queue.len() >= MAX_QUEUED {
-                return Err(format!("기다리는 말이 이미 {MAX_QUEUED}개예요"));
+                return Err(i18n::tr!("work.tasks.send.queue_full", MAX_QUEUED = MAX_QUEUED));
             }
             queue.push(json!(text));
             task["state"]["queued"] = json!(queue);
@@ -684,19 +685,19 @@ impl Workspace {
         task["state"]["queued"] = if queue.is_empty() { Value::Null } else { json!(queue) };
         let shown = std::mem::replace(&mut self.selected, Some(id.to_string()));
         if let Err(error) = self.send(next.as_str().unwrap_or("").to_string()) {
-            self.error = format!("기다리던 말을 보내지 못했어요. {error}");
+            self.error = i18n::tr!("work.tasks.send.queue_failed", error = error);
         }
         self.selected = shown;
     }
     /// The files the leftover copies hold that were never brought in.
     pub fn leftover_files(&self) -> Vec<String> {
-        self.leftovers.iter().filter(|(path, _)| places::in_copies(&*self.host, path)).flat_map(|(path, _)| pado_core::worktree::unapplied(path).unwrap_or_else(|_| vec!["(확인하지 못함)".into()])).collect()
+        self.leftovers.iter().filter(|(path, _)| places::in_copies(&*self.host, path)).flat_map(|(path, _)| pado_core::worktree::unapplied(path).unwrap_or_else(|_| vec![i18n::t("work.tasks.unchecked").into()])).collect()
     }
     /// Settles the copies earlier runs left behind: their work is brought into the open folder
     /// (uncommitted) and they go, or with `keep` false they just go. **Throwing work away is done
     /// only after the system's own dialog** (`Editor::drop_leftovers_dialog`).
     pub fn settle_leftovers(&mut self, keep: bool) -> Result<(), String> {
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         places::check_place(&*self.host, &self.places, &root)?;
         let copies = std::mem::take(&mut self.leftovers);
         let host = self.host.clone();
@@ -714,13 +715,13 @@ impl Workspace {
                 }
             }
             let (text, problem) = if !failed.is_empty() {
-                (format!("일부를 처리하지 못했어요: {}", failed.join(" / ").chars().take(400).collect::<String>()), true)
+                (i18n::tr!("work.tasks.apply.partial", v = failed.join(" / ").chars().take(400).collect::<String>()), true)
             } else if !conflicts.is_empty() {
-                (format!("{files}개 파일을 가져왔어요. 충돌 표시가 생긴 파일을 확인해 주세요: {}", conflicts.iter().take(20).cloned().collect::<Vec<_>>().join(", ")), true)
+                (i18n::tr!("work.tasks.apply.conflicts", files = files, v = conflicts.iter().take(20).cloned().collect::<Vec<_>>().join(", ")), true)
             } else if keep {
-                (format!("{files}개 파일을 원래 폴더에 가져왔어요. 커밋은 하지 않았어요."), false)
+                (i18n::tr!("work.tasks.apply.done", files = files), false)
             } else {
-                ("지난 복사본을 지웠어요.".to_string(), false)
+                (i18n::t("work.tasks.apply.removed").to_string(), false)
             };
             host.emit("native-leftovers", json!({"root": root, "text": text, "problem": problem, "again": !failed.is_empty()}));
         });
@@ -728,14 +729,14 @@ impl Workspace {
     }
     /// A task's copy: (the open folder, the copy, where the next apply starts, where its agent works).
     pub(super) fn copy_of(&self, id: &str) -> Result<(String, String, String, String), String> {
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         places::check_place(&*self.host, &self.places, &root)?;
-        let task = self.tasks.iter().find(|t| t["id"] == id).ok_or("작업을 찾지 못했어요")?;
+        let task = self.tasks.iter().find(|t| t["id"] == id).ok_or(i18n::t("work.tasks.not_found"))?;
         let w = &task["worktree"];
-        let (Some(path), Some(base)) = (w["path"].as_str(), w["base"].as_str()) else { return Err("이 작업에는 복사본이 없어요".into()) };
+        let (Some(path), Some(base)) = (w["path"].as_str(), w["base"].as_str()) else { return Err(i18n::t("work.tasks.no_copy").into()) };
         // Applying reads it and removing deletes it, so only ever one of the tasks' own copies.
         if w["state"] != "open" || !places::in_copies(&*self.host, path) {
-            return Err("이 작업의 복사본을 쓸 수 없어요".into());
+            return Err(i18n::t("work.tasks.copy_unusable").into());
         }
         Ok((root, path.into(), base.into(), task["agent"]["cwd"].as_str().unwrap_or(path).into()))
     }
@@ -759,7 +760,7 @@ impl Workspace {
     /// `item`: the board item this closes, whose commit and copy are dealt with once it is in.
     pub(super) fn bring_copy(&mut self, id: &str, item: Option<&str>) -> Result<(), String> {
         if self.busy.contains_key(id) {
-            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+            return Err(i18n::t("work.tasks.stop_first").into());
         }
         let (root, path, base, _) = self.copy_of(id)?;
         self.patch_copy(id, json!({"state": "applying", "result": null}));
@@ -777,7 +778,7 @@ impl Workspace {
     pub fn copy_waiting(&self, id: &str) -> Vec<String> {
         match self.copy_of(id) {
             // If the copy can't be read, say there is something rather than lose it silently.
-            Ok((_, path, ..)) => pado_core::worktree::unapplied(&path).unwrap_or_else(|_| vec!["(확인하지 못함)".into()]),
+            Ok((_, path, ..)) => pado_core::worktree::unapplied(&path).unwrap_or_else(|_| vec![i18n::t("work.tasks.unchecked").into()]),
             Err(_) => vec![],
         }
     }
@@ -786,7 +787,7 @@ impl Workspace {
     /// (`Editor::remove_copy_dialog`).
     pub fn remove_copy(&mut self, id: &str) -> Result<(), String> {
         if self.busy.contains_key(id) {
-            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+            return Err(i18n::t("work.tasks.stop_first").into());
         }
         let (root, path, _, cwd) = self.copy_of(id)?;
         // Changes nobody brought in go with the copy: that work was not wanted.
@@ -802,15 +803,15 @@ impl Workspace {
     }
     pub fn remove_task(&mut self, id: &str) -> Result<(), String> {
         if self.busy.contains_key(id) {
-            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+            return Err(i18n::t("work.tasks.stop_first").into());
         }
         if self.tasks.iter().any(|t| t["id"] == id && matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "trying"))) {
-            return Err("이 작업의 복사본이 남아 있어요. 먼저 가져오거나 복사본을 지워 주세요".into());
+            return Err(i18n::t("work.tasks.copy_left").into());
         }
         let root = self
             .root
             .as_ref()
-            .ok_or("폴더 없음")?
+            .ok_or(i18n::t("work.tasks.no_folder"))?
             .to_string_lossy()
             .to_string();
         // Its questions are answered "no" and what it was told not to ask again is forgotten.
@@ -827,7 +828,7 @@ impl Workspace {
     /// The gate's questions waiting for the user, oldest first, each with the task it is about.
     pub fn gate_asks(&self) -> Vec<(pado_core::gate::Report, String)> {
         pado_core::gate::pending_all(&self.gate).into_iter().map(|report| {
-            let title = self.tasks.iter().find(|t| t["id"].as_str() == report.space.as_deref()).and_then(|t| t["title"].as_str()).unwrap_or("작업").chars().take(40).collect();
+            let title = self.tasks.iter().find(|t| t["id"].as_str() == report.space.as_deref()).and_then(|t| t["title"].as_str()).unwrap_or(i18n::t("ui.memory.kind.task")).chars().take(40).collect();
             (report, title)
         }).collect()
     }
@@ -848,10 +849,10 @@ impl Workspace {
     /// Starts the item a lead asked a worker for, from the board as it is on disk: the lead may
     /// have added the item over MCP since the board was read.
     fn start_requested_worker(&mut self, item: &str) -> Result<(), String> {
-        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let root = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
         self.board = board::board_load(&*self.host, &self.places, root)?.board;
         if !self.board.items.iter().any(|i| i.id == item && i.status == "todo") {
-            return Err(format!("요청한 일 {item}은(는) 지금 시작할 수 있는 상태가 아니에요"));
+            return Err(i18n::tr!("work.tasks.item_not_ready", item = item));
         }
         self.assign(item)
     }
@@ -866,16 +867,16 @@ impl Workspace {
         let named = ["file_path", "path", "notebook_path"].into_iter().find_map(|key| request["input"][key].as_str()).map(PathBuf::from).filter(|p| p.is_absolute());
         Some(Asking {
             task: id.clone(),
-            title: task["title"].as_str().unwrap_or("작업").chars().take(40).collect(),
+            title: task["title"].as_str().unwrap_or(i18n::t("ui.memory.kind.task")).chars().take(40).collect(),
             selected: self.selected.as_deref() == Some(id.as_str()),
             place: named.map(|path| path_place(&path, self.root.as_deref(), copy.as_deref())),
             behind: self.permissions.len(),
         })
     }
     pub fn permission(&mut self, allow: bool) -> Result<(), String> {
-        let p = self.pending.take().ok_or("기다리는 권한 요청이 없어요")?;
+        let p = self.pending.take().ok_or(i18n::t("work.tasks.no_permission_request"))?;
         self.pending = self.permissions.pop_front();
-        let run = p["run"].as_str().ok_or("작업 id 없음")?;
+        let run = p["run"].as_str().ok_or(i18n::t("work.tasks.no_task_id"))?;
         // How long the question waited is kept with the task and left out of its working time.
         if let (Some(asked), Some((task_id, _))) = (p["asked"].as_u64(), self.runs.get(run)) {
             if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == task_id.as_str()) {
@@ -890,7 +891,7 @@ impl Workspace {
         let response = if allow {
             json!({"behavior":"allow","updatedInput":p["input"]})
         } else {
-            json!({"behavior":"deny","message":"사용자가 거부했어요"})
+            json!({"behavior":"deny","message":i18n::t("work.tasks.user_denied")})
         };
         agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":p["request_id"],"response":response}}).to_string())
     }
@@ -913,7 +914,7 @@ impl Workspace {
             use std::sync::mpsc::TryRecvError;
             let done = match came {
                 Ok(done) => Some(done),
-                Err(TryRecvError::Disconnected) => Some(Err("찾다가 멈췄어요. 다시 해 주세요.".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(i18n::t("work.tasks.search_stopped").into())),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(done) = done {
@@ -933,7 +934,7 @@ impl Workspace {
             use std::sync::mpsc::TryRecvError;
             let done = match came {
                 Ok(done) => Some(done),
-                Err(TryRecvError::Disconnected) => Some(Err("스킬을 받아 오다 멈췄어요. 다시 해 주세요.".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(i18n::t("work.tasks.skill_fetch_stopped").into())),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(done) = done {
@@ -988,21 +989,21 @@ impl Workspace {
                     if result.is_ok() {
                         self.planning = self.selected.clone();
                         if let Some(task) = self.tasks.iter_mut().find(|t| t["id"].as_str() == self.selected.as_deref()) {
-                            task["title"] = json!(format!("계획: {}", p["goal"].as_str().unwrap_or("").chars().take(24).collect::<String>()));
+                            task["title"] = json!(i18n::tr!("work.tasks.plan_title", v = p["goal"].as_str().unwrap_or("").chars().take(24).collect::<String>()));
                         }
                     } else { self.selected = selected; self.error = result.unwrap_err(); }
-                } else { self.error = format!("계획 안내문을 만들지 못했어요: {}", p["error"]); }
+                } else { self.error = i18n::tr!("work.tasks.plan_prompt_failed", v = p["error"]); }
                 continue;
             }
             if event == "native-share" {
                 self.share_pending = false;
                 let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
                 if p["stamp"].as_str() != Some(&stamp) {
-                    self.error = "나누는 동안 작업판이 바뀌었어요. 다시 나눠 주세요".into();
+                    self.error = i18n::t("work.tasks.share_changed").into();
                     continue;
                 }
                 if let Some(error) = p["error"].as_str() {
-                    self.error = format!("일을 나누지 못했어요: {error}");
+                    self.error = i18n::tr!("work.tasks.share_failed", error = error);
                     continue;
                 }
                 let title = |id: &str| self.board.items.iter().find(|i| i.id == id).map(|i| i.title.clone()).unwrap_or_default();
@@ -1014,8 +1015,8 @@ impl Workspace {
                         return Some((id.to_string(), title(id), agent.to_string(), code.to_string()));
                     }
                     // The next agent is told what it starts from, and so is the user before it starts.
-                    let note = format!("주의: 앞서 다른 에이전트가 이 일을 하다 오류로 멈췄어요. 그때 바뀐 파일이 그대로 남아 있어요: {}. 그 변경을 먼저 읽고, 이어서 쓸지 고쳐 쓸지 판단해 주세요.", left.join(", "));
-                    Some((id.to_string(), format!("{} (앞선 에이전트가 고치다 만 파일 {}개)", title(id), left.len()), agent.to_string(), format!("{note}\n\n{code}")))
+                    let note = i18n::tr!("work.tasks.resume_note", v = left.join(", "));
+                    Some((id.to_string(), i18n::tr!("work.tasks.resume_title", title = title(id), n = left.len()), agent.to_string(), format!("{note}\n\n{code}")))
                 }).collect();
                 let held = p["result"]["held"].as_array().into_iter().flatten().filter_map(|h| Some((title(h["id"].as_str()?), h["why"].as_str()?.to_string()))).collect();
                 self.share = Some(ShareOut { stamp, given, held });
@@ -1033,11 +1034,11 @@ impl Workspace {
                 self.plan_pending = false;
                 let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
                 if p["stamp"].as_str() != Some(&stamp) {
-                    if p["assign"].is_string() { self.error = "검사하는 동안 작업판이 바뀌었어요. 다시 넘겨 주세요".into(); }
+                    if p["assign"].is_string() { self.error = i18n::t("work.tasks.assign_changed").into(); }
                     continue;
                 }
                 self.plan_stamp = stamp;
-                if let Some(error) = p["error"].as_str() { self.error = format!("계획을 검사하지 못했어요: {error}"); continue; }
+                if let Some(error) = p["error"].as_str() { self.error = i18n::tr!("work.tasks.plan_check_failed", error = error); continue; }
                 self.plan_problems = p["result"]["problems"].as_array().cloned().unwrap_or_default();
                 if let Some(id) = p["assign"].as_str() {
                     if let Some(stop) = p["result"]["stop"].as_str() { self.error = stop.into(); }
@@ -1119,7 +1120,7 @@ impl Workspace {
                 continue;
             }
             if event == "native-storage-auto" {
-                self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
+                self.cleaned = i18n::tr!("work.tasks.cleaned_start", v = p["profiles"].as_u64().unwrap_or(0), v2 = crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
                 continue;
             }
             if event == "native-turn-tests" {
@@ -1226,7 +1227,7 @@ impl Workspace {
                 self.storage = Some((serde_json::from_value(p["parts"].clone()).unwrap_or_default(), serde_json::from_value(p["plan"].clone()).unwrap_or_default()));
                 self.storage_folders = serde_json::from_value(p["folders"].clone()).unwrap_or_default();
                 if let Ok(done) = serde_json::from_value::<pado_core::storage::Cleaned>(p["cleaned"].clone()) {
-                    self.cleaned = format!("{}개를 지워 {} 비웠어요.{}", done.removed, crate::native_ui::size_text(done.bytes), if done.kept.is_empty() { String::new() } else { format!(" 쓰는 중이라 남긴 것 {}개.", done.kept.len()) });
+                    self.cleaned = i18n::tr!("work.tasks.cleaned", removed = done.removed, v = crate::native_ui::size_text(done.bytes), v2 = if done.kept.is_empty() { String::new() } else { i18n::tr!("work.tasks.cleaned_kept", n = done.kept.len()) });
                 }
                 if let Some(error) = p["error"].as_str() {
                     self.error = error.into();
@@ -1255,7 +1256,7 @@ impl Workspace {
                 if let Some(item) = p["item"].as_str().and_then(|id| self.board.items.iter_mut().find(|i| i.id == id)) {
                     match (p["commit"].as_str(), p["error"].as_str()) {
                         (Some(commit), _) => item.commit = commit.chars().take(40).collect(),
-                        (_, Some(error)) => item.reason = format!("커밋하지 못했어요: {}", error.chars().take(300).collect::<String>()),
+                        (_, Some(error)) => item.reason = i18n::tr!("work.tasks.commit_failed", v = error.chars().take(300).collect::<String>()),
                         _ => {}
                     }
                 }
@@ -1299,7 +1300,7 @@ impl Workspace {
                 let reviewer = self.flow.cross_review.clone();
                 let said: Option<Result<Vec<pado_board::scoring::Finding>, String>> = match p["review"]["state"].as_str() {
                     Some("done") => Some(Ok(pado_board::check::review_findings(&reviewer, p["review"]["answer"].as_str().unwrap_or("")))),
-                    Some(_) => Some(Err(p["review"]["message"].as_str().unwrap_or("알 수 없는 오류").to_string())),
+                    Some(_) => Some(Err(p["review"]["message"].as_str().unwrap_or(i18n::t("work.tasks.unknown_error")).to_string())),
                     None => None,
                 };
                 let review_arg = || said.as_ref().map(|r| r.as_ref().map(Vec::as_slice).map_err(String::as_str));
@@ -1319,7 +1320,7 @@ impl Workspace {
                         if can_review && past_tests {
                             ask_review = true;
                             if let Some(slot) = self.board.items.iter_mut().find(|i| i.id == item.id) {
-                                slot.reason = format!("{}가 변경을 검토하는 중이에요…", if reviewer == "codex" { "Codex" } else { "Claude Code" });
+                                slot.reason = i18n::tr!("work.tasks.reviewing", v = if reviewer == "codex" { "Codex" } else { "Claude Code" });
                             }
                             continue;
                         }
@@ -1333,16 +1334,16 @@ impl Workspace {
                         let mine: Vec<&(String, String, bool)> = breaches.iter().filter(|b| b.0 == item.id).collect();
                         if settled.status == pado_board::Status::Review {
                             for (i, (_, text, _)) in mine.iter().enumerate().take(5) {
-                                settled.signals.insert(i, format!("주의: {}", text.chars().take(190).collect::<String>()));
+                                settled.signals.insert(i, i18n::tr!("work.tasks.signal_caution", v = text.chars().take(190).collect::<String>()));
                             }
                             if mine.iter().any(|b| b.2) {
-                                settled.reason = "다른 일이 쓰고 있는 선언을 바꿨어요. 아래 '먼저 볼 곳'을 확인해 주세요.".into();
+                                settled.reason = i18n::t("work.tasks.contract_changed").into();
                                 settled.stopped = Some(pado_board::Stage::Danger);
                             }
                             settled.signals.truncate(10);
                         }
                         if let Some(error) = p["error"].as_str() {
-                            settled.signals.insert(0, format!("주의: 바뀐 파일을 읽지 못했어요 ({})", error.chars().take(120).collect::<String>()));
+                            settled.signals.insert(0, i18n::tr!("work.tasks.signal_unread", v = error.chars().take(120).collect::<String>()));
                         }
                         if let (Ok(settled), Some(slot)) = (recast::<_, board::Item>(&settled), self.board.items.iter_mut().find(|i| i.id == item.id)) {
                             *slot = settled;
@@ -1380,7 +1381,7 @@ impl Workspace {
                         if let Some(item) = self.board.items.iter_mut().find(|i| i.id == item) {
                             item.status = "review".into();
                             item.waiting = now();
-                            item.reason = format!("돌려보내지 못했어요 ({error}). {}", item.reason);
+                            item.reason = i18n::tr!("work.tasks.return_failed", error = error, reason = item.reason);
                         }
                     }
                 }
@@ -1415,14 +1416,14 @@ impl Workspace {
                 if let Some(run) = self.flow_run.as_mut() {
                     let step = &p["step"];
                     if !step.is_null() && run.steps.len() < 200 {
-                        let how = match step["status"].as_str() { Some("ok") => "됨".to_string(), Some("refused") => "허락하지 않음".to_string(), Some("failed") => format!("실패: {}", short(&step["error"], 200)), _ => String::new() };
+                        let how = match step["status"].as_str() { Some("ok") => i18n::t("work.tasks.flow.step_ok").to_string(), Some("refused") => i18n::t("work.tasks.flow.step_refused").to_string(), Some("failed") => i18n::tr!("work.tasks.flow.step_failed", short = short(&step["error"], 200)), _ => String::new() };
                         run.steps.push(format!("{}. {}{}", step["n"].as_u64().unwrap_or(0), short(&step["what"], 200), if how.is_empty() { String::new() } else { format!(" · {how}") }));
                     } else if let Some(error) = p["error"].as_str() {
                         run.done = Some((false, error.chars().take(600).collect()));
                     } else if !p["done"].is_null() {
                         let done = &p["done"];
                         let ok = done["ok"] == true;
-                        let said = if ok { let result = short(&done["result"], 600); if result.is_empty() { format!("{}단계를 마쳤어요.", done["steps"].as_u64().unwrap_or(0)) } else { format!("{}단계를 마쳤어요 · 결과: {result}", done["steps"].as_u64().unwrap_or(0)) } } else if done["refused"] == true { format!("멈췄어요: {}", short(&done["error"], 400)) } else { format!("{}번째 단계에서 실패했어요: {}", done["failedStep"].as_u64().unwrap_or(0), short(&done["error"], 400)) };
+                        let said = if ok { let result = short(&done["result"], 600); if result.is_empty() { i18n::tr!("work.tasks.flow.done", v = done["steps"].as_u64().unwrap_or(0)) } else { i18n::tr!("work.tasks.flow.done_result", v = done["steps"].as_u64().unwrap_or(0), result = result) } } else if done["refused"] == true { i18n::tr!("work.tasks.flow.stopped", short = short(&done["error"], 400)) } else { i18n::tr!("work.tasks.flow.failed_at", v = done["failedStep"].as_u64().unwrap_or(0), short = short(&done["error"], 400)) };
                         run.done = Some((ok, said));
                     }
                 }
@@ -1447,7 +1448,7 @@ impl Workspace {
                     (Some(kind), None) => {
                         let models: Vec<(String, String)> = serde_json::from_value(p["models"].clone()).unwrap_or_default();
                         if models.is_empty() {
-                            self.error = "에이전트가 모델 목록을 알려 주지 않았어요".into();
+                            self.error = i18n::t("work.tasks.no_models").into();
                         } else {
                             self.agent_models.insert(kind.into(), models);
                         }
@@ -1495,15 +1496,15 @@ impl Workspace {
                 let Some(id) = p["task"].as_str().map(str::to_string) else { continue };
                 self.candidates_stale = true;
                 let patch = match p["error"].as_str() {
-                    Some(error) => json!({"state": "open", "result": {"tone": "error", "text": format!("가져오지 못했어요: {error}")}}),
+                    Some(error) => json!({"state": "open", "result": {"tone": "error", "text": i18n::tr!("work.tasks.apply.failed", error = error)}}),
                     None => {
                         let (files, conflicts) = (p["files"].as_array().map_or(0, Vec::len), p["conflicts"].as_array().cloned().unwrap_or_default());
                         let result = if files == 0 {
-                            json!({"tone": "info", "text": "가져올 변경이 없어요."})
+                            json!({"tone": "info", "text": i18n::t("work.tasks.apply.nothing")})
                         } else if !conflicts.is_empty() {
-                            json!({"tone": "error", "text": format!("{files}개 파일을 가져왔어요. 폴더에서도 바뀐 {}개 파일에 충돌 표시가 생겼으니 확인해 주세요: {}", conflicts.len(), conflicts.iter().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", "))})
+                            json!({"tone": "error", "text": i18n::tr!("work.tasks.apply.folder_conflicts", files = files, n = conflicts.len(), v = conflicts.iter().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", "))})
                         } else {
-                            json!({"tone": "info", "text": format!("{files}개 파일을 원래 폴더에 가져왔어요. 커밋은 하지 않았어요.")})
+                            json!({"tone": "info", "text": i18n::tr!("work.tasks.apply.done", files = files)})
                         };
                         let applied = self.tasks.iter().find(|t| t["id"] == *id).and_then(|t| t["worktree"]["applied"].as_u64()).unwrap_or(0) + u64::from(files > 0);
                         json!({"state": "open", "base": p["base"], "result": result, "applied": applied})
@@ -1519,9 +1520,9 @@ impl Workspace {
                 if let Some(item) = p["item"].as_str().map(str::to_string) {
                     let conflicts: Vec<&str> = p["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).take(20).collect();
                     if let Some(error) = p["error"].as_str() {
-                        self.copy_trouble(&item, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {}", error.chars().take(300).collect::<String>()));
+                        self.copy_trouble(&item, i18n::tr!("work.tasks.board_apply_failed", v = error.chars().take(300).collect::<String>()));
                     } else if !conflicts.is_empty() {
-                        self.copy_trouble(&item, format!("복사본을 가져오다 폴더에서도 바뀐 파일에 충돌 표시가 생겼어요. 폴더에서 고친 뒤 다시 완료해 주세요: {}", conflicts.join(", ")));
+                        self.copy_trouble(&item, i18n::tr!("work.tasks.board_apply_conflicts", v = conflicts.join(", ")));
                     } else {
                         let commits = self.board.commit && self.board.items.iter().any(|i| i.id == item && i.commit.is_empty() && i.changed.iter().any(|f| !f.starts_with('/') && !f.contains(':')));
                         self.commit_item(&item);
@@ -1620,8 +1621,8 @@ impl Workspace {
                             Step::Done { stop, usage } => {
                                 add_usage(task, &usage);
                                 match stop.as_str() {
-                                    "refusal" => append(task, text_item("에이전트가 이 요청을 거절했어요.", "notice")),
-                                    "max_tokens" | "max_turn_requests" => append(task, text_item("한도에 닿아 중간에 멈췄어요. 이어서 말하면 계속해요.", "notice")),
+                                    "refusal" => append(task, text_item(i18n::t("work.tasks.refused"), "notice")),
+                                    "max_tokens" | "max_turn_requests" => append(task, text_item(i18n::t("work.tasks.limit_stopped"), "notice")),
                                     _ => {}
                                 }
                                 // The turn is over; the agent's process is ended, which closes the run.
@@ -1662,7 +1663,7 @@ impl Workspace {
                 {
                     let ask = json!({"run":run,"request_id":message["request_id"],"tool":message["request"]["tool_name"],"input":message["request"]["input"],"asked":now()});
                     if self.permissions.len() >= 32 || ask["input"].to_string().len() > 128 * 1024 {
-                        let _=agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":{"behavior":"deny","message":"권한 요청 대기 한도 초과"}}}).to_string());
+                        let _=agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":{"behavior":"deny","message":i18n::t("work.tasks.permission_timeout")}}}).to_string());
                     } else if self.pending.is_none() {
                         self.pending = Some(ask);
                     } else {
@@ -1711,10 +1712,10 @@ impl Workspace {
                         task,
                         text_item(
                             // A stop the user asked for is said as that, not as an empty error.
-                            Some("멈췄어요.").filter(|_| stopped)
+                            Some(i18n::t("work.tasks.stopped_dot")).filter(|_| stopped)
                                 .or(p["error"].as_str().filter(|e| !e.trim().is_empty()))
                                 .or(p["stderr"].as_str().filter(|e| !e.trim().is_empty()))
-                                .unwrap_or("에이전트 실행 오류"),
+                                .unwrap_or(i18n::t("work.tasks.agent_error")),
                             "notice",
                         ),
                     );
@@ -1724,7 +1725,7 @@ impl Workspace {
                     let snapshot = task.clone();
                     if let Some(root) = self.root.as_ref() { if let Err(error) = save(&*self.host, &root.to_string_lossy(), &snapshot) { self.error = error; } }
                     self.planning = None;
-                    let result = if failed || stopped { Err("계획 세우기가 멈췄어요. 작업판은 그대로예요".into()) } else { planned_items(&answer, self.board.items.len(), now()).map(|items| self.board.items.extend(items)) };
+                    let result = if failed || stopped { Err(i18n::t("work.tasks.plan_stopped").into()) } else { planned_items(&answer, self.board.items.len(), now()).map(|items| self.board.items.extend(items)) };
                     if let Err(error) = result { self.error = error; }
                     if let Err(error) = self.save_board() { self.error = error; }
                     continue;
@@ -1753,10 +1754,10 @@ impl Workspace {
                         }
                         item.status = "blocked".into();
                         item.stopped = "work".into();
-                        item.reason = "에이전트가 오류로 멈췄어요. 대화에서 무슨 일인지 확인해 주세요.".into();
+                        item.reason = i18n::t("work.tasks.agent_failed").into();
                     } else {
                         // What it changed is read off the folder first; the item is judged when that arrives.
-                        item.reason = if run_tests && item.tests { "테스트를 돌리고 바뀐 파일을 확인하는 중이에요…" } else { "바뀐 파일을 확인하는 중이에요…" }.into();
+                        item.reason = if run_tests && item.tests { i18n::t("work.tasks.checking_tests") } else { i18n::t("work.tasks.checking") }.into();
                         waiting = true;
                     }
                 }
@@ -1821,7 +1822,7 @@ impl Workspace {
                             };
                             let changed = match snapshot {
                                 Some(snapshot) => pado_core::checkpoint::diff(&*host, &place_text, &snapshot).map(|c| c.into_iter().take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()),
-                                None => Err("이 작업에는 시작할 때의 기록이 없어요".into()),
+                                None => Err(i18n::t("work.tasks.no_start_record").into()),
                             };
                             let before_tree = snapshot_for_read.clone();
                             let (changed, error) = match changed {

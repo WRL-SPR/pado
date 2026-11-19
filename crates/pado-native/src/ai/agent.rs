@@ -3,6 +3,7 @@
 //! conversation kept for the next ones, read-only: it may not write, run or ask for anything (each
 //! such request is turned down unasked), and only the words it answers with are used. Left alone
 //! for a while, it is stopped.
+use crate::i18n;
 use std::{
     io::{BufRead, Write},
     sync::{
@@ -48,7 +49,7 @@ impl Agent {
     pub fn ask(&self, prompt: String) -> Receiver<Result<String, String>> {
         let (send, receive) = mpsc::channel();
         if let Err(mpsc::SendError((_, send))) = self.asks.send((prompt, send)) {
-            let _ = send.send(Err("에이전트가 끝났어요".into()));
+            let _ = send.send(Err(i18n::t("editor.ai.agent_ended").into()));
         }
         receive
     }
@@ -64,7 +65,7 @@ fn serve(exe: String, args: Vec<String>, cwd: std::path::PathBuf, asks: Receiver
         Ok(child) => child,
         Err(error) => {
             while let Ok((_, reply)) = asks.recv_timeout(Duration::from_millis(10)) {
-                let _ = reply.send(Err(format!("에이전트를 시작하지 못했어요: {error}")));
+                let _ = reply.send(Err(i18n::tr!("ai.agent.start_failed", error = error)));
             }
             return;
         }
@@ -85,9 +86,9 @@ fn serve(exe: String, args: Vec<String>, cwd: std::path::PathBuf, asks: Receiver
     let cwd = cwd.to_string_lossy().into_owned();
     let mut session = None;
     while let Ok((prompt, reply)) = asks.recv_timeout(IDLE) {
-        let mut send = |line: String| writeln!(input, "{line}").and_then(|_| input.flush()).map_err(|_| "에이전트가 끝났어요".to_string());
+        let mut send = |line: String| writeln!(input, "{line}").and_then(|_| input.flush()).map_err(|_| i18n::t("editor.ai.agent_ended").to_string());
         let answer = turn(&mut send, &lines, &mut session, prompt, &cwd, ANSWER_WAIT);
-        let gone = answer.as_ref().err().is_some_and(|e| e.contains("끝났어요"));
+        let gone = answer.as_ref().err().is_some_and(|e| e == i18n::t("editor.ai.agent_ended"));
         let _ = reply.send(answer);
         if gone {
             break;
@@ -113,14 +114,14 @@ pub fn turn(send: &mut dyn FnMut(String) -> Result<(), String>, lines: &Receiver
     let mut text = String::new();
     loop {
         let msg = lines.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => format!("에이전트가 {}초 안에 답하지 않았어요", wait.as_secs()),
-            mpsc::RecvTimeoutError::Disconnected => "에이전트가 끝났어요".to_string(),
+            mpsc::RecvTimeoutError::Timeout => i18n::tr!("ai.agent.timeout", as_secs = wait.as_secs()),
+            mpsc::RecvTimeoutError::Disconnected => i18n::t("editor.ai.agent_ended").to_string(),
         })?;
         // The conversation is opened here with the folder written out: this program is not
         // started through pado-core, which fills it in for a task.
         if run.stage == Stage::Init && msg["id"] == 1 && msg["method"].is_null() {
             if !msg["error"].is_null() {
-                return Err(format!("에이전트와 연결하지 못했어요: {}", msg["error"]["message"].as_str().unwrap_or("")));
+                return Err(i18n::tr!("ai.agent.connect_failed", v = msg["error"]["message"].as_str().unwrap_or("")));
             }
             send(acp::open_to_ask(cwd))?;
             run.stage = Stage::Session;
