@@ -574,6 +574,7 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
+        self.keep_layout();
         if self.finder.as_mut().is_some_and(|f| f.poll()) {
             if let Some(back) = self.search_next {
                 if let Some(f) = self.finder.as_mut().filter(|f| f.content.as_ref().is_some_and(|s| !s.waiting())) {
@@ -974,7 +975,7 @@ impl Editor {
             self.note = "저장하지 않은 파일이 있어요. 저장하거나 변경을 버린 뒤 종료해 주세요".into();
             cx.notify();
             false
-        } else { true }
+        } else { self.flush_layout(); true }
     }
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
@@ -1470,6 +1471,7 @@ impl Editor {
             Ok(()) => {
                 let path = path.clone();
                 self.stamp(&path);
+                self.note_saved(&path);
                 let path = &path;
                 self.buffer.saved();
                 if self.armed.as_ref() == Some(path) {
@@ -2799,7 +2801,7 @@ fn main() {
                         }
                         None => {}
                     }
-                    match workspace::Workspace::new(editor.tree.as_ref().map(|t| t.root().to_path_buf())) { Ok(mut w) => {theme::load(&w.host.data);w.restore_layout();editor.workspace = Some(w)}, Err(e) => editor.note = e.into() }
+                    match workspace::Workspace::new(editor.tree.as_ref().map(|t| t.root().to_path_buf())) { Ok(w) => {theme::load(&w.host.data);editor.workspace = Some(w);editor.restore_layout(cx)}, Err(e) => editor.note = e.into() }
                     editor
                 })
             })

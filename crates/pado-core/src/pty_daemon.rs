@@ -156,6 +156,8 @@ struct Request {
     data: String,
     cols: u16,
     rows: u16,
+    /// Variables for the shell (`space::env`); only names of letters, digits and `_`.
+    env: Vec<(String, String)>,
 }
 
 /// Randomness for the token without another crate: the OS-seeded hasher keys.
@@ -202,7 +204,8 @@ impl Daemon {
                     *shared.empty_since.lock().unwrap() = None;
                 }
                 let host: Arc<dyn Host> = self.host.clone();
-                if let Err(e) = crate::pty::spawn_in(host, &self.pty, req.id.clone(), req.cwd, req.command, size(req.cols, 80), size(req.rows, 24), req.shell.as_deref()) {
+                let env: Vec<(String, String)> = req.env.iter().filter(|(k, v)| !k.is_empty() && k.len() <= 64 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && v.len() <= 1024).take(16).cloned().collect();
+                if let Err(e) = crate::pty::spawn_in_env(host, &self.pty, req.id.clone(), req.cwd, req.command, size(req.cols, 80), size(req.rows, 24), req.shell.as_deref(), &env) {
                     let mut all = shared.sessions.lock().unwrap();
                     all.remove(&req.id);
                     if all.is_empty() {
@@ -399,7 +402,12 @@ impl Client {
     /// Starts a shell kept by the daemon, attached to this window. Arguments as [`crate::pty::spawn_in`].
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(&mut self, id: &str, cwd: Option<&str>, command: Option<&str>, shell: Option<&str>, title: &str, cols: u16, rows: u16) -> Result<(), String> {
-        self.send(serde_json::json!({ "op": "spawn", "id": id, "cwd": cwd, "command": command, "shell": shell, "title": title, "cols": cols, "rows": rows }))
+        self.spawn_env(id, cwd, command, shell, title, cols, rows, &[])
+    }
+    /// [`Client::spawn`], with variables for the shell (`space::env`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_env(&mut self, id: &str, cwd: Option<&str>, command: Option<&str>, shell: Option<&str>, title: &str, cols: u16, rows: u16, env: &[(String, String)]) -> Result<(), String> {
+        self.send(serde_json::json!({ "op": "spawn", "id": id, "cwd": cwd, "command": command, "shell": shell, "title": title, "cols": cols, "rows": rows, "env": env }))
     }
     pub fn attach(&mut self, id: &str) -> Result<(), String> {
         self.send(serde_json::json!({ "op": "attach", "id": id }))

@@ -16,9 +16,9 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor, Processor},
 };
 use gpui::{prelude::*, *};
-use pado_core::{Host, host::Confirm, pty::{self, PtyState}};
+use pado_core::{Host, host::Confirm, pty::{self, PtyState}, pty_daemon};
 use serde_json::Value;
-use std::{path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}}};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}}, time::{Duration, Instant}};
 
 pub const FONT: f32 = 13.;
 pub const LINE: f32 = 18.;
@@ -35,7 +35,18 @@ const MAX_EVENTS: usize = 64;
 /// How many terminals may be open at once; each is a shell process of its own.
 pub const MAX_TERMINALS: usize = 6;
 
+/// The setting that keeps terminals running after the window closes, in the daemon
+/// (`pado_core::pty_daemon`); off unless the user turns it on, so a default run is one process.
+pub const KEEP_ALIVE_KEY: &str = "pado.terminal.keepAlive";
+/// The most of what a command printed that is kept until it is noted as recent work.
+const OUTPUT_KEPT: usize = 16_000;
+/// A command whose output has been quiet this long is noted as recent work.
+const SETTLED: Duration = Duration::from_secs(1);
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// Shells kept by the daemon, or the ones the folder had open last time, are looked for once a
+/// run, when the first terminal opens.
+static LOOKED_FOR_KEPT: AtomicBool = AtomicBool::new(false);
 
 /// The shell's events come here, apart from the workspace's own.
 struct TermHost {
@@ -123,6 +134,12 @@ impl Screen {
     fn mode(&self, mode: TermMode) -> bool {
         self.term.mode().contains(mode)
     }
+    /// The text of the line the cursor is on: what was typed at the prompt, prompt and all.
+    fn cursor_line(&self) -> String {
+        let line = self.term.grid().cursor.point.line;
+        let row = &self.term.grid()[line];
+        (0..self.size.cols).map(|c| row[Column(c)].c).collect::<String>().trim().to_string()
+    }
     fn history(&self) -> usize {
         self.term.grid().history_size()
     }
@@ -131,47 +148,181 @@ impl Screen {
     }
 }
 
+/// Where the shell runs: in this process, ending with the window, or in the daemon, which keeps
+/// it when the window closes.
+enum Shell {
+    Here(PtyState, Receiver<(String, Value)>),
+    Kept(pty_daemon::Client),
+}
+
+/// A command typed at the prompt, and what came after it, until it is noted as recent work.
+struct Typed {
+    command: String,
+    output: String,
+    last: Instant,
+    noted: bool,
+}
+
 pub struct Terminal {
     screen: Screen,
     /// The shell is still running.
     pub alive: bool,
     pub cwd: String,
+    /// The shell's id as `pty::shells` names it; empty for the default.
+    pub shell: String,
     /// Tells this terminal's fast look-in loop from an earlier terminal's.
     pub generation: u64,
-    state: PtyState,
-    id: String,
-    rx: Receiver<(String, Value)>,
+    backend: Shell,
+    pub id: String,
+    /// Kept shells only: what the daemon sends first on attaching is what the shell printed
+    /// before, and the questions in it (where is the cursor) were answered back then.
+    replaying: bool,
+    typed: Option<Typed>,
+}
+
+/// The daemon for this data folder, started when none runs. It is this same program, detached
+/// from the window so it outlives it.
+fn daemon(data: &Path) -> Result<pty_daemon::Client, String> {
+    if let Ok(client) = pty_daemon::Client::connect(data) {
+        return Ok(client);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(exe);
+    command.arg("--pty-daemon").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No window of its own (CREATE_NO_WINDOW), and not in the window's group (CREATE_NEW_PROCESS_GROUP).
+        command.creation_flags(0x0800_0000 | 0x0000_0200);
+    }
+    command.spawn().map_err(|e| format!("터미널 유지 프로세스를 띄우지 못했어요: {e}"))?;
+    let start = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        match pty_daemon::Client::connect(data) {
+            Ok(client) => return Ok(client),
+            Err(e) if start.elapsed() > Duration::from_secs(3) => return Err(e),
+            Err(_) => {}
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The shells the daemon keeps that no window shows now, when it runs.
+fn kept_shells(data: &Path) -> Vec<pty_daemon::SessionInfo> {
+    let Ok(mut client) = pty_daemon::Client::connect(data) else { return vec![] };
+    if client.list().is_err() {
+        return vec![];
+    }
+    let until = Instant::now() + Duration::from_millis(500);
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match client.events().recv_timeout(left) {
+            Ok(pty_daemon::Event::List(all)) => return all.into_iter().filter(|s| s.attached == 0).collect(),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    vec![]
 }
 
 impl Terminal {
-    pub fn start(data: PathBuf, cwd: String, cols: usize, rows: usize, shell: Option<&str>) -> Result<Self, String> {
-        let (tx, rx) = sync_channel(WAITING);
+    /// Starts a shell in `cwd`, with `env` for it (a task's ports); kept by the daemon when `keep`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(data: PathBuf, cwd: String, cols: usize, rows: usize, shell: Option<&str>, env: &[(String, String)], keep: bool) -> Result<Self, String> {
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         let id = format!("native-term-{}-{generation}", std::process::id());
-        let state = PtyState::default();
         let screen = Screen::new(cols, rows);
-        pty::spawn_in(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, screen.size.cols as u16, screen.size.rows as u16, shell)?;
-        Ok(Terminal { screen, alive: true, cwd, generation, state, id, rx })
+        let (c, r) = (screen.size.cols as u16, screen.size.rows as u16);
+        let backend = if keep {
+            let mut client = daemon(&data)?;
+            let title = Path::new(&cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            client.spawn_env(&id, Some(&cwd), None, shell, &title, c, r, env)?;
+            Shell::Kept(client)
+        } else {
+            let (tx, rx) = sync_channel(WAITING);
+            let state = PtyState::default();
+            pty::spawn_in_env(Arc::new(TermHost { data, tx }), &state, id.clone(), Some(cwd.clone()), None, c, r, shell, env)?;
+            Shell::Here(state, rx)
+        };
+        Ok(Terminal { screen, alive: true, cwd, shell: shell.unwrap_or("").into(), generation, backend, id, replaying: false, typed: None })
+    }
+    /// Shows a shell the daemon kept from an earlier window: what it printed comes first.
+    fn reattach(data: &Path, kept: &pty_daemon::SessionInfo, cols: usize, rows: usize) -> Result<Self, String> {
+        let mut client = pty_daemon::Client::connect(data)?;
+        let screen = Screen::new(cols, rows);
+        client.attach(&kept.id)?;
+        client.resize(&kept.id, screen.size.cols as u16, screen.size.rows as u16)?;
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        Ok(Terminal { screen, alive: true, cwd: kept.cwd.clone(), shell: String::new(), generation, backend: Shell::Kept(client), id: kept.id.clone(), replaying: true, typed: None })
     }
     /// A terminal with no shell behind it: its screen can be fed and chosen from.
     #[cfg(test)]
     fn detached(screen: Screen) -> Self {
         let (_, rx) = sync_channel(1);
-        Terminal { screen, alive: false, cwd: String::new(), generation: 0, state: PtyState::default(), id: "detached".into(), rx }
+        Terminal { screen, alive: false, cwd: String::new(), shell: String::new(), generation: 0, backend: Shell::Here(PtyState::default(), rx), id: "detached".into(), replaying: false, typed: None }
+    }
+    pub fn title(&self) -> &str {
+        &self.screen.title
+    }
+    fn write(&mut self, data: &str) {
+        let _ = match &mut self.backend {
+            Shell::Here(state, _) => pty::write(state, &self.id, data),
+            Shell::Kept(client) => client.write(&self.id, data),
+        };
+    }
+    /// Ends the shell, kept or not: the user asked to.
+    pub fn end(&mut self) {
+        match &mut self.backend {
+            Shell::Here(state, _) => pty::kill(state, &self.id),
+            Shell::Kept(client) => {
+                let _ = client.kill(&self.id);
+            }
+        }
     }
     /// Takes in what the shell printed since the last look. True when something changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         for _ in 0..WAITING {
-            let Ok((event, p)) = self.rx.try_recv() else { break };
+            let (data, kept) = match &self.backend {
+                Shell::Here(_, rx) => match rx.try_recv() {
+                    Ok((event, _)) if event == "pty-exit" => (None, false),
+                    Ok((_, p)) => (p["data"].as_str().map(String::from), false),
+                    Err(_) => break,
+                },
+                Shell::Kept(client) => match client.events().try_recv() {
+                    Ok(pty_daemon::Event::Output { data, .. }) => (Some(data), true),
+                    Ok(pty_daemon::Event::Exit { .. }) => (None, false),
+                    Ok(_) => continue,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    // The daemon went away, and its shells with it.
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => (None, false),
+                },
+            };
             changed = true;
-            if event == "pty-exit" {
+            let Some(data) = data else {
                 self.alive = false;
-            } else if let Some(data) = p["data"].as_str() {
-                // What the program asked the terminal (where the cursor is, what it is).
-                for answer in self.screen.feed(data) {
-                    let _ = pty::write(&self.state, &self.id, &answer);
+                break;
+            };
+            let replayed = kept && std::mem::take(&mut self.replaying);
+            // What the program asked the terminal (where the cursor is, what it is). ConPTY asks
+            // where the cursor is as it starts, and waits for the answer.
+            let answers = self.screen.feed(&data);
+            if !replayed {
+                for answer in answers {
+                    self.write(&answer);
                 }
+            }
+            if let Some(typed) = self.typed.as_mut() {
+                typed.output.push_str(&data);
+                if typed.output.len() > OUTPUT_KEPT {
+                    let cut = typed.output.len() - OUTPUT_KEPT;
+                    let at = (cut..=typed.output.len()).find(|i| typed.output.is_char_boundary(*i)).unwrap_or(typed.output.len());
+                    typed.output.drain(..at);
+                }
+                typed.last = Instant::now();
             }
         }
         // A program that began an all-at-once update and never ended it is shown anyway.
@@ -186,8 +337,24 @@ impl Terminal {
             // Typing lets go of what was chosen, as terminals do.
             self.screen.term.selection = None;
             self.screen.term.scroll_display(Scroll::Bottom);
-            let _ = pty::write(&self.state, &self.id, bytes);
+            self.write(bytes);
         }
+    }
+    /// Enter was pressed: the line at the prompt is a command whose output follows. Returns the
+    /// command before it, with what it printed, when that wasn't noted yet.
+    pub fn entered(&mut self) -> Option<(String, String)> {
+        let before = self.typed.take().filter(|t| !t.noted && !t.output.is_empty()).map(|t| (t.command, t.output));
+        let command = self.screen.cursor_line();
+        if !command.is_empty() {
+            self.typed = Some(Typed { command, output: String::new(), last: Instant::now(), noted: false });
+        }
+        before
+    }
+    /// The last command, once its output has been quiet a moment: noted once.
+    pub fn settled(&mut self) -> Option<(String, String)> {
+        let typed = self.typed.as_mut().filter(|t| !t.noted && !t.output.is_empty() && t.last.elapsed() >= SETTLED)?;
+        typed.noted = true;
+        Some((typed.command.clone(), typed.output.clone()))
     }
     /// Pasted text goes in as typed text, never as keys: the escape character is taken out, so
     /// nothing in a clipboard can end the paste early and run as a command by itself.
@@ -247,14 +414,23 @@ impl Terminal {
         }
         self.screen.size = size;
         self.screen.term.resize(size);
-        let _ = pty::resize(&self.state, &self.id, size.cols as u16, size.rows as u16);
+        let _ = match &mut self.backend {
+            Shell::Here(state, _) => pty::resize(state, &self.id, size.cols as u16, size.rows as u16),
+            Shell::Kept(client) => client.resize(&self.id, size.cols as u16, size.rows as u16),
+        };
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // The shell and whatever it started end with the panel's terminal.
-        pty::kill(&self.state, &self.id);
+        // The shell and whatever it started end with the panel's terminal, unless the daemon
+        // keeps it: then the window only stops watching, and the next window may show it.
+        match &mut self.backend {
+            Shell::Here(state, _) => pty::kill(state, &self.id),
+            Shell::Kept(client) => {
+                let _ = client.detach(&self.id);
+            }
+        }
     }
 }
 
@@ -447,46 +623,126 @@ impl Editor {
         }
         self.tree.as_ref().map(|t| t.root().to_path_buf()).or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)).unwrap_or_else(|| PathBuf::from(".")).to_string_lossy().to_string()
     }
+    /// Whether the user chose to keep terminals running after the window closes.
+    pub fn terminal_keep(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|w| pado_core::appstate::load(&*w.host).get(KEEP_ALIVE_KEY).and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+    /// Turns keeping terminals on or off. Off ends the shells the daemon keeps that no window
+    /// shows, so nothing is left running unseen; the ones on screen go on until they end.
+    fn set_terminal_keep(&mut self, on: bool) {
+        let Some(w) = self.workspace.as_ref() else { return };
+        if let Err(error) = pado_core::appstate::set(&*w.host, KEEP_ALIVE_KEY.into(), serde_json::json!(on)) {
+            self.note = error.into();
+            return;
+        }
+        self.note = if on { "새 터미널은 창을 닫아도 계속 돌아요. 백그라운드 프로세스가 하나 더 떠요" } else { "새 터미널은 창과 함께 끝나요" }.into();
+    }
+    /// Ends every shell the daemon keeps, shown or not.
+    fn end_kept_terminals(&mut self) {
+        let Some(data) = self.workspace.as_ref().map(|w| w.host.data.clone()) else { return };
+        self.terminals.retain(|t| !matches!(t.backend, Shell::Kept(_)));
+        self.terminal_tab = self.terminal_tab.min(self.terminals.len().saturating_sub(1));
+        if let Ok(mut client) = pty_daemon::Client::connect(&data) {
+            let _ = client.kill_all();
+        }
+        self.note = "백그라운드 터미널을 모두 끝냈어요".into();
+    }
+    /// The first terminal of a run: the shells the daemon kept are shown again; without the
+    /// daemon, the ones the folder had open last time are started again where they were. True
+    /// when that opened any.
+    fn bring_back_terminals(&mut self, data: &Path, cx: &mut Context<Self>) -> bool {
+        if LOOKED_FOR_KEPT.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let (cols, rows) = self.terminal_size;
+        let before = self.terminals.len();
+        if self.terminal_keep() {
+            for kept in kept_shells(data).into_iter().take(MAX_TERMINALS) {
+                match Terminal::reattach(data, &kept, cols, rows) {
+                    Ok(terminal) => self.watch_terminal(terminal, cx),
+                    Err(error) => self.note = format!("터미널에 다시 붙지 못했어요: {error}").into(),
+                }
+            }
+        } else {
+            let kept = self.workspace.as_mut().map(|w| std::mem::take(&mut w.terminals_kept)).unwrap_or_default();
+            for t in kept.into_iter().filter(|t| Path::new(&t.cwd).is_dir()).take(MAX_TERMINALS) {
+                let shell = Some(t.shell.as_str()).filter(|s| !s.is_empty());
+                if let Ok(terminal) = Terminal::start(data.to_path_buf(), t.cwd, cols, rows, shell, &[], false) {
+                    self.watch_terminal(terminal, cx);
+                }
+            }
+        }
+        self.terminals.len() > before
+    }
     pub fn start_terminal(&mut self, cx: &mut Context<Self>) {
         let Some(data) = self.workspace.as_ref().map(|w| w.host.data.clone()) else {
             self.note = "터미널을 열 준비가 아직 안 됐어요".into();
             return;
         };
+        if self.terminals.is_empty() && self.bring_back_terminals(&data, cx) {
+            return;
+        }
         if self.terminals.len() >= MAX_TERMINALS {
             self.note = format!("터미널은 {MAX_TERMINALS}개까지 열어요. 쓰지 않는 것을 끝내 주세요").into();
             return;
         }
         let (cols, rows) = self.terminal_size;
         let shell = self.workspace.as_ref().map(|w| w.shell.clone()).filter(|s| !s.is_empty());
-        match Terminal::start(data, self.terminal_cwd(), cols, rows, shell.as_deref()) {
+        // In a task's copy, the terminal is the task's: it gets the task's ports and ends with it.
+        let task = self.workspace.as_ref().and_then(|w| w.active()).filter(|t| t["worktree"]["state"] == "open").and_then(|t| t["id"].as_str()).map(String::from);
+        let env = match (&task, self.workspace.as_ref()) {
+            (Some(id), Some(w)) => w.space_env(id),
+            _ => vec![],
+        };
+        match Terminal::start(data, self.terminal_cwd(), cols, rows, shell.as_deref(), &env, self.terminal_keep()) {
             Ok(terminal) => {
-                let generation = terminal.generation;
-                self.terminals.push(terminal);
-                self.terminal_tab = self.terminals.len() - 1;
-                self.terminal_marked.clear();
-                // A shell answers fast, so it is looked in on more often than the rest, and only
-                // while this terminal exists.
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                        let alive = this.update(cx, |editor, cx| match editor.terminals.iter_mut().find(|t| t.generation == generation) {
-                            Some(terminal) => {
-                                if terminal.poll() {
-                                    cx.notify();
-                                }
-                                terminal.alive
-                            }
-                            None => false,
-                        });
-                        if !alive.unwrap_or(false) {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+                if let (Some(id), Some(w)) = (&task, self.workspace.as_ref()) {
+                    let _ = pado_core::space::join(&w.spaces, id, &terminal.id, true);
+                }
+                self.watch_terminal(terminal, cx);
             }
             Err(error) => self.note = format!("터미널을 열지 못했어요: {error}").into(),
         }
+    }
+    /// Shows the terminal and looks in on its shell until it ends.
+    fn watch_terminal(&mut self, terminal: Terminal, cx: &mut Context<Self>) {
+        let generation = terminal.generation;
+        self.terminals.push(terminal);
+        self.terminal_tab = self.terminals.len() - 1;
+        self.terminal_marked.clear();
+        // A shell answers fast, so it is looked in on more often than the rest, and only
+        // while this terminal exists.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                let alive = this.update(cx, |editor, cx| match editor.terminals.iter_mut().find(|t| t.generation == generation) {
+                    Some(terminal) => {
+                        if terminal.poll() {
+                            cx.notify();
+                        }
+                        // A command that has finished printing is the user's recent work.
+                        if let (Some((command, output)), Some(w)) = (terminal.settled(), editor.workspace.as_mut()) {
+                            w.activity.record_command(now_ms(), &command, None, &output);
+                        }
+                        terminal.alive
+                    }
+                    None => false,
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    /// Ends the terminals of tasks that were closed (`space::close`).
+    pub(crate) fn end_closed_terminals(&mut self) {
+        let Some(ids) = self.workspace.as_mut().map(|w| std::mem::take(&mut w.terminals_closing)).filter(|ids| !ids.is_empty()) else { return };
+        for t in self.terminals.iter_mut().filter(|t| ids.contains(&t.id)) {
+            t.end();
+        }
+        self.terminals.retain(|t| !ids.contains(&t.id));
+        self.terminal_tab = self.terminal_tab.min(self.terminals.len().saturating_sub(1));
     }
     /// Ctrl+`: shows the terminal and goes to it; from inside it, puts the panel away. The shell
     /// keeps running while the panel is away.
@@ -531,6 +787,7 @@ impl Editor {
             (format!("{} {}", i + 1, place.chars().take(18).collect::<String>()), t.alive)
         }).collect();
         let entity = cx.entity();
+        let keep = self.terminal_keep();
         let input_focus = self.terminal_focus.clone();
         let caret = self.terminals.get(self.terminal_tab).filter(|t| t.alive).and_then(|t| t.caret());
         // What an input method is still composing, shown at the cursor until it is committed.
@@ -620,6 +877,12 @@ impl Editor {
                         t.paste(&text);
                     }
                 } else if let Some(bytes) = key_bytes(key, typed_here(key, m.control, m.alt), m.control, m.alt, m.shift, t.screen.mode(TermMode::APP_CURSOR)).filter(|_| key != "space" || m.control || m.alt) {
+                    // A command given at the prompt: the one before it is the user's recent work.
+                    if key == "enter" && !t.screen.mode(TermMode::ALT_SCREEN) {
+                        if let (Some((command, output)), Some(w)) = (t.entered(), this.workspace.as_mut()) {
+                            w.activity.record_command(now_ms(), &command, None, &output);
+                        }
+                    }
                     t.send(&bytes);
                 } else {
                     return;
@@ -710,11 +973,26 @@ impl Editor {
                     }))))
                     .when(alive, |v| v.child(ui::secondary("terminal-end", "끝내기").tooltip(ui::tip("셸과 셸이 띄운 프로그램을 끝내요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if this.terminal_tab < this.terminals.len() {
-                            this.terminals.remove(this.terminal_tab);
+                            this.terminals.remove(this.terminal_tab).end();
                         }
                         this.terminal_tab = this.terminal_tab.min(this.terminals.len().saturating_sub(1));
                         this.terminal_marked.clear();
                         // The last one gone puts the panel away; otherwise the next one is shown.
+                        if this.terminals.is_empty() {
+                            this.terminal_open = false;
+                            window.focus(&this.focus);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))))
+                    // Off by default: on, the shells live in a process of their own and outlive the window.
+                    .child(ui::icon_button("terminal-keep", "lock", 14., keep).tooltip(ui::tip(if keep { "터미널 세션 유지 켜짐 · 창을 닫아도 셸이 계속 돌아요. 누르면 꺼요" } else { "터미널 세션 유지 · 켜면 창을 닫아도 셸이 계속 돌아요 (백그라운드 프로세스 1개 추가)" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.set_terminal_keep(!keep);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                    .when(keep, |v| v.child(ui::icon_button("terminal-end-kept", "circle-stop", 14., false).tooltip(ui::tip("백그라운드 터미널 모두 종료")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.end_kept_terminals();
                         if this.terminals.is_empty() {
                             this.terminal_open = false;
                             window.focus(&this.focus);
@@ -837,5 +1115,81 @@ mod tests {
         assert_eq!((typed_here("a", false, false), typed_here("a", false, true), typed_here("a", true, true), typed_here("enter", false, true)), (None, Some("a"), None, None));
         assert_eq!(key_bytes("a", typed_here("a", false, false), false, false, false, false), None);
         assert_eq!(key_bytes("a", typed_here("a", false, true), false, true, false, false).as_deref(), Some("\x1ba"));
+    }
+
+    #[core::prelude::v1::test]
+    fn a_command_and_what_it_printed_are_noted_once() {
+        let mut t = Terminal::detached(Screen::new(30, 3));
+        t.screen.feed("PS C:/p> npm test");
+        assert_eq!(t.entered(), None);
+        let typed = t.typed.as_mut().unwrap();
+        typed.output.push_str("FAIL x\r\n");
+        // Still printing: not yet.
+        assert_eq!(t.settled(), None);
+        t.typed.as_mut().unwrap().last = Instant::now() - SETTLED * 2;
+        assert_eq!(t.settled(), Some(("PS C:/p> npm test".to_string(), "FAIL x\r\n".to_string())));
+        assert_eq!(t.settled(), None);
+        // Noted already, so the next command doesn't hand it back again.
+        t.screen.feed("\r\nPS C:/p> ls");
+        assert_eq!(t.entered(), None);
+        assert_eq!(t.typed.as_ref().map(|t| t.command.as_str()), Some("PS C:/p> ls"));
+    }
+
+    /// The whole screen as text, for the tests that run a real shell.
+    fn shown(t: &Terminal) -> String {
+        rows(&t.screen, false, 1, 0, &base(true)).iter().map(|r| text(r)).collect::<Vec<_>>().join("\n")
+    }
+
+    fn wait_for(t: &mut Terminal, what: &str, times: usize) -> bool {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            t.poll();
+            if shown(t).matches(what).count() >= times {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        false
+    }
+
+    /// A kept shell: started through the daemon (whose ConPTY asks where the cursor is, and this
+    /// screen answers), left when its window goes, and shown again with what it printed.
+    #[cfg(windows)]
+    #[core::prelude::v1::test]
+    fn a_kept_shell_is_shown_again_with_what_it_printed() {
+        let data = std::env::temp_dir().join(format!("pado-native-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let daemon_data = data.clone();
+        std::thread::spawn(move || pado_core::pty_daemon::run(&daemon_data, Duration::from_secs(2)));
+        let until = Instant::now() + Duration::from_secs(5);
+        while pado_core::pty_daemon::Client::connect(&data).is_err() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let mut first = Terminal::start(data.clone(), cwd, 80, 24, Some("cmd"), &[("PADO_PORT".into(), "41000".into())], true).unwrap();
+        first.send("echo W6-%PADO_PORT%\r");
+        assert!(wait_for(&mut first, "W6-41000", 1), "{}", shown(&first));
+        let id = first.id.clone();
+        drop(first);
+        // The window is gone; the daemon still has the shell, which no one shows.
+        let kept = (0..50).find_map(|_| {
+            let found = kept_shells(&data).into_iter().find(|s| s.id == id);
+            if found.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            found
+        });
+        let kept = kept.expect("the daemon kept the shell");
+        let mut again = Terminal::reattach(&data, &kept, 80, 24).unwrap();
+        assert!(wait_for(&mut again, "W6-41000", 1), "{}", shown(&again));
+        again.send("echo again\r");
+        assert!(wait_for(&mut again, "again", 2), "{}", shown(&again));
+        again.end();
+        assert!((0..100).any(|_| {
+            again.poll();
+            std::thread::sleep(Duration::from_millis(50));
+            !again.alive
+        }));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

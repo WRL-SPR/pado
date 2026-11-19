@@ -662,7 +662,7 @@ impl Workspace {
             .ok_or("폴더 없음")?
             .to_string_lossy()
             .to_string();
-        board::board_save(&*self.host, &self.places, root, self.board.clone())
+        board::board_save_merging(&*self.host, &self.places, root, self.board.clone()).map(|_| ())
     }
 }
 

@@ -4,12 +4,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::Host;
-
-static LOCK: Mutex<()> = Mutex::new(());
 
 fn file(host: &dyn Host) -> Result<PathBuf, String> {
     Ok(host.data_dir()?.join("state.json"))
@@ -19,21 +16,27 @@ pub fn load(host: &dyn Host) -> Map<String, Value> {
     file(host).ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
+/// Reads the state, lets `change` edit it and writes it back, holding a lock other processes of
+/// Pado respect too, so two changes at once both stay.
+fn update(host: &dyn Host, change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>) -> Result<(), String> {
+    let path = file(host)?;
+    let _guard = crate::board::lock_file(&path.with_extension("lock"), false)?;
+    let mut state = load(host);
+    change(&mut state)?;
+    // Written whole and then moved into place, so a crash mid-write can't leave half a file.
+    crate::board::replace_file(&path, &serde_json::to_string_pretty(&state).unwrap_or_default())
+}
+
 /// Sets one key; null removes it.
 pub fn set(host: &dyn Host, key: String, value: Value) -> Result<(), String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load(host);
-    if value.is_null() {
-        state.remove(&key);
-    } else {
-        state.insert(key, value);
-    }
-    let path = file(host)?;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    // Written whole and then moved into place, so a crash mid-write can't leave half a file.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&state).unwrap_or_default()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    update(host, |state| {
+        if value.is_null() {
+            state.remove(&key);
+        } else {
+            state.insert(key, value);
+        }
+        Ok(())
+    })
 }
 
 // ------------------------------------------------------------------------- A folder's layout
@@ -127,14 +130,19 @@ pub fn save_layout(host: &dyn Host, folder: &str, layout: WorkspaceLayout) -> Re
     let mut layout = layout.bounded();
     layout.folder = folder.to_string();
     layout.used = layout.used.max(now_ms());
-    let mut all = load(host).get(LAYOUTS_KEY).and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    all.insert(crate::folders::folder_key(folder), serde_json::to_value(&layout).map_err(|e| e.to_string())?);
-    let used = |v: &Value| v.get("used").and_then(Value::as_u64).unwrap_or(0);
-    while all.len() > MAX_LAYOUTS {
-        let Some(oldest) = all.iter().min_by_key(|(_, v)| used(v)).map(|(k, _)| k.clone()) else { break };
-        all.remove(&oldest);
-    }
-    set(host, LAYOUTS_KEY.into(), Value::Object(all))
+    let layout = serde_json::to_value(&layout).map_err(|e| e.to_string())?;
+    // Read and written under one lock, so another window saving its folder at once isn't lost.
+    update(host, |state| {
+        let mut all = state.get(LAYOUTS_KEY).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        all.insert(crate::folders::folder_key(folder), layout);
+        let used = |v: &Value| v.get("used").and_then(Value::as_u64).unwrap_or(0);
+        while all.len() > MAX_LAYOUTS {
+            let Some(oldest) = all.iter().min_by_key(|(_, v)| used(v)).map(|(k, _)| k.clone()) else { break };
+            all.remove(&oldest);
+        }
+        state.insert(LAYOUTS_KEY.into(), Value::Object(all));
+        Ok(())
+    })
 }
 
 /// Holds the newest layout until it has stopped changing for [`SAVE_AFTER`]; the shell asks
@@ -223,6 +231,27 @@ mod tests {
         assert!(saver.due(t0 + Duration::from_secs(9)).is_none());
         saver.changed("c:/repo", WorkspaceLayout::default(), t0);
         assert!(saver.flush().is_some() && saver.flush().is_none());
+    }
+
+    #[test]
+    fn layouts_saved_at_once_all_stay() {
+        let host = DirHost(std::env::temp_dir().join(format!("pado-core-layouts-race-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&host.0);
+        let savers: Vec<_> = (0..4)
+            .map(|w| {
+                let host = DirHost(host.0.clone());
+                std::thread::spawn(move || {
+                    for n in 0..4 {
+                        save_layout(&host, &format!("c:/w{w}-{n}"), WorkspaceLayout::default()).unwrap();
+                        set(&host, format!("k{w}-{n}"), Value::Bool(true)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        savers.into_iter().for_each(|s| s.join().unwrap());
+        let state = load(&host);
+        assert_eq!((state[LAYOUTS_KEY].as_object().unwrap().len(), state.len()), (16, 17));
+        let _ = std::fs::remove_dir_all(&host.0);
     }
 
     #[test]
