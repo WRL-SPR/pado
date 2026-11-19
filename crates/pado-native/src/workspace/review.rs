@@ -349,6 +349,10 @@ impl Multi {
         self.lines[file] = shown_lines(&text);
         Ok(())
     }
+    /// Gives up changing the line in the input box. True when one was being changed.
+    pub fn leave_row(&mut self) -> bool {
+        self.editing.take().is_some()
+    }
     /// Accepts hunk `hunk` of file `file`: the text before takes it, so it no longer shows as a
     /// change. Nothing on disk changes, so there is nothing to undo.
     pub fn accept(&mut self, file: usize, hunk: usize) -> bool {
@@ -439,6 +443,10 @@ impl Workspace {
     /// A line of the multibuffer is in the input box, being changed.
     pub fn editing_row(&self) -> bool {
         self.multibuffer.as_ref().is_some_and(|m| m.editing.is_some())
+    }
+    /// The input box was left: a multibuffer line being changed is given up. True when one was.
+    pub fn leave_row(&mut self) -> bool {
+        self.multibuffer.as_mut().is_some_and(Multi::leave_row)
     }
 }
 
@@ -535,6 +543,21 @@ mod multi_tests {
         let removed = m.view.rows().iter().position(|r| matches!(r, Row::Removed { .. })).unwrap();
         assert!(m.edit_row(removed, "x", Some(&mut tab)).is_err());
         assert!(m.edit_row(0, "x", Some(&mut tab)).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leaving_the_box_gives_up_the_line_being_changed() {
+        let root = folder("leave");
+        let a = source(&root, "a.txt", "a
+", "b
+");
+        let mut m = Multi::new("t", &root, vec![a]);
+        m.editing = m.view.row_of(0, 0);
+        assert!(m.leave_row());
+        // Nothing is being changed now: Enter in the box goes where it usually goes.
+        assert_eq!(m.editing, None);
+        assert!(!m.leave_row());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -437,6 +437,10 @@ impl Editor {
                             w.input = None;
                             w.draft_parts.clear();
                         }
+                        // And a multibuffer line being changed: what is typed next is not for it.
+                        if w.leave_row() {
+                            w.input = None;
+                        }
                     }
                     window.focus(&this.focus);
                     cx.notify();
