@@ -1,5 +1,11 @@
 //! Settings: the gate's policy, providers, the shell, the model picker, time limits, and what Pado keeps on disk.
 use super::*;
+use crate::ai::provider::{Kind, Link};
+
+/// The inline providers, in the order they are tried.
+const CHAIN_KEY: &str = "pado.ai.chain";
+/// How each provider's suggestions fared (shown, taken, turned down), on this computer only.
+const STATS_KEY: &str = "pado.ai.stats";
 
 impl Workspace {
     pub fn gate_policy(&self) -> pado_core::gate::Policy {
@@ -19,6 +25,10 @@ impl Workspace {
     /// the system's own dialog** (`Editor::settings_submit`): code goes to it.
     pub fn set_ai(&mut self, field: &str, value: &str) -> Result<(), String> {
         let value = value.trim();
+        // One more provider for the chain ("fim:zeta" and the like): "URL [model]", or Copilot's program.
+        if let Some(kind) = Kind::of_field(field) {
+            return if value.is_empty() { Ok(()) } else { self.add_completion(Link::parse(kind, value)?) };
+        }
         let kept = match field {
             "fim" | "edit" if !value.is_empty() => crate::ai::checked_url(value)?.0,
             "model" => value.chars().take(200).collect(),
@@ -34,6 +44,80 @@ impl Workspace {
         pado_core::appstate::set(&*self.host, key.into(), if kept.is_empty() { Value::Null } else { json!(kept) })?;
         crate::ai::set_provider(provider);
         Ok(())
+    }
+    /// Puts the kept inline providers and their counts to use. Read once, when the editor first
+    /// has a workspace: before that no provider is asked.
+    pub fn load_completion(&self) {
+        let kept = pado_core::appstate::load(&*self.host);
+        let chain: Vec<Link> = kept.get(CHAIN_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        crate::ai::set_chain(chain);
+        crate::ai::provider::stats::load(kept.get(STATS_KEY));
+    }
+    /// Keeps the counts, when they changed since the last time.
+    pub fn save_completion_stats(&self) {
+        if let Some(counts) = crate::ai::provider::stats::changed() {
+            let _ = pado_core::appstate::set(&*self.host, STATS_KEY.into(), counts);
+        }
+    }
+    fn keep_chain(&mut self, chain: Vec<Link>) -> Result<(), String> {
+        pado_core::appstate::set(&*self.host, CHAIN_KEY.into(), if chain.is_empty() { Value::Null } else { json!(chain) })?;
+        if !chain.iter().any(|l| l.kind == Kind::Copilot) {
+            crate::ai::copilot::stop();
+        }
+        crate::ai::set_chain(chain);
+        Ok(())
+    }
+    /// The chain as the settings show it: the kept one, or the single address older settings kept.
+    fn shown_chain(&self) -> Vec<Link> {
+        let kept = crate::ai::kept_chain();
+        if !kept.is_empty() {
+            return kept;
+        }
+        Some(crate::ai::provider().fim_url).filter(|u| !u.is_empty()).map(|url| vec![Link { kind: Kind::Infill, url, model: String::new() }]).unwrap_or_default()
+    }
+    /// Adds a provider at the end of the chain. **One off this computer only after the system's
+    /// own dialog** (`Editor::settings_submit` and the settings' "add" buttons).
+    pub fn add_completion(&mut self, link: Link) -> Result<(), String> {
+        let mut chain = self.shown_chain();
+        if chain.contains(&link) {
+            return Err("이미 있는 제공자예요".into());
+        }
+        if chain.len() >= crate::ai::provider::CHAIN_MOST {
+            return Err(format!("제공자는 {}개까지예요", crate::ai::provider::CHAIN_MOST));
+        }
+        chain.push(link);
+        self.keep_chain(chain)?;
+        // The older single address is now in the chain.
+        self.set_ai("fim", "")
+    }
+    /// Moves a provider one place earlier in the chain.
+    pub fn raise_completion(&mut self, i: usize) -> Result<(), String> {
+        let mut chain = self.shown_chain();
+        if i == 0 || i >= chain.len() {
+            return Ok(());
+        }
+        chain.swap(i - 1, i);
+        self.keep_chain(chain)?;
+        self.set_ai("fim", "")
+    }
+    pub fn remove_completion(&mut self, i: usize) -> Result<(), String> {
+        let mut chain = self.shown_chain();
+        if i >= chain.len() {
+            return Ok(());
+        }
+        chain.remove(i);
+        self.keep_chain(chain)?;
+        self.set_ai("fim", "")
+    }
+    /// The agent "suggest more" (Alt+\) asks: the one chosen for tasks, when it speaks ACP. Its
+    /// id, name, program, arguments, and the folder it works in.
+    pub fn longer_agent(&self) -> Result<(String, String, String, Vec<String>, PathBuf), String> {
+        let label = crate::acp::label(&self.agent);
+        let Some((program, args)) = crate::acp::program(&self.agent) else {
+            return Err(format!("더 길게 제안(Alt+\\)은 ACP 에이전트(Antigravity, OpenCode, 직접 등록한 에이전트)로만 해요. 지금 고른 {label}는 쓰지 않아요 · 에이전트 화면에서 바꿀 수 있어요"));
+        };
+        let exe = agent_exe(&program).ok_or(format!("{label} CLI를 먼저 설치하고 로그인해 주세요"))?;
+        Ok((self.agent.clone(), label, exe, args, self.root.clone().unwrap_or_else(std::env::temp_dir)))
     }
     /// Chooses the shell new terminals start, and keeps the choice for the next run.
     pub fn choose_shell(&mut self, id: &str) {

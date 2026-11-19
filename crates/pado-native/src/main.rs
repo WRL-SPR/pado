@@ -45,7 +45,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
     ]
 );
 
@@ -133,6 +133,18 @@ struct Editor {
     /// back to what the folder holds once they are saved or closed.
     ai_held: Vec<PathBuf>,
     ai_prompt: Option<ai::Prompt>,
+    /// Said to the line completion under way once the user types on.
+    ai_cancel: Option<ai::provider::CancelToken>,
+    /// When the last few keys were typed, to tell fast typing (no request until it slows).
+    ai_keys: Vec<Instant>,
+    /// The kept provider chain and counts have been read (once a workspace is there).
+    ai_loaded: bool,
+    /// The agent kept for "suggest more" (Alt+\), started at the first press.
+    ai_longer: Option<ai::agent::Agent>,
+    /// Its answer under way, for the cursor it was asked at.
+    ai_longer_job: Option<(ai::Stamp, String, Receiver<Result<String, String>>)>,
+    /// When the counts were last looked at for keeping.
+    ai_saved: Instant,
     focus: FocusHandle,
     /// The open files as tabs; the active one's text is in the fields below, the others' in `parked`.
     tabs: Tabs,
@@ -272,6 +284,12 @@ impl Editor {
             ai_seen: None,
             ai_held: vec![],
             ai_prompt: None,
+            ai_cancel: None,
+            ai_keys: vec![],
+            ai_loaded: false,
+            ai_longer: None,
+            ai_longer_job: None,
+            ai_saved: Instant::now(),
             focus: cx.focus_handle(),
             tabs: Tabs::default(),
             tab_scroll: gpui::ScrollHandle::new(),
@@ -617,22 +635,33 @@ impl Editor {
             }
         }
         self.tick_git(cx);
+        // The kept providers and their counts, read once there is somewhere they are kept.
+        if !self.ai_loaded && let Some(w) = &self.workspace {
+            w.load_completion();
+            self.ai_loaded = true;
+        }
         if let Some(job) = &self.ai_job {
             match job.try_recv() {
                 Ok(result) => {
                     self.ai_job = None;
+                    self.ai_cancel = None;
                     match result {
                         Ok(s) if self.ai_stamp().as_ref() == Some(&s.stamp) => {
                             // A model with nothing to add says so with an empty line: then there
                             // is no suggestion, and the status line must not say there is one.
                             if s.editing || !s.replacement.is_empty() {
+                                if !s.editing {
+                                    ai::provider::stats::shown(&s.provider);
+                                }
+                                self.note = Self::suggestion_note(&s, self.text()).into();
                                 self.suggestion = Some(s);
-                                self.note = "AI 제안 · Tab 수락 · Esc 거절".into();
                             } else if self.note.starts_with("AI 제안") {
                                 self.note = "".into();
                             }
                         }
                         Ok(_) => {}
+                        // Given up on because the user typed on: nothing to say.
+                        Err(message) if message.is_empty() => {}
                         Err(message) => self.note = message.into(),
                     }
                     cx.notify();
@@ -640,6 +669,12 @@ impl Editor {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.ai_job = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+        }
+        self.tick_longer(cx);
+        // The counts go to disk when they changed, about every few seconds at most.
+        if self.ai_saved.elapsed() >= Duration::from_secs(5) && let Some(w) = &self.workspace {
+            self.ai_saved = Instant::now();
+            w.save_completion_stats();
         }
         // Turned off in settings: a suggestion already on screen goes too.
         if !ai::configured(false) && self.suggestion.as_ref().is_some_and(|s| !s.editing) {
@@ -651,8 +686,14 @@ impl Editor {
             cx.notify();
         }
         if ai::configured(false) && self.ai_prompt.is_none() && self.ai_job.is_none() && self.marked.is_none() && self.more.is_empty() && self.selection().is_empty()
-            && self.ai_changed.elapsed() >= Duration::from_millis(350) && self.ai_stamp().is_some() && self.ai_requested != self.ai_stamp() {
-            self.start_ai(None, cx);
+            && self.suggestion.is_none() && self.ai_longer_job.is_none() && self.ai_stamp().is_some() && self.ai_requested != self.ai_stamp()
+            && self.ai_changed.elapsed() >= ai::inline::pause_for(&self.ai_keys.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) {
+            // Not asked inside a comment or a string: the gate is passed for this cursor all the same.
+            if self.quiet_here() {
+                self.ai_requested = self.ai_stamp();
+            } else {
+                self.start_ai(None, cx);
+            }
         }
         if let Some(receive) = &self.changes {
             match receive.try_recv() {
@@ -937,7 +978,13 @@ impl Editor {
             prompt.replace(None, new, None, false);
             return cx.notify();
         }
+        // Typing what the suggestion on screen says goes on with the rest of it, unasked.
+        let rest = self.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none() && self.more.is_empty() && self.ai_stamp().as_ref() == Some(&s.stamp)).and_then(|s| Some((ai::inline::continued(&s.replacement, new)?, s.provider.clone())));
         self.edit_all(|_, s| (s.range(), new.to_string()), cx);
+        if let Some((replacement, provider)) = rest && let Some(stamp) = self.ai_stamp() {
+            self.ai_requested = Some(stamp.clone());
+            self.suggestion = Some(ai::Suggestion { stamp, replacement, editing: false, target: None, provider });
+        }
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -1036,6 +1083,16 @@ impl Editor {
     fn invalidate_ai(&mut self) {
         self.ai_epoch = self.ai_epoch.wrapping_add(1);
         self.ai_changed = Instant::now();
+        if self.ai_keys.len() >= 6 {
+            self.ai_keys.remove(0);
+        }
+        self.ai_keys.push(self.ai_changed);
+        // A line completion under way is for a cursor that is gone: it is given up on at once,
+        // and the next one need not wait for it. An edit by instruction still comes.
+        if let Some(cancel) = self.ai_cancel.take() {
+            cancel.cancel();
+            self.ai_job = None;
+        }
         self.suggestion = None;
         // The status line's word about the suggestion goes with it.
         if self.note.starts_with("AI 제안 ·") {
@@ -1044,6 +1101,28 @@ impl Editor {
     }
     fn ai_stamp(&self) -> Option<ai::Stamp> {
         Some(ai::Stamp { path: self.path.clone()?, revision: self.ai_epoch, range: self.selection() })
+    }
+    /// Whether the cursor is inside a comment or a string, where no suggestion is asked for.
+    fn quiet_here(&self) -> bool {
+        let text = self.text();
+        let at = self.head.min(text.len_chars());
+        let line = text.char_to_line(at);
+        let before = text.slice(text.line_to_char(line)..at).to_string();
+        let ext = self.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        ai::inline::quiet_here(&before, &ext)
+    }
+    /// The status line's word for a suggestion on screen: the keys, who gave it, and how often.
+    fn suggestion_note(s: &ai::Suggestion, text: &Rope) -> String {
+        if s.editing {
+            return "AI 제안 · Tab 수락 · Esc 거절".into();
+        }
+        let counts = ai::provider::stats::get(&s.provider);
+        let jump = s.target.as_ref().map(|t| {
+            let line = text.char_to_line(t.start.min(text.len_chars())) + ai::inline::first_changed_line(&text.slice(t.start.min(text.len_chars())..t.end.min(text.len_chars())).to_string(), &s.replacement);
+            format!(" · {}줄 고치기", line + 1)
+        });
+        let keys = if s.target.is_some() { "Tab 적용 · Esc 거절" } else { "Tab 수락 · Ctrl+→ 단어 · Ctrl+↓ 줄 · Esc 거절" };
+        format!("AI 제안{} · {keys} · {} 제안 {}회", jump.unwrap_or_default(), s.provider, counts.shown)
     }
     fn start_ai(&mut self, instruction: Option<String>, cx: &mut Context<Self>) {
         if self.ai_job.is_some() { self.note = "이전 AI 요청을 마무리하고 있어요".into(); return cx.notify(); }
@@ -1082,15 +1161,30 @@ impl Editor {
             self.ai_held = held;
         }
         let editing_request = instruction.is_some();
+        let cancel = ai::provider::CancelToken::default();
+        if !editing_request {
+            self.ai_cancel = Some(cancel.clone());
+        }
+        // The file as the folder names it, for the formats that show it, and whether it may go
+        // off this computer (looked at off the window's thread, with the whole text).
+        let shown_path = self.tree.as_ref().and_then(|t| stamp.path.strip_prefix(t.root()).ok()).unwrap_or(stamp.path.file_name().map(std::path::Path::new).unwrap_or(&stamp.path)).to_string_lossy().replace('\\', "/");
         let (send, receive) = std::sync::mpsc::channel();
         // A line completion also shows the model what the folder's index picks for this cursor:
         // the definitions of the names around it, similar code. Read off the window's thread.
         let index = self.workspace.as_ref().map(|w| w.index.clone());
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
+        let sensitive_text = whole.as_ref().map(|(whole, _)| whole.clone());
         let around = whole.zip(index.zip(root)).map(|((whole, line), (index, root))| (index, root, stamp.path.clone(), whole, line, edit, others));
         std::thread::spawn(move || {
+            if let Some(instruction) = instruction {
+                let _ = send.send(ai::request_edit(stamp, prefix, selected, suffix, instruction));
+                return;
+            }
+            // The user may have typed on while the index was asked: then nothing is sent.
             let extra = around.map(|(index, root, path, whole, line, edit, others)| ai::project_context(&index, &root, &path, &whole, line, edit, others)).unwrap_or_default();
-            let _ = send.send(ai::request(stamp, prefix, selected, suffix, instruction, extra, lines));
+            let sensitive = ai::sensitive(&shown_path, sensitive_text.as_deref().unwrap_or(""));
+            let req = ai::provider::CompletionReq { path: shown_path, prefix, suffix, extra, lines, sensitive };
+            let _ = send.send(ai::complete(stamp, req, &cancel));
         });
         self.ai_job = Some(receive);
         // Said only for an edit the user asked for. A line completion is asked for at every
@@ -1115,12 +1209,111 @@ impl Editor {
     fn accept_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(s) = self.suggestion.take() else { return false };
         if self.ai_stamp().as_ref() != Some(&s.stamp) { return false; }
+        if !s.editing {
+            ai::provider::stats::accepted(&s.provider);
+        }
         self.buffer.break_undo_group();
         let replacement = if self.crlf { s.replacement.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.replacement };
-        self.edit(s.stamp.range, &replacement, cx);
+        let len = self.text().len_chars();
+        let range = s.target.map(|t| t.start.min(len)..t.end.min(len)).unwrap_or(s.stamp.range);
+        self.edit(range, &replacement, cx);
         self.buffer.break_undo_group();
+        // Taken as it came: no new request for the cursor it leaves.
+        self.ai_requested = self.ai_stamp();
         self.note = "AI 제안을 적용했어요 · Ctrl+Z로 되돌리기".into();
         true
+    }
+    /// Takes the first `take` bytes of the suggestion on screen and keeps the rest showing after
+    /// them. False when there is no suggestion to take from (a rewrite is taken only whole).
+    fn accept_part(&mut self, take: impl Fn(&str) -> usize, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none() && self.ai_stamp().as_ref() == Some(&s.stamp)) else { return false };
+        let (typed, _, rest) = ai::inline::take(&s.replacement, take(&s.replacement), self.crlf);
+        if rest.is_empty() {
+            return self.accept_suggestion(cx);
+        }
+        let (provider, at) = (s.provider.clone(), s.stamp.range.start);
+        self.edit(at..at, &typed, cx);
+        let Some(stamp) = self.ai_stamp() else { return true };
+        self.ai_requested = Some(stamp.clone());
+        self.suggestion = Some(ai::Suggestion { stamp, replacement: rest, editing: false, target: None, provider });
+        if let Some(s) = &self.suggestion {
+            self.note = Self::suggestion_note(s, self.text()).into();
+        }
+        true
+    }
+    fn accept_word(&mut self, _: &AcceptWord, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accept_part(ai::inline::next_word, cx) {
+            self.right(&Right, window, cx);
+        }
+    }
+    fn accept_line(&mut self, _: &AcceptLine, _: &mut Window, cx: &mut Context<Self>) {
+        self.accept_part(ai::inline::next_line, cx);
+    }
+    /// "Suggest more": a longer suggestion from the ACP agent chosen in the settings. Its program
+    /// is started at the first press and kept for the next ones.
+    fn suggest_longer(&mut self, _: &SuggestLonger, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_prompt.is_some() || !self.selection().is_empty() || self.ai_longer_job.is_some() { return; }
+        let Some(stamp) = self.ai_stamp() else { return };
+        let Some(w) = self.workspace.as_ref() else { return };
+        let (kind, label, exe, args, cwd) = match w.longer_agent() {
+            Ok(found) => found,
+            Err(why) => { self.note = why.into(); return cx.notify(); }
+        };
+        let text = self.text();
+        let at = stamp.range.start;
+        let prefix = text.slice(at.saturating_sub(6000)..at).to_string();
+        let suffix = text.slice(at..(at + 2000).min(text.len_chars())).to_string();
+        let shown_path = self.tree.as_ref().and_then(|t| stamp.path.strip_prefix(t.root()).ok()).unwrap_or(stamp.path.file_name().map(std::path::Path::new).unwrap_or(&stamp.path)).to_string_lossy().replace('\\', "/");
+        // The agent is off this computer as far as the code is concerned.
+        if text.len_bytes() > 400_000 || ai::sensitive(&shown_path, &text.to_string()) {
+            self.note = "민감한 파일이라 에이전트에 보내지 않았어요".into();
+            return cx.notify();
+        }
+        if self.ai_longer.as_ref().is_none_or(|a| !a.alive() || a.kind != kind) {
+            self.ai_longer = Some(ai::agent::Agent::start(kind, label, exe, args, cwd));
+        }
+        let Some(agent) = &self.ai_longer else { return };
+        let job = agent.ask(ai::agent::prompt(&shown_path, &prefix, &suffix));
+        // What was on screen or on its way gives place to the longer one.
+        if let Some(cancel) = self.ai_cancel.take() {
+            cancel.cancel();
+            self.ai_job = None;
+        }
+        self.suggestion = None;
+        self.ai_requested = Some(stamp.clone());
+        self.ai_longer_job = Some((stamp, suffix, job));
+        self.note = format!("{}에게 더 길게 제안을 묻는 중… (Esc 취소)", agent.label).into();
+        cx.notify();
+    }
+    fn tick_longer(&mut self, cx: &mut Context<Self>) {
+        let Some((stamp, suffix, job)) = &self.ai_longer_job else { return };
+        let answer = match job.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("에이전트가 끝났어요".into()),
+        };
+        let (stamp, suffix) = (stamp.clone(), suffix.clone());
+        self.ai_longer_job = None;
+        let label = ai::provider::stats::LONGER;
+        match answer {
+            Ok(text) if self.ai_stamp().as_ref() == Some(&stamp) => {
+                let code = ai::agent::code_of(&text);
+                // The last line is kept from repeating what already follows the cursor.
+                let overlap = (1..=code.len().min(suffix.len())).rev().find(|n| code.is_char_boundary(code.len() - n) && suffix.is_char_boundary(*n) && code[code.len() - n..] == suffix[..*n]).unwrap_or(0);
+                let code = code[..code.len() - overlap].to_string();
+                if code.trim().is_empty() {
+                    self.note = "에이전트가 더할 코드가 없대요".into();
+                } else {
+                    ai::provider::stats::shown(label);
+                    let s = ai::Suggestion { stamp, replacement: code, editing: false, target: None, provider: label.into() };
+                    self.note = Self::suggestion_note(&s, self.text()).into();
+                    self.suggestion = Some(s);
+                }
+            }
+            Ok(_) => {}
+            Err(why) => self.note = why.chars().take(200).collect::<String>().into(),
+        }
+        cx.notify();
     }
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.backspace(); return cx.notify(); }
@@ -1337,7 +1530,11 @@ impl Editor {
         }) {
             return cx.notify();
         }
-        if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() {
+        if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() || self.ai_longer_job.is_some() {
+            if let Some(s) = self.suggestion.as_ref().filter(|s| !s.editing) {
+                ai::provider::stats::rejected(&s.provider);
+            }
+            self.ai_longer_job = None;
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
             self.note = "AI 제안을 취소했어요".into(); return cx.notify();
         }
@@ -2142,7 +2339,7 @@ impl Element for Lines {
         let mut problems = ed.problems.clone();
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
-        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing).map(|s| (s.stamp.range.start, s.replacement.clone()));
+        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none()).map(|s| (s.stamp.range.start, s.replacement.clone()));
         // A suggestion for a cursor inside a line, drawn once the lines are: on a plate under it.
         let mut floating = None;
         let palette = ui::pal();
@@ -2315,7 +2512,12 @@ impl Render for Editor {
         // Only an edit by instruction gets the bar over the text. A line completion is drawn where
         // the cursor is: a bar that came and went with every suggestion moved the whole text
         // down and back up while typing.
-        let preview = self.suggestion.as_ref().filter(|s| s.editing).map(|s| (s.editing, self.text().slice(s.stamp.range.clone()).to_string(), s.replacement.clone()));
+        // A next-edit model's rewrite of the lines around the cursor is shown the same way.
+        let preview = self.suggestion.as_ref().filter(|s| s.editing || s.target.is_some()).map(|s| {
+            let range = s.target.clone().unwrap_or(s.stamp.range.clone());
+            let len = self.text().len_chars();
+            (s.editing, self.text().slice(range.start.min(len)..range.end.min(len)).to_string(), s.replacement.clone())
+        });
         let prefs = theme::editor_prefs();
         let blame = if prefs.line_blame {
             self.git_info.as_ref().filter(|i| self.path.as_ref()==Some(&i.path) && i.epoch==self.buffer.revision() && i.line==line).and_then(|i| i.blame.as_ref()).map(|c| format!("{} · {}", c.author, c.summary))
@@ -2567,6 +2769,9 @@ impl Render for Editor {
                     .line_height(px(prefs.line_height))
                     .on_action(cx.listener(Self::backspace))
                     .on_action(cx.listener(Self::request_completion))
+                    .on_action(cx.listener(Self::accept_word))
+                    .on_action(cx.listener(Self::accept_line))
+                    .on_action(cx.listener(Self::suggest_longer))
                     .on_action(cx.listener(Self::inline_edit))
                     .on_action(cx.listener(Self::file_history))
                     .on_action(cx.listener(Self::delete))
@@ -2744,6 +2949,9 @@ fn main() {
             KeyBinding::new("f2", RenameFile, Some("Editor")),
             KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
             KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
+            KeyBinding::new("ctrl-right", AcceptWord, Some("Editor")),
+            KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
+            KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
             KeyBinding::new("ctrl-q", Quit, None),
             KeyBinding::new("ctrl-p", QuickOpen, None),
