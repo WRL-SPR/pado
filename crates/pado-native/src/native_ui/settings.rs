@@ -86,6 +86,15 @@ impl Editor {
                         return true;
                     }
                 },
+                // One more for the chain: "URL [model]", or Copilot's program (always elsewhere).
+                (adding, false) if adding.starts_with("fim:") => match ai::provider::Kind::of_field(adding).ok_or_else(|| "알 수 없는 제공자예요".to_string()).and_then(|kind| ai::provider::Link::parse(kind, &text)) {
+                    Ok(link) => link.remote(),
+                    Err(error) => {
+                        w.error = error;
+                        cx.notify();
+                        return true;
+                    }
+                },
                 _ => false,
             };
             let keep = move |w: &mut crate::workspace::Workspace| match w.set_ai(field, &text) {
@@ -102,7 +111,7 @@ impl Editor {
                 cx.notify();
                 return true;
             }
-            let what = if field == "fim" { "치다가 멈출 때마다 커서 앞뒤의 코드가" } else { "지시 편집을 할 때 고른 코드와 그 앞뒤의 코드, 적은 지시가" };
+            let what = if field.starts_with("fim") { "치다가 멈출 때마다 커서 앞뒤의 코드가" } else { "지시 편집을 할 때 고른 코드와 그 앞뒤의 코드, 적은 지시가" };
             let detail = format!("{}\n\n{what} 이 주소로 가요. 이 컴퓨터 밖의 주소예요. 직접 고른 제공자가 아니라면 취소하세요.", input.text.trim());
             let answer = window.prompt(PromptLevel::Warning, "이 주소를 AI 제공자로 쓸까요?", Some(&detail), &["쓰기", "취소"], cx);
             cx.spawn(async move |this, cx| {
@@ -284,6 +293,15 @@ impl Editor {
         let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
         let editing = w.typing;
+        // The inline providers, and what helps choose them: local servers already running (asked
+        // only while this tab is open), and the agent asked for longer suggestions.
+        let completion_links = ai::chain();
+        let completion_env = ai::from_environment(false);
+        if settings_tab == 1 && ai::detect::found().is_none() && !ai::detect::looking() {
+            ai::detect::start();
+        }
+        let completion_found = ai::detect::found();
+        let longer_agent = w.longer_agent().map(|(_, label, ..)| label);
         let paper = theme::name() == "Pado Paper";
         let nav_items: [(u8, &'static str, &'static str); 5] = [
             (0, "settings", "일반"),
@@ -502,18 +520,109 @@ impl Editor {
                             cx.notify();
                         })))
                 };
-                col.child(ui::section("줄 안 제안 · 지시 편집"))
+                // The chain: each provider with how it has done, in the order they are tried.
+                let mut chain_rows = vec![];
+                for (i, link) in completion_links.iter().enumerate() {
+                    let label = link.label();
+                    let counts = ai::provider::stats::get(&label);
+                    let resting = ai::provider::resting(&label).is_some();
+                    let limit = if resting { " · 한도 닿음".to_string() } else if counts.limited > 0 { format!(" · 한도 {}번 닿음", counts.limited) } else { String::new() };
+                    let model = if link.model.is_empty() { String::new() } else { format!(" · {}", link.model) };
+                    let detail = format!("{}{model} · 제안 {} · 수락 {} · 거절 {}{limit}", link.url.chars().take(80).collect::<String>(), counts.shown, counts.accepted, counts.rejected);
+                    chain_rows.push(div().flex().items_center().gap(px(12.))
+                        .child(ui::dot(if resting { p.warn } else { p.ok }))
+                        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(format!("{}. {label}{}", i + 1, if link.remote() { " · 외부로 보냄" } else { " · 이 컴퓨터" })))
+                            .child(div().text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(detail)))
+                        .when(!completion_env && i > 0, |v| v.child(ui::ghost(("native-ai-chain-up", i), "위로").tooltip(ui::tip("이 제공자를 먼저 묻기")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() && let Err(e) = w.raise_completion(i) { w.error = e; }
+                            cx.notify();
+                        }))))
+                        .when(!completion_env, |v| v.child(ui::ghost(("native-ai-chain-remove", i), "빼기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() && let Err(e) = w.remove_completion(i) { w.error = e; }
+                            cx.notify();
+                        })))));
+                }
+                // Local servers already running, offered as they are; else how to start one.
+                let mut found_rows = vec![];
+                match &completion_found {
+                    None => found_rows.push(div().text_size(px(12.)).text_color(c(p.fg3)).child("이 컴퓨터에서 실행 중인 모델 서버를 찾는 중…")),
+                    Some(list) if list.is_empty() => {
+                        found_rows.push(div().text_size(px(12.)).text_color(c(p.fg3)).child("실행 중인 로컬 서버가 없어요 (Ollama 11434 · LM Studio 1234 · llama.cpp 8080). Pado는 설치하거나 띄우지 않아요. 띄우는 명령:"));
+                        for (i, (name, command)) in ai::detect::STARTS.iter().enumerate() {
+                            found_rows.push(div().flex().items_center().gap(px(8.))
+                                .child(div().w(px(130.)).flex_none().text_size(px(12.)).child(*name))
+                                .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(*command))
+                                .child(ui::ghost(("native-ai-start-copy", i), "복사").on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()))))));
+                        }
+                    }
+                    Some(list) => {
+                        for (i, found) in list.iter().enumerate() {
+                            let added = completion_links.contains(&found.link);
+                            let link = found.link.clone();
+                            found_rows.push(div().flex().items_center().gap(px(12.))
+                                .child(ui::dot(p.ok))
+                                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} 실행 중 · {}로 쓰기", found.name, found.link.kind.name())))
+                                    .child(div().text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("{}{}", found.link.url, if found.link.model.is_empty() { String::new() } else { format!(" · {}", found.link.model) }))))
+                                .when(!added && !completion_env, |v| v.child(ui::secondary(("native-ai-found-add", i), "추가").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() && let Err(e) = w.add_completion(link.clone()) { w.error = e; }
+                                    cx.notify();
+                                }))))
+                                .when(added, |v| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child("추가됨"))));
+                        }
+                    }
+                }
+                let adding = ai_field.and_then(ai::provider::Kind::of_field);
+                let longer_counts = ai::provider::stats::get(ai::provider::stats::LONGER);
+                col.child(ui::section("탭 자동완성"))
                     .child(ui::card().gap(px(10.))
-                        .child(ai_row("native-ai-fim", "줄 안 제안 주소", said(false, &chosen.fim_url), ai::configured(false), "fim", chosen.fim_url.clone(), "http는 127.0.0.1만, 외부는 https만 허용 · 비우고 Enter로 끔", cx))
-                        .when(editing && ai_field == Some("fim"), |v| {
+                        .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(if completion_env { "환경 변수 PADO_FIM_URL로 정해져 있어요".to_string() } else if completion_links.is_empty() { "꺼져 있어요 · 제공자가 없으면 네트워크도 프로세스도 쓰지 않아요".to_string() } else { "위에서부터 차례로 물어요. 답이 없거나 한도에 닿은 제공자는 건너뛰어요 (.env·키 파일은 외부로 보내지 않음)".to_string() }))
+                        .children(chain_rows)
+                        .when(!completion_env, |v| v.child(div().flex().flex_wrap().items_center().gap(px(6.))
+                            .child(div().text_size(px(12.)).text_color(c(p.fg3)).child("추가:"))
+                            .children(ai::provider::Kind::ALL.into_iter().enumerate().map(|(i, kind)| ui::secondary(("native-ai-add", i), kind.name()).tooltip(ui::tip(match kind {
+                                ai::provider::Kind::Infill => "llama.cpp의 /infill · 로컬 1순위",
+                                ai::provider::Kind::OpenAi => "Ollama·LM Studio·vLLM의 /v1/completions · 주소 뒤에 모델 이름",
+                                ai::provider::Kind::Sweep => "Sweep Next-Edit 1.5B · 최근 편집을 보고 주변 줄을 고쳐 제안",
+                                ai::provider::Kind::Zeta => "Zeta 2.1 (8B) · GPU 8GB 이상에서 추천 · vLLM/SGLang /v1/completions 또는 llama.cpp /completion",
+                                ai::provider::Kind::Copilot => "직접 설치한 copilot-language-server 경로 · 코드가 GitHub로 가요 (확인 창)",
+                            })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.input = Some(ai::Prompt::default());
+                                    w.typing = true; w.adding_agent = false;
+                                    w.ai_field = Some(kind.field());
+                                    w.error.clear();
+                                }
+                                window.focus(&this.native_input_focus);
+                                cx.notify();
+                            }))))))
+                        .when_some(adding.filter(|_| editing), |v, kind| {
                             let val = input.clone().unwrap_or_default();
                             v.child(
                                 div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(7.)).rounded(px(8.)).bg(c(p.sunken)).border_1().border_color(c(p.fg4))
-                                    .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).text_color(c(if val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if val.is_empty() { "http://127.0.0.1:8089/infill".to_string() } else { format!("{val}▏") }))
-                                    .child(ui::primary("native-inline-save-fim", "저장").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.settings_submit(window, cx); })))
+                                    .child(div().flex_none().text_size(px(12.)).text_color(c(p.fg3)).child(kind.name()))
+                                    .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).text_color(c(if val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if val.is_empty() { kind.example().to_string() } else { format!("{val}▏") }))
+                                    .child(ui::primary("native-inline-save-fim", "추가").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.settings_submit(window, cx); })))
                                     .child(ui::ghost("native-inline-cancel-fim", "취소").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.input = None; w.typing = false; w.ai_field = None; w.error.clear(); } cx.notify(); })))
                             )
                         })
+                        .child(div().h(px(1.)).bg(c(p.line)))
+                        .children(found_rows)
+                        .child(div().flex().items_center().gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).child("고르는 법: GPU 8GB 이상 → Zeta 2.1 (4비트 VRAM 약 5~6GB) · 작은 GPU → Sweep Next-Edit·Qwen2.5-Coder 1.5B (약 1~2GB) · CPU만 → 0.5B 모델 또는 보조 제공자"))
+                            .child(ui::ghost("native-ai-detect", if ai::detect::looking() { "찾는 중" } else { "다시 찾기" }).on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| { ai::detect::start(); cx.notify(); }))))
+                        .child(div().h(px(1.)).bg(c(p.line)))
+                        .child(div().flex().items_center().gap(px(12.))
+                            .child(ui::dot(if longer_agent.is_ok() { p.ok } else { p.fg4 }))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child("더 길게 제안 (Alt+\\)"))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(match &longer_agent {
+                                    Ok(label) => format!("누를 때만 {label}에게 물어요 · 처음 누를 때 세션을 열어 다시 써요 · 읽기 전용 · 사용 {}회 · 수락 {}", longer_counts.shown, longer_counts.accepted),
+                                    Err(why) => why.clone(),
+                                })))))
+                    .child(ui::section("지시 편집"))
+                    .child(ui::card().gap(px(10.))
                         .child(ai_row("native-ai-edit", "지시 편집 주소", said(true, &chosen.edit_url), ai::configured(true), "edit", chosen.edit_url.clone(), "chat-completions 전체 주소 · API 키는 환경 변수 PADO_EDIT_KEY 사용", cx))
                         .when(editing && ai_field == Some("edit"), |v| {
                             let val = input.clone().unwrap_or_default();

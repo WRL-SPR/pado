@@ -3,7 +3,8 @@
 // earlier changes are "what the user just did" and the next one is what the model must predict.
 //
 //   node scripts/completion-eval.mjs cases <repo>... [--max 200 (per repo)] [--out cases.json]
-//   node scripts/completion-eval.mjs run <cases.json> --server http://127.0.0.1:8080 --mode edit|fim
+//   node scripts/completion-eval.mjs run <cases.json> --server http://127.0.0.1:8080 --mode edit|fim|zeta
+//        [--api llama|openai] [--model <name>]   (openai: /v1/completions, as vLLM, SGLang, Ollama serve)
 //        [--context bare|diffs|files|index] [--limit 100] [--out result.json]
 //        [--repo <repo, or the folder the repos are in>] [--index <pado-index program>] [--budget 3000]
 //        [--kind known]   (only the cases whose answer could be known, see below)
@@ -12,6 +13,12 @@
 // "edit" sends the next-edit format the Sweep models were trained on (recent diffs, the code before
 // and now, and asks for the code after). "fim" sends prefix and suffix to llama.cpp's /infill, for
 // plain fill-in-the-middle models; it only uses the cases where the next change adds lines.
+// "zeta" sends the format Zeta 2.1's model card publishes (zed-industries/zeta-2.1, Apache-2.0):
+// suffix, prefix, middle, with the related files and the edit history under <filename>, and the
+// lines around the cursor between <|marker_1|> and <|marker_2|> to be written again. Written here
+// from the card, the same way Pado's own provider (crates/pado-native/src/ai/next_edit.rs) is.
+//
+//   node scripts/completion-eval.mjs selftest   (the zeta format and both server shapes, on a stand-in server)
 // --context says how much the model is given besides the code around the cursor:
 //   bare   nothing else
 //   diffs  the earlier changes of the same commit (the "recent edits")
@@ -240,6 +247,43 @@ export function editPrompt(c, context, otherFiles = {}) {
   return parts.join("\n");
 }
 
+/** Lines above and below the cursor's line that Zeta may write again (as Pado asks). */
+const ZETA_AROUND = 3;
+
+/**
+ * The prompt in Zeta 2.1's format, for a window `q.current` with the cursor at `q.row`, `q.col`.
+ * Gives the prompt and how to put the model's answer back into the window.
+ */
+export function zetaPrompt(q, context, otherFiles = {}) {
+  const lines = q.current.split("\n");
+  const row = Math.min(Math.max(0, q.row), lines.length - 1);
+  const from = Math.max(0, row - ZETA_AROUND);
+  const to = Math.min(lines.length, row + ZETA_AROUND + 1);
+  const [before, region, after] = [lines.slice(0, from), lines.slice(from, to), lines.slice(to)];
+  const at = row - from;
+  region[at] = region[at].slice(0, q.col) + "<|user_cursor|>" + region[at].slice(q.col);
+  let out = "<[fim-suffix]>\n<[fim-prefix]>";
+  if (context === "files" || context === "index") for (const [path, text] of Object.entries(otherFiles)) out += `<filename>${path}\n${text}\n`;
+  if (context !== "bare" && q.recent.length) {
+    out += "<filename>edit_history\n";
+    for (const d of q.recent) {
+      const minus = d.original ? d.original.split("\n").map((l) => "-" + l) : [];
+      const plus = d.updated ? d.updated.split("\n").map((l) => "+" + l) : [];
+      out += [`--- a/${q.path}`, `+++ b/${q.path}`, ...minus, ...plus].join("\n") + "\n";
+    }
+  }
+  out += `<filename>${q.path}\n${before.map((l) => l + "\n").join("")}<|marker_1|>${region.join("\n")}\n<|marker_2|>${after.join("\n")}<|marker_3|>\n<[fim-middle]>`;
+  const put = (answer) => [...before, ...zetaRead(answer).replace(/\n$/, "").split("\n"), ...after].join("\n");
+  return { prompt: out, put };
+}
+
+/** The region as Zeta wrote it again: between the marks, without the cursor's. */
+export function zetaRead(answer) {
+  const i = answer.indexOf("<|marker_1|>");
+  const body = i < 0 ? answer : answer.slice(i + "<|marker_1|>".length);
+  return body.split("<|marker_")[0].replaceAll("<|user_cursor|>", "");
+}
+
 /**
  * The start of what the user is about to add, as if they had typed it: any blank lines, the
  * indentation, and the first few characters of the first real line. A completion is asked for at
@@ -264,8 +308,11 @@ export function overlap(answer, target) {
   return want.length ? want.filter((l) => have.has(l.trim())).length / want.length : 0;
 }
 
-/** Sends one request, streaming, and times the first token and the whole answer. */
-async function ask(server, path, body) {
+/**
+ * Sends one request, streaming, and times the first token and the whole answer. llama.cpp's
+ * own endpoints stream `content`; an OpenAI-compatible `/v1/completions` streams `choices[0].text`.
+ */
+export async function ask(server, path, body) {
   const started = performance.now();
   const res = await fetch(server + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, stream: true }) });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
@@ -275,11 +322,12 @@ async function ask(server, path, body) {
     buf += decoder.decode(chunk, { stream: true });
     for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) {
       const line = buf.slice(0, i).trim();
-      if (!line.startsWith("data:")) continue;
+      if (!line.startsWith("data:") || line.slice(5).trim() === "[DONE]") continue;
       const d = JSON.parse(line.slice(5));
-      if (d.content) {
+      const piece = d.content ?? d.choices?.[0]?.text;
+      if (piece) {
         first ||= performance.now() - started;
-        text += d.content;
+        text += piece;
         tokens++;
       }
     }
@@ -321,6 +369,24 @@ async function run(file) {
       r = await ask(server, "/infill", { input_prefix: c.fim.prefix + typed, input_suffix: c.fim.suffix, input_extra: extra, n_predict: flag("lines") === "1" ? 48 : 96, temperature: 0, cache_prompt: true, stop: flag("lines") === "1" ? [String.fromCharCode(10)] : ["\n\n\n"] });
       // What a completion adds is judged on the lines it was supposed to add.
       [answer, target] = [typed + r.text, c.fim.added];
+    } else if (mode === "zeta") {
+      const others = {};
+      if (context === "files" && repoPath) for (const p of c.others) if (outlineOf(c, p)) others[p] = outlineOf(c, p);
+      for (const s of snippets) if (s.kind !== "recent") others[s.path] = (others[s.path] ? others[s.path] + "\n" : "") + s.text;
+      // The cursor where the next change goes; with something typed, at its end.
+      const win = c.current.split("\n");
+      let q = { path: c.path, current: c.current, recent: c.recent, row: c.fim ? c.fim.row : Math.min(WINDOW, win.length - 1), col: 0 };
+      if (task === "typed") {
+        const t = typed.split("\n");
+        win.splice(c.fim.row, 0, ...t);
+        q = { ...q, current: win.join("\n"), row: c.fim.row + t.length - 1, col: t.at(-1).length };
+      }
+      const z = zetaPrompt(q, context, others);
+      const stop = ["<|marker_2|>", "<[fim-suffix]>", "<|endoftext|>"];
+      r = flag("api", "llama") === "openai"
+        ? await ask(server, "/v1/completions", { model: flag("model", "zed-industries/zeta-2.1"), prompt: z.prompt, max_tokens: 384, temperature: 0, stop })
+        : await ask(server, "/completion", { prompt: z.prompt, n_predict: 384, temperature: 0, cache_prompt: true, stop });
+      [answer, target] = [z.put(r.text), c.target];
     } else {
       const others = {};
       if (context === "files" && repoPath) for (const p of c.others) if (outlineOf(c, p)) others[p] = outlineOf(c, p);
@@ -339,7 +405,7 @@ async function run(file) {
     const wanted = (c.fim?.added ?? "").split("\n").find((l) => l.trim())?.trim();
     const exact = norm(answer) === norm(target);
     // An edit model that hands back the code unchanged predicted nothing.
-    const unchanged = mode === "edit" && norm(answer) === norm(c.current);
+    const unchanged = mode !== "fim" && norm(answer) === norm(c.current);
     // Scored on the lines the change adds, not the window around them.
     const added = mode === "fim" ? c.fim.added : norm(c.target).split("\n").filter((l) => !norm(c.current).split("\n").includes(l)).join("\n");
     // The first line is what a person most often takes with Tab.
@@ -368,6 +434,50 @@ async function run(file) {
   if (flag("out")) writeFileSync(flag("out"), JSON.stringify({ summary, rows }, null, 1));
 }
 
+/**
+ * Checks the zeta format and both server shapes against a stand-in server on this computer: no
+ * model is needed, and nothing is measured.
+ */
+async function selftest() {
+  const { createServer } = await import("node:http");
+  const assert = (await import("node:assert/strict")).default;
+  const q = { path: "src/cart.rs", current: "fn a() {}\n\npub fn checkout(items: &[u32]) -> u32 {\n    let 합 = tot\n    합\n}\n\nfn b() {}", recent: [{ original: "pub fn checkout() {", updated: "pub fn checkout(items: &[u32]) -> u32 {" }], row: 3, col: 16 };
+  const z = zetaPrompt(q, "files", { "src/price.rs": "pub fn total(items: &[u32]) -> u32" });
+  assert.ok(z.prompt.startsWith("<[fim-suffix]>\n<[fim-prefix]><filename>src/price.rs\npub fn total(items: &[u32]) -> u32\n<filename>edit_history\n--- a/src/cart.rs\n+++ b/src/cart.rs\n-pub fn checkout() {\n+pub fn checkout(items: &[u32]) -> u32 {\n<filename>src/cart.rs\n<|marker_1|>fn a() {}"), z.prompt);
+  assert.ok(z.prompt.includes("    let 합 = tot<|user_cursor|>\n    합\n}\n\n<|marker_2|>fn b() {}<|marker_3|>\n<[fim-middle]>"), z.prompt);
+  assert.equal(zetaRead("<|marker_1|>a<|user_cursor|>\nb\n<|marker_2|>junk"), "a\nb\n");
+  const rewritten = "fn a() {}\n\npub fn checkout(items: &[u32]) -> u32 {\n    let 합 = total(items);\n    합\n}\n";
+  // The region ends with the empty line after the function; the model writes that again too.
+  assert.equal(z.put("<|marker_1|>" + rewritten + "\n"), rewritten + "\nfn b() {}");
+  // Both kinds of server, streaming the region back in two pieces.
+  const asked = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      asked.push({ path: req.url, body: JSON.parse(body) });
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const pieces = ["<|marker_1|>fn a() {}\n", "<|user_cursor|>x\n"];
+      for (const p of pieces) res.write(`data: ${JSON.stringify(req.url === "/v1/completions" ? { choices: [{ text: p }] } : { content: p })}\n\n`);
+      res.end(req.url === "/v1/completions" ? "data: [DONE]\n\n" : "");
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    for (const path of ["/completion", "/v1/completions"]) {
+      const r = await ask(base, path, { prompt: z.prompt, stop: ["<|marker_2|>"] });
+      assert.equal(zetaRead(r.text), "fn a() {}\nx\n");
+      assert.equal(r.tokens, 2);
+    }
+    assert.equal(asked[1].body.stream, true);
+    assert.ok(asked[0].body.prompt.includes("<|user_cursor|>"));
+  } finally {
+    server.close();
+  }
+  console.log("selftest ok: zeta format, llama.cpp and OpenAI-compatible streams (nothing measured)");
+}
+
 // Only when run as a program; the functions above are also imported by tests and probes.
 const main = process.argv[1] && import.meta.url === (await import("node:url")).pathToFileURL(process.argv[1]).href;
 if (!main) {
@@ -382,7 +492,9 @@ if (!main) {
   console.log(`${cases.length} cases from ${repos.length} repositories, ${fim.length} usable for fim (known ${of("known")}, new ${of("new")}, comment ${of("comment")}) → ${out}`);
 } else if (args[0] === "run") {
   await run(args[1]);
+} else if (args[0] === "selftest") {
+  await selftest();
 } else if (args[0]) {
-  console.error("usage: completion-eval.mjs cases <repo>... | run <cases.json> --server URL --mode edit|fim");
+  console.error("usage: completion-eval.mjs cases <repo>... | run <cases.json> --server URL --mode edit|fim|zeta | selftest");
   process.exit(2);
 }
