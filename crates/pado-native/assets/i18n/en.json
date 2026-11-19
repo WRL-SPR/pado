@@ -696,7 +696,7 @@
   "settings.ai.edit_url.tip": "The full chat-completions address · The API key comes from the environment variable PADO_EDIT_KEY",
   "settings.ai.found": "{name} running · use as {name2}",
   "settings.ai.from_env": "Set by an environment variable",
-  "settings.ai.how_to_choose": "How to choose: GPU 8GB+ → Zeta 2.1 (4-bit, about 5–6GB VRAM) · Smaller GPU → Sweep Next-Edit or Qwen2.5-Coder 1.5B (about 1–2GB) · CPU only → a 0.5B model or a helper provider",
+  "settings.ai.how_to_choose": "How to choose: GPU 8GB+ → Zeta 2.1 (4-bit, about 6–7GB VRAM) · Smaller GPU → Sweep Next-Edit or Qwen2.5-Coder 1.5B (about 2–3GB) · CPU only → a 0.5B model or a helper provider",
   "settings.ai.kind.copilot": "Path to a copilot-language-server you installed · Code goes to GitHub (asks first)",
   "settings.ai.kind.infill": "llama.cpp's /infill · First choice locally",
   "settings.ai.kind.openai": "/v1/completions of Ollama · LM Studio · vLLM · Model name after the address",

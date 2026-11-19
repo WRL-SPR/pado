@@ -696,7 +696,7 @@
   "settings.ai.edit_url.tip": "chat-completions 전체 주소 · API 키는 환경 변수 PADO_EDIT_KEY 사용",
   "settings.ai.found": "{name} 실행 중 · {name2}로 쓰기",
   "settings.ai.from_env": "환경 변수로 정해져 있어요",
-  "settings.ai.how_to_choose": "고르는 법: GPU 8GB 이상 → Zeta 2.1 (4비트 VRAM 약 5~6GB) · 작은 GPU → Sweep Next-Edit·Qwen2.5-Coder 1.5B (약 1~2GB) · CPU만 → 0.5B 모델 또는 보조 제공자",
+  "settings.ai.how_to_choose": "고르는 법: GPU 8GB 이상 → Zeta 2.1 (4비트 VRAM 약 6~7GB) · 작은 GPU → Sweep Next-Edit·Qwen2.5-Coder 1.5B (약 2~3GB) · CPU만 → 0.5B 모델 또는 보조 제공자",
   "settings.ai.kind.copilot": "직접 설치한 copilot-language-server 경로 · 코드가 GitHub로 가요 (확인 창)",
   "settings.ai.kind.infill": "llama.cpp의 /infill · 로컬 1순위",
   "settings.ai.kind.openai": "Ollama·LM Studio·vLLM의 /v1/completions · 주소 뒤에 모델 이름",
