@@ -1584,5 +1584,13 @@
   "settings.copies.label": "작업 복사본",
   "settings.privacy.label": "개인정보",
   "settings.privacy.desc": "Pado는 텔레메트리를 보내지 않고 자체 서버도 없어요. 설정과 기록은 이 컴퓨터에만 남고, 코드는 직접 고른 제공자에게만 가요.",
-  "settings.json.desc": "모든 설정이 들어 있는 파일이에요 · 화면과 같은 원본이에요"
+  "settings.json.desc": "모든 설정이 들어 있는 파일이에요 · 화면과 같은 원본이에요",
+  "settings.ai.exclude.label": "탭 완성에서 뺄 파일",
+  "settings.ai.exclude.tip": "이 패턴에 맞는 파일에서는 탭 완성을 묻지 않아요 · 쉼표로 구분, 비우면 기본값",
+  "settings.terminal.end_all.label": "백그라운드 터미널 모두 종료",
+  "settings.terminal.end_all.desc": "살아남는 터미널로 뒤에서 도는 셸을 보이든 안 보이든 모두 끝내요",
+  "settings.terminal.end_all.btn": "모두 종료",
+  "settings.look.theme_system.btn": "시스템 따라가기",
+  "settings.search.tip": "설정 검색 (Ctrl+F)",
+  "onboarding.theme.system": "Windows 앱 모드에 맞춰 밝음·어두움이 바뀌어요"
 }

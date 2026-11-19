@@ -12,6 +12,8 @@ pub const STATS_KEY: &str = "pado.ai.stats";
 pub const TAB_URL_KEY: &str = "pado.ai.tab.url";
 pub const EDIT_URL_KEY: &str = "pado.ai.edit.url";
 pub const EDIT_MODEL_KEY: &str = "pado.ai.edit.model";
+/// Files tab completion is not asked about, as patterns (`*.md`, `generated/*`).
+pub const EXCLUDE_KEY: &str = "pado.ai.tab.excludeGlobs";
 /// The agent new tasks start with when none was chosen last, and each agent's model and effort.
 pub const DEFAULT_AGENT_KEY: &str = "pado.agents.default";
 pub const AGENT_DEFAULTS_KEY: &str = "pado.agents.defaults";
@@ -71,6 +73,13 @@ impl Workspace {
         if let Some(kind) = Kind::of_field(field) {
             return if value.is_empty() { Ok(()) } else { self.add_completion(Link::parse(kind, value)?) };
         }
+        // The files left out: patterns split at commas or spaces. Empty brings the default back.
+        if field == "exclude" {
+            let globs: Vec<String> = value.split([',', ' ']).map(str::trim).filter(|g| !g.is_empty()).take(50).map(|g| g.chars().take(200).collect()).collect();
+            crate::theme::put_setting(&self.host.data, EXCLUDE_KEY, if globs.is_empty() { Value::Null } else { json!(globs) })?;
+            crate::ai::set_excludes((!globs.is_empty()).then_some(globs));
+            return Ok(());
+        }
         let kept = match field {
             "fim" | "edit" if !value.is_empty() => crate::ai::checked_url(value)?.0,
             "model" => value.chars().take(200).collect(),
@@ -92,6 +101,7 @@ impl Workspace {
     pub fn load_completion(&self) {
         let chain: Vec<Link> = crate::theme::setting(&self.host.data, CHAIN_KEY).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         crate::ai::set_chain(chain);
+        crate::ai::set_excludes(crate::theme::setting(&self.host.data, EXCLUDE_KEY).and_then(|v| serde_json::from_value(v).ok()));
         crate::ai::provider::stats::load(pado_core::appstate::load(&*self.host).get(STATS_KEY));
     }
     /// Starts the counts over, on screen and on disk.

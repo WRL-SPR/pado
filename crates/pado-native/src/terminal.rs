@@ -639,7 +639,7 @@ impl Editor {
         self.note = if on { i18n::t("terminal.keep.on") } else { i18n::t("terminal.keep.off") }.into();
     }
     /// Ends every shell the daemon keeps, shown or not.
-    fn end_kept_terminals(&mut self) {
+    pub(crate) fn end_kept_terminals(&mut self) {
         let Some(data) = self.workspace.as_ref().map(|w| w.host.data.clone()) else { return };
         self.terminals.retain(|t| !matches!(t.backend, Shell::Kept(_)));
         self.terminal_tab = self.terminal_tab.min(self.terminals.len().saturating_sub(1));

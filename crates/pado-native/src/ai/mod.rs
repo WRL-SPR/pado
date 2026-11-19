@@ -170,6 +170,50 @@ pub fn chain() -> Vec<Link> {
     Some(provider().fim_url).filter(|url| !url.is_empty()).map(|url| vec![Link { kind: Kind::Infill, url, model: String::new() }]).unwrap_or_default()
 }
 
+/// Files tab completion leaves alone unless the user says otherwise (`pado.ai.tab.excludeGlobs`):
+/// environment files, keys, and prose.
+pub const EXCLUDE_DEFAULT: [&str; 4] = [".env*", "*.pem", "*.key", "*.md"];
+/// The user's list; None for the default one.
+static EXCLUDES: std::sync::RwLock<Option<Vec<String>>> = std::sync::RwLock::new(None);
+
+pub fn set_excludes(globs: Option<Vec<String>>) {
+    *EXCLUDES.write().unwrap_or_else(|e| e.into_inner()) = globs;
+}
+/// The patterns in use.
+pub fn excludes() -> Vec<String> {
+    EXCLUDES.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| EXCLUDE_DEFAULT.map(String::from).to_vec())
+}
+/// Whether tab completion is not asked for in `path` (as the folder names it, `/` between
+/// parts). A pattern with a `/` is matched against the whole path, any other against the name;
+/// `*` stands for any run of characters and `?` for one, case ignored.
+pub fn excluded(path: &str) -> bool {
+    let path = path.replace('\\', "/").to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    excludes().iter().map(|g| g.trim().to_lowercase()).filter(|g| !g.is_empty()).any(|g| glob(&g, if g.contains('/') { &path } else { &name }))
+}
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    // The usual walk with one remembered star: enough for these short patterns.
+    let (mut i, mut j, mut star, mut from) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            from = j;
+            i += 1;
+        } else if let Some(at) = star {
+            i = at + 1;
+            from += 1;
+            j = from;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
 /// Whether a file must not go to a provider off this computer: an environment file, a key, a
 /// package-registry setting, or text with what looks like a secret in it. The same look
 /// `pado_board::check` gives an agent's changes, and a few names of key files besides.
@@ -363,6 +407,24 @@ mod tests {
     fn infill(url: &str, stamp: Stamp, prefix: &str, suffix: &str, extra: Vec<(String, String)>, lines: usize) -> Result<Suggestion, String> {
         let req = CompletionReq { path: "a.rs".into(), prefix: prefix.into(), suffix: suffix.into(), extra, lines, sensitive: false };
         complete_with(&[Link { kind: Kind::Infill, url: url.into(), model: String::new() }], stamp, req, &CancelToken::default())
+    }
+    #[test]
+    fn excluded_files_get_no_tab_completion() {
+        // The default list: environment files, keys, prose.
+        for path in [".env", ".env.local", "conf/server.PEM", "a/b/README.md", "key.key"] {
+            assert!(excluded(path), "{path}");
+        }
+        for path in ["src/main.rs", "env.rs", "docs/md.rs", "a.markdown"] {
+            assert!(!excluded(path), "{path}");
+        }
+        assert!(glob("a*b?c", "axxbyc") && !glob("a*b?c", "axxbc") && glob("*", "") && glob("**.rs", "x.rs"));
+        // The user's own list replaces it; a pattern with a slash looks at the whole path.
+        set_excludes(Some(vec!["generated/*".into(), "*.lock".into()]));
+        assert!(excluded("generated/api.rs") && excluded("Cargo.lock") && !excluded("README.md") && !excluded("src/generated.rs"));
+        set_excludes(Some(vec![]));
+        assert!(!excluded(".env"));
+        set_excludes(None);
+        assert!(excluded(".env"));
     }
     #[test]
     fn secrets_and_key_files_are_sensitive() {

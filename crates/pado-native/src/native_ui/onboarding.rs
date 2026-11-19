@@ -46,14 +46,18 @@ impl Editor {
                     }))
             }))),
             Step::Theme => {
-                let paper = theme::is_paper();
+                let (paper, system) = (theme::is_paper(), theme::follows_system());
                 body.child(div().flex().gap(px(10.))
-                    .child(choice_card("onboarding-theme-ink", "Pado Ink", i18n::t("onboarding.theme.ink"), !paper, true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    .child(choice_card("onboarding-theme-ink", "Pado Ink", i18n::t("onboarding.theme.ink"), !paper && !system, true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut() && let Err(e) = theme::set(&w.host.data, false) { w.error = e; }
                         cx.notify();
                     })))
                     .child(choice_card("onboarding-theme-paper", "Pado Paper", i18n::t("onboarding.theme.paper"), paper, true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut() && let Err(e) = theme::set(&w.host.data, true) { w.error = e; }
+                        cx.notify();
+                    })))
+                    .child(choice_card("onboarding-theme-system", i18n::t("settings.look.theme_system.btn"), i18n::t("onboarding.theme.system"), system, true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        if let Some(w) = this.workspace.as_mut() && let Err(e) = theme::follow_system(&w.host.data) { w.error = e; }
                         cx.notify();
                     }))))
                     // A few lines of code in the theme now in use.

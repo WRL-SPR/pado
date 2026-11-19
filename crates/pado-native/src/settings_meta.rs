@@ -63,7 +63,7 @@ const fn meta(id: &'static str, category: Category, json_key: &'static str, labe
 use Category::*;
 pub static SETTINGS: &[SettingMeta] = &[
     meta("language", General, "pado.ui.language", "settings.look.language.label", "settings.look.language.desc", &["language", "locale", "english", "korean", "\u{c5b8}\u{c5b4}", "\u{d55c}\u{ad6d}\u{c5b4}", "\u{c601}\u{c5b4}"]),
-    meta("theme", General, "workbench.colorTheme", "settings.look.theme.label", "settings.look.theme.desc", &["theme", "color", "dark", "light", "ink", "paper", "\u{d14c}\u{b9c8}", "\u{c0c9}"]),
+    meta("theme", General, "workbench.colorTheme", "settings.look.theme.label", "settings.look.theme.desc", &["theme", "color", "dark", "light", "ink", "paper", "system", "pado.theme.followSystem", "\u{d14c}\u{b9c8}", "\u{c0c9}"]),
     meta("notify_task_done", General, "pado.notifications.taskDone", "settings.notify.task_done.label", "settings.notify.task_done.desc", &["notification", "badge", "\u{c54c}\u{b9bc}", "\u{bc30}\u{c9c0}"]),
     meta("notify_gate", General, "pado.notifications.gateAsk", "settings.notify.gate.label", "settings.notify.gate.desc", &["notification", "badge", "gate", "\u{c54c}\u{b9bc}", "\u{bc30}\u{c9c0}"]),
     meta("notify_workers", General, "pado.notifications.backgroundWorkers", "settings.notify.workers.label", "settings.notify.workers.desc", &["notification", "worker", "background", "\u{c54c}\u{b9bc}", "\u{c6cc}\u{CEE4}"]),
@@ -76,6 +76,7 @@ pub static SETTINGS: &[SettingMeta] = &[
     meta("line_blame", Editor, "pado.editor.lineBlame", "settings.editor.blame.label", "settings.editor.blame.desc", &["blame", "git", "author", "\u{C791}\u{C131}\u{C790}"]),
     meta("keymap", Editor, "pado.editor.keymap", "settings.editor.keymap.label", "settings.editor.keymap.desc", &["keymap", "keybindings", "shortcut", "vscode", "jetbrains", "vim", "\u{B2E8}\u{CD95}\u{D0A4}", "\u{D0A4}\u{B9F5}"]),
     meta("completion_chain", Ai, "pado.ai.chain", "settings.ai.chain.label", "settings.ai.chain.desc", &["tab", "completion", "autocomplete", "copilot", "ollama", "llama", "lm studio", "zeta", "sweep", "provider", "local server", "\u{C790}\u{B3D9}\u{C644}\u{C131}", "\u{CF54}\u{D30C}\u{C77C}\u{B7FF}", "\u{C81C}\u{ACF5}\u{C790}", "\u{B85C}\u{CEEC}"]),
+    meta("completion_exclude", Ai, "pado.ai.tab.excludeGlobs", "settings.ai.exclude.label", "settings.ai.exclude.tip", &["exclude", "ignore", "glob", ".env", "\u{C81C}\u{C678}"]),
     meta("completion_stats", Ai, "pado.ai.stats", "settings.ai.stats.label", "settings.ai.stats.desc", &["stats", "acceptance", "accept rate", "\u{C218}\u{B77D}\u{B960}", "\u{D1B5}\u{ACC4}"]),
     meta("longer", Ai, "", "settings.ai.longer.label", "settings.ai.longer.search_desc", &["longer", "alt+\\", "acp", "\u{B354} \u{AE38}\u{AC8C}"]),
     meta("edit_url", Ai, "pado.ai.edit.url", "settings.ai.edit_url.label", "settings.ai.edit_url.tip", &["inline edit", "instruction", "ctrl+k", "\u{C9C0}\u{C2DC} \u{D3B8}\u{C9D1}"]),
@@ -92,6 +93,7 @@ pub static SETTINGS: &[SettingMeta] = &[
     meta("gate_block", Verify, "", "settings.gate.block.label", "settings.gate.block.desc", &["gate", "block", "danger", "\u{C704}\u{D5D8}", "\u{B9C9}\u{AE30}"]),
     meta("shell", Terminal, "pado.terminal.shell", "settings.terminal.shell.label", "settings.terminal.shell.desc", &["shell", "powershell", "pwsh", "cmd", "bash", "\u{C178}"]),
     meta("keep_alive", Terminal, "pado.terminal.keepAlive", "settings.terminal.keep.label", "settings.terminal.keep.desc", &["keep alive", "daemon", "pty", "background", "persist", "\u{B370}\u{BAAC}", "\u{C720}\u{C9C0}"]),
+    meta("end_terminals", Terminal, "", "settings.terminal.end_all.label", "settings.terminal.end_all.desc", &["kill", "end", "stop", "\u{C885}\u{B8CC}"]),
     meta("storage", Storage, "", "settings.storage.label", "settings.storage.intro", &["disk", "storage", "clean", "space", "\u{B514}\u{C2A4}\u{D06C}", "\u{C6A9}\u{B7C9}", "\u{C815}\u{B9AC}"]),
     meta("copies", Storage, "", "settings.copies.label", "settings.copies.intro", &["worktree", "copy", "copies", "\u{BCF5}\u{C0AC}\u{BCF8}"]),
     meta("privacy", Storage, "", "settings.privacy.label", "settings.privacy.desc", &["privacy", "telemetry", "local", "\u{AC1C}\u{C778}\u{C815}\u{BCF4}", "\u{D154}\u{B808}\u{BA54}\u{D2B8}\u{B9AC}"]),
@@ -189,7 +191,7 @@ mod tests {
     fn every_key_kept_in_settings_json_is_listed() {
         use crate::workspace::settings as s;
         let mut kept: Vec<&str> = crate::theme::FROM_STATE.iter().map(|(_, here)| *here).filter(|k| *k != "pado.ai.tab.url").collect();
-        kept.extend([s::DEFAULT_AGENT_KEY, s::AGENT_DEFAULTS_KEY, s::KEYMAP_KEY, s::CHAIN_KEY, s::EDIT_URL_KEY, s::EDIT_MODEL_KEY, s::STATS_KEY, "pado.ui.language", "workbench.colorTheme", "pado.setup.done", "pado.editor.lineBlame"]);
+        kept.extend([s::EXCLUDE_KEY, s::DEFAULT_AGENT_KEY, s::AGENT_DEFAULTS_KEY, s::KEYMAP_KEY, s::CHAIN_KEY, s::EDIT_URL_KEY, s::EDIT_MODEL_KEY, s::STATS_KEY, "pado.ui.language", "workbench.colorTheme", "pado.setup.done", "pado.editor.lineBlame"]);
         kept.extend(s::NOTIFY_KEYS.iter().map(|(k, _)| *k));
         kept.extend(pado_core::import::EDITOR_KEYS);
         for key in kept {

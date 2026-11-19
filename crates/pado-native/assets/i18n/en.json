@@ -1584,5 +1584,13 @@
   "settings.copies.label": "Worktree Copies",
   "settings.privacy.label": "Privacy",
   "settings.privacy.desc": "Pado sends no telemetry and has no server of its own. Settings and records stay on this PC; code goes only to the providers you choose.",
-  "settings.json.desc": "The file that holds every setting · The same source the screen shows"
+  "settings.json.desc": "The file that holds every setting · The same source the screen shows",
+  "settings.ai.exclude.label": "Files left out of tab completion",
+  "settings.ai.exclude.tip": "No tab completion is asked for in files that match · Separate with commas; empty brings back the default",
+  "settings.terminal.end_all.label": "End all background terminals",
+  "settings.terminal.end_all.desc": "Ends every shell kept running in the background, shown or not",
+  "settings.terminal.end_all.btn": "End all",
+  "settings.look.theme_system.btn": "Follow system",
+  "settings.search.tip": "Search settings (Ctrl+F)",
+  "onboarding.theme.system": "Switches between light and dark with Windows's app mode"
 }

@@ -25,6 +25,13 @@ pub(super) fn rail_button(id: impl Into<ElementId>, name: &'static str, label: &
         .tooltip(ui::tip(label))
 }
 
+/// A count on a rail button's corner.
+fn rail_badge(n: usize) -> Div {
+    let p = pal();
+    div().absolute().top(px(2.)).right(px(1.)).min_w(px(15.)).h(px(15.)).px(px(3.)).flex().items_center().justify_center().rounded(px(8.)).bg(c(theme::SEAL)).text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(0xffffff)).border_1().border_color(c(p.window))
+        .child(if n > 99 { "99+".to_string() } else { n.to_string() })
+}
+
 /// A thin line between groups of rail buttons.
 pub(super) fn rail_divider() -> Div {
     div().w(px(24.)).h(px(1.)).flex_none().my(px(4.)).bg(c(pal().line))
@@ -33,10 +40,14 @@ pub(super) fn rail_divider() -> Div {
 impl Editor {
     /// Rail buttons that open a view of the workbench panel; a second press puts the panel away.
     pub(super) fn rail_group(&self, items: &[(View, &'static str, &'static str, usize)], selected: Option<View>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        // What finished or asks while the tasks were not in view, by the badge settings.
+        let waiting = self.badge_done.0 + self.badge_done.1 + if self.badge_gates.1 { self.badge_gates.0 } else { 0 };
         items
             .iter()
             .map(|&(view, name, label, i)| {
-                rail_button(("native-rail", i), name, label, selected == Some(view)).on_mouse_down(
+                rail_button(("native-rail", i), name, label, selected == Some(view))
+                    .when(view == View::Tasks && waiting > 0, |b| b.child(rail_badge(waiting)))
+                    .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         if let Some(w) = this.workspace.as_mut() {

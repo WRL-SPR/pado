@@ -1146,6 +1146,10 @@ impl Editor {
         if !ai::configured(instruction.is_some()) {
             self.note = i18n::t("editor.ai.no_provider").into(); return cx.notify();
         }
+        // A file the settings leave out of tab completion is not asked about at all.
+        if instruction.is_none() && ai::excluded(&self.tree.as_ref().and_then(|t| stamp.path.strip_prefix(t.root()).ok()).unwrap_or(&stamp.path).to_string_lossy()) {
+            return;
+        }
         let text = self.text();
         let range = stamp.range.clone();
         if range.len() > 16_000 { self.note = i18n::t("editor.ai.too_long").into(); return cx.notify(); }
@@ -1709,6 +1713,10 @@ impl Editor {
         cx.notify();
     }
     fn find_text(&mut self, _: &FindText, window: &mut Window, cx: &mut Context<Self>) {
+        // The settings cover the editor: Ctrl+F goes to their search box.
+        if self.workspace.as_ref().is_some_and(|w| w.open && w.view == workspace::View::Settings) {
+            return self.focus_settings_search(window, cx);
+        }
         self.open_text_search(false, window, cx);
     }
     fn find_folder(&mut self, _: &FindFolder, window: &mut Window, cx: &mut Context<Self>) {
@@ -3086,6 +3094,10 @@ fn main() {
             .update(cx, |editor, window, cx| {
                 let view = cx.entity().downgrade();
                 window.on_window_should_close(cx, move |_, cx| view.update(cx, |editor, cx| editor.can_close(cx)).unwrap_or(true));
+                // A theme that follows Windows's app mode looks again when the window comes to the
+                // front or the system's look changes.
+                cx.observe_window_activation(window, |_, _, cx| if theme::refresh_system() { cx.notify() }).detach();
+                cx.observe_window_appearance(window, |_, _, cx| if theme::refresh_system() { cx.notify() }).detach();
                 window.focus(&editor.focus);
                 cx.activate(true);
                 if let Ok(steps) = std::env::var("PADO_TEST_STEPS") {

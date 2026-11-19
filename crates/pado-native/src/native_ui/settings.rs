@@ -72,6 +72,20 @@ fn row(label: &'static str, desc: &'static str) -> Div {
 }
 
 impl Editor {
+    /// Puts the cursor in the settings' search box (Ctrl+F while the settings are shown).
+    pub fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w) = self.workspace.as_mut() {
+            if w.ai_field != Some(SEARCH_FIELD) {
+                w.input = Some(ai::Prompt::default());
+                w.ai_field = Some(SEARCH_FIELD);
+            }
+            w.typing = true;
+            w.adding_agent = false;
+            w.error.clear();
+        }
+        window.focus(&self.native_input_focus);
+        cx.notify();
+    }
     /// A test command typed in the settings: nothing is kept until the user says yes in the
     /// system's own dialog, with the command and the folder in front of them. It is a program
     /// Pado will run after an agent's work, so no click inside the window can stand in for that.
@@ -345,18 +359,8 @@ impl Editor {
             .child(div().id("native-settings-search").mb(px(6.)).h(px(30.)).px(px(9.)).flex().items_center().gap(px(7.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(if search_on { p.fg4 } else { p.line })).bg(c(p.sunken)).cursor(CursorStyle::IBeam)
                 .child(ui::icon("search", 13., p.fg3))
                 .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).text_color(c(if search_val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if search_val.is_empty() { i18n::t("settings.search.placeholder").to_string() } else if search_on { format!("{search_val}\u{258f}") } else { search_val.clone() }))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                    if let Some(w) = this.workspace.as_mut() {
-                        if w.ai_field != Some(SEARCH_FIELD) {
-                            w.input = Some(ai::Prompt::default());
-                            w.ai_field = Some(SEARCH_FIELD);
-                        }
-                        w.typing = true; w.adding_agent = false;
-                        w.error.clear();
-                    }
-                    window.focus(&this.native_input_focus);
-                    cx.notify();
-                })))
+                .tooltip(ui::tip(i18n::t("settings.search.tip")))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_settings_search(window, cx))))
             .children(Category::ALL.into_iter().map(|category| {
                 let (idx, icon_name, label) = (category.index(), category.icon(), i18n::t(category.label_key()));
                 let on = tab == idx;
@@ -521,7 +525,7 @@ impl Editor {
                                 .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.look.theme.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.look.theme.desc"))))
                             .child(ui::segmented()
-                                .child(ui::segment("native-theme-ink", "Pado Ink", !paper).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                .child(ui::segment("native-theme-ink", "Pado Ink", !paper && !theme::follows_system()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         if let Err(e) = theme::set(&w.host.data, false) {
                                             w.error = e;
@@ -529,9 +533,17 @@ impl Editor {
                                     }
                                     cx.notify();
                                 })))
-                                .child(ui::segment("native-theme-paper", "Pado Paper", paper).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                .child(ui::segment("native-theme-paper", "Pado Paper", paper && !theme::follows_system()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         if let Err(e) = theme::set(&w.host.data, true) {
+                                            w.error = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(ui::segment("native-theme-system", i18n::t("settings.look.theme_system.btn"), theme::follows_system()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() {
+                                        if let Err(e) = theme::follow_system(&w.host.data) {
                                             w.error = e;
                                         }
                                     }
@@ -696,6 +708,17 @@ impl Editor {
                                     Ok(label) => i18n::tr!("settings.ai.longer.desc", label = label, shown = longer_counts.shown, accepted = longer_counts.accepted),
                                     Err(why) => why.clone(),
                                 })))))
+                    .child(ui::card().gap(px(10.))
+                        .child(ai_row("native-ai-exclude", i18n::t("settings.ai.exclude.label"), ai::excludes().join(", "), true, "exclude", ai::excludes().join(", "), i18n::t("settings.ai.exclude.tip"), cx))
+                        .when(editing && ai_field == Some("exclude"), |v| {
+                            let val = input.clone().unwrap_or_default();
+                            v.child(
+                                div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(7.)).rounded(px(8.)).bg(c(p.sunken)).border_1().border_color(c(p.fg4))
+                                    .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).text_color(c(if val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if val.is_empty() { ai::EXCLUDE_DEFAULT.join(", ") } else { format!("{val}\u{258f}") }))
+                                    .child(ui::primary("native-inline-save-exclude", i18n::t("editor.empty.save")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.settings_submit(window, cx); })))
+                                    .child(ui::ghost("native-inline-cancel-exclude", i18n::t("common.cancel")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.input = None; w.typing = false; w.ai_field = None; w.error.clear(); } cx.notify(); })))
+                            )
+                        }))
                     .child(ui::section(i18n::t("settings.ai.edit_section")))
                     .child(ui::card().gap(px(10.))
                         .child(ai_row("native-ai-edit", i18n::t("settings.ai.edit_url.label"), said(true, &chosen.edit_url), ai::configured(true), "edit", chosen.edit_url.clone(), i18n::t("settings.ai.edit_url.tip"), cx))
@@ -866,6 +889,11 @@ impl Editor {
                         .child(row(i18n::t("settings.terminal.keep.label"), i18n::t("settings.terminal.keep.desc"))
                             .child(ui::switch("native-terminal-keep", keep_on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::terminal::KEEP_ALIVE_KEY, serde_json::json!(!keep_on)); }
+                                cx.notify();
+                            }))))
+                        .child(row(i18n::t("settings.terminal.end_all.label"), i18n::t("settings.terminal.end_all.desc"))
+                            .child(ui::secondary("native-terminal-end-all", i18n::t("settings.terminal.end_all.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.end_kept_terminals();
                                 cx.notify();
                             })))))
             })

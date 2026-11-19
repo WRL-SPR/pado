@@ -10,6 +10,10 @@ use std::{
     },
 };
 static PAPER: AtomicBool = AtomicBool::new(false);
+/// The theme follows Windows's light or dark app mode (`pado.theme.followSystem`).
+static SYSTEM: AtomicBool = AtomicBool::new(false);
+/// Where following the system is kept.
+pub const FOLLOW_SYSTEM_KEY: &str = "pado.theme.followSystem";
 static EDITOR_PREFS: RwLock<EditorPrefs> = RwLock::new(EditorPrefs::DEFAULT);
 static INK: OnceLock<Value> = OnceLock::new();
 static LIGHT: OnceLock<Value> = OnceLock::new();
@@ -174,6 +178,8 @@ pub fn load(data: &Path) {
         .as_ref()
         .is_some_and(|v| v["workbench.colorTheme"] == "Pado Paper");
     PAPER.store(paper, Ordering::Relaxed);
+    SYSTEM.store(val.as_ref().is_some_and(|v| v[FOLLOW_SYSTEM_KEY] == true), Ordering::Relaxed);
+    refresh_system();
     crate::i18n::choose(crate::i18n::Choice::parse(
         val.as_ref().and_then(|v| v["pado.ui.language"].as_str()).unwrap_or("auto"),
     ));
@@ -267,9 +273,54 @@ pub fn set_language(data: &Path, choice: crate::i18n::Choice) -> Result<(), Stri
     crate::i18n::choose(choice);
     Ok(())
 }
-/// Sets the theme by name; the same file the old shell keeps it in.
+/// Sets the theme by name; the same file the old shell keeps it in. Choosing one stops following
+/// the system.
 pub fn set(data: &Path, paper: bool) -> Result<(), String> {
+    if SYSTEM.load(Ordering::Relaxed) {
+        put_setting(data, FOLLOW_SYSTEM_KEY, Value::Null)?;
+        SYSTEM.store(false, Ordering::Relaxed);
+    }
     if PAPER.load(Ordering::Relaxed) == paper { Ok(()) } else { toggle(data) }
+}
+/// Whether the theme follows Windows's app mode.
+pub fn follows_system() -> bool {
+    SYSTEM.load(Ordering::Relaxed)
+}
+/// Follows Windows's app mode from now on, and takes it at once.
+pub fn follow_system(data: &Path) -> Result<(), String> {
+    put_setting(data, FOLLOW_SYSTEM_KEY, Value::Bool(true))?;
+    SYSTEM.store(true, Ordering::Relaxed);
+    refresh_system();
+    Ok(())
+}
+/// Reads Windows's app mode again when the theme follows it (the window asks when it comes to
+/// the front or the system's look changes). True when the theme changed.
+pub fn refresh_system() -> bool {
+    if !SYSTEM.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(light) = system_light() else { return false };
+    PAPER.swap(light, Ordering::Relaxed) != light
+}
+/// Whether Windows shows apps light (`AppsUseLightTheme`); None when it doesn't say.
+#[cfg(windows)]
+fn system_light() -> Option<bool> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut std::ffi::c_void, len: *mut u32) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (sub, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("AppsUseLightTheme"));
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: the strings end in 0 and the buffer holds the DWORD asked for.
+    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, sub.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut len) };
+    (status == 0).then_some(value != 0)
+}
+#[cfg(not(windows))]
+fn system_light() -> Option<bool> {
+    None
 }
 /// The seal: Pado's cursor and the square of its mark, the same in every theme.
 pub const SEAL: u32 = 0xe04a2f;
@@ -446,6 +497,14 @@ mod tests {
         assert_eq!(color_from(source(true), "editor.background", 0), 0xfbf9f4);
         assert!(source(false)["tokenColors"].as_array().unwrap().len() > 10);
         assert!(hex("#00000000").is_none());
+    }
+    #[test]
+    fn the_system_app_mode_can_be_read() {
+        // Every Windows that has app modes says one; elsewhere there is nothing to follow.
+        if cfg!(windows) {
+            let _ = system_light();
+        }
+        assert!(!refresh_system() || follows_system());
     }
     #[test]
     fn state_settings_are_copied_once_and_the_old_keys_stay() {
