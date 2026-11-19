@@ -1,6 +1,7 @@
 //! Several files' changes in one scrolling view, each part kept or put back on its own: the
 //! review's multibuffer (`pado_editor::multibuffer`), under the review view. A file open in a tab
 //! is changed in that tab's buffer, so the tab and the rows are the one text.
+use crate::i18n;
 use super::*;
 use crate::{Doc, workspace::Workspace};
 use pado_editor::{Buffer, Syntax, buffer::Done, multibuffer::Row};
@@ -44,13 +45,13 @@ fn told(syntax: &mut Option<Syntax>, buffer: &Buffer, done: Option<Done>) {
 /// what was pressed may have moved.
 fn in_file(w: &mut Workspace, mut open: Open, file: usize, act: impl FnOnce(&mut Workspace, Option<&mut Buffer>) -> Result<Option<Done>, String>) -> Result<(), String> {
     if w.multi_busy() {
-        return Err("일하는 중인 작업의 파일은 고칠 수 없어요. 먼저 멈춰 주세요".into());
+        return Err(i18n::t("multibuffer.busy").into());
     }
-    let path = w.multibuffer.as_ref().and_then(|m| m.view.files().get(file)).map(|f| f.path().to_path_buf()).ok_or("멀티버퍼가 닫혔어요")?;
+    let path = w.multibuffer.as_ref().and_then(|m| m.view.files().get(file)).map(|f| f.path().to_path_buf()).ok_or(i18n::t("multibuffer.closed"))?;
     match open.tab(&path) {
         Some((buffer, syntax)) => {
             if w.multibuffer.as_mut().is_some_and(|m| m.sync(file, buffer)) {
-                return Err("탭에서 고친 것이 있어 다시 펼쳤어요. 한 번 더 눌러 주세요".into());
+                return Err(i18n::t("multibuffer.reopened").into());
             }
             let done = act(w, Some(&mut *buffer))?;
             told(syntax, buffer, done);
@@ -63,16 +64,16 @@ fn in_file(w: &mut Workspace, mut open: Open, file: usize, act: impl FnOnce(&mut
 /// What was typed in the input box goes in place of the line being changed (`workspace_submit`).
 pub(super) fn edit_row(w: &mut Workspace, mut open: Open, text: &str) -> Result<(), String> {
     if w.multi_busy() {
-        return Err("일하는 중인 작업의 파일은 고칠 수 없어요. 먼저 멈춰 주세요".into());
+        return Err(i18n::t("multibuffer.busy").into());
     }
-    let m = w.multibuffer.as_mut().ok_or("멀티버퍼가 닫혔어요")?;
-    let (file, line) = m.editing.and_then(|row| m.view.line_of(row)).ok_or("고칠 줄이 없어요")?;
+    let m = w.multibuffer.as_mut().ok_or(i18n::t("multibuffer.closed"))?;
+    let (file, line) = m.editing.and_then(|row| m.view.line_of(row)).ok_or(i18n::t("multibuffer.no_line"))?;
     let path = m.view.files()[file].path().to_path_buf();
     match open.tab(&path) {
         Some((buffer, syntax)) => {
             // Typed in the tab meanwhile: the same line, wherever its row went.
             m.sync(file, buffer);
-            let row = m.view.row_of(file, line).ok_or("그 줄이 이제 보이지 않아요")?;
+            let row = m.view.row_of(file, line).ok_or(i18n::t("multibuffer.line_gone"))?;
             let done = m.edit_row(row, text, Some(&mut *buffer))?;
             told(syntax, buffer, done);
             Ok(())
@@ -165,22 +166,22 @@ impl Editor {
         let left_out = m.view.left_out().len();
         let editing = m.editing;
         v.child(div().flex().items_center().gap(px(6.)).pt(px(4.))
-            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(format!("멀티버퍼 · 파일 {shown}개 · 남은 구역 {hunks}개")))
-            .when(m.reverted.is_some(), |v| v.child(ui::secondary("native-mb-undo", "되돌린 구역 취소").tooltip(ui::tip("마지막에 되돌린 구역을 다시 바뀐 대로 돌려요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(i18n::tr!("multibuffer.title", shown = shown, hunks = hunks)))
+            .when(m.reverted.is_some(), |v| v.child(ui::secondary("native-mb-undo", i18n::t("multibuffer.undo.btn")).tooltip(ui::tip(i18n::t("multibuffer.undo.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 let Some(file) = this.workspace.as_ref().and_then(|w| w.multibuffer.as_ref()).and_then(|m| m.reverted).map(|(file, _)| file) else { return };
-                this.multi_act(file, |w, tab| w.multibuffer.as_mut().ok_or("멀티버퍼가 닫혔어요")?.undo(tab), cx);
+                this.multi_act(file, |w, tab| w.multibuffer.as_mut().ok_or(i18n::t("multibuffer.closed"))?.undo(tab), cx);
             }))))
-            .child(ui::ghost("native-mb-close", "닫기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(ui::ghost("native-mb-close", i18n::t("tasks.picker.keys.close")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if let Some(w) = this.workspace.as_mut() {
                     w.close_multibuffer();
                 }
                 cx.notify();
             }))))
-        .when(left_out > 0, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child(format!("파일이 {}개를 넘어 {left_out}개는 여기 보이지 않아요. 위의 목록에서 봐 주세요.", pado_editor::multibuffer::MAX_FILES))))
-        .when(hunks == 0 && shown == 0, |v| v.child(ui::muted("남은 변경 구역이 없어요.")))
+        .when(left_out > 0, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child(i18n::tr!("multibuffer.left_out", v = pado_editor::multibuffer::MAX_FILES, left_out = left_out))))
+        .when(hunks == 0 && shown == 0, |v| v.child(ui::muted(i18n::t("multibuffer.empty"))))
         .when_some(editing, |v, row| v.child(div().flex().items_center().gap(px(8.))
-            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(format!("{} {}번째 줄을 입력 상자에서 고치는 중 · Enter로 반영", m.file_at(row).map(|(f, _)| m.name(f)).unwrap_or_default(), m.view.line_of(row).map_or(0, |(_, l)| l + 1))))
-            .child(ui::ghost("native-mb-edit-cancel", "그만두기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(i18n::tr!("multibuffer.editing", v = m.file_at(row).map(|(f, _)| m.name(f)).unwrap_or_default(), v2 = m.view.line_of(row).map_or(0, |(_, l)| l + 1))))
+            .child(ui::ghost("native-mb-edit-cancel", i18n::t("board.share.drop.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if let Some(w) = this.workspace.as_mut() {
                     if let Some(m) = w.multibuffer.as_mut() {
                         m.editing = None;
@@ -190,7 +191,7 @@ impl Editor {
                 }
                 cx.notify();
             })))))
-        .when(top > 0, |v| v.child(ui::ghost("native-mb-up", format!("앞의 {top}줄 보기")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        .when(top > 0, |v| v.child(ui::ghost("native-mb-up", i18n::tr!("multibuffer.up.btn", top = top)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             if let Some(m) = this.workspace.as_mut().and_then(|w| w.multibuffer.as_mut()) {
                 m.top = m.top.saturating_sub(MULTI_ROWS);
             }
@@ -205,16 +206,16 @@ impl Editor {
                     let review = files[f].review();
                     let one = &review.hunks()[h];
                     div().flex().items_center().gap(px(6.)).px(px(8.)).py(px(3.)).bg(c(p.panel)).font(font(ui::UI)).text_size(px(11.5)).text_color(c(p.fg3))
-                        .child(div().flex_1().min_w(px(0.)).child(format!("구역 {} · -{} +{}", h + 1, one.old_lines.len(), one.new_lines.len())))
-                        .child(ui::ghost(("native-mb-accept", row), "수락").tooltip(ui::tip("이 구역을 바뀐 대로 둬요. 검토 목록에서만 빠져요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        .child(div().flex_1().min_w(px(0.)).child(i18n::tr!("multibuffer.hunk", v = h + 1, n = one.old_lines.len(), n2 = one.new_lines.len())))
+                        .child(ui::ghost(("native-mb-accept", row), i18n::t("multibuffer.accept.btn")).tooltip(ui::tip(i18n::t("multibuffer.accept.tip"))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             if let Some(m) = this.workspace.as_mut().and_then(|w| w.multibuffer.as_mut()) {
                                 m.editing = None;
                                 m.accept(f, h);
                             }
                             cx.notify();
                         })))
-                        .child(ui::ghost(("native-mb-revert", row), "되돌리기").tooltip(ui::tip("이 구역만 차례 전으로 돌려요. 탭에 열린 파일은 Ctrl+Z로, 아니면 '되돌린 구역 취소'로 되살려요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                            this.multi_act(f, move |w, tab| w.multibuffer.as_mut().ok_or("멀티버퍼가 닫혔어요")?.revert(f, h, tab), cx);
+                        .child(ui::ghost(("native-mb-revert", row), i18n::t("multibuffer.revert.btn")).tooltip(ui::tip(i18n::t("multibuffer.revert.tip"))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            this.multi_act(f, move |w, tab| w.multibuffer.as_mut().ok_or(i18n::t("multibuffer.closed"))?.revert(f, h, tab), cx);
                         })))
                 });
                 let marked = m.target == Some(row) || editing == Some(row);
@@ -225,7 +226,7 @@ impl Editor {
                         let first = files[file].review().hunks().first().map_or(0, |h| h.new_range.start);
                         div().id(("native-mb-row", row)).flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).border_t_1().border_color(c(p.line)).font(font(ui::UI)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg)).cursor_pointer()
                             .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).child(m.name(file)))
-                            .tooltip(ui::tip("탭에서 열어요"))
+                            .tooltip(ui::tip(i18n::t("multibuffer.open.tip")))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                 this.jump(Place { path: path.clone(), line: first as u32, col: 0, end_line: first as u32, end_col: 0 }, cx);
                                 window.focus(&this.focus);
@@ -239,7 +240,7 @@ impl Editor {
                             .child(div().w(px(44.)).flex_none().text_color(c(p.fg4)).child(format!("{:>4}", line + 1)))
                             .child(div().w(px(12.)).flex_none().text_color(c(p.ok)).child(if changed { "+" } else { "" }))
                             .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_color(c(if changed { p.ok } else { p.fg2 })).child(text.clone()))
-                            .tooltip(ui::tip("눌러서 이 줄을 입력 상자에서 고쳐요"))
+                            .tooltip(ui::tip(i18n::t("multibuffer.line.tip")))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
                                     if let Some(m) = w.multibuffer.as_mut() {
@@ -261,12 +262,12 @@ impl Editor {
                         .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_color(c(p.err)).child(text)),
                     Row::Gap { .. } => div().id(("native-mb-row", row)).px(px(8.)).text_color(c(p.fg4)).child("⋯"),
                     Row::TooLarge { bytes, .. } => div().id(("native-mb-row", row)).px(px(8.)).py(px(3.)).font(font(ui::UI)).text_size(px(12.)).text_color(c(p.fg3))
-                        .child(format!("파일이 커서({}) 구역을 보여 주지 않아요. 파일마다 {}까지 보여요.", size_text(bytes as u64), size_text(pado_editor::multibuffer::MAX_FILE_BYTES as u64))),
+                        .child(i18n::tr!("multibuffer.too_big", size = size_text(bytes as u64), size2 = size_text(pado_editor::multibuffer::MAX_FILE_BYTES as u64))),
                 };
                 let line = if marked { line.border_l_2().border_color(c(p.accent)) } else { line };
                 div().flex().flex_col().children(bar).child(line)
             })))
-        .when(end < rows.len(), |v| v.child(ui::ghost("native-mb-down", format!("뒤의 {}줄 보기", rows.len() - end)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        .when(end < rows.len(), |v| v.child(ui::ghost("native-mb-down", i18n::tr!("multibuffer.down.btn", v = rows.len() - end)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             if let Some(m) = this.workspace.as_mut().and_then(|w| w.multibuffer.as_mut()) {
                 m.top += MULTI_ROWS;
             }

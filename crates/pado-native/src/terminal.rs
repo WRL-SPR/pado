@@ -5,6 +5,7 @@
 //! many programs have already been run against; this file paints that grid and sends keys back.
 //! Memory is bounded by the lines the screen keeps ([`HISTORY`]) and by a channel that makes the
 //! shell wait when the window falls behind.
+use crate::i18n;
 use crate::{Editor, ui::{self, c, pal}};
 use alacritty_terminal::{
     Term,
@@ -195,7 +196,7 @@ fn daemon(data: &Path) -> Result<pty_daemon::Client, String> {
         // No window of its own (CREATE_NO_WINDOW), and not in the window's group (CREATE_NEW_PROCESS_GROUP).
         command.creation_flags(0x0800_0000 | 0x0000_0200);
     }
-    command.spawn().map_err(|e| format!("터미널 유지 프로세스를 띄우지 못했어요: {e}"))?;
+    command.spawn().map_err(|e| i18n::tr!("terminal.keep.spawn_failed", e = e))?;
     let start = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -635,7 +636,7 @@ impl Editor {
             self.note = error.into();
             return;
         }
-        self.note = if on { "새 터미널은 창을 닫아도 계속 돌아요. 백그라운드 프로세스가 하나 더 떠요" } else { "새 터미널은 창과 함께 끝나요" }.into();
+        self.note = if on { i18n::t("terminal.keep.on") } else { i18n::t("terminal.keep.off") }.into();
     }
     /// Ends every shell the daemon keeps, shown or not.
     fn end_kept_terminals(&mut self) {
@@ -645,7 +646,7 @@ impl Editor {
         if let Ok(mut client) = pty_daemon::Client::connect(&data) {
             let _ = client.kill_all();
         }
-        self.note = "백그라운드 터미널을 모두 끝냈어요".into();
+        self.note = i18n::t("terminal.keep.ended").into();
     }
     /// The first terminal of a run: the shells the daemon kept are shown again; without the
     /// daemon, the ones the folder had open last time are started again where they were. True
@@ -660,7 +661,7 @@ impl Editor {
             for kept in kept_shells(data).into_iter().take(MAX_TERMINALS) {
                 match Terminal::reattach(data, &kept, cols, rows) {
                     Ok(terminal) => self.watch_terminal(terminal, cx),
-                    Err(error) => self.note = format!("터미널에 다시 붙지 못했어요: {error}").into(),
+                    Err(error) => self.note = i18n::tr!("terminal.reattach_failed", error = error).into(),
                 }
             }
         } else {
@@ -676,14 +677,14 @@ impl Editor {
     }
     pub fn start_terminal(&mut self, cx: &mut Context<Self>) {
         let Some(data) = self.workspace.as_ref().map(|w| w.host.data.clone()) else {
-            self.note = "터미널을 열 준비가 아직 안 됐어요".into();
+            self.note = i18n::t("terminal.not_ready").into();
             return;
         };
         if self.terminals.is_empty() && self.bring_back_terminals(&data, cx) {
             return;
         }
         if self.terminals.len() >= MAX_TERMINALS {
-            self.note = format!("터미널은 {MAX_TERMINALS}개까지 열어요. 쓰지 않는 것을 끝내 주세요").into();
+            self.note = i18n::tr!("terminal.too_many", MAX_TERMINALS = MAX_TERMINALS).into();
             return;
         }
         let (cols, rows) = self.terminal_size;
@@ -701,7 +702,7 @@ impl Editor {
                 }
                 self.watch_terminal(terminal, cx);
             }
-            Err(error) => self.note = format!("터미널을 열지 못했어요: {error}").into(),
+            Err(error) => self.note = i18n::tr!("terminal.open_failed", error = error).into(),
         }
     }
     /// Shows the terminal and looks in on its shell until it ends.
@@ -839,7 +840,7 @@ impl Editor {
                     Some(text) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         t.clear_selection();
-                        this.note = "고른 글을 복사했어요".into();
+                        this.note = i18n::t("terminal.copied").into();
                     }
                     None => {
                         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
@@ -866,7 +867,7 @@ impl Editor {
                     if let Some(text) = t.selected() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         t.clear_selection();
-                        this.note = "고른 글을 복사했어요".into();
+                        this.note = i18n::t("terminal.copied").into();
                     }
                 } else if m.shift && key == "pageup" {
                     t.scroll(page);
@@ -954,15 +955,15 @@ impl Editor {
                                 cx.notify();
                             }))
                     })))
-                    .child(ui::icon_button("terminal-add", "plus", 14., false).tooltip(ui::tip("터미널 하나 더 · 지금 보는 작업에 복사본이 있으면 거기서 열어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .child(ui::icon_button("terminal-add", "plus", 14., false).tooltip(ui::tip(i18n::t("terminal.add.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         this.start_terminal(cx);
                         window.focus(&this.terminal_focus);
                         cx.stop_propagation();
                         cx.notify();
                     })))
                     .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).max_h(px(18.)).overflow_hidden().text_color(c(p.fg3)).child(title))
-                    .when(scroll > 0, |v| v.child(div().flex_none().text_size(px(11.5)).text_color(c(p.warn)).child(format!("위로 {scroll}줄 · 모두 {history}줄"))))
-                    .when(!alive, |v| v.child(div().flex_none().text_size(px(12.)).text_color(c(p.fg3)).child("셸이 끝났어요")).child(ui::secondary("terminal-restart", "다시 시작").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .when(scroll > 0, |v| v.child(div().flex_none().text_size(px(11.5)).text_color(c(p.warn)).child(i18n::tr!("terminal.scrolled", scroll = scroll, history = history))))
+                    .when(!alive, |v| v.child(div().flex_none().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("terminal.exited"))).child(ui::secondary("terminal-restart", i18n::t("terminal.restart.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if this.terminal_tab < this.terminals.len() {
                             this.terminals.remove(this.terminal_tab);
                         }
@@ -971,7 +972,7 @@ impl Editor {
                         cx.stop_propagation();
                         cx.notify();
                     }))))
-                    .when(alive, |v| v.child(ui::secondary("terminal-end", "끝내기").tooltip(ui::tip("셸과 셸이 띄운 프로그램을 끝내요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .when(alive, |v| v.child(ui::secondary("terminal-end", i18n::t("terminal.end.btn")).tooltip(ui::tip(i18n::t("terminal.end.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if this.terminal_tab < this.terminals.len() {
                             this.terminals.remove(this.terminal_tab).end();
                         }
@@ -986,12 +987,12 @@ impl Editor {
                         cx.notify();
                     }))))
                     // Off by default: on, the shells live in a process of their own and outlive the window.
-                    .child(ui::icon_button("terminal-keep", "lock", 14., keep).tooltip(ui::tip(if keep { "터미널 세션 유지 켜짐 · 창을 닫아도 셸이 계속 돌아요. 누르면 꺼요" } else { "터미널 세션 유지 · 켜면 창을 닫아도 셸이 계속 돌아요 (백그라운드 프로세스 1개 추가)" })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    .child(ui::icon_button("terminal-keep", "lock", 14., keep).tooltip(ui::tip(if keep { i18n::t("terminal.keep_on.tip") } else { i18n::t("terminal.keep_off.tip") })).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.set_terminal_keep(!keep);
                         cx.stop_propagation();
                         cx.notify();
                     })))
-                    .when(keep, |v| v.child(ui::icon_button("terminal-end-kept", "circle-stop", 14., false).tooltip(ui::tip("백그라운드 터미널 모두 종료")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .when(keep, |v| v.child(ui::icon_button("terminal-end-kept", "circle-stop", 14., false).tooltip(ui::tip(i18n::t("terminal.end_kept.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         this.end_kept_terminals();
                         if this.terminals.is_empty() {
                             this.terminal_open = false;
@@ -1000,7 +1001,7 @@ impl Editor {
                         cx.stop_propagation();
                         cx.notify();
                     }))))
-                    .child(ui::icon_button("terminal-hide", "x", 14., false).tooltip(ui::tip("패널 숨기기 · 셸은 계속 돌아요 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .child(ui::icon_button("terminal-hide", "x", 14., false).tooltip(ui::tip(i18n::t("terminal.hide.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         this.terminal_open = false;
                         window.focus(&this.focus);
                         cx.stop_propagation();
