@@ -1182,7 +1182,8 @@ impl Editor {
             }
             // The user may have typed on while the index was asked: then nothing is sent.
             let extra = around.map(|(index, root, path, whole, line, edit, others)| ai::project_context(&index, &root, &path, &whole, line, edit, others)).unwrap_or_default();
-            let sensitive = ai::sensitive(&shown_path, sensitive_text.as_deref().unwrap_or(""));
+            // A file too large to look at whole is looked at where the cursor is.
+            let sensitive = ai::sensitive(&shown_path, &sensitive_text.unwrap_or_else(|| format!("{prefix}{suffix}")));
             let req = ai::provider::CompletionReq { path: shown_path, prefix, suffix, extra, lines, sensitive };
             let _ = send.send(ai::complete(stamp, req, &cancel));
         });
@@ -2852,6 +2853,8 @@ impl Render for Editor {
                 .when_some(blame, |view, text| view.child(div().max_w(px(300.)).min_w(px(0.)).flex_shrink().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c(p.fg4)).child(text)))
                 .child(div().flex_none().text_color(c(if self.problems.is_empty() { p.fg3 } else { p.warn })).child(format!("문제 {}", self.problems.len())))
                 .when(selection_count > 1, |view| view.child(div().flex_none().child(format!("커서 {selection_count}"))))
+                // The agent kept for longer suggestions is a running program: said while it runs.
+                .when_some(self.ai_longer.as_ref().filter(|a| a.alive()).map(|a| format!("{} 세션 · 더 길게 {}회", a.label, ai::provider::stats::get(ai::provider::stats::LONGER).shown)), |view, text| view.child(div().flex_none().text_color(c(p.fg4)).child(text)))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
                 .child(div().flex_none().child("UTF-8"))

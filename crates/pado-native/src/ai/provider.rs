@@ -371,9 +371,6 @@ pub mod stats {
     pub fn get(label: &str) -> Counts {
         COUNTS.lock().unwrap_or_else(|e| e.into_inner()).0.get(label).copied().unwrap_or_default()
     }
-    pub fn all() -> Vec<(String, Counts)> {
-        COUNTS.lock().unwrap_or_else(|e| e.into_inner()).0.iter().map(|(k, v)| (k.clone(), *v)).collect()
-    }
     /// Takes what was kept on disk.
     pub fn load(kept: Option<&Value>) {
         *COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = (read(kept), false);
@@ -386,9 +383,6 @@ pub mod stats {
     pub fn changed() -> Option<Value> {
         let mut all = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut all.1).then(|| json!(all.0))
-    }
-    pub fn clear() {
-        *COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = (BTreeMap::new(), true);
     }
 }
 
