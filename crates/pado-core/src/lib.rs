@@ -30,6 +30,7 @@ pub mod places;
 pub mod proc;
 pub mod profiles;
 pub mod pty;
+pub mod pty_daemon;
 pub mod registry;
 pub mod servers;
 pub mod skills;
