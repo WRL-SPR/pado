@@ -90,6 +90,11 @@ impl Editor {
         let w = self.workspace.as_mut()?;
         Some((w, Open { path: self.path.as_deref(), buffer: &mut self.buffer, syntax: &mut self.syntax, unsent: &mut self.unsent, parked: &mut self.parked }))
     }
+    /// Whether `file` is open in a tab: its changes from here wait there to be saved; any other
+    /// file is written at once.
+    fn in_a_tab(&self, file: &Path) -> bool {
+        self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, file)) || self.parked.keys().any(|p| pado_lsp::same_file(p, file))
+    }
     /// The files under review that are open in a tab show that tab's text.
     fn sync_tabs(&mut self) {
         let Some((w, mut open)) = self.with_tabs() else { return };
@@ -230,8 +235,11 @@ impl Editor {
                     Row::Header { file } => {
                         let path = files[file].path().to_path_buf();
                         let first = files[file].review().hunks().first().map_or(0, |h| h.new_range.start);
+                        // Where a change made here goes: the tab, or straight to the disk.
+                        let (saves, tip, color) = if self.in_a_tab(&path) { ("multibuffer.in_tab", "multibuffer.in_tab.tip", p.fg3) } else { ("multibuffer.saves_now", "multibuffer.saves_now.tip", p.warn) };
                         div().id(("native-mb-row", row)).flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).border_t_1().border_color(c(p.line)).font(font(ui::UI)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg)).cursor_pointer()
                             .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).child(m.name(file)))
+                            .child(div().id(("native-mb-saves", row)).flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(color)).child(i18n::t(saves)).tooltip(ui::tip(i18n::t(tip))))
                             .tooltip(ui::tip(i18n::t("multibuffer.open.tip")))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                 this.jump(Place { path: path.clone(), line: first as u32, col: 0, end_line: first as u32, end_col: 0 }, cx);
