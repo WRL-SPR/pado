@@ -9,6 +9,11 @@ use serde_json::Value;
 use std::hash::{Hash, Hasher};
 
 /// `a` toward `b` by `t` (0 is `a`, 1 is `b`), channel by channel.
+/// About how wide a name is in the graph's monospace at 10.5px (a wide character two columns).
+fn label_width(label: &str) -> f32 {
+    label.chars().map(|ch| if ch.is_ascii() { 6.4 } else { 12.8 }).sum()
+}
+
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let at = |v: u32, shift: u32| ((v >> shift) & 255) as f32;
     let one = |shift: u32| (at(a, shift) + (at(b, shift) - at(a, shift)) * t.clamp(0.0, 1.0)).round() as u32;
@@ -256,7 +261,12 @@ impl Editor {
                             cx.notify();
                         })),
                 )
-                .when(named.contains(&i) || on, |v| v.child(div().absolute().left(px(r * 2. + 4.)).top(px(r - 7.)).font(font(ui::MONO)).text_size(px(10.5)).text_color(c(if on { p.fg } else { p.fg2 })).whitespace_nowrap().child(label)))
+                // A name that would run past the right edge is written to the dot's left instead.
+                .when(named.contains(&i) || on, |v| {
+                    let wide = label_width(&label);
+                    let left = if x + r + 4. + wide > view.0 - 6. { -(wide + 4.) } else { r * 2. + 4. };
+                    v.child(div().absolute().left(px(left)).top(px(r - 7.)).font(font(ui::MONO)).text_size(px(10.5)).text_color(c(if on { p.fg } else { p.fg2 })).whitespace_nowrap().child(label))
+                })
             }));
         (frame, about)
     }

@@ -3899,16 +3899,19 @@ name = "pado-native"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "futures-channel",
  "gpui",
  "pado-board",
  "pado-core",
  "pado-editor",
  "pado-index",
  "pado-lsp",
+ "raw-window-handle",
  "reqwest",
  "ropey",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -10,7 +10,7 @@ impl Editor {
             return;
         }
         let detail = i18n::tr!("dialog.desktop_tool.detail", v = pado_core::desktop::CHECKED_VERSION, size = size_text(pado_core::desktop::RELEASE_BYTES), v2 = pado_core::desktop::UNUSED_DAYS);
-        let answer = window.prompt(PromptLevel::Info, i18n::t("dialog.desktop_tool.title"), Some(&detail), &[i18n::t("dialog.desktop_tool.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Info, i18n::t("dialog.desktop_tool.title"), Some(&detail), &[i18n::t("dialog.desktop_tool.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -31,7 +31,7 @@ impl Editor {
         let start: String = draft.md.chars().take(500).collect();
         let detail = i18n::tr!("dialog.skill_add.detail", name = draft.name, checks = checks, start = start, v = if draft.md.chars().count() > 500 { "\n…" } else { "" });
         let name = draft.name.clone();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.skill_add.title"), Some(&detail), &[i18n::t("dialog.skill_add.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.skill_add.title"), Some(&detail), &[i18n::t("dialog.skill_add.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -55,7 +55,7 @@ impl Editor {
         let after = if secrets.is_empty() { i18n::t("dialog.session_remove.after").to_string() } else { i18n::tr!("dialog.session_remove.after_secrets", v = secrets.join(", ")) };
         let detail = format!("{} ({})\n\n{after}", profile.name, profile.agent);
         let id = id.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.session_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.session_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -84,7 +84,7 @@ impl Editor {
         };
         let detail = i18n::tr!("dialog.mcp_update.detail", v = lines.join("\n"));
         let id = id.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.mcp_update.title"), Some(&detail), &[i18n::t("dialog.mcp_update.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.mcp_update.title"), Some(&detail), &[i18n::t("dialog.mcp_update.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -106,7 +106,7 @@ impl Editor {
         let after = if server.secrets.is_empty() { i18n::t("dialog.mcp_remove.after").to_string() } else { i18n::tr!("dialog.mcp_remove.after_secrets", v = server.secrets.join(", ")) };
         let detail = format!("{}: {}\n\n{after}", server.name, server.summary());
         let id = id.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.mcp_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.mcp_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -138,7 +138,7 @@ impl Editor {
         }
         let detail = i18n::tr!("dialog.skill_copy.detail", name = name, v = if on { i18n::t("dialog.skill_copy.overwrite_what") } else { i18n::t("dialog.skill_copy.remove_what") });
         let name = name.to_string();
-        let answer = window.prompt(PromptLevel::Warning, if on { i18n::t("dialog.skill_copy.overwrite_title") } else { i18n::t("dialog.skill_copy.remove_title") }, Some(&detail), &[if on { i18n::t("dialog.skill_copy.overwrite_btn") } else { i18n::t("common.delete.btn") }, i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, if on { i18n::t("dialog.skill_copy.overwrite_title") } else { i18n::t("dialog.skill_copy.remove_title") }, Some(&detail), &[if on { i18n::t("dialog.skill_copy.overwrite_btn") } else { i18n::t("common.delete.btn") }, i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -158,7 +158,7 @@ impl Editor {
         let Some(p) = self.workspace.as_ref().and_then(|w| w.library.iter().find(|p| p.name == name)) else { return };
         let detail = i18n::tr!("dialog.procedure_remove.detail", name = name, versions = p.versions, v = if p.exported { i18n::t("dialog.procedure_remove.exported") } else { "" });
         let name = name.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.procedure_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.procedure_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -187,7 +187,7 @@ impl Editor {
         let files: usize = others.iter().map(|(_, waiting)| waiting.len()).sum();
         let detail = i18n::tr!("dialog.trial_clean.detail", n = others.len(), files = files);
         let id = id.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.trial_clean.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.trial_clean.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -214,7 +214,7 @@ impl Editor {
         }
         let detail = i18n::tr!("dialog.copy_remove.detail", n = waiting.len(), v = waiting.iter().take(10).map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"), v2 = if waiting.len() > 10 { "\n- …" } else { "" });
         let id = id.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.copy_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.copy_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -236,7 +236,7 @@ impl Editor {
         let Some(w) = self.workspace.as_ref() else { return };
         let files = w.leftover_files();
         let detail = i18n::tr!("dialog.stale_copies.detail", n = w.leftovers.len(), n2 = files.len(), v = files.iter().take(10).map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"), v2 = if files.len() > 10 { "\n- …" } else { "" });
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.stale_copies.title"), Some(&detail), &[i18n::t("dialog.stale_copies.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.stale_copies.title"), Some(&detail), &[i18n::t("dialog.stale_copies.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -256,7 +256,7 @@ impl Editor {
         let Some(note) = self.workspace.as_ref().and_then(|w| w.notes.iter().find(|n| n.id == id)) else { return };
         let detail = i18n::tr!("dialog.memory_remove.detail", v = note.title.chars().take(120).collect::<String>());
         let id = id.to_string();
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.memory_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.memory_remove.title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -277,7 +277,7 @@ impl Editor {
         let ids: Vec<String> = w.board.items.iter().filter(|i| i.status == "done").map(|i| i.id.clone()).collect();
         if ids.is_empty() { return; }
         let detail = i18n::tr!("dialog.board_clean.detail", n = ids.len(), v = root.display());
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("dialog.board_clean.title"), Some(&detail), &[i18n::t("dialog.board_clean.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("dialog.board_clean.title"), Some(&detail), &[i18n::t("dialog.board_clean.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {

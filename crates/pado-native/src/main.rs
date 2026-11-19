@@ -98,6 +98,9 @@ struct Editor {
     native_input_focus: FocusHandle,
     /// The first-run guide's card, which takes Enter and Esc while it is open.
     onboarding_focus: FocusHandle,
+    /// The first-run guide's list, and whether more of it is below what is shown (looked at each tick).
+    onboarding_scroll: gpui::ScrollHandle,
+    onboarding_more: bool,
     /// The badges in the status bar: tasks that were running at the last frame, and how many
     /// finished since the tasks were last looked at (the one selected, others in the background),
     /// and the gate's questions with whether their badge is on.
@@ -183,6 +186,8 @@ struct Editor {
     /// How wide the tree and the work panel are; the user drags the gap beside them.
     side_width: f32,
     structure_view: bool,
+    /// The explorer header's "⋯" menu is open: the buttons that did not fit beside the folder's name.
+    tree_more: bool,
     chat_options: bool,
     panel_width: f32,
     /// Which of the two is being dragged: 1 the tree, 2 the work panel.
@@ -268,6 +273,8 @@ impl Editor {
             native_input_bounds: None,
             native_input_focus: cx.focus_handle(),
             onboarding_focus: cx.focus_handle(),
+            onboarding_scroll: gpui::ScrollHandle::new(),
+            onboarding_more: false,
             badge_busy: vec![],
             badge_done: (0, 0),
             badge_gates: (0, false),
@@ -323,6 +330,7 @@ impl Editor {
             finder_bounds: None,
             side_width: 215.,
             structure_view: true,
+            tree_more: false,
             chat_options: false,
             panel_width: 320.,
             resizing: 0,
@@ -606,6 +614,12 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
+        // How far the guide's list reaches past its box is known only once it is drawn.
+        let more = self.workspace.as_ref().is_some_and(|w| w.onboarding.is_some()) && self.onboarding_scroll.max_offset().height + self.onboarding_scroll.offset().y > px(4.);
+        if more != self.onboarding_more {
+            self.onboarding_more = more;
+            cx.notify();
+        }
         self.keep_layout();
         if self.finder.as_mut().is_some_and(|f| f.poll()) {
             if let Some(back) = self.search_next {
@@ -2049,6 +2063,19 @@ impl Editor {
     }
     /// Makes a new, empty file where the system's dialog says, in the folder of the file being
     /// shown (or the tree's top), and opens it.
+    /// A button of the explorer's header, from the header or its "⋯" menu.
+    fn tree_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_more = false;
+        match id {
+            "tree-new-file" => self.new_file(&NewFile, window, cx),
+            "tree-rename-file" => self.rename_file(&RenameFile, window, cx),
+            "tree-delete-file" => self.delete_file(&DeleteFile, window, cx),
+            _ => {
+                self.structure_view = !self.structure_view;
+                cx.notify();
+            }
+        }
+    }
     fn new_file(&mut self, _: &NewFile, _: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.tree_root(cx) else { return };
         let dir = self.path.as_ref().and_then(|p| p.parent()).filter(|d| d.starts_with(&root)).map(PathBuf::from).unwrap_or_else(|| root.clone());
@@ -2119,7 +2146,7 @@ impl Editor {
         };
         let unsaved = if self.buffer.dirty() { i18n::t("editor.delete.unsaved") } else { "" };
         let detail = i18n::tr!("editor.delete.detail", v = path.display(), unsaved = unsaved);
-        let answer = window.prompt(PromptLevel::Warning, &i18n::tr!("editor.delete.title", file_name = file_name(&path)), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, &i18n::tr!("editor.delete.title", file_name = file_name(&path)), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update(cx, |this, cx| match pado_editor::files::delete(&root, &path) {
@@ -2613,6 +2640,16 @@ impl Render for Editor {
                 .when(active, |v| v.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(c(p.accent))))
         }));
         let rows = if self.sidebar && !board_space { self.tree.as_ref().map(|t| (file_name(t.root()), t.rows())) } else { None };
+        // The explorer header's buttons: as many as fit beside the folder's name, the rest under "⋯".
+        let mut tree_actions = vec![("tree-new-file", i18n::t("editor.tree.new_file.btn"), i18n::t("editor.tree.new_file.tip"))];
+        if self.path.is_some() {
+            tree_actions.push(("tree-rename-file", i18n::t("editor.tree.rename.btn"), i18n::t("editor.tree.rename.tip")));
+            tree_actions.push(("tree-delete-file", i18n::t("common.delete.btn"), i18n::t("editor.tree.delete.tip")));
+        }
+        tree_actions.push(("tree-view", if self.structure_view { i18n::t("editor.tree.structure.btn") } else { i18n::t("editor.tree.files.btn") }, i18n::t("editor.tree.view.tip")));
+        // The header's padding, and a little of the folder's name always shown.
+        let tree_room = self.side_width - 22. - 56.;
+        let tree_shown = ui::fitting(&tree_actions.iter().map(|(_, label, _)| ui::ghost_width(label)).collect::<Vec<_>>(), tree_room, 6., ui::ghost_width("⋯"));
         let side = rows.map(|(root, rows)| {
             ui::panel()
                 .id("tree")
@@ -2620,13 +2657,14 @@ impl Render for Editor {
                 .h_full()
                 .flex_none()
                 .text_size(px(12.5))
+                .relative()
                 .child(ui::panel_header().child(ui::panel_title(root))
                     .child(div().flex_1())
-                    .child(ui::ghost("tree-new-file", i18n::t("editor.tree.new_file.btn")).tooltip(ui::tip(i18n::t("editor.tree.new_file.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.new_file(&NewFile, window, cx))))
-                    .when(self.path.is_some(), |v| v
-                        .child(ui::ghost("tree-rename-file", i18n::t("editor.tree.rename.btn")).tooltip(ui::tip(i18n::t("editor.tree.rename.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.rename_file(&RenameFile, window, cx))))
-                        .child(ui::ghost("tree-delete-file", i18n::t("common.delete.btn")).tooltip(ui::tip(i18n::t("editor.tree.delete.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.delete_file(&DeleteFile, window, cx)))))
-                    .child(ui::ghost("tree-view", if self.structure_view { i18n::t("editor.tree.structure.btn") } else { i18n::t("editor.tree.files.btn") }).tooltip(ui::tip(i18n::t("editor.tree.view.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
+                    .children(tree_actions[..tree_shown].iter().map(|&(id, label, tip)| ui::ghost(id, label).tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.tree_action(id, window, cx)))))
+                    .when(tree_shown < tree_actions.len(), |v| v.child(ui::ghost("tree-more", "⋯").when(self.tree_more, |v| v.bg(c(p.raised))).tooltip(ui::tip(i18n::t("editor.tree.more.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.tree_more = !this.tree_more; cx.notify(); })))))
+                // What did not fit, as a list under the "⋯".
+                .when(self.tree_more && tree_shown < tree_actions.len(), |v| v.child(div().absolute().top(px(36.)).right(px(8.)).min_w(px(140.)).p(px(4.)).flex().flex_col().gap(px(2.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md()
+                    .children(tree_actions[tree_shown..].iter().map(|&(id, label, tip)| ui::ghost(id, label).w_full().tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.tree_action(id, window, cx)))))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
                     let display_name = if self.structure_view && folder {

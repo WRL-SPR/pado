@@ -170,7 +170,8 @@ impl Editor {
             .on_action(cx.listener(|this, _: &crate::Enter, _, cx| { if let Some(w) = this.workspace.as_mut() { w.onboarding_step(true); } cx.notify(); }))
             .on_action(cx.listener(|this, _: &crate::OneCursor, window, cx| { if let Some(w) = this.workspace.as_mut() { w.close_onboarding(false); } window.focus(&this.focus); cx.notify(); }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().w(px(580.)).max_h(px(620.)).flex().flex_col().gap(px(14.)).p(px(22.)).rounded(px(12.)).bg(c(p.panel)).border_1().border_color(c(p.line_strong)).shadow_lg().text_color(c(p.fg))
+            // At most 620px, and never taller than the window allows.
+            .child(div().max_h(relative(0.94)).flex().flex_col().child(div().w(px(580.)).max_h(px(620.)).min_h(px(0.)).flex_shrink().flex().flex_col().gap(px(14.)).p(px(22.)).rounded(px(12.)).bg(c(p.panel)).border_1().border_color(c(p.line_strong)).shadow_lg().text_color(c(p.fg))
                 .child(div().flex().items_center().gap(px(10.))
                     .child(ui::mark(22., p.fg, theme::SEAL))
                     .child(div().flex_1().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::tr!("onboarding.progress", v = at + 1, v2 = count)))
@@ -178,12 +179,20 @@ impl Editor {
                 .child(div().flex().flex_col().gap(px(4.))
                     .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().text_size(px(12.5)).text_color(c(p.fg3)).child(desc)))
-                .child(div().id("onboarding-body").flex_1().min_h(px(0.)).overflow_y_scroll().child(body))
+                // As tall as its content until the box is full; then it scrolls, and says there is more.
+                .child(div().id("onboarding-body").flex_shrink().min_h(px(0.)).overflow_y_scroll().track_scroll(&self.onboarding_scroll).child(body))
+                .when(self.onboarding_more, |d| d.child(div().id("onboarding-more").flex_none().flex().items_center().justify_center().gap(px(4.)).mt(px(-8.)).text_size(px(11.5)).text_color(c(p.fg3)).cursor_pointer().hover(move |s| s.text_color(c(p.fg)))
+                    .child(ui::icon("chevron-down", 12., p.fg3)).child(i18n::t("onboarding.more"))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        let bottom = this.onboarding_scroll.max_offset().height;
+                        this.onboarding_scroll.set_offset(point(px(0.), -bottom));
+                        cx.notify();
+                    }))))
                 .when(!error.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c(p.err)).child(error)))
                 .child(div().flex().items_center().gap(px(8.)).pt(px(6.)).border_t_1().border_color(c(p.line))
                     .child(ui::ghost("onboarding-skip", i18n::t("onboarding.skip.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { if let Some(w) = this.workspace.as_mut() { w.close_onboarding(false); } window.focus(&this.focus); cx.notify(); })))
                     .child(div().flex_1())
                     .when(at > 0, |d| d.child(ui::secondary("onboarding-back", i18n::t("onboarding.back.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.onboarding_step(false); } cx.notify(); }))))
-                    .child(ui::primary("onboarding-next", if last { i18n::t("onboarding.start.btn") } else { i18n::t("onboarding.next.btn") }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.onboarding_step(true); } cx.notify(); }))))))
+                    .child(ui::primary("onboarding-next", if last { i18n::t("onboarding.start.btn") } else { i18n::t("onboarding.next.btn") }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.onboarding_step(true); } cx.notify(); })))))))
     }
 }

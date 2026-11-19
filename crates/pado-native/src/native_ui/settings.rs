@@ -148,7 +148,7 @@ impl Editor {
             }
             let what = if field.starts_with("fim") { i18n::t("settings.ai.remote_fim_what") } else { i18n::t("settings.ai.remote_edit_what") };
             let detail = i18n::tr!("settings.ai.remote_detail", v = input.text.trim(), what = what);
-            let answer = window.prompt(PromptLevel::Warning, i18n::t("settings.ai.remote_title"), Some(&detail), &[i18n::t("settings.ai.remote.btn"), i18n::t("common.cancel")], cx);
+            let answer = ui::ask(window, PromptLevel::Warning, i18n::t("settings.ai.remote_title"), Some(&detail), &[i18n::t("settings.ai.remote.btn"), i18n::t("common.cancel")], cx);
             cx.spawn(async move |this, cx| {
                 if answer.await == Ok(0) {
                     let _ = this.update(cx, |this, cx| {
@@ -176,7 +176,7 @@ impl Editor {
             return true;
         };
         let detail = i18n::tr!("settings.test.confirm_detail", command = command, v = root.display());
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("settings.test.confirm_title"), Some(&detail), &[i18n::t("settings.test.confirm.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("settings.test.confirm_title"), Some(&detail), &[i18n::t("settings.test.confirm.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -203,7 +203,7 @@ impl Editor {
     pub fn clean_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = self.workspace.as_ref().and_then(|w| w.storage.as_ref()).map(|(_, plan)| plan.clone()).filter(|plan| !plan.is_empty()) else { return };
         let detail = i18n::tr!("settings.storage.clean_detail", removal_lines = removal_lines(&plan).iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"));
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("settings.storage.clean_title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("settings.storage.clean_title"), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -232,7 +232,7 @@ impl Editor {
         }
         let folder = w.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
         let detail = i18n::tr!("settings.flow.auto_next_detail", folder = folder);
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("settings.flow.change_title"), Some(&detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("settings.flow.change_title"), Some(&detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -262,7 +262,7 @@ impl Editor {
         }
         let folder = w.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
         let detail = i18n::tr!("settings.flow.no_review_detail", folder = folder);
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("settings.flow.change_title"), Some(&detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("settings.flow.change_title"), Some(&detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
@@ -297,7 +297,7 @@ impl Editor {
             _ => i18n::t("settings.gate.ask_less"),
         };
         let detail = i18n::t("settings.gate.less_detail");
-        let answer = window.prompt(PromptLevel::Warning, &i18n::tr!("settings.gate.change_title", what = what), Some(detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, &i18n::tr!("settings.gate.change_title", what = what), Some(detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {

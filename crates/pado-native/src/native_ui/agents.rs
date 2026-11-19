@@ -44,7 +44,7 @@ impl Editor {
                 }
             };
             let detail = i18n::tr!("agents.add.detail", v = lines.join("\n"));
-            let answer = window.prompt(PromptLevel::Warning, i18n::t("agents.add.title"), Some(&detail), &[i18n::t("agents.add.btn"), i18n::t("common.cancel")], cx);
+            let answer = ui::ask(window, PromptLevel::Warning, i18n::t("agents.add.title"), Some(&detail), &[i18n::t("agents.add.btn"), i18n::t("common.cancel")], cx);
             cx.spawn(async move |this, cx| {
                 if answer.await == Ok(0) {
                     let _ = this.update(cx, |this, cx| {
@@ -100,7 +100,7 @@ impl Editor {
                 return true;
             }
             let detail = i18n::tr!("agents.runner.detail", v = pado_core::flows::PLAYWRIGHT_CORE);
-            let answer = window.prompt(PromptLevel::Info, i18n::t("agents.runner.title"), Some(&detail), &[i18n::t("agents.runner.btn"), i18n::t("common.cancel")], cx);
+            let answer = ui::ask(window, PromptLevel::Info, i18n::t("agents.runner.title"), Some(&detail), &[i18n::t("agents.runner.btn"), i18n::t("common.cancel")], cx);
             cx.spawn(async move |this, cx| {
                 if answer.await == Ok(0) {
                     let _ = this.update(cx, |this, cx| {
@@ -200,7 +200,7 @@ impl Editor {
             }
             let lines: Vec<String> = profile.env.iter().map(|v| if v.secret { i18n::tr!("agents.profile.secret_line", name = v.name) } else { format!("{} = {}", v.name, v.value.chars().take(200).collect::<String>()) }).collect();
             let detail = i18n::tr!("agents.profile.env_detail", name = profile.name, agent = profile.agent, v = lines.join("\n"));
-            let answer = window.prompt(PromptLevel::Warning, i18n::t("agents.profile.env_title"), Some(&detail), &[i18n::t("editor.empty.save"), i18n::t("common.cancel")], cx);
+            let answer = ui::ask(window, PromptLevel::Warning, i18n::t("agents.profile.env_title"), Some(&detail), &[i18n::t("editor.empty.save"), i18n::t("common.cancel")], cx);
             cx.spawn(async move |this, cx| {
                 if answer.await == Ok(0) {
                     let _ = this.update(cx, |this, cx| {
@@ -350,7 +350,7 @@ impl Editor {
             }
         };
         let detail = i18n::tr!("agents.mcp.add_detail", v = lines.join("\n"));
-        let answer = window.prompt(PromptLevel::Warning, i18n::t("agents.mcp.add_title"), Some(&detail), &[i18n::t("agents.add.btn"), i18n::t("common.cancel")], cx);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("agents.mcp.add_title"), Some(&detail), &[i18n::t("agents.add.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {

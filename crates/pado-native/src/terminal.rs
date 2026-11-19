@@ -101,6 +101,19 @@ impl Dimensions for Size {
     }
 }
 
+/// A terminal's title as its header shows it. A shell that names itself by the path of its
+/// program (Windows does that for the Store's PowerShell, under `C:\Program Files\WindowsApps\…`)
+/// is shown by that program's name: `pwsh`, `powershell`, `cmd`, `bash`.
+pub fn shown_title(title: &str) -> String {
+    let title = title.trim();
+    let last = title.rsplit(['\\', '/']).next().unwrap_or(title);
+    let program = last.strip_suffix(".exe").or_else(|| last.strip_suffix(".EXE"));
+    match program {
+        Some(name) if title.contains(['\\', '/']) && !name.is_empty() => name.to_ascii_lowercase(),
+        _ => title.to_string(),
+    }
+}
+
 /// A screen and the reader of what a shell prints, without the shell: what tests feed directly.
 struct Screen {
     term: Term<Said>,
@@ -777,7 +790,7 @@ impl Editor {
         let focused = self.terminal_focus.is_focused(window);
         let (fg, bg, palette) = (p.fg, p.panel, base(dark(p.panel)));
         let (shown, title, alive, scroll, history) = match self.terminals.get(self.terminal_tab) {
-            Some(t) => (rows(&t.screen, t.alive && focused, fg, bg, &palette), t.screen.title.clone(), t.alive, t.screen.scrolled(), t.screen.history()),
+            Some(t) => (rows(&t.screen, t.alive && focused, fg, bg, &palette), shown_title(&t.screen.title), t.alive, t.screen.scrolled(), t.screen.history()),
             None => (vec![], String::new(), false, 0, 0),
         };
         let cwd = self.terminals.get(self.terminal_tab).map(|t| t.cwd.clone()).unwrap_or_default();
@@ -961,7 +974,7 @@ impl Editor {
                         cx.stop_propagation();
                         cx.notify();
                     })))
-                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).max_h(px(18.)).overflow_hidden().text_color(c(p.fg3)).child(title))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).line_height(px(18.)).whitespace_nowrap().overflow_hidden().text_ellipsis().text_color(c(p.fg3)).child(title))
                     .when(scroll > 0, |v| v.child(div().flex_none().text_size(px(11.5)).text_color(c(p.warn)).child(i18n::tr!("terminal.scrolled", scroll = scroll, history = history))))
                     .when(!alive, |v| v.child(div().flex_none().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("terminal.exited"))).child(ui::secondary("terminal-restart", i18n::t("terminal.restart.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                         if this.terminal_tab < this.terminals.len() {
@@ -1075,6 +1088,12 @@ mod tests {
         assert_eq!(screen.feed("ab\x1b[6n"), ["\x1b[1;3R"]);
         screen.feed("\x1b]0;내 폴더\x07");
         assert_eq!(screen.title, "내 폴더");
+        // A shell named by its program's path is shown by the program's name.
+        assert_eq!(shown_title(r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\pwsh.exe"), "pwsh");
+        assert_eq!(shown_title(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"), "powershell");
+        assert_eq!(shown_title(r"C:\WINDOWS\system32\cmd.exe"), "cmd");
+        assert_eq!(shown_title("/usr/bin/bash.exe"), "bash");
+        assert_eq!((shown_title("내 폴더"), shown_title("vim a.exe"), shown_title(r"C:\src\w11")), ("내 폴더".into(), "vim a.exe".into(), r"C:\src\w11".into()));
         // A program may ask to set or read the clipboard (OSC 52): neither is done.
         assert!(screen.feed("\x1b]52;c;aGk=\x07\x1b]52;c;?\x07").is_empty());
         // A full-screen program takes the screen and gives it back.

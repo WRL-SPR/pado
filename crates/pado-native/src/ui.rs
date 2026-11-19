@@ -224,6 +224,26 @@ pub fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statef
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
+/// About how wide [`ghost`] draws `label`, for laying out a row before it is drawn: a Latin
+/// letter about half as wide as a Hangul syllable.
+pub fn ghost_width(label: &str) -> f32 {
+    22. + label.chars().map(|ch| if ch.is_ascii() { 7. } else { 12.5 }).sum::<f32>()
+}
+
+/// How many buttons of these widths fit in `room` with `gap` between them, in order; when not all
+/// do, room is kept for a "more" button `more` wide (and its gap) after the ones shown.
+pub fn fitting(widths: &[f32], room: f32, gap: f32, more: f32) -> usize {
+    let all: f32 = widths.iter().sum::<f32>() + gap * widths.len() as f32;
+    if all <= room {
+        return widths.len();
+    }
+    let mut used = more + gap;
+    widths.iter().take_while(|w| {
+        used += *w + gap;
+        used <= room
+    }).count()
+}
+
 /// An irreversible or dangerous action (discarding changes, deleting, dropping).
 pub fn destructive(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     let p = pal();
@@ -560,6 +580,81 @@ pub fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 's
     move |_, cx| cx.new(|_| Tip(text.into())).into()
 }
 
+/// Asks the user in Windows' own dialog, titled in the window's language. gpui's `Window::prompt`
+/// opens the same dialog but titles it "Info", "Warning" or "Critical" in English whatever the
+/// language (gpui 0.2.2, `platform/windows/window.rs`), with no way to say otherwise. The answer
+/// comes back as gpui's does: the index of the button pressed, nothing for Esc or the close box.
+/// Elsewhere, and should the window have no handle, it is gpui's own prompt.
+pub fn ask(window: &mut Window, level: PromptLevel, message: &str, detail: Option<&str>, answers: &[&str], cx: &mut App) -> futures_channel::oneshot::Receiver<usize> {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd_of(window) {
+        let title = match level {
+            PromptLevel::Info => i18n::t("dialog.level.info"),
+            PromptLevel::Warning => i18n::t("dialog.level.warning"),
+            PromptLevel::Critical => i18n::t("dialog.level.critical"),
+        };
+        let (done, answer) = futures_channel::oneshot::channel();
+        let (message, detail) = (message.to_string(), detail.map(String::from));
+        let answers: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
+        // As gpui does it: on the window's thread, which the dialog's own loop keeps serving.
+        cx.foreground_executor().spawn(async move {
+            if let Some(n) = task_dialog(hwnd, level, title, &message, detail.as_deref(), &answers) {
+                let _ = done.send(n);
+            }
+        }).detach();
+        return answer;
+    }
+    window.prompt(level, message, detail, answers, cx)
+}
+
+#[cfg(windows)]
+fn hwnd_of(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// The button a task dialog's answer names: buttons are numbered -1, -2, … in order, as gpui
+/// numbers them; anything else (Esc, the close box) is no answer.
+fn pressed_answer(pressed: i32, buttons: usize) -> Option<usize> {
+    (pressed < 0).then(|| (-pressed - 1) as usize).filter(|&n| n < buttons)
+}
+
+#[cfg(windows)]
+fn task_dialog(hwnd: isize, level: PromptLevel, title: &str, message: &str, detail: Option<&str>, answers: &[String]) -> Option<usize> {
+    use windows_sys::Win32::UI::Controls::*;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (title, message, detail) = (wide(title), wide(message), detail.map(wide));
+    let labels: Vec<Vec<u16>> = answers.iter().map(|a| wide(a)).collect();
+    let buttons: Vec<TASKDIALOG_BUTTON> = labels.iter().enumerate().map(|(i, label)| TASKDIALOG_BUTTON { nButtonID: -(i as i32) - 1, pszButtonText: label.as_ptr() }).collect();
+    // SAFETY: every field is a number or a pointer, and zero is "not given" for each.
+    let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+    config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+    config.hwndParent = hwnd as _;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    config.pszWindowTitle = title.as_ptr();
+    config.Anonymous1.pszMainIcon = match level {
+        PromptLevel::Info => TD_INFORMATION_ICON,
+        PromptLevel::Warning => TD_WARNING_ICON,
+        PromptLevel::Critical => TD_ERROR_ICON,
+    };
+    config.pszMainInstruction = message.as_ptr();
+    if let Some(detail) = &detail {
+        config.pszContent = detail.as_ptr();
+    }
+    config.cButtons = buttons.len() as u32;
+    config.pButtons = buttons.as_ptr();
+    let mut pressed = 0;
+    // SAFETY: the texts and buttons outlive the call, which returns only when the dialog closes.
+    let result = unsafe { TaskDialogIndirect(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if result < 0 {
+        return None;
+    }
+    pressed_answer(pressed, answers.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +671,20 @@ mod tests {
         assert_eq!(file_kind("a.tar.gz").0, "•");
         assert_eq!(file_kind("Makefile").0, "•");
         assert_eq!(fonts().len(), 2);
+    }
+    #[core::prelude::v1::test]
+    fn a_dialog_answer_names_its_button_or_none() {
+        assert_eq!((pressed_answer(-1, 2), pressed_answer(-2, 2)), (Some(0), Some(1)));
+        // Esc or the close box (IDCANCEL), and a number no button has.
+        assert_eq!((pressed_answer(2, 2), pressed_answer(-3, 2), pressed_answer(0, 2)), (None, None, None));
+    }
+    #[core::prelude::v1::test]
+    fn buttons_that_do_not_fit_leave_room_for_more() {
+        assert_eq!(fitting(&[60., 60., 60.], 200., 6., 28.), 3);
+        // 60+6 twice and the more button (28+6) fit in 170; a third does not.
+        assert_eq!(fitting(&[60., 60., 60.], 170., 6., 28.), 2);
+        assert_eq!(fitting(&[60., 60.], 20., 6., 28.), 0);
+        assert!(ghost_width("Delete") < ghost_width("지우기기"));
     }
     #[core::prelude::v1::test]
     fn the_wave_rolls_right_and_loops_without_a_seam() {

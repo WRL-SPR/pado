@@ -91,20 +91,21 @@ impl Editor {
         let open = w.picking;
         let advice = w.advised().best;
         let other_advised = advice.as_ref().is_some_and(|a| a.pick.agent != kind || a.pick.model != model);
-        let summary = if w.compare_picks.len() >= 2 {
-            i18n::tr!("tasks.compare_n", n = w.compare_picks.len())
+        // The agent's name is kept whole; what follows it gives way first in a narrow panel.
+        let (name, rest) = if w.compare_picks.len() >= 2 {
+            (i18n::tr!("tasks.compare_n", n = w.compare_picks.len()), String::new())
         } else {
-            [
-                Some(crate::acp::label(&kind)),
+            (crate::acp::label(&kind).to_string(), [
                 models.iter().find(|(id, _)| *id == model).map(|(_, name)| name.clone()),
                 (!w.role.is_empty()).then(|| i18n::tr!("tasks.role_n", role = w.role)),
                 (w.time_limit > 0).then(|| i18n::tr!("tasks.within", v = ui::seconds_text(w.time_limit))),
             ]
             .into_iter()
             .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .map(|part| format!(" · {part}"))
+            .collect::<String>())
         };
+        let tip = if other_advised { i18n::t("tasks.picker.advised.tip") } else { i18n::t("tasks.picker.tip") };
         div()
             .id("native-pick-toggle")
             .h(px(26.))
@@ -126,9 +127,11 @@ impl Editor {
             .focus(move |s| s.border_color(c(p.line_strong)))
             .active(move |s| s.bg(c(p.sunken)))
             .cursor(CursorStyle::PointingHand)
-            .tooltip(ui::tip(if other_advised { i18n::t("tasks.picker.advised.tip") } else { i18n::t("tasks.picker.tip") }))
+            .tooltip(ui::tip_owned(format!("{name}{rest}
+{tip}")))
             .child(ui::provider_icon(&kind, 13., if open { p.fg } else { p.fg2 }))
-            .child(div().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
+            .child(div().flex_none().whitespace_nowrap().child(name))
+            .when(!rest.is_empty(), |v| v.child(div().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(rest)))
             .when(other_advised, |v| v.child(ui::dot(p.accent)))
             .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 12., p.fg3))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -140,8 +143,9 @@ impl Editor {
             }))
             .into_any_element()
     }
-    /// One-click reasoning effort pill in the composer footer for Codex.
-    pub(super) fn effort_trigger(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// One-click reasoning effort pill in the composer footer for Codex. `compact` while the task
+    /// works: the bars alone, the level in the tooltip.
+    pub(super) fn effort_trigger(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = pal();
         let Some(w) = self.workspace.as_ref().filter(|w| w.agent == "codex") else {
             return div().into_any_element();
@@ -171,7 +175,7 @@ impl Editor {
             .focus(move |s| s.border_color(c(p.line_strong)))
             .active(move |s| s.bg(c(p.sunken)))
             .cursor(CursorStyle::PointingHand)
-            .tooltip(ui::tip(i18n::t("tasks.effort.tip")))
+            .tooltip(ui::tip_owned(if compact { format!("{label} · {}", i18n::t("tasks.effort.tip")) } else { i18n::t("tasks.effort.tip").to_string() }))
             .child(
                 div()
                     .flex()
@@ -186,7 +190,7 @@ impl Editor {
                             .bg(c(if level >= bar { p.fg } else { p.line_strong }))
                     })),
             )
-            .child(label)
+            .when(!compact, |v| v.child(label))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 if let Some(w) = this.workspace.as_mut() {
                     w.choose_effort("codex", next);
@@ -604,11 +608,15 @@ impl Editor {
                 .child(ui::segment("native-place-folder", i18n::t("tasks.place.folder.btn"), !copy_new).tooltip(ui::tip(i18n::t("tasks.place.folder.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
                 .child(ui::segment("native-place-copy", i18n::t("tasks.place.copy.btn"), copy_new).tooltip(ui::tip(i18n::t("tasks.place.copy.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); })))))))
         .child(div().flex().items_center().gap(px(10.))
-            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(match (recent_on, recent_len) {
-                (false, _) => i18n::t("tasks.recent.off").to_string(),
-                (true, 0) => i18n::t("tasks.recent.empty").to_string(),
-                (true, n) => i18n::tr!("tasks.recent.n", n = n),
-            }))
+            // One line beside the notices: what doesn't fit ends in "…", and is whole in the tooltip.
+            .child({
+                let label = match (recent_on, recent_len) {
+                    (false, _) => i18n::t("tasks.recent.off").to_string(),
+                    (true, 0) => i18n::t("tasks.recent.empty").to_string(),
+                    (true, n) => i18n::tr!("tasks.recent.n", n = n),
+                };
+                div().id("native-recent-label").flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().tooltip(ui::tip_owned(label.clone())).child(label)
+            })
             .when(notices > 0, |v| v.child(ui::pill(i18n::tr!("tasks.recent.notices", notices = notices), p.warn)))
             .child(ui::segmented()
                 .child(ui::segment("native-recent-off", i18n::t("common.off.btn"), !recent_on).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_recent_context(false); } cx.notify(); })))

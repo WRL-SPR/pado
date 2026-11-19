@@ -618,7 +618,7 @@ impl Editor {
                                                 .items_center()
                                                 .gap(px(4.))
                                                 .child(self.model_picker_trigger(cx))
-                                                .child(self.effort_trigger(cx))
+                                                .child(self.effort_trigger(working, cx))
                                                 .into_any_element()
                                         } else {
                                             div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(match view {
@@ -672,13 +672,14 @@ impl Editor {
                                                 .when(!busy, |v| v.hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).focus(move |s| s.border_color(c(p.line_strong))).active(move |s| s.bg(c(p.sunken))).cursor(CursorStyle::PointingHand))
                                                 .when(busy, ui::disabled)
                                                 .child(ui::icon(if writable { "pencil" } else { "lock" }, 12., if writable { p.ok } else { p.fg3 }))
-                                                .child(if writable { i18n::t("ui.access.write.btn") } else { i18n::t("ui.access.read.btn") })
-                                                .tooltip(ui::tip(if busy {
-                                                    i18n::t("ui.access.locked.tip")
+                                                // While it can't change, the lock or the pencil says it: the room goes to Stop.
+                                                .when(!busy, |v| v.child(if writable { i18n::t("ui.access.write.btn") } else { i18n::t("ui.access.read.btn") }))
+                                                .tooltip(ui::tip_owned(if busy {
+                                                    format!("{} · {}", if writable { i18n::t("ui.access.write.btn") } else { i18n::t("ui.access.read.btn") }, i18n::t("ui.access.locked.tip"))
                                                 } else if writable {
-                                                    i18n::t("ui.access.to_read.tip")
+                                                    i18n::t("ui.access.to_read.tip").to_string()
                                                 } else {
-                                                    i18n::t("ui.access.to_write.tip")
+                                                    i18n::t("ui.access.to_write.tip").to_string()
                                                 }))
                                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                     if let Some(w) = this.workspace.as_mut() {
