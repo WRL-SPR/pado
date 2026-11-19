@@ -126,7 +126,15 @@ impl Editor {
         }
         cx.notify();
     }
+    /// A change made from here to the tab on screen is an edit like any other: a suggestion for
+    /// the text as it was goes with it (`invalidate_ai`).
+    pub(super) fn edited_from_multi(&mut self, revision: u64) {
+        if self.buffer.revision() != revision {
+            self.invalidate_ai();
+        }
+    }
     fn multi_act(&mut self, file: usize, act: impl FnOnce(&mut Workspace, Option<&mut Buffer>) -> Result<Option<Done>, String>, cx: &mut Context<Self>) {
+        let revision = self.buffer.revision();
         let Some((w, open)) = self.with_tabs() else { return };
         if let Some(m) = w.multibuffer.as_mut() {
             m.editing = None;
@@ -138,6 +146,7 @@ impl Editor {
                 Err(e) => w.error = e,
             }
         }
+        self.edited_from_multi(revision);
         cx.notify();
     }
 

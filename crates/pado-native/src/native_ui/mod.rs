@@ -63,6 +63,7 @@ impl Editor {
             .or(self.ai_prompt.as_mut())
     }
     pub fn workspace_submit(&mut self, cx: &mut Context<Self>) -> bool {
+        let revision = self.buffer.revision();
         let Some(w) = self.workspace.as_mut() else {
             return false;
         };
@@ -108,6 +109,8 @@ impl Editor {
             // What went wrong before has been put right.
             w.error.clear();
         }
+        // A multibuffer line changed in the tab on screen.
+        self.edited_from_multi(revision);
         // A new note is opened to be written.
         if let Some(path) = opened {
             self.load(path, cx);

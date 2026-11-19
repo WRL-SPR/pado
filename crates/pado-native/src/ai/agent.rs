@@ -139,7 +139,7 @@ pub fn turn(send: &mut dyn FnMut(String) -> Result<(), String>, lines: &Receiver
                     *session = None;
                     return Err(why);
                 }
-                Step::Tool(_) | Step::Models(_) => {}
+                Step::Tool(_) | Step::Read(_) | Step::Models(_) => {}
             }
         }
     }
