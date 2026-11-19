@@ -3,10 +3,51 @@ use crate::i18n;
 use super::*;
 use crate::ai::provider::{Kind, Link};
 
-/// The inline providers, in the order they are tried.
-const CHAIN_KEY: &str = "pado.ai.chain";
-/// How each provider's suggestions fared (shown, taken, turned down), on this computer only.
-const STATS_KEY: &str = "pado.ai.stats";
+/// The inline providers, in the order they are tried (settings.json).
+pub const CHAIN_KEY: &str = "pado.ai.chain";
+/// How each provider's suggestions fared (shown, taken, turned down), on this computer only. Counts,
+/// not a setting: kept in state.json.
+pub const STATS_KEY: &str = "pado.ai.stats";
+/// The single completion address older settings kept, and the instructed edit's address and model.
+pub const TAB_URL_KEY: &str = "pado.ai.tab.url";
+pub const EDIT_URL_KEY: &str = "pado.ai.edit.url";
+pub const EDIT_MODEL_KEY: &str = "pado.ai.edit.model";
+/// The agent new tasks start with when none was chosen last, and each agent's model and effort.
+pub const DEFAULT_AGENT_KEY: &str = "pado.agents.default";
+pub const AGENT_DEFAULTS_KEY: &str = "pado.agents.defaults";
+/// The key preset. Only VS Code's is there yet.
+pub const KEYMAP_KEY: &str = "pado.editor.keymap";
+pub const KEYMAPS: [&str; 3] = ["vscode", "jetbrains", "vim"];
+/// What the window marks with a badge: a task done, the gate asking, background workers.
+pub const NOTIFY_KEYS: [(&str, bool); 3] = [("pado.notifications.taskDone", true), ("pado.notifications.gateAsk", true), ("pado.notifications.backgroundWorkers", false)];
+
+/// The defaults for new tasks the settings and the first-run guide set: an agent, and a model and
+/// an effort for each agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentDefaults {
+    pub agent: String,
+    pub models: HashMap<String, String>,
+    pub efforts: HashMap<String, String>,
+}
+
+impl AgentDefaults {
+    pub fn load(data: &Path) -> Self {
+        let agent = crate::theme::setting(data, DEFAULT_AGENT_KEY).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default().chars().take(60).collect();
+        let all = crate::theme::setting(data, AGENT_DEFAULTS_KEY).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let field = |name: &str| all.iter().filter_map(|(kind, v)| Some((kind.clone(), v[name].as_str().filter(|s| !s.is_empty())?.chars().take(100).collect()))).collect();
+        Self { agent, models: field("model"), efforts: field("effort") }
+    }
+}
+
+/// The key preset chosen; VS Code's when none is.
+pub fn keymap(data: &Path) -> String {
+    crate::theme::setting(data, KEYMAP_KEY).and_then(|v| v.as_str().map(str::to_string)).filter(|k| KEYMAPS.contains(&k.as_str())).unwrap_or_else(|| "vscode".into())
+}
+/// Whether a kind of badge is on.
+pub fn notify(data: &Path, key: &str) -> bool {
+    let default = NOTIFY_KEYS.iter().find(|(k, _)| *k == key).is_some_and(|(_, on)| *on);
+    crate::theme::setting(data, key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
 
 impl Workspace {
     pub fn gate_policy(&self) -> pado_core::gate::Policy {
@@ -37,22 +78,28 @@ impl Workspace {
         };
         let mut provider = crate::ai::provider();
         let key = match field {
-            "fim" => { provider.fim_url = kept.clone(); "pado.ai.fim_url" }
-            "edit" => { provider.edit_url = kept.clone(); "pado.ai.edit_url" }
-            "model" => { provider.edit_model = kept.clone(); "pado.ai.edit_model" }
+            "fim" => { provider.fim_url = kept.clone(); TAB_URL_KEY }
+            "edit" => { provider.edit_url = kept.clone(); EDIT_URL_KEY }
+            "model" => { provider.edit_model = kept.clone(); EDIT_MODEL_KEY }
             _ => return Err(i18n::t("work.settings.unknown").into()),
         };
-        pado_core::appstate::set(&*self.host, key.into(), if kept.is_empty() { Value::Null } else { json!(kept) })?;
+        crate::theme::put_setting(&self.host.data, key, if kept.is_empty() { Value::Null } else { json!(kept) })?;
         crate::ai::set_provider(provider);
         Ok(())
     }
     /// Puts the kept inline providers and their counts to use. Read once, when the editor first
     /// has a workspace: before that no provider is asked.
     pub fn load_completion(&self) {
-        let kept = pado_core::appstate::load(&*self.host);
-        let chain: Vec<Link> = kept.get(CHAIN_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let chain: Vec<Link> = crate::theme::setting(&self.host.data, CHAIN_KEY).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         crate::ai::set_chain(chain);
-        crate::ai::provider::stats::load(kept.get(STATS_KEY));
+        crate::ai::provider::stats::load(pado_core::appstate::load(&*self.host).get(STATS_KEY));
+    }
+    /// Starts the counts over, on screen and on disk.
+    pub fn reset_completion_stats(&mut self) {
+        crate::ai::provider::stats::load(None);
+        if let Err(error) = pado_core::appstate::set(&*self.host, STATS_KEY.into(), Value::Null) {
+            self.error = error;
+        }
     }
     /// Keeps the counts, when they changed since the last time.
     pub fn save_completion_stats(&self) {
@@ -61,7 +108,7 @@ impl Workspace {
         }
     }
     fn keep_chain(&mut self, chain: Vec<Link>) -> Result<(), String> {
-        pado_core::appstate::set(&*self.host, CHAIN_KEY.into(), if chain.is_empty() { Value::Null } else { json!(chain) })?;
+        crate::theme::put_setting(&self.host.data, CHAIN_KEY, if chain.is_empty() { Value::Null } else { json!(chain) })?;
         if !chain.iter().any(|l| l.kind == Kind::Copilot) {
             crate::ai::copilot::stop();
         }
@@ -123,7 +170,40 @@ impl Workspace {
     /// Chooses the shell new terminals start, and keeps the choice for the next run.
     pub fn choose_shell(&mut self, id: &str) {
         self.shell = id.to_string();
-        if let Err(error) = pado_core::appstate::set(&*self.host, SHELL_KEY.into(), json!(id)) {
+        if let Err(error) = crate::theme::put_setting(&self.host.data, SHELL_KEY, json!(id)) {
+            self.error = error;
+        }
+    }
+    /// Sets the agent new tasks start with when none was chosen last, and uses it now.
+    pub fn set_default_agent(&mut self, kind: &str) {
+        if let Err(error) = crate::theme::put_setting(&self.host.data, DEFAULT_AGENT_KEY, json!(kind)) {
+            self.error = error;
+            return;
+        }
+        self.choose_agent(kind);
+    }
+    /// Sets an agent's default model or effort (`field` "model" or "effort"; "" leaves it to the
+    /// agent), and uses it now.
+    pub fn set_agent_default(&mut self, kind: &str, field: &str, value: &str) {
+        let mut all = crate::theme::setting(&self.host.data, AGENT_DEFAULTS_KEY).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let entry = all.entry(kind.to_string()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        let object = entry.as_object_mut().expect("an object");
+        if value.is_empty() { object.remove(field); } else { object.insert(field.into(), json!(value)); }
+        if object.is_empty() {
+            all.remove(kind);
+        }
+        if let Err(error) = crate::theme::put_setting(&self.host.data, AGENT_DEFAULTS_KEY, if all.is_empty() { Value::Null } else { Value::Object(all) }) {
+            self.error = error;
+            return;
+        }
+        if field == "model" { self.choose_model(kind, value) } else { self.choose_effort(kind, value) }
+    }
+    /// Keeps one plain setting the settings view switches (a badge, the key preset).
+    pub fn put_setting(&mut self, key: &str, value: Value) {
+        if let Err(error) = crate::theme::put_setting(&self.host.data, key, value) {
             self.error = error;
         }
     }

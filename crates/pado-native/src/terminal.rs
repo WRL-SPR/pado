@@ -626,13 +626,13 @@ impl Editor {
     }
     /// Whether the user chose to keep terminals running after the window closes.
     pub fn terminal_keep(&self) -> bool {
-        self.workspace.as_ref().is_some_and(|w| pado_core::appstate::load(&*w.host).get(KEEP_ALIVE_KEY).and_then(|v| v.as_bool()).unwrap_or(false))
+        self.workspace.as_ref().is_some_and(|w| crate::theme::setting(&w.host.data, KEEP_ALIVE_KEY).and_then(|v| v.as_bool()).unwrap_or(false))
     }
     /// Turns keeping terminals on or off. Off ends the shells the daemon keeps that no window
     /// shows, so nothing is left running unseen; the ones on screen go on until they end.
     fn set_terminal_keep(&mut self, on: bool) {
         let Some(w) = self.workspace.as_ref() else { return };
-        if let Err(error) = pado_core::appstate::set(&*w.host, KEEP_ALIVE_KEY.into(), serde_json::json!(on)) {
+        if let Err(error) = crate::theme::put_setting(&w.host.data, KEEP_ALIVE_KEY, serde_json::json!(on)) {
             self.note = error.into();
             return;
         }

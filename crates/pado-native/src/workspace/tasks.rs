@@ -47,7 +47,7 @@ impl Workspace {
     /// Turns the recent-work block on or off, and keeps the choice.
     pub fn set_recent_context(&mut self, on: bool) {
         self.recent_context = on;
-        if let Err(error) = pado_core::appstate::set(&*self.host, RECENT_CONTEXT_KEY.into(), json!(on)) {
+        if let Err(error) = crate::theme::put_setting(&self.host.data, RECENT_CONTEXT_KEY, json!(on)) {
             self.error = error;
         }
     }

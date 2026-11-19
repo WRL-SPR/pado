@@ -94,7 +94,79 @@ fn write_settings(data: &Path, file: &Path, settings: &Value) -> Result<(), Stri
     std::fs::rename(tmp, file).map_err(|e| e.to_string())
 }
 
+/// One setting as `settings.json` has it; `None` when it is not set or the file can't be read.
+pub fn setting(data: &Path, key: &str) -> Option<Value> {
+    read_settings(&settings_path(data)).ok()?.get(key).cloned().filter(|v| !v.is_null())
+}
+
+/// Keeps settings in `settings.json`, the one file the settings view and the user both edit; a
+/// null value removes the key.
+pub fn put_settings(data: &Path, values: &[(&str, Value)]) -> Result<(), String> {
+    let file = settings_path(data);
+    let mut settings = read_settings(&file)?;
+    let object = settings
+        .as_object_mut()
+        .ok_or_else(|| i18n::t("settings.file.bad_format").to_string())?;
+    for (key, value) in values {
+        if value.is_null() {
+            object.remove(*key);
+        } else {
+            object.insert(key.to_string(), value.clone());
+        }
+    }
+    write_settings(data, &file, &settings)
+}
+pub fn put_setting(data: &Path, key: &str, value: Value) -> Result<(), String> {
+    put_settings(data, &[(key, value)])
+}
+
+/// Whether the first-run guide was gone through or skipped.
+pub fn setup_done(data: &Path) -> bool {
+    setting(data, "pado.setup.done").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Settings older versions kept in `state.json` (key there, key here). Copied once; the old keys
+/// stay for the old shell.
+pub const FROM_STATE: [(&str, &str); 7] = [
+    ("pado.native.shell", "pado.terminal.shell"),
+    ("pado.ai.fim_url", "pado.ai.tab.url"),
+    ("pado.ai.edit_url", "pado.ai.edit.url"),
+    ("pado.ai.edit_model", "pado.ai.edit.model"),
+    ("pado.ai.chain", "pado.ai.chain"),
+    ("pado.terminal.keepAlive", "pado.terminal.keepAlive"),
+    ("pado.agent.recentContext", "pado.agent.recentContext"),
+];
+/// Set once the copy is made, so a setting the user later removes does not come back.
+const COPIED_KEY: &str = "pado.settings.fromState";
+
+/// Copies the settings `state.json` held into `settings.json`, once, where `settings.json` has
+/// none of its own. How many were copied.
+pub fn migrate(data: &Path) -> Result<usize, String> {
+    let file = settings_path(data);
+    let settings = read_settings(&file)?;
+    if settings.get(COPIED_KEY).is_some() {
+        return Ok(0);
+    }
+    let state: serde_json::Map<String, Value> = std::fs::read_to_string(data.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut values: Vec<(&str, Value)> = FROM_STATE
+        .iter()
+        .filter(|(_, here)| settings.get(*here).is_none())
+        .filter_map(|(there, here)| Some((*here, state.get(*there).filter(|v| !v.is_null())?.clone())))
+        .collect();
+    let copied = values.len();
+    if copied == 0 && state.is_empty() && !file.exists() {
+        // Nothing kept anywhere yet: no file is made just to say so.
+        return Ok(0);
+    }
+    values.push((COPIED_KEY, Value::Bool(true)));
+    put_settings(data, &values)?;
+    Ok(copied)
+}
+
 pub fn load(data: &Path) {
+    if let Err(e) = migrate(data) {
+        eprintln!("[pado-native] settings: {e}");
+    }
     let val = std::fs::read_to_string(data.join("settings.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -374,6 +446,35 @@ mod tests {
         assert_eq!(color_from(source(true), "editor.background", 0), 0xfbf9f4);
         assert!(source(false)["tokenColors"].as_array().unwrap().len() > 10);
         assert!(hex("#00000000").is_none());
+    }
+    #[test]
+    fn state_settings_are_copied_once_and_the_old_keys_stay() {
+        let data = std::env::temp_dir().join(format!("pado-native-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = serde_json::json!({"pado.native.shell": "pwsh", "pado.ai.edit_url": "http://127.0.0.1:1/v1", "pado.ai.chain": [{"kind": "infill", "url": "http://127.0.0.1:8080/infill"}], "pado.terminal.keepAlive": true, "pado.agent.recentContext": false, "pado.ai.stats": {"x": 1}});
+        std::fs::write(data.join("state.json"), state.to_string()).unwrap();
+        std::fs::write(settings_path(&data), "{\"pado.terminal.shell\": \"cmd\"}").unwrap();
+        assert_eq!(migrate(&data).unwrap(), 4);
+        // What settings.json already had wins; the counts stay where they were.
+        assert_eq!(setting(&data, "pado.terminal.shell"), Some(serde_json::json!("cmd")));
+        assert_eq!(setting(&data, "pado.ai.edit.url"), Some(serde_json::json!("http://127.0.0.1:1/v1")));
+        assert_eq!(setting(&data, "pado.agent.recentContext"), Some(serde_json::json!(false)));
+        assert_eq!(setting(&data, "pado.terminal.keepAlive"), Some(serde_json::json!(true)));
+        assert!(setting(&data, "pado.ai.chain").is_some_and(|v| v.is_array()) && setting(&data, "pado.ai.stats").is_none());
+        // Once: a removed setting does not come back, and state.json keeps its keys.
+        put_setting(&data, "pado.ai.edit.url", Value::Null).unwrap();
+        assert_eq!(migrate(&data).unwrap(), 0);
+        assert!(setting(&data, "pado.ai.edit.url").is_none());
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(data.join("state.json")).unwrap()).unwrap();
+        assert_eq!(kept, state);
+        // A fresh data folder gets no file from it.
+        let fresh = data.join("fresh");
+        assert_eq!(migrate(&fresh).unwrap(), 0);
+        assert!(!settings_path(&fresh).exists() && !setup_done(&fresh));
+        put_setting(&fresh, "pado.setup.done", Value::Bool(true)).unwrap();
+        assert!(setup_done(&fresh));
+        let _ = std::fs::remove_dir_all(&data);
     }
     #[test]
     fn the_palette_is_the_old_shells_ink_and_ivory() {
