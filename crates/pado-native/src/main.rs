@@ -479,6 +479,7 @@ impl Editor {
     }
 
     fn tree_click(&mut self, path: PathBuf, folder: bool, cx: &mut Context<Self>) {
+        self.tree_more = false;
         if folder {
             if let Some(tree) = &mut self.tree {
                 tree.toggle(&path);
@@ -2662,9 +2663,6 @@ impl Render for Editor {
                     .child(div().flex_1())
                     .children(tree_actions[..tree_shown].iter().map(|&(id, label, tip)| ui::ghost(id, label).tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.tree_action(id, window, cx)))))
                     .when(tree_shown < tree_actions.len(), |v| v.child(ui::ghost("tree-more", "⋯").when(self.tree_more, |v| v.bg(c(p.raised))).tooltip(ui::tip(i18n::t("editor.tree.more.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.tree_more = !this.tree_more; cx.notify(); })))))
-                // What did not fit, as a list under the "⋯".
-                .when(self.tree_more && tree_shown < tree_actions.len(), |v| v.child(div().absolute().top(px(36.)).right(px(8.)).min_w(px(140.)).p(px(4.)).flex().flex_col().gap(px(2.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md()
-                    .children(tree_actions[tree_shown..].iter().map(|&(id, label, tip)| ui::ghost(id, label).w_full().tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.tree_action(id, window, cx)))))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
                     let display_name = if self.structure_view && folder {
@@ -2692,6 +2690,9 @@ impl Render for Editor {
                         .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(display_name))
                         .when_some(change, |v, (letter, color)| v.child(div().flex_none().font(font(ui::MONO)).text_size(px(10.)).text_color(c(color)).child(letter)))
                 })))
+                // What did not fit, as a list under the "⋯".
+                .when(self.tree_more && tree_shown < tree_actions.len(), |v| v.child(div().absolute().top(px(36.)).right(px(8.)).min_w(px(140.)).p(px(4.)).flex().flex_col().gap(px(2.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md().occlude()
+                    .children(tree_actions[tree_shown..].iter().map(|&(id, label, tip)| ui::ghost(id, label).w_full().tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.tree_action(id, window, cx)))))))
         });
         // The window has no system title bar: this row is one, with the mark, the folder, the
         // panel switches and the window's own buttons.

@@ -16,7 +16,7 @@ impl Editor {
         let any_later = review_files.iter().any(|file| file.later);
         // The turn's changes open as one multibuffer below: the list of files gives way to it.
         let multi_open = w.multibuffer.as_ref().is_some_and(|m| w.selected.as_deref() == Some(m.task.as_str()));
-        v.child(div().flex().items_center().gap(px(6.)).child(ui::ghost("native-review-refresh", i18n::t("review.refresh.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        v.child(div().flex().flex_wrap().items_center().gap(px(6.)).child(ui::ghost("native-review-refresh", i18n::t("review.refresh.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             if let Some(w) = this.workspace.as_mut() {
                 w.request_review();
             }
