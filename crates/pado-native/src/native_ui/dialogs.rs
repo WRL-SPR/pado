@@ -206,8 +206,9 @@ impl Editor {
         let Some(w) = self.workspace.as_mut() else { return };
         let waiting = w.copy_waiting(id);
         if waiting.is_empty() {
-            if let Err(e) = w.remove_copy(id) {
-                w.error = e;
+            match w.remove_copy(id) {
+                Ok(()) => w.error.clear(),
+                Err(e) => w.error = e,
             }
             return cx.notify();
         }
@@ -218,8 +219,9 @@ impl Editor {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(w) = this.workspace.as_mut() {
-                        if let Err(e) = w.remove_copy(&id) {
-                            w.error = e;
+                        match w.remove_copy(&id) {
+                            Ok(()) => w.error.clear(),
+                            Err(e) => w.error = e,
                         }
                     }
                     cx.notify();

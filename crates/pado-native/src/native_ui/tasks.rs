@@ -64,8 +64,10 @@ impl Editor {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
-                                        if let Err(e) = w.remove_task(&close) {
-                                            w.error = e;
+                                        // What it said before (a copy left) is put right once it goes.
+                                        match w.remove_task(&close) {
+                                            Ok(()) => w.error.clear(),
+                                            Err(e) => w.error = e,
                                         }
                                     }
                                     cx.stop_propagation();
