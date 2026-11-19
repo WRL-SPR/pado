@@ -349,6 +349,8 @@ impl Editor {
         let keep_on = self.terminal_keep();
         let search_val = query.clone().unwrap_or_default();
         let search_on = ai_field == Some(SEARCH_FIELD) && editing;
+        let (entity, focus) = (cx.entity(), self.native_input_focus.clone());
+        let (entity2, focus2) = (entity.clone(), focus.clone());
         let sidebar = div()
             .w(px(176.))
             .flex_none()
@@ -356,7 +358,12 @@ impl Editor {
             .flex_col()
             .gap(px(2.))
             // The search box: any setting by its words in either language, its key, or another name.
-            .child(div().id("native-settings-search").mb(px(6.)).h(px(30.)).px(px(9.)).flex().items_center().gap(px(7.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(if search_on { p.fg4 } else { p.line })).bg(c(p.sunken)).cursor(CursorStyle::IBeam)
+            .child(div().id("native-settings-search").relative().mb(px(6.)).h(px(30.)).px(px(9.)).flex().items_center().gap(px(7.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(if search_on { p.fg4 } else { p.line })).bg(c(p.sunken)).cursor(CursorStyle::IBeam)
+                // What is typed comes here: no composer is drawn under the settings while searching.
+                .when(search_on, |v| v.child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                    entity.update(cx, |editor, _| editor.native_input_bounds = Some(bounds));
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                }).absolute().size_full()))
                 .child(ui::icon("search", 13., p.fg3))
                 .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).text_color(c(if search_val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if search_val.is_empty() { i18n::t("settings.search.placeholder").to_string() } else if search_on { format!("{search_val}\u{258f}") } else { search_val.clone() }))
                 .tooltip(ui::tip(i18n::t("settings.search.tip")))
@@ -993,5 +1000,11 @@ impl Editor {
                 .child(sidebar)
                 .child(detail),
         )
+        // A setting being typed in its own row (a provider's address, the test command): no
+        // composer is drawn under the settings, so what is typed is taken here.
+        .when(editing && !search_on, |v| v.child(canvas(|_, _, _| (), move |bounds, _, window, cx| {
+            entity2.update(cx, |editor, _| editor.native_input_bounds = Some(bounds));
+            window.handle_input(&focus2, ElementInputHandler::new(bounds, entity2.clone()), cx);
+        }).absolute().size_full()))
     }
 }
