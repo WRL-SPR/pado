@@ -2257,14 +2257,14 @@ W8(한/영 문구)·W9(설정 개편, 첫 실행 안내) 뒤의 릴리스 빌드
 
 | 항목 | 결과 |
 |---|---|
-| `cargo +stable-x86_64-pc-windows-msvc test --release --workspace` | 통과: board 45, core 158(+4 무시), editor 40, index 46, lsp 6, native 114(+1 무시, 이번에 2개 추가) |
+| `cargo +stable-x86_64-pc-windows-msvc test --release --workspace` | 통과: board 45, core 159(+4 무시, 이번에 1개 추가), editor 40, index 46, lsp 6, native 114(+1 무시, 이번에 2개 추가) |
 | `npm run build`, `npm run test:native` | 통과(native 114) |
 | `--verify-native` 이 저장소 / ripgrep | 둘 다 종료 코드 0, `{"stored_tasks_loaded":0,"board_items_loaded":0,"graph_nodes":0,"gui_verified":false}`. `graph_nodes` 0은 이 검사가 `total`이라는 이름을 찾는 질의라서다(두 저장소에 그 이름이 없음) |
 | `--verify-agent` 작은 시험 저장소 | 에이전트(codex)가 답함(`agent_reply`에 `main.py:4` 호출 위치). 다만 결과를 출력한 뒤에도 이를 부른 `Start-Process -Wait`가 30분 동안 돌아오지 않았다(이슈 6) |
 | 첫 실행 안내 (한·영) | 새 데이터 폴더에서 8단계가 모두 뜨고, Enter로 끝까지 가니 `pado.ui.language`·`workbench.colorTheme`·`pado.editor.keymap`·`pado.agents.default`(codex)·`pado.agent.recentContext`·`pado.setup.done`이 저장됐다 |
 | 화면별 스크린샷 (한·영) | 첫 실행 안내, 편집기+트리+탭, 설정+검색, 작업판+보고서, 멀티버퍼, 해도+하단 터미널, 에이전트 연결. 파일 이름은 `ko-0N-*.png`, `en-0N-*.png`, 동선은 `scn-*.png` |
 | 재시작 뒤 복원 | 탭 2개(`src/main.py`, `src/calc.py`)와 앞 탭, 패널 폭, 마지막 화면(작업)이 그대로 돌아왔다. 쓰기 권한은 "읽기 전용"으로 돌아왔다(의도로 보임) |
-| 살아남는 터미널(`pado.terminal.keepAlive`) | **실패.** 데몬과 예전 셸은 창을 닫은 뒤에도 살아 있었지만, 다시 띄운 창이 그 셸을 붙이지 않고 새 셸을 띄웠다(이슈 1) |
+| 살아남는 터미널(`pado.terminal.keepAlive`) | 처음에는 **실패**: 데몬과 예전 셸은 살아 있었지만 다시 띄운 창이 그 셸을 붙이지 않고 새 셸을 띄웠다(이슈 1). 고친 뒤 창을 닫고 다시 띄우니 같은 셸이 표시 글(`W10-REATTACH-MARKER`)과 함께 다시 붙었다(`ko-pty-fixed-*.png`) |
 
 ### 가벼움 (`scripts/measure-native.ps1`, 3회씩, 첫 실행 안내를 마친 데이터)
 
@@ -2302,9 +2302,9 @@ W8(한/영 문구)·W9(설정 개편, 첫 실행 안내) 뒤의 릴리스 빌드
 - 영어: "Recent context (nothing to add now)"가 작업 패널 폭에서 닫는 괄호만 다음 줄로 넘어가 "Recent context (none yet)"로 줄였고, "1 files changed"를 "1 file(s) changed"로.
 - 설정의 "고르는 법"에 적힌 VRAM을 실측에 맞춤(Zeta 2.1 약 6~7GB, 1.5B 모델 약 2~3GB, `docs/completion-eval.md`의 2026-11-20 절).
 
-### 이슈 목록 (고치지 않음)
+### 이슈 목록 (1은 해결, 나머지는 고치지 않음)
 
-1. **살아남는 터미널이 다시 붙지 않는다.** 창을 닫은 뒤에도 데몬(`--pty-daemon`)과 셸은 살아 있었고 표시 글(`W10-KEEP-MARKER`)을 친 셸도 그대로 있었는데, 다시 띄운 창은 그 셸 대신 새 셸을 띄웠다(데몬 아래 셸이 2개가 됨). 원인으로 보이는 곳: `pado-core/src/pty_daemon.rs`의 연결 읽기 반복에서 `line?`가 읽기 오류(창 프로세스가 끝나면 Windows에서는 보통 연결 재설정)로 함수를 바로 빠져나가, 그 아래의 "이 창은 떠났다" 정리(`watchers.retain`)가 돌지 않는다. 그래서 예전 셸이 계속 "붙어 있음"으로 남고 `kept_shells`가 거른다. `pado-core`는 이번 단위의 파일 밖이라 코디네이터에게 넘겼다.
+1. **살아남는 터미널이 다시 붙지 않았다: 해결(커밋).** 창을 닫은 뒤에도 데몬(`--pty-daemon`)과 셸은 살아 있었고 표시 글(`W10-KEEP-MARKER`)을 친 셸도 그대로 있었는데, 다시 띄운 창은 그 셸 대신 새 셸을 띄웠다(데몬 아래 셸이 2개가 됨). 원인으로 보이는 곳: `pado-core/src/pty_daemon.rs`의 연결 읽기 반복에서 `line?`가 읽기 오류(창 프로세스가 끝나면 Windows에서는 보통 연결 재설정)로 함수를 바로 빠져나가, 그 아래의 "이 창은 떠났다" 정리(`watchers.retain`)가 돌지 않는다. 그래서 예전 셸이 계속 "붙어 있음"으로 남고 `kept_shells`가 거른다. 코디네이터의 허락을 받아 고쳤다: 읽기 오류도 반복을 끝내게 해(`let Ok(line) = line else { break };`) 정리가 늘 돈다. 그 파일에 같은 식으로 정리를 건너뛰는 곳은 이것뿐이었다. 회귀 테스트 `pty_daemon::tests::a_window_cut_off_mid_read_leaves_its_shell_unattached`는 창 연결이 읽기 오류로 끊긴 뒤 같은 셸이 `attached = 0`이 되어 다시 붙는지 본다(고치기 전 코드에서는 `attached = 1`로 실패하는 것을 확인했다). 실제 창에서도 다시 붙었다(위 표).
 2. **영어에서 작업 입력줄의 에이전트 칩이 잘린다.** "codex"가 "code"로, 일하는 중에는 아이콘만 남는다. "Default"·"Read-only"가 한국어보다 길어 패널 기본 폭(320px)에서 칩이 줄어든다.
 3. **같은 폴더에서 동시에 일하면 차례 검사가 다른 작업의 변경까지 센다.** 위 동선 3. 차례 시작·끝 사이의 폴더 전체 차이를 보기 때문이다.
 4. **멀티버퍼에서 탭에 없는 파일은 바로 디스크에 쓰인다는 표시가 없다.** 위 넘겨받은 문제 3.
@@ -2322,7 +2322,7 @@ W8(한/영 문구)·W9(설정 개편, 첫 실행 안내) 뒤의 릴리스 빌드
 - [ ] **작업 브라우저의 에이전트 커서:** 실제 마우스를 움직일 때 파란 에이전트 커서가 그려지지 않는지.
 - [ ] **화면 읽기 검수(한·영, Pado Ink·Pado Paper):** 위 이슈 2·5·9 말고도 잘리거나 어색한 곳, 최소 창 크기(1016×609)와 DPI 125%·150%.
 - [ ] **시스템 확인 창 승인:** 복사본 지우기(가져오지 않은 변경 있음), 테스트 명령 저장, 흐름 규칙 완화, 저장 공간 정리에서 실제로 "지우기/승인"을 누른 뒤의 동작. 자동 조작으로는 TaskDialog 단추를 누르지 못했다.
-- [ ] **살아남는 터미널:** 이슈 1을 고친 뒤 창을 닫고 다시 열어 같은 셸(스크롤 기록 포함)이 다시 붙는지.
+- [ ] **살아남는 터미널:** 창을 닫는 대신 작업 관리자로 끝내거나 PC를 잠자기에서 깨운 뒤에도 같은 셸(스크롤 기록 포함)이 다시 붙는지. 이번에는 창 닫기로만 확인했다.
 
 ### 자동 조작에서 알게 된 것
 
