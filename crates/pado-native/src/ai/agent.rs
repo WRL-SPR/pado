@@ -243,6 +243,22 @@ mod tests {
         assert!(error.contains("답하지 않았어요"));
     }
 
+    /// A real agent, when one is named (`PADO_TEST_ACP=<program>`, arguments in
+    /// `PADO_TEST_ACP_ARGS`, `acp` by default): how long the first press and the second take.
+    /// `cargo test ... ai::agent -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_real_agent_answers_the_second_press_on_the_same_conversation() {
+        let Ok(exe) = std::env::var("PADO_TEST_ACP") else { return };
+        let args = std::env::var("PADO_TEST_ACP_ARGS").unwrap_or_else(|_| "acp".into()).split_whitespace().map(str::to_string).collect();
+        let agent = Agent::start("test".into(), "test".into(), exe, args, std::env::temp_dir());
+        for press in 1..=3 {
+            let started = Instant::now();
+            let answer = agent.ask(prompt("a.ts", "export function add(a: number, b: number) {\n", "}\n")).recv().unwrap();
+            println!("press {press}: {:.1}s · {:?}", started.elapsed().as_secs_f32(), answer.as_ref().map(|a| code_of(a)).map_err(|e| e.chars().take(200).collect::<String>()));
+        }
+    }
+
     #[test]
     fn code_is_taken_out_of_its_fences() {
         assert_eq!(code_of("Here:\n```ts\nconst a = 1;\nconst b = 2;\n```\nDone."), "const a = 1;\nconst b = 2;");
