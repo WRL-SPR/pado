@@ -1,0 +1,1734 @@
+//! Tasks: sending to agents, sessions and their queues, task copies, comparisons, the gate's questions, and what comes back from running work (`poll`).
+use super::*;
+
+impl Workspace {
+    pub fn send(&mut self, prompt: String) -> Result<(), String> {
+        if self.selected.is_none() && self.compare_picks.len() >= 2 {
+            return self.start_compare(prompt);
+        }
+        self.send_bounded(prompt, 16000, true)
+    }
+    /// Picks or unpicks an agent for the next comparison (up to [`MAX_CANDIDATES`]).
+    pub fn toggle_compare(&mut self, kind: &str) {
+        if let Some(at) = self.compare_picks.iter().position(|k| k == kind) {
+            self.compare_picks.remove(at);
+        } else if self.compare_picks.len() < MAX_CANDIDATES && self.installed.iter().any(|(id, ready)| id == kind && *ready) {
+            self.compare_picks.push(kind.to_string());
+        }
+    }
+    /// Gives the same request to each picked agent as a new task in a copy of its own, so their
+    /// results can be put side by side and one brought into the folder. No profile is applied.
+    pub(super) fn start_compare(&mut self, prompt: String) -> Result<(), String> {
+        if !self.copy_ok {
+            return Err("비교는 후보마다 복사본이 필요해요. 커밋이 있는 git 저장소에서만 할 수 있어요".into());
+        }
+        if !self.writable {
+            return Err("비교는 에이전트가 복사본의 파일을 고쳐야 해요. \"수정 허용\"을 고른 뒤 보내 주세요".into());
+        }
+        let picks: Vec<String> = self.compare_picks.iter().filter(|kind| self.installed.iter().any(|(id, ready)| id == *kind && *ready)).cloned().collect();
+        if picks.len() < 2 {
+            return Err("비교할 에이전트를 둘 이상 골라 주세요".into());
+        }
+        if self.tasks.len() + picks.len() > 200 {
+            return Err("작업이 200개예요. 기존 작업을 정리해 주세요".into());
+        }
+        let group = format!("cmp-{:x}", now());
+        let (agent, profile, copy_new) = (self.agent.clone(), std::mem::take(&mut self.profile), self.copy_new);
+        self.copy_new = true;
+        self.compare_group = Some(group);
+        let mut started: Vec<String> = vec![];
+        let mut trouble = None;
+        for kind in picks {
+            self.agent = kind;
+            self.selected = None;
+            match self.send_bounded(prompt.clone(), 16000, true) {
+                Ok(()) => started.extend(self.selected.clone()),
+                Err(error) => {
+                    trouble = Some(error);
+                    break;
+                }
+            }
+            // Task ids are made from the clock.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        (self.agent, self.profile, self.copy_new) = (agent, profile, copy_new);
+        self.compare_group = None;
+        self.selected = started.first().cloned();
+        match (started.len(), trouble) {
+            (0, Some(error)) => Err(error),
+            (_, Some(error)) => {
+                self.error = format!("후보 {}개만 시작했어요: {error}", started.len());
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    /// The candidates of the comparison a task belongs to, oldest first, and the one chosen.
+    pub fn candidates(&self, id: &str) -> Option<(Vec<Candidate>, Option<String>)> {
+        let task = self.tasks.iter().find(|t| t["id"] == id)?;
+        let group = task["compare"]["group"].as_str()?;
+        let mut rows: Vec<(u64, Candidate)> = self.tasks.iter().filter(|t| t["compare"]["group"] == group).filter_map(|t| {
+            let task = t["id"].as_str()?.to_string();
+            let status = if self.pending.as_ref().is_some_and(|p| p["run"].as_str().is_some_and(|run| self.runs.get(run).is_some_and(|(owner, _)| *owner == task))) { "waiting" } else if self.busy.contains_key(&task) { "running" } else if t["state"]["status"] == "error" { "error" } else { "idle" };
+            Some((t["createdAt"].as_u64().unwrap_or(0), Candidate { name: crate::acp::label(t["agent"]["kind"].as_str().unwrap_or("")), status: status.into(), files: self.candidate_files.get(&task).copied().flatten(), copy: t["worktree"]["state"] == "open", task }))
+        }).collect();
+        rows.sort_by_key(|(at, _)| *at);
+        Some((rows.into_iter().map(|(_, row)| row).collect(), task["compare"]["chosen"].as_str().map(String::from)))
+    }
+    /// Counts what each candidate with a copy changed there (asks git): off this thread.
+    pub fn count_candidates(&mut self) {
+        // (task, the copy, where its agent works, the folder as it was when the task began)
+        let copies: Vec<(String, String, String, Option<String>)> = self.tasks.iter().filter(|t| t["compare"]["group"].is_string() && t["worktree"]["state"] == "open").filter_map(|t| {
+            let path = t["worktree"]["path"].as_str()?.to_string();
+            Some((t["id"].as_str()?.to_string(), t["agent"]["cwd"].as_str().unwrap_or(&path).to_string(), path, t["state"]["nativeSnapshot"].as_str().map(String::from)))
+        }).map(|(task, cwd, path, snapshot)| (task, path, cwd, snapshot)).filter(|(_, path, cwd, _)| places::in_copies(&*self.host, path) && places::in_copies(&*self.host, cwd)).take(60).collect();
+        if copies.is_empty() {
+            return;
+        }
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let rows: Vec<Value> = copies.into_iter().map(|(task, path, cwd, snapshot)| {
+                let waiting = pado_core::worktree::unapplied(&path).ok().map(|files| files.len());
+                // What it changed since it began: how much, and what in it deserves a second look.
+                let mark = snapshot.and_then(|tree| {
+                    let changed = pado_core::checkpoint::diff(&*host, &cwd, &tree).ok()?;
+                    let looked: Vec<pado_board::check::Changed> = changed.iter().take(SCORE_FILES).map(|change| pado_board::check::Changed {
+                        path: change.path.clone(),
+                        before: if change.status == "A" { None } else { pado_core::checkpoint::read(&*host, &cwd, &tree, &change.path).ok().flatten() },
+                        after: if change.status == "D" { None } else { std::fs::read_to_string(Path::new(&cwd).join(&change.path)).ok().map(|t| t.chars().take(400_000).collect()) },
+                    }).collect();
+                    let lines = looked.iter().map(|f| pado_board::scoring::line_count(f.before.as_deref(), f.after.as_deref())).fold((0u32, 0u32), |sum, l| (sum.0 + l.added, sum.1 + l.removed));
+                    let found: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().filter(|f| matches!(f.level, pado_board::scoring::Level::Danger | pado_board::scoring::Level::Warn)).take(20).map(|f| json!([f.level == pado_board::scoring::Level::Danger, f.rule, f.text.chars().take(200).collect::<String>()])).collect();
+                    Some(json!({"files": changed.len(), "added": lines.0, "removed": lines.1, "found": found}))
+                });
+                json!([task, waiting, mark])
+            }).collect();
+            host.emit("native-candidates", json!({"rows": rows}));
+        });
+    }
+    /// The scorecard of the comparison a task belongs to: each candidate's numbers, the columns
+    /// each stands best in, and the one ahead on what the checks can tell. The rules are
+    /// pado-board's (`scoring`), shared with the page. Here a candidate's numbers are: how the
+    /// tests went after its turns (its turn checks), risk signals in what it changed, how much
+    /// it changed, its time and its tokens, and what a cross review of a turn found when one was asked.
+    pub fn scorecard(&self, id: &str) -> Option<ScoreTable> {
+        use pado_board::scoring::{self, Column};
+        let (rows, _) = self.candidates(id)?;
+        if rows.len() < 2 {
+            return None;
+        }
+        let scores: Vec<scoring::Score> = rows.iter().map(|row| {
+            let task = self.tasks.iter().find(|t| t["id"] == row.task.as_str());
+            let mark = self.candidate_marks.get(&row.task);
+            let findings = mark.and_then(|m| m["found"].as_array()).into_iter().flatten().map(|f| scoring::Finding { level: if f[0] == true { scoring::Level::Danger } else { scoring::Level::Warn }, rule: f[1].as_str().unwrap_or("").into(), text: f[2].as_str().unwrap_or("").into() }).collect();
+            // Its turn checks, oldest first: their signals and how the tests went after each.
+            let mut checks: Vec<scoring::Check> = task.and_then(|t| t["state"]["items"].as_array()).into_iter().flatten().filter(|i| i["kind"] == "check").map(|i| scoring::Check {
+                findings: i["findings"].as_array().into_iter().flatten().map(|f| scoring::Finding { level: match f["level"].as_str() { Some("danger") => scoring::Level::Danger, Some("warn") => scoring::Level::Warn, Some("ok") => scoring::Level::Ok, _ => scoring::Level::Info }, rule: f["rule"].as_str().unwrap_or("").into(), text: f["text"].as_str().unwrap_or("").into() }).collect(),
+                tests: (i["test"]["state"] == "done").then(|| scoring::TestRun { success: i["test"]["success"] == true, timed_out: i["test"]["timedOut"] == true }),
+                reviewed: i["review"]["state"] == "done",
+            }).collect();
+            // And what its whole change holds now (the same finding counts once).
+            checks.push(scoring::Check { findings, tests: None, reviewed: false });
+            let tokens = task.map(|t| &t["state"]["tokens"]).filter(|t| t.is_object());
+            scoring::score(&scoring::Candidate {
+                busy: row.status == "running" || row.status == "waiting",
+                checks,
+                files: mark.and_then(|m| m["files"].as_u64()).unwrap_or(0) as u32,
+                lines: mark.map(|m| scoring::Lines { added: m["added"].as_u64().unwrap_or(0) as u32, removed: m["removed"].as_u64().unwrap_or(0) as u32 }),
+                seconds: task.map_or(0, turn_seconds),
+                tokens: tokens.map(|t| t["input"].as_u64().unwrap_or(0) + t["output"].as_u64().unwrap_or(0)),
+                cached: tokens.map_or(0, |t| t["cached"].as_u64().unwrap_or(0)),
+            })
+        }).collect();
+        let best = [Column::Tests, Column::Danger, Column::Lines, Column::Seconds, Column::Tokens, Column::Review].map(|col| scoring::leaders(&scores, col));
+        let ahead = scoring::ahead(&scores);
+        Some(ScoreTable { names: rows.into_iter().map(|row| row.name).collect(), ahead, best, scores })
+    }
+    /// Decides on a candidate: its result is brought into the open folder, uncommitted, and the
+    /// comparison is marked as decided. The other candidates' copies stay until the user deletes
+    /// them (`drop_other_candidates`, after the system's own dialog).
+    pub fn choose_candidate(&mut self, id: &str) -> Result<(), String> {
+        let (rows, chosen) = self.candidates(id).ok_or("비교하는 작업이 아니에요")?;
+        if chosen.is_some() {
+            return Err("이미 결과를 골랐어요".into());
+        }
+        self.copy_of(id)?;
+        if self.busy.contains_key(id) {
+            return Err("이 후보는 아직 일하는 중이에요".into());
+        }
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        for row in &rows {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == row.task) {
+                task["compare"]["chosen"] = json!(id);
+                save(&*self.host, &root, task)?;
+            }
+        }
+        // Chosen over the others on the same request: the plainest thing the record can learn.
+        for row in &rows {
+            let Some(task) = self.tasks.iter().find(|t| t["id"] == row.task.as_str()) else { continue };
+            let title = task["title"].as_str().unwrap_or("").to_string();
+            let checks: Vec<&Value> = task["state"]["items"].as_array().into_iter().flatten().filter(|i| i["kind"] == "check").collect();
+            let files: Vec<String> = checks.last().and_then(|check| check["names"].as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+            let risks = checks.iter().flat_map(|check| check["findings"].as_array().into_iter().flatten()).filter(|f| matches!(f["level"].as_str(), Some("danger" | "warn"))).count() as u32;
+            let chosen = row.task == id;
+            self.note_outcome(&row.task.clone(), &title, files, chosen, if chosen { "chosen" } else { "passed-over" }, 0, risks);
+        }
+        self.apply_copy(id)
+    }
+    /// The other candidates of a decided comparison that still have a copy: (task, files not
+    /// brought in). Running ones are left out; they are stopped first.
+    pub fn other_candidates(&self, id: &str) -> Vec<(String, Vec<String>)> {
+        let Some((rows, Some(chosen))) = self.candidates(id) else { return vec![] };
+        rows.into_iter().filter(|row| row.task != chosen && row.copy && !self.busy.contains_key(&row.task)).map(|row| { let waiting = self.copy_waiting(&row.task); (row.task, waiting) }).collect()
+    }
+    /// Deletes the copies of the candidates that were not chosen; their conversations stay.
+    /// **Called only after the system's own dialog** (`Editor::drop_candidates_dialog`): what
+    /// they changed is lost.
+    pub fn drop_other_candidates(&mut self, id: &str) -> Result<usize, String> {
+        let mut gone = 0;
+        for (task, _) in self.other_candidates(id) {
+            self.remove_copy(&task)?;
+            gone += 1;
+        }
+        Ok(gone)
+    }
+    /// `may_copy`: a new task may get a copy of its own. Not for the board's hand-offs, whose
+    /// results are judged in the open folder.
+    pub(super) fn send_bounded(&mut self, prompt: String, limit: usize, may_copy: bool) -> Result<(), String> {
+        if prompt.trim().is_empty() || prompt.len() > limit {
+            return Err(format!("요청을 {limit}바이트 안으로 적어 주세요"));
+        }
+        if self.loading {
+            return Err("저장된 작업을 읽고 있어요".into());
+        }
+        let root = self
+            .root
+            .as_ref()
+            .ok_or("프로젝트 폴더를 먼저 열어 주세요")?
+            .to_string_lossy()
+            .to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        if self.selected_busy() {
+            return Err("작업이 진행 중이에요".into());
+        }
+        if self.selected.is_none() {
+            if self.tasks.len() >= 200 {
+                return Err("작업이 200개예요. 기존 작업을 정리해 주세요".into());
+            }
+            let profile = if self.profile.is_empty() { None } else {
+                let profile = self.profiles.iter().find(|p| p.id == self.profile).ok_or("세션 프로필을 찾지 못했어요. 폴더를 다시 열어 주세요")?;
+                native_profile(profile)?;
+                Some(profile)
+            };
+            let profile_mode = profile.map(|p| profile_mode(&p.agent, &p.mode)).transpose()?;
+            let kind = profile.map(|p| p.agent.as_str()).unwrap_or(&self.agent);
+            let copy = may_copy && profile.map(|p| p.place == "copy").unwrap_or(self.copy_new);
+            if copy && !self.copy_ok {
+                return Err("따로 복사본은 커밋이 있는 git 저장소에서만 만들 수 있어요".into());
+            }
+            let id = format!("native-{}-{}", std::process::id(), now());
+            self.tasks.insert(0,json!({"v":1,"id":id,"title":prompt.chars().take(28).collect::<String>(),"createdAt":now(),"agent":{"kind":kind,"cwd":root},"state":{"items":[],"status":"idle","profile":profile.map(|p|json!({"id":p.id,"name":p.name})),"mode":profile_mode.unwrap_or_else(|| if self.writable{"workspace-write".into()}else{"read-only".into()}),"changes":[],"log":[]}}));
+            // Made when the run starts, off this thread (it checks out the whole repository).
+            if copy {
+                self.tasks[0]["worktree"] = json!({"state": "new"});
+            }
+            if let Some(group) = &self.compare_group {
+                self.tasks[0]["compare"] = json!({"group": group});
+            }
+            self.selected = Some(id);
+        }
+        let id = self.selected.clone().unwrap();
+        let task = self.tasks.iter_mut().find(|t| t["id"] == id).unwrap();
+        let kind = task["agent"]["kind"]
+            .as_str()
+            .unwrap_or("codex")
+            .to_string();
+        let place = task_place(&*self.host, task, &root)?;
+        let new_copy = task["worktree"]["state"] == "new";
+        if !["claude", "codex"].contains(&kind.as_str()) && crate::acp::program(&kind).is_none() {
+            return Err(
+                "이 에이전트의 네이티브 연결은 아직 없어요. 기존 기록은 보존돼요".into(),
+            );
+        }
+        if !task["state"]["changes"]
+            .as_array()
+            .is_none_or(|v| v.is_empty())
+        {
+            return Err("기존 변경 검토가 남은 작업은 먼저 기존 앱에서 확인해 주세요".into());
+        }
+        append(task, text_item(&prompt, "user"));
+        task["state"]["status"] = json!("starting");
+        let resume = task["state"]["sessionId"].as_str().map(str::to_string);
+        let profile_id = task["state"]["profile"]["id"].as_str().map(str::to_string);
+        let initial_task = task.clone();
+        let run = format!("{}-{}", id, now());
+        self.busy.insert(id.clone(), run.clone());
+        self.runs.insert(run.clone(), (id.clone(), kind.clone()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancelled.insert(run.clone(), cancelled.clone());
+        self.error.clear();
+        let (host, state, index) = (self.host.clone(), self.state.clone(), self.index.clone());
+        let writable = self.writable;
+        let (gate, browser, browsers) = (self.gate.clone(), self.browser, self.browsers.clone());
+        let memory_tool = self.memory_tool;
+        let desktop_tool = self.desktop;
+        // The model chosen for this agent, used when the task's profile names none.
+        let own_model = self.agent_model.get(&kind).cloned();
+        let own_effort = self.agent_effort.get(&kind).cloned();
+        // The role given to a task with no profile: the one chosen for new tasks.
+        let own_role = Some(self.role.clone()).filter(|r| !r.is_empty());
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let prepared = profile_id.as_ref().map(|id| pado_core::profiles::prepare(&*host, id)).transpose()?;
+                if let Some(p) = &prepared {
+                    native_profile(&p.profile)?;
+                    if p.profile.agent != kind { return Err("프로필의 에이전트가 바뀌었어요. 새 작업으로 시작해 주세요".into()); }
+                }
+                let first_env = profile_id.as_ref().map(|id| pado_core::profiles::env_of(&*host, id)).transpose()?.unwrap_or_default();
+                let mut task = initial_task;
+                let mut place = place;
+                if new_copy {
+                    let made = pado_core::worktree::create(&*host, &root, &format!("t-{:x}-{}", now(), COPY_SEQ.fetch_add(1, Ordering::Relaxed)))?;
+                    task["worktree"] = json!({"path": made.path, "base": made.base, "state": "open", "applied": 0});
+                    if !made.carried.is_empty() {
+                        // Said on the copy's card: these hold settings (often keys) the agent there can read.
+                        task["worktree"]["result"] = json!({"tone": "info", "text": format!("git이 모르는 설정 파일 {}개를 복사본에 넣었어요: {}. 복사본을 지우면 함께 지워져요.", made.carried.len(), made.carried.join(", "))});
+                    }
+                    task["agent"]["cwd"] = json!(made.cwd);
+                    host.emit("native-copy", json!({"task": task["id"], "worktree": task["worktree"], "cwd": made.cwd}));
+                    place = made.cwd;
+                }
+                let snapshot = pado_core::checkpoint::take(&*host, &place)?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("시작 전에 중지됐어요".into());
+                }
+                // The role the work is given, kept with the task so the record can say how it went with it.
+                let role_name = prepared.as_ref().map(|p| p.profile.role.clone()).filter(|r| !r.is_empty()).or_else(|| own_role.clone().filter(|_| prepared.is_none()));
+                if let Some(name) = &role_name {
+                    task["state"]["role"] = json!(name);
+                }
+                task["state"]["nativeSnapshot"] = json!(snapshot);
+                task["state"]["nativeSnapshotEnd"] = Value::Null;
+                save(&*host, &root, &task)?;
+                host.emit("native-snapshot", json!({"run":run,"snapshot":snapshot}));
+                let mode = if kind == "claude" {
+                    if writable { "default" } else { "plan" }
+                } else if writable {
+                    "workspace-write"
+                } else {
+                    "read-only"
+                };
+                // `prepare` leaves an ACP agent's way of working as the profile has it.
+                let prepared_mode = prepared.as_ref().map(|p| profile_mode(&p.profile.agent, &p.profile.mode)).transpose()?;
+                let mode = prepared_mode.as_deref().unwrap_or(mode);
+                let options = prepared.as_ref().map(|p| &p.profile.options);
+                // An agent that speaks ACP is started bare; the conversation itself says the rest.
+                let acp = crate::acp::program(&kind);
+                let mut args = match &acp {
+                    Some((_, args)) => args.clone(),
+                    None => agent::cli_args(&kind, Some(mode), resume.as_deref(), options.and_then(|o|o.get("model").map(String::as_str)).or_else(|| own_model.as_deref().filter(|_| prepared.is_none())), options.and_then(|o|o.get("effort").map(String::as_str)).or_else(|| own_effort.as_deref().filter(|_| prepared.is_none())))?,
+                };
+                let role_preamble = match (&prepared, &own_role) {
+                    (Some(p), _) => p.role.clone(),
+                    (None, Some(name)) => pado_core::profiles::role_text(&*host, name)?,
+                    (None, None) => String::new(),
+                };
+                let prompt = if resume.is_none() { format!("{role_preamble}{prompt}") } else { prompt };
+                let capability = index.client_env(Path::new(&root))?;
+                let exe = std::env::current_exe()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .to_string();
+                let mut env = vec![];
+                if exe.contains('\'') {
+                    return Err("실행 경로에 작은따옴표가 있어요".into());
+                }
+                // Pado's read-only chart, then the servers the user registered and left on. The
+                // chart's capability and any stored secret go by environment, never on a command
+                // line or into a file (`pado_core::registry`).
+                let chart = pado_core::registry::McpServer {
+                    id: "pado-chart".into(),
+                    name: "chart".into(),
+                    command: if kind == "codex" { exe.replace('\\', "/") } else { exe },
+                    args: vec!["--mcp-chart".into()],
+                    enabled: true,
+                    given: std::collections::BTreeMap::from_iter(capability).into_iter().collect(),
+                    ..Default::default()
+                };
+                // The browser tool, when asked for: behind the gate's relay, which holds a risky
+                // action until the user answers in the task. Its own browser and profile, per task.
+                let browser = if browser {
+                    let dir = pado_core::space::browser_dir(&*host, Some(&id))?;
+                    let command = match std::env::var("PADO_BROWSER_MCP").ok().map(|line| pado_core::registry::split_command(&line)).filter(|parts| !parts.is_empty()) {
+                        // A browser tool of the user's own choosing (installed locally, say).
+                        Some(parts) => parts,
+                        // Attached to the task's own browser window, which stays open between
+                        // turns: the pages it has open are still there on the next one.
+                        None => {
+                            let port = pado_core::taskbrowser::ensure(&*host, &browsers, &id)?;
+                            pado_core::gate::playwright(vec!["--cdp-endpoint".into(), format!("http://127.0.0.1:{port}"), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()])
+                        }
+                    };
+                    let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
+                    Some(pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default()))
+                } else {
+                    None
+                };
+                // The memory store, when asked for: notes on this project, this task, sites and
+                // general ones. Agents search, read and save; only the user deletes.
+                let memory = if memory_tool {
+                    Some(pado_core::memory::server(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &pado_core::memory::dir(&*host)?, pado_core::testrun::project_key(&root), id.clone(), kind.clone()))
+                } else {
+                    None
+                };
+                // The desktop tool, when asked for: one driver for this run, gone when it ends,
+                // behind the gate's relay with the desktop rules.
+                let desktop = if desktop_tool {
+                    let driver = pado_core::desktop::driver(&*host).ok_or(DESKTOP_MISSING)?;
+                    pado_core::desktop::mark_used(&*host);
+                    let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
+                    Some(pado_core::gate::relayed_desktop(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, pado_core::desktop::command(&driver)))
+                } else {
+                    None
+                };
+                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(desktop).chain(memory).chain(pado_core::registry::enabled(&*host)).collect());
+                let mut acp_servers = None;
+                if acp.is_some() {
+                    acp_servers = Some(pado_core::registry::acp_servers(servers));
+                } else if kind == "codex" {
+                    args.pop();
+                    let (more, vars) = pado_core::registry::codex_args(servers);
+                    args.extend(more);
+                    args.push("-".into());
+                    env.extend(vars);
+                } else {
+                    // Windows .cmd shims do not preserve inline JSON; keep only env references on disk.
+                    let (servers, vars) = pado_core::registry::claude_config(servers);
+                    env.extend(vars);
+                    let config = host.data.join("mcp").join(format!("claude-mcp-{id}.json"));
+                    std::fs::create_dir_all(config.parent().unwrap()).map_err(|e| e.to_string())?;
+                    std::fs::write(&config, json!({"mcpServers": servers}).to_string()).map_err(|e| e.to_string())?;
+                    args.extend(["--mcp-config".into(), config.to_string_lossy().to_string()]);
+                }
+                let program = match &acp {
+                    Some((program, _)) => agent_exe(program),
+                    None => agent::on_path(kind.as_str()),
+                }
+                .ok_or(format!("{} CLI를 먼저 설치하고 로그인해 주세요", crate::acp::label(&kind)))?;
+                // The turn's state is in place before the agent's first line can arrive.
+                if acp.is_some() {
+                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty()).or(own_model.as_ref().filter(|_| prepared.is_none()))}));
+                }
+                agent::start(
+                    host.clone(),
+                    &state,
+                    run.clone(),
+                    agent::Launch {
+                        program,
+                        args,
+                        env,
+                        first_env,
+                        cwd: place.clone(),
+                        mcp: acp_servers,
+                    },
+                )?;
+                if cancelled.load(Ordering::Relaxed) {
+                    agent::kill(&state, &run);
+                    return Err("중지됐어요".into());
+                }
+                let message = if acp.is_some() {
+                    crate::acp::initialize()
+                } else if kind == "claude" {
+                    json!({"type":"user","message":{"role":"user","content":prompt}}).to_string()
+                } else {
+                    prompt
+                };
+                agent::send(&state, &run, message)?;
+                if kind == "codex" {
+                    agent::close_input(&state, &run);
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                host.emit("native-failed", json!({"id":run,"error":error}));
+            }
+        });
+        Ok(())
+    }
+    pub fn stop(&mut self) {
+        if let Some(id) = self.selected.clone() {
+            self.stop_task(&id);
+        }
+    }
+    /// Stops a session's agent. What was waiting to be sent to it is dropped: it was meant for
+    /// after work that has now been cut short.
+    pub fn stop_task(&mut self, id: &str) {
+        if let Some(run) = self.busy.get(id) {
+            if let Some(c) = self.cancelled.get(run) {
+                c.store(true, Ordering::Relaxed);
+            }
+            agent::kill(&self.state, run);
+            if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) {
+                task["state"]["queued"] = Value::Null;
+            }
+        }
+    }
+    /// Every session of the open folder, oldest first, numbered from 1.
+    pub fn sessions(&self) -> Vec<SessionCard> {
+        let mut tasks: Vec<&Value> = self.tasks.iter().collect();
+        tasks.sort_by_key(|t| t["createdAt"].as_u64().unwrap_or(0));
+        tasks.into_iter().enumerate().filter_map(|(i, t)| {
+            let id = t["id"].as_str()?.to_string();
+            let items = t["state"]["items"].as_array();
+            // What it said or was told last, in a line.
+            let now = items.into_iter().flatten().rev().filter(|i| matches!(i["kind"].as_str(), Some("text" | "notice"))).find_map(|i| i["text"].as_str()).and_then(|text| text.lines().find(|l| !l.trim().is_empty())).unwrap_or("").chars().take(160).collect();
+            let tokens = &t["state"]["tokens"];
+            Some(SessionCard {
+                n: i + 1,
+                title: t["title"].as_str().unwrap_or("작업").chars().take(60).collect(),
+                kind: t["agent"]["kind"].as_str().unwrap_or("").to_string(),
+                status: if self.pending.as_ref().is_some_and(|p| p["run"].as_str().is_some_and(|run| self.runs.get(run).is_some_and(|(owner, _)| *owner == id))) { "waiting".into() } else if self.busy.contains_key(&id) { "running".into() } else { t["state"]["status"].as_str().filter(|s| *s == "error").unwrap_or("idle").to_string() },
+                profile: t["state"]["profile"]["name"].as_str().unwrap_or("").to_string(),
+                copy: matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "trying" | "new")),
+                job: self.board.items.iter().find(|item| item.session == id && matches!(item.status.as_str(), "doing" | "review")).map(|item| item.title.chars().take(80).collect()).unwrap_or_default(),
+                now,
+                tokens: tokens["input"].as_u64().map(|input| (input, tokens["output"].as_u64().unwrap_or(0), tokens["cached"].as_u64().unwrap_or(0))),
+                queued: t["state"]["queued"].as_array().map_or(0, Vec::len),
+                chosen: self.chosen.contains(&id),
+                id,
+            })
+        }).collect()
+    }
+    pub fn choose_session(&mut self, id: &str) {
+        match self.chosen.iter().position(|c| c == id) {
+            Some(i) => {
+                self.chosen.remove(i);
+            }
+            None => self.chosen.push(id.to_string()),
+        }
+    }
+    /// A line typed on the overview: to the sessions it names ("@2 …"), else to the chosen ones.
+    /// A session that is working gets it after its turn. Says where it went.
+    pub fn send_to_sessions(&mut self, text: String) -> Result<String, String> {
+        let cards = self.sessions();
+        let numbers: Vec<usize> = cards.iter().map(|c| c.n).collect();
+        let chosen: Vec<usize> = cards.iter().filter(|c| c.chosen).map(|c| c.n).collect();
+        let (to, text) = pado_board::rules::route(&text, &numbers, &chosen);
+        if text.is_empty() {
+            return Err("보낼 말을 적어 주세요".into());
+        }
+        if to.is_empty() {
+            return Err("보낼 세션을 고르거나 @번호로 적어 주세요 (예: @2 테스트 돌려 줘)".into());
+        }
+        let (mut sent, mut waiting, mut failed) = (vec![], vec![], vec![]);
+        for n in to {
+            let Some(card) = cards.iter().find(|c| c.n == n) else { continue };
+            match self.tell(&card.id, &text) {
+                Ok(true) => waiting.push(format!("@{n}")),
+                Ok(false) => sent.push(format!("@{n}")),
+                Err(error) => failed.push(format!("@{n}: {error}")),
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("보내지 못했어요. {}", failed.join(" / ")));
+        }
+        Ok(match (sent.is_empty(), waiting.is_empty()) {
+            (false, true) => format!("{}에 보냈어요", sent.join(", ")),
+            (true, false) => format!("{}은(는) 일하는 중이라 차례 뒤에 전해요", waiting.join(", ")),
+            _ => format!("{}에 보냈고, {}은(는) 차례 뒤에 전해요", sent.join(", "), waiting.join(", ")),
+        })
+    }
+    /// Sends to one session without leaving the one on screen. True when it was put in line
+    /// behind the session's current turn instead.
+    pub(super) fn tell(&mut self, id: &str, text: &str) -> Result<bool, String> {
+        if self.busy.contains_key(id) {
+            if text.len() > 16000 {
+                return Err("요청을 16000바이트 안으로 적어 주세요".into());
+            }
+            let task = self.tasks.iter_mut().find(|t| t["id"] == id).ok_or("세션이 없어요")?;
+            let mut queue = task["state"]["queued"].as_array().cloned().unwrap_or_default();
+            if queue.len() >= MAX_QUEUED {
+                return Err(format!("기다리는 말이 이미 {MAX_QUEUED}개예요"));
+            }
+            queue.push(json!(text));
+            task["state"]["queued"] = json!(queue);
+            return Ok(true);
+        }
+        let shown = std::mem::replace(&mut self.selected, Some(id.to_string()));
+        let sent = self.send(text.to_string());
+        self.selected = shown;
+        sent.map(|()| false)
+    }
+    pub fn clear_queue(&mut self, id: &str) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) {
+            task["state"]["queued"] = Value::Null;
+        }
+    }
+    /// A session's turn ended: the next thing waiting for it goes out. Not while the board is
+    /// still judging its work (it may be sent back first), and not after an error.
+    pub(super) fn send_queued(&mut self, id: &str) {
+        if self.busy.contains_key(id) || self.board.items.iter().any(|item| item.session == id && item.status == "doing") {
+            return;
+        }
+        let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) else { return };
+        if task["state"]["status"] == "error" {
+            return;
+        }
+        let mut queue = task["state"]["queued"].as_array().cloned().unwrap_or_default();
+        if queue.is_empty() {
+            return;
+        }
+        let next = queue.remove(0);
+        task["state"]["queued"] = if queue.is_empty() { Value::Null } else { json!(queue) };
+        let shown = std::mem::replace(&mut self.selected, Some(id.to_string()));
+        if let Err(error) = self.send(next.as_str().unwrap_or("").to_string()) {
+            self.error = format!("기다리던 말을 보내지 못했어요. {error}");
+        }
+        self.selected = shown;
+    }
+    /// The files the leftover copies hold that were never brought in.
+    pub fn leftover_files(&self) -> Vec<String> {
+        self.leftovers.iter().filter(|(path, _)| places::in_copies(&*self.host, path)).flat_map(|(path, _)| pado_core::worktree::unapplied(path).unwrap_or_else(|_| vec!["(확인하지 못함)".into()])).collect()
+    }
+    /// Settles the copies earlier runs left behind: their work is brought into the open folder
+    /// (uncommitted) and they go, or with `keep` false they just go. **Throwing work away is done
+    /// only after the system's own dialog** (`Editor::drop_leftovers_dialog`).
+    pub fn settle_leftovers(&mut self, keep: bool) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        let copies = std::mem::take(&mut self.leftovers);
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let (mut files, mut conflicts, mut failed) = (0, vec![], vec![]);
+            for (path, base) in copies {
+                // Removing deletes the folder, so only ever one of the tasks' own copies.
+                if !places::in_copies(&*host, &path) {
+                    continue;
+                }
+                let brought = if keep { pado_core::worktree::apply(&root, &path, &base).map(|done| { files += done.files.len(); conflicts.extend(done.conflicts); }) } else { Ok(()) };
+                // A copy whose work could not be brought in stays, to be tried again.
+                if let Err(error) = brought.and_then(|()| pado_core::worktree::remove_copy(&*host, &root, &path, None)) {
+                    failed.push(error);
+                }
+            }
+            let (text, problem) = if !failed.is_empty() {
+                (format!("일부를 처리하지 못했어요: {}", failed.join(" / ").chars().take(400).collect::<String>()), true)
+            } else if !conflicts.is_empty() {
+                (format!("{files}개 파일을 가져왔어요. 충돌 표시가 생긴 파일을 확인해 주세요: {}", conflicts.iter().take(20).cloned().collect::<Vec<_>>().join(", ")), true)
+            } else if keep {
+                (format!("{files}개 파일을 원래 폴더에 가져왔어요. 커밋은 하지 않았어요."), false)
+            } else {
+                ("지난 복사본을 지웠어요.".to_string(), false)
+            };
+            host.emit("native-leftovers", json!({"root": root, "text": text, "problem": problem, "again": !failed.is_empty()}));
+        });
+        Ok(())
+    }
+    /// A task's copy: (the open folder, the copy, where the next apply starts, where its agent works).
+    pub(super) fn copy_of(&self, id: &str) -> Result<(String, String, String, String), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &root)?;
+        let task = self.tasks.iter().find(|t| t["id"] == id).ok_or("작업을 찾지 못했어요")?;
+        let w = &task["worktree"];
+        let (Some(path), Some(base)) = (w["path"].as_str(), w["base"].as_str()) else { return Err("이 작업에는 복사본이 없어요".into()) };
+        // Applying reads it and removing deletes it, so only ever one of the tasks' own copies.
+        if w["state"] != "open" || !places::in_copies(&*self.host, path) {
+            return Err("이 작업의 복사본을 쓸 수 없어요".into());
+        }
+        Ok((root, path.into(), base.into(), task["agent"]["cwd"].as_str().unwrap_or(path).into()))
+    }
+    pub(super) fn patch_copy(&mut self, id: &str, patch: Value) {
+        let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) else { return };
+        for (key, value) in patch.as_object().into_iter().flatten() {
+            task["worktree"][key.as_str()] = value.clone();
+        }
+        let task = task.clone();
+        if let Some(root) = self.root.as_ref() {
+            if let Err(error) = save(&*self.host, &root.to_string_lossy(), &task) {
+                self.error = error;
+            }
+        }
+    }
+    /// Brings what the task changed in its copy into the open folder, uncommitted. A file the
+    /// folder changed meanwhile is merged; one that can't be gets conflict marks and is named.
+    pub fn apply_copy(&mut self, id: &str) -> Result<(), String> {
+        self.bring_copy(id, None)
+    }
+    /// `item`: the board item this closes, whose commit and copy are dealt with once it is in.
+    pub(super) fn bring_copy(&mut self, id: &str, item: Option<&str>) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        let (root, path, base, _) = self.copy_of(id)?;
+        self.patch_copy(id, json!({"state": "applying", "result": null}));
+        let (host, id, item) = (self.host.clone(), id.to_string(), item.map(str::to_string));
+        std::thread::spawn(move || {
+            let payload = match pado_core::worktree::apply(&root, &path, &base) {
+                Ok(done) => json!({"task": id, "item": item, "files": done.files, "conflicts": done.conflicts, "base": done.base}),
+                Err(error) => json!({"task": id, "item": item, "error": error}),
+            };
+            host.emit("native-copy-applied", payload);
+        });
+        Ok(())
+    }
+    /// The files deleting the task's copy would lose: changed there and not brought in since.
+    pub fn copy_waiting(&self, id: &str) -> Vec<String> {
+        match self.copy_of(id) {
+            // If the copy can't be read, say there is something rather than lose it silently.
+            Ok((_, path, ..)) => pado_core::worktree::unapplied(&path).unwrap_or_else(|_| vec!["(확인하지 못함)".into()]),
+            Err(_) => vec![],
+        }
+    }
+    /// Deletes the task's copy; its conversation stays. **When the copy holds changes that were
+    /// not brought in, the caller has asked in the system's own dialog first**
+    /// (`Editor::remove_copy_dialog`).
+    pub fn remove_copy(&mut self, id: &str) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        let (root, path, _, cwd) = self.copy_of(id)?;
+        // Changes nobody brought in go with the copy: that work was not wanted.
+        let thrown = pado_core::worktree::unapplied(&path).is_ok_and(|waiting| !waiting.is_empty());
+        pado_core::worktree::remove_copy(&*self.host, &root, &path, Some(&cwd))?;
+        self.patch_copy(id, json!({"state": "removed", "result": null}));
+        if thrown {
+            self.note_direct(id, false, "discarded");
+        }
+        Ok(())
+    }
+    pub fn remove_task(&mut self, id: &str) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        if self.tasks.iter().any(|t| t["id"] == id && matches!(t["worktree"]["state"].as_str(), Some("open" | "applying" | "trying"))) {
+            return Err("이 작업의 복사본이 남아 있어요. 먼저 가져오거나 복사본을 지워 주세요".into());
+        }
+        let root = self
+            .root
+            .as_ref()
+            .ok_or("폴더 없음")?
+            .to_string_lossy()
+            .to_string();
+        // Its questions are answered "no" and what it was told not to ask again is forgotten.
+        pado_core::gate::close_space(&self.gate, id);
+        pado_core::taskbrowser::close(&self.browsers, id);
+        pado_core::taskstore::delete(&*self.host, &root, id)?;
+        self.tasks.retain(|t| t["id"] != id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        Ok(())
+    }
+    /// The gate's questions waiting for the user, oldest first, each with the task it is about.
+    pub fn gate_asks(&self) -> Vec<(pado_core::gate::Report, String)> {
+        pado_core::gate::pending_all(&self.gate).into_iter().map(|report| {
+            let title = self.tasks.iter().find(|t| t["id"].as_str() == report.space.as_deref()).and_then(|t| t["title"].as_str()).unwrap_or("작업").chars().take(40).collect();
+            (report, title)
+        }).collect()
+    }
+    /// The user's answer to one. `remember`: in that task, don't ask again about this on this site.
+    pub fn gate_answer(&mut self, id: &str, allow: bool, remember: bool) -> Result<(), String> {
+        pado_core::gate::answer(&*self.host, &self.gate, id, allow, remember)
+    }
+    /// Whose request is waiting for an answer. With several tasks running at once, the card must
+    /// say which one is asking: it is not always the one on screen.
+    pub fn asking(&self) -> Option<Asking> {
+        let request = self.pending.as_ref()?;
+        let (id, _) = self.runs.get(request["run"].as_str()?)?;
+        let task = self.tasks.iter().find(|t| t["id"] == id.as_str())?;
+        let copy = task["worktree"]["path"].as_str().filter(|_| task["worktree"]["state"] != "removed").map(PathBuf::from);
+        // The path the tool names, when it names one.
+        let named = ["file_path", "path", "notebook_path"].into_iter().find_map(|key| request["input"][key].as_str()).map(PathBuf::from).filter(|p| p.is_absolute());
+        Some(Asking {
+            task: id.clone(),
+            title: task["title"].as_str().unwrap_or("작업").chars().take(40).collect(),
+            selected: self.selected.as_deref() == Some(id.as_str()),
+            place: named.map(|path| path_place(&path, self.root.as_deref(), copy.as_deref())),
+            behind: self.permissions.len(),
+        })
+    }
+    pub fn permission(&mut self, allow: bool) -> Result<(), String> {
+        let p = self.pending.take().ok_or("기다리는 권한 요청이 없어요")?;
+        self.pending = self.permissions.pop_front();
+        let run = p["run"].as_str().ok_or("작업 id 없음")?;
+        // How long the question waited is kept with the task and left out of its working time.
+        if let (Some(asked), Some((task_id, _))) = (p["asked"].as_u64(), self.runs.get(run)) {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == task_id.as_str()) {
+                let waited = task["state"]["waitedMs"].as_u64().unwrap_or(0) + now().saturating_sub(asked);
+                task["state"]["waitedMs"] = json!(waited);
+            }
+        }
+        // An ACP agent is answered with one of the options it offered.
+        if !p["acp"].is_null() {
+            return agent::send(&self.state, run, crate::acp::answer(&p["request_id"], &p["acp"], allow));
+        }
+        let response = if allow {
+            json!({"behavior":"allow","updatedInput":p["input"]})
+        } else {
+            json!({"behavior":"deny","message":"사용자가 거부했어요"})
+        };
+        agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":p["request_id"],"response":response}}).to_string())
+    }
+    pub fn poll(&mut self) -> bool {
+        for kind in std::mem::take(&mut self.limit_seen) {
+            self.note_limit_hit(&kind);
+        }
+        let mut changed = false;
+        // A candidate's run ended, or a result was brought in: its count is old.
+        if std::mem::take(&mut self.candidates_stale) {
+            self.count_candidates();
+        }
+        if let Some(Ok((newer, note))) = self.mcp_updates_rx.as_ref().map(|rx| rx.try_recv()) {
+            self.mcp_updates_rx = None;
+            self.mcp_updates = McpUpdates::Found(newer, note);
+            changed = true;
+        }
+        // A search of the MCP registry: has it come.
+        if let Some(came) = self.mcp_rx.as_ref().map(|rx| rx.try_recv()) {
+            use std::sync::mpsc::TryRecvError;
+            let done = match came {
+                Ok(done) => Some(done),
+                Err(TryRecvError::Disconnected) => Some(Err("찾다가 멈췄어요. 다시 해 주세요.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(done) = done {
+                self.mcp_rx = None;
+                match done {
+                    Ok(found) => self.mcp_search = McpSearch::Found(found),
+                    Err(error) => {
+                        self.mcp_search = McpSearch::Idle;
+                        self.error = error;
+                    }
+                }
+                changed = true;
+            }
+        }
+        // A skill being fetched: has it come.
+        if let Some(came) = self.skill_rx.as_ref().map(|rx| rx.try_recv()) {
+            use std::sync::mpsc::TryRecvError;
+            let done = match came {
+                Ok(done) => Some(done),
+                Err(TryRecvError::Disconnected) => Some(Err("스킬을 받아 오다 멈췄어요. 다시 해 주세요.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(done) = done {
+                self.skill_rx = None;
+                match done {
+                    Ok(SkillStage::Done(note)) => {
+                        self.skill_note = note;
+                        self.skill_stage = SkillStage::Idle;
+                    }
+                    Ok(stage) => {
+                        // With a procedure of that name already here: what taking it in would change.
+                        self.skill_diff = match (&stage, self.library_at()) {
+                            (SkillStage::Review(c), Ok((root, _))) => pado_core::library::diff_with(&root, c),
+                            _ => String::new(),
+                        };
+                        self.skill_stage = stage;
+                    }
+                    Err(error) => {
+                        self.skill_stage = SkillStage::Idle;
+                        self.error = error;
+                    }
+                }
+                changed = true;
+            }
+        }
+        if !self.loading && !self.plan_pending && self.root.is_some() {
+            let stamp = format!("{}:{}", self.root.as_ref().unwrap().display(), serde_json::to_string(&self.board).unwrap());
+            if stamp != self.plan_stamp { let _ = self.check_plan(None); }
+        }
+        for _ in 0..128 {
+            let Ok((event, p)) = self.rx.try_recv() else {
+                break;
+            };
+            changed = true;
+            if event == "native-profiles" {
+                self.profiles_loading = false;
+                if let Some(error) = p["error"].as_str() { self.error = error.into(); }
+                else { self.profiles = serde_json::from_value(p["profiles"].clone()).unwrap_or_default(); }
+                continue;
+            }
+            if event == "native-plan-brief" {
+                if self.planning.as_deref() != p["token"].as_str() || self.root.as_ref().map(|r| json!(r)) != Some(p["root"].clone()) { continue; }
+                self.planning = None;
+                if let Some(brief) = p["brief"].as_str() {
+                    let writable = self.writable;
+                    let selected = self.selected.take();
+                    self.writable = false;
+                    let profile = std::mem::take(&mut self.profile);
+                    let result = self.send_bounded(brief.into(), 64 * 1024, false);
+                    self.writable = writable;
+                    self.profile = profile;
+                    if result.is_ok() {
+                        self.planning = self.selected.clone();
+                        if let Some(task) = self.tasks.iter_mut().find(|t| t["id"].as_str() == self.selected.as_deref()) {
+                            task["title"] = json!(format!("계획: {}", p["goal"].as_str().unwrap_or("").chars().take(24).collect::<String>()));
+                        }
+                    } else { self.selected = selected; self.error = result.unwrap_err(); }
+                } else { self.error = format!("계획 안내문을 만들지 못했어요: {}", p["error"]); }
+                continue;
+            }
+            if event == "native-share" {
+                self.share_pending = false;
+                let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+                if p["stamp"].as_str() != Some(&stamp) {
+                    self.error = "나누는 동안 작업판이 바뀌었어요. 다시 나눠 주세요".into();
+                    continue;
+                }
+                if let Some(error) = p["error"].as_str() {
+                    self.error = format!("일을 나누지 못했어요: {error}");
+                    continue;
+                }
+                let title = |id: &str| self.board.items.iter().find(|i| i.id == id).map(|i| i.title.clone()).unwrap_or_default();
+                let given = p["result"]["given"].as_array().into_iter().flatten().filter_map(|g| {
+                    let (id, agent) = (g["id"].as_str()?, g["agent"].as_str()?);
+                    let code = g["code"].as_str().unwrap_or("");
+                    let left: Vec<&str> = g["left"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    if left.is_empty() {
+                        return Some((id.to_string(), title(id), agent.to_string(), code.to_string()));
+                    }
+                    // The next agent is told what it starts from, and so is the user before it starts.
+                    let note = format!("주의: 앞서 다른 에이전트가 이 일을 하다 오류로 멈췄어요. 그때 바뀐 파일이 그대로 남아 있어요: {}. 그 변경을 먼저 읽고, 이어서 쓸지 고쳐 쓸지 판단해 주세요.", left.join(", "));
+                    Some((id.to_string(), format!("{} (앞선 에이전트가 고치다 만 파일 {}개)", title(id), left.len()), agent.to_string(), format!("{note}\n\n{code}")))
+                }).collect();
+                let held = p["result"]["held"].as_array().into_iter().flatten().filter_map(|h| Some((title(h["id"].as_str()?), h["why"].as_str()?.to_string()))).collect();
+                self.share = Some(ShareOut { stamp, given, held });
+                // Asked for by "다음 일 자동": the user turned that on, so it starts without
+                // being shown, and what waits is not left on screen as a question.
+                if std::mem::take(&mut self.share_auto) {
+                    if let Err(error) = self.share_start() {
+                        self.error = error;
+                    }
+                    self.share = None;
+                }
+                continue;
+            }
+            if event == "native-plan-check" {
+                self.plan_pending = false;
+                let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+                if p["stamp"].as_str() != Some(&stamp) {
+                    if p["assign"].is_string() { self.error = "검사하는 동안 작업판이 바뀌었어요. 다시 넘겨 주세요".into(); }
+                    continue;
+                }
+                self.plan_stamp = stamp;
+                if let Some(error) = p["error"].as_str() { self.error = format!("계획을 검사하지 못했어요: {error}"); continue; }
+                self.plan_problems = p["result"]["problems"].as_array().cloned().unwrap_or_default();
+                if let Some(id) = p["assign"].as_str() {
+                    if let Some(stop) = p["result"]["stop"].as_str() { self.error = stop.into(); }
+                    else if let Err(error) = self.assign_checked(id, p["result"]["code"].as_str().unwrap_or(""), None) { self.error = error; }
+                }
+                continue;
+            }
+            if event == "workspace-loaded" {
+                if p["root"].as_str().is_some_and(|root| {
+                    self.root
+                        .as_ref()
+                        .is_none_or(|r| r.to_string_lossy() != root)
+                }) {
+                    continue;
+                }
+                self.loading = false;
+                if let Some(e) = p["error"].as_str() {
+                    self.error = e.into();
+                    continue;
+                }
+                self.tasks = p["tasks"].as_array().cloned().unwrap_or_default();
+                self.tasks
+                    .sort_by_key(|t| std::cmp::Reverse(t["createdAt"].as_u64().unwrap_or(0)));
+                self.tasks.truncate(200);
+                self.board = serde_json::from_value(p["board"].clone()).unwrap_or_default();
+                self.flow = serde_json::from_value(p["flow"].clone()).unwrap_or_default();
+                self.profiles = serde_json::from_value(p["profiles"].clone()).unwrap_or_default();
+                // A profile kept from last time that is no longer there is let go, not left to fail a task.
+                if p["profiles_error"].is_null() && !self.profile.is_empty() && !self.profiles.iter().any(|profile| profile.id == self.profile) {
+                    self.choose_profile("");
+                }
+                if let Some(error) = p["profiles_error"].as_str() { self.error = error.into(); }
+                self.tests = serde_json::from_value(p["tests"].clone()).unwrap_or_default();
+                self.copy_ok = p["copies"].as_bool().unwrap_or(false);
+                self.leftovers = p["leftovers"].as_array().into_iter().flatten().filter_map(|w| Some((w[0].as_str()?.to_string(), w[1].as_str()?.to_string()))).collect();
+                self.leftover_note.clear();
+                self.copy_new &= self.copy_ok;
+                // An apply or a trial that was running when the app closed did not finish.
+                for task in self.tasks.iter_mut().filter(|t| matches!(t["worktree"]["state"].as_str(), Some("applying" | "trying"))) {
+                    task["worktree"]["state"] = json!("open");
+                }
+                self.installed = p["installed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| Some((v[0].as_str()?.into(), v[1].as_bool()?)))
+                    .collect();
+                self.dispatch = p["root"].as_str().map(|root| pado_core::dispatch::load(&*self.host, root)).unwrap_or_default();
+                continue;
+            }
+            if event == "native-city" {
+                if p["version"].as_u64() == Some(self.city_version) {
+                    self.city = p["result"].clone();
+                }
+                continue;
+            }
+            if event == "native-chart" {
+                if p["version"].as_u64() == Some(self.chart_version) {
+                    self.chart = p["result"].clone();
+                }
+                continue;
+            }
+            if event == "native-review-files" {
+                if p["id"].as_str() == self.selected.as_deref() {
+                    self.review_files = serde_json::from_value(p["files"].clone()).unwrap_or_default();
+                    self.revert_armed = None;
+                }
+                continue;
+            }
+            if event == "native-folder-changes" {
+                self.folder_files = serde_json::from_value(p["files"].clone()).unwrap_or_default();
+                self.folder_total = p["total"].as_u64().unwrap_or(0) as usize;
+                continue;
+            }
+            if event == "native-review" {
+                if p["id"].as_str() == self.selected.as_deref() {
+                    self.review = p["text"].as_str().unwrap_or("").into();
+                }
+                continue;
+            }
+            if event == "native-storage-auto" {
+                self.cleaned = format!("시작하면서 작업 {}개의 브라우저 부속과 캐시 {}를 비웠어요. 로그인은 그대로예요.", p["profiles"].as_u64().unwrap_or(0), crate::native_ui::size_text(p["bytes"].as_u64().unwrap_or(0)));
+                continue;
+            }
+            if event == "native-turn-tests" {
+                self.retesting = None;
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    if let Some(check) = task["state"]["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["kind"] == "check" && i["id"] == p["check"])) {
+                        check["test"] = p["test"].clone();
+                    }
+                    self.candidates_stale |= task["compare"]["group"].is_string();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
+            if event == "native-turn-review" {
+                self.reviewing = None;
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    let reviewer = p["reviewer"].as_str().unwrap_or("").to_string();
+                    let rule = format!("review-{reviewer}");
+                    if let Some(check) = task["state"]["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["kind"] == "check" && i["id"] == p["check"])) {
+                        match p["findings"].as_array() {
+                            Some(found) => {
+                                let mut all: Vec<Value> = check["findings"].as_array().cloned().unwrap_or_default().into_iter().filter(|f| f["rule"] != rule.as_str()).collect();
+                                all.extend(found.iter().cloned());
+                                check["findings"] = json!(all);
+                                check["review"] = json!({"state": "done", "reviewer": reviewer});
+                            }
+                            None => check["review"] = json!({"state": "error", "reviewer": reviewer, "message": p["error"]}),
+                        }
+                    }
+                    self.candidates_stale |= task["compare"]["group"].is_string();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
+            if event == "native-turn-end" {
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                // Not when the task has gone on to another turn meanwhile.
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]).filter(|t| !matches!(t["state"]["status"].as_str(), Some("running" | "starting" | "waiting"))) {
+                    task["state"]["nativeSnapshotEnd"] = p["tree"].clone();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
+            if event == "native-turn-check" {
+                let root = self.root.as_ref().map(|r| r.to_string_lossy().to_string());
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    let mut check = p["check"].clone();
+                    check["kind"] = json!("check");
+                    check["id"] = json!(format!("n-{}", now()));
+                    check["status"] = json!("done");
+                    append(task, check);
+                    self.candidates_stale |= task["compare"]["group"].is_string();
+                    if let Some(root) = root {
+                        if let Err(error) = save(&*self.host, &root, task) {
+                            self.error = error;
+                        }
+                    }
+                }
+                continue;
+            }
+            if event == "native-candidates" {
+                for row in p["rows"].as_array().into_iter().flatten() {
+                    if let Some(task) = row[0].as_str() {
+                        self.candidate_files.insert(task.to_string(), row[1].as_u64().map(|n| n as usize));
+                        if row[2].is_object() {
+                            self.candidate_marks.insert(task.to_string(), row[2].clone());
+                        }
+                    }
+                }
+                // Only the tasks that are still there are kept.
+                let known: std::collections::HashSet<&str> = self.tasks.iter().filter_map(|t| t["id"].as_str()).collect();
+                self.candidate_files.retain(|task, _| known.contains(task.as_str()));
+                self.candidate_marks.retain(|task, _| known.contains(task.as_str()));
+                continue;
+            }
+            if event == "native-copies" {
+                self.surveying = false;
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() == p["root"].as_str() {
+                    self.copy_survey = serde_json::from_value(p["rows"].clone()).ok();
+                }
+                continue;
+            }
+            if event == "native-storage" {
+                self.measuring = false;
+                self.storage = Some((serde_json::from_value(p["parts"].clone()).unwrap_or_default(), serde_json::from_value(p["plan"].clone()).unwrap_or_default()));
+                self.storage_folders = serde_json::from_value(p["folders"].clone()).unwrap_or_default();
+                if let Ok(done) = serde_json::from_value::<pado_core::storage::Cleaned>(p["cleaned"].clone()) {
+                    self.cleaned = format!("{}개를 지워 {} 비웠어요.{}", done.removed, crate::native_ui::size_text(done.bytes), if done.kept.is_empty() { String::new() } else { format!(" 쓰는 중이라 남긴 것 {}개.", done.kept.len()) });
+                }
+                if let Some(error) = p["error"].as_str() {
+                    self.error = error.into();
+                }
+                continue;
+            }
+            if event == "native-together" {
+                self.checking_together = false;
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() != p["root"].as_str() {
+                    continue;
+                }
+                self.together = Some(Together {
+                    at: now(),
+                    stale: p["stale"].as_array().into_iter().flatten().filter_map(|s| Some((s["item"].as_str()?.to_string(), s["said"].as_array()?.iter().filter_map(|l| l.as_str().map(String::from)).collect()))).collect(),
+                    tests: p["tests"]["line"].as_str().unwrap_or("").to_string(),
+                    output: p["tests"]["output"].as_str().unwrap_or("").to_string(),
+                    failed: p["tests"]["failed"] == true,
+                    mixed: p["mixed"].as_u64().unwrap_or(0) as usize,
+                });
+                continue;
+            }
+            if event == "native-committed" {
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() != p["root"].as_str() {
+                    continue;
+                }
+                if let Some(item) = p["item"].as_str().and_then(|id| self.board.items.iter_mut().find(|i| i.id == id)) {
+                    match (p["commit"].as_str(), p["error"].as_str()) {
+                        (Some(commit), _) => item.commit = commit.chars().take(40).collect(),
+                        (_, Some(error)) => item.reason = format!("커밋하지 못했어요: {}", error.chars().take(300).collect::<String>()),
+                        _ => {}
+                    }
+                }
+                if let Err(error) = self.save_board() {
+                    self.error = error;
+                }
+                self.hand_next();
+                continue;
+            }
+            if event == "native-settled" {
+                let (Some(id), Some(root)) = (p["task"].as_str(), self.root.as_ref()) else { continue };
+                if p["root"].as_str() != Some(&*root.to_string_lossy()) {
+                    continue;
+                }
+                let list = |key: &str| p[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
+                let (files, untested) = (list("changed"), list("untested"));
+                let breaches: Vec<(String, String, bool)> = p["breaches"].as_array().into_iter().flatten().filter_map(|b| Some((b["item"].as_str()?.to_string(), b["text"].as_str()?.to_string(), b["conflict"] == true))).collect();
+                let tests = {
+                    use pado_board::rules::Tests;
+                    let text = |key: &str| p["tests"][key].as_str().unwrap_or("").to_string();
+                    match p["tests"]["state"].as_str() {
+                        Some("pass") => Tests::Pass { command: text("command"), seconds: p["tests"]["seconds"].as_u64().unwrap_or(0) },
+                        Some("fail") => Tests::Fail { command: text("command"), output: text("output") },
+                        Some("timeout") => Tests::Timeout { command: text("command") },
+                        Some("error") => Tests::Error { message: text("message") },
+                        _ => Tests::None,
+                    }
+                };
+                // None when the look could not be taken (the files' start wasn't known).
+                let check: Option<Vec<pado_board::scoring::Finding>> = p["check"].as_array().map(|list| {
+                    list.iter().filter_map(|f| {
+                        let level = match f["level"].as_str()? {
+                            "danger" => pado_board::scoring::Level::Danger,
+                            "warn" => pado_board::scoring::Level::Warn,
+                            _ => pado_board::scoring::Level::Info,
+                        };
+                        Some(pado_board::scoring::Finding { level, rule: f["rule"].as_str()?.into(), text: f["text"].as_str()?.into() })
+                    }).collect()
+                });
+                // What the other agent said, on the second pass; nothing on the first.
+                let reviewer = self.flow.cross_review.clone();
+                let said: Option<Result<Vec<pado_board::scoring::Finding>, String>> = match p["review"]["state"].as_str() {
+                    Some("done") => Some(Ok(pado_board::check::review_findings(&reviewer, p["review"]["answer"].as_str().unwrap_or("")))),
+                    Some(_) => Some(Err(p["review"]["message"].as_str().unwrap_or("알 수 없는 오류").to_string())),
+                    None => None,
+                };
+                let review_arg = || said.as_ref().map(|r| r.as_ref().map(Vec::as_slice).map_err(String::as_str));
+                // Another vendor reads the diff: never the one that wrote it.
+                let worker = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["agent"]["kind"].as_str()).unwrap_or("").to_string();
+                let diff = p["diff"].as_str().unwrap_or("").to_string();
+                let can_review = said.is_none() && !reviewer.is_empty() && reviewer != worker && !diff.trim().is_empty();
+                let mut ask_review = false;
+                let mut done: Vec<String> = vec![];
+                let mut back: Vec<(String, String)> = vec![];
+                let answer = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str().map(String::from))).unwrap_or_default();
+                if let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) {
+                    for item in board.items.iter().filter(|i| i.session == id && i.status == pado_board::Status::Doing) {
+                        let (mut settled, bounce) = settle(item, &board, &flow, &answer, &tests, check.as_deref(), review_arg(), &files, &untested, now());
+                        // It costs the other agent's tokens, so only work that got past the tests is read.
+                        let past_tests = bounce.is_none() && (settled.status == pado_board::Status::Done || (settled.status == pado_board::Status::Review && !matches!(settled.stopped, Some(pado_board::Stage::Tests | pado_board::Stage::Result))));
+                        if can_review && past_tests {
+                            ask_review = true;
+                            if let Some(slot) = self.board.items.iter_mut().find(|i| i.id == item.id) {
+                                slot.reason = format!("{}가 변경을 검토하는 중이에요…", if reviewer == "codex" { "Codex" } else { "Claude Code" });
+                            }
+                            continue;
+                        }
+                        if let Some(text) = bounce {
+                            back.push((item.id.clone(), text));
+                        }
+                        if settled.status == pado_board::Status::Done {
+                            done.push(item.id.clone());
+                        }
+                        // A declaration other code takes was reshaped: said while the item is still open.
+                        let mine: Vec<&(String, String, bool)> = breaches.iter().filter(|b| b.0 == item.id).collect();
+                        if settled.status == pado_board::Status::Review {
+                            for (i, (_, text, _)) in mine.iter().enumerate().take(5) {
+                                settled.signals.insert(i, format!("주의: {}", text.chars().take(190).collect::<String>()));
+                            }
+                            if mine.iter().any(|b| b.2) {
+                                settled.reason = "다른 일이 쓰고 있는 선언을 바꿨어요. 아래 '먼저 볼 곳'을 확인해 주세요.".into();
+                                settled.stopped = Some(pado_board::Stage::Danger);
+                            }
+                            settled.signals.truncate(10);
+                        }
+                        if let Some(error) = p["error"].as_str() {
+                            settled.signals.insert(0, format!("주의: 바뀐 파일을 읽지 못했어요 ({})", error.chars().take(120).collect::<String>()));
+                        }
+                        if let (Ok(settled), Some(slot)) = (recast::<_, board::Item>(&settled), self.board.items.iter_mut().find(|i| i.id == item.id)) {
+                            *slot = settled;
+                        }
+                    }
+                }
+                // The same event comes back with the reviewer's answer in it, and is judged again then.
+                if ask_review {
+                    let (host, mut again, cwd) = (self.host.clone(), p.clone(), root.to_string_lossy().to_string());
+                    std::thread::spawn(move || {
+                        again["review"] = match pado_core::crossreview::run(&cwd, &reviewer, &diff) {
+                            Ok(answer) => json!({"state": "done", "answer": answer.chars().take(20_000).collect::<String>()}),
+                            Err(error) => json!({"state": "error", "message": error}),
+                        };
+                        again["diff"] = Value::Null;
+                        host.emit("native-settled", again);
+                    });
+                }
+                // Work done in a copy comes into the folder first; its commit and the next item follow that.
+                let mut closed = false;
+                for id in done {
+                    closed |= !self.close_item(&id);
+                }
+                if !ask_review && self.finished_together() >= 2 {
+                    self.check_together(false);
+                }
+                if closed {
+                    self.hand_next();
+                }
+                // Work that didn't pass goes back to the session that did it, with only what failed.
+                let task = id.to_string();
+                for (item, text) in back {
+                    self.selected = Some(task.clone());
+                    if let Err(error) = self.send(text) {
+                        if let Some(item) = self.board.items.iter_mut().find(|i| i.id == item) {
+                            item.status = "review".into();
+                            item.waiting = now();
+                            item.reason = format!("돌려보내지 못했어요 ({error}). {}", item.reason);
+                        }
+                    }
+                }
+                if let Err(error) = self.save_board() {
+                    self.error = error;
+                }
+                continue;
+            }
+            // A held browser action is waiting for an answer: the panel comes forward.
+            if event == "gate-ask" {
+                self.open = true;
+                continue;
+            }
+            if event == "gate-done" {
+                continue;
+            }
+            if event == "native-skill-note" {
+                self.skill_note = p["note"].as_str().unwrap_or("").chars().take(600).collect();
+                continue;
+            }
+            if event == "native-market-added" {
+                if let Some(repo) = p["repo"].as_str().filter(|r| !self.markets.iter().any(|m| m.eq_ignore_ascii_case(r))) {
+                    self.markets.push(repo.to_string());
+                    if let Err(error) = self.keep_markets() {
+                        self.error = error;
+                    }
+                }
+                continue;
+            }
+            if event == "native-flow" {
+                let short = |v: &Value, most: usize| v.as_str().unwrap_or("").chars().take(most).collect::<String>();
+                if let Some(run) = self.flow_run.as_mut() {
+                    let step = &p["step"];
+                    if !step.is_null() && run.steps.len() < 200 {
+                        let how = match step["status"].as_str() { Some("ok") => "됨".to_string(), Some("refused") => "허락하지 않음".to_string(), Some("failed") => format!("실패: {}", short(&step["error"], 200)), _ => String::new() };
+                        run.steps.push(format!("{}. {}{}", step["n"].as_u64().unwrap_or(0), short(&step["what"], 200), if how.is_empty() { String::new() } else { format!(" · {how}") }));
+                    } else if let Some(error) = p["error"].as_str() {
+                        run.done = Some((false, error.chars().take(600).collect()));
+                    } else if !p["done"].is_null() {
+                        let done = &p["done"];
+                        let ok = done["ok"] == true;
+                        let said = if ok { let result = short(&done["result"], 600); if result.is_empty() { format!("{}단계를 마쳤어요.", done["steps"].as_u64().unwrap_or(0)) } else { format!("{}단계를 마쳤어요 · 결과: {result}", done["steps"].as_u64().unwrap_or(0)) } } else if done["refused"] == true { format!("멈췄어요: {}", short(&done["error"], 400)) } else { format!("{}번째 단계에서 실패했어요: {}", done["failedStep"].as_u64().unwrap_or(0), short(&done["error"], 400)) };
+                        run.done = Some((ok, said));
+                    }
+                }
+                continue;
+            }
+            if event == "native-desktop-fetch" {
+                self.desktop_fetching = false;
+                match p["error"].as_str() {
+                    Some(error) => self.error = error.into(),
+                    None => {
+                        // Fetched to be used: on for the next runs.
+                        self.desktop = true;
+                        self.error.clear();
+                    }
+                }
+                continue;
+            }
+            if event == "native-models" {
+                self.models_reading = false;
+                match (p["kind"].as_str(), p["error"].as_str()) {
+                    (_, Some(error)) => self.error = error.into(),
+                    (Some(kind), None) => {
+                        let models: Vec<(String, String)> = serde_json::from_value(p["models"].clone()).unwrap_or_default();
+                        if models.is_empty() {
+                            self.error = "에이전트가 모델 목록을 알려 주지 않았어요".into();
+                        } else {
+                            self.agent_models.insert(kind.into(), models);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if event == "native-acp" {
+                if let Some(run) = p["run"].as_str() {
+                    let mut turn = crate::acp::Run::new(p["prompt"].as_str().unwrap_or("").into(), p["resume"].as_str().map(String::from), p["read_only"] == true);
+                    turn.model = p["model"].as_str().map(String::from);
+                    self.acp.insert(run.into(), turn);
+                }
+                continue;
+            }
+            if event == "native-leftovers" {
+                if self.root.as_ref().map(|r| r.to_string_lossy().to_string()).as_deref() == p["root"].as_str() {
+                    self.leftover_note = p["text"].as_str().unwrap_or("").into();
+                    if p["problem"] == true {
+                        self.error = self.leftover_note.clone();
+                    }
+                    // Something stayed behind: look again at what is left.
+                    if p["again"] == true {
+                        if let Some(root) = self.root.clone() {
+                            let owned: Vec<String> = self.tasks.iter().filter(|t| t["worktree"]["state"] != "removed").filter_map(|t| t["worktree"]["path"].as_str().map(String::from)).collect();
+                            self.leftovers = pado_core::worktree::leftovers(&*self.host, &root.to_string_lossy(), &owned).unwrap_or_default().into_iter().map(|w| (w.path, w.base)).collect();
+                        }
+                    }
+                }
+                continue;
+            }
+            if event == "native-copy" {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == p["task"]) {
+                    task["worktree"] = p["worktree"].clone();
+                    task["agent"]["cwd"] = p["cwd"].clone();
+                }
+                continue;
+            }
+            if event == "native-trial" {
+                self.tried_copy(&p);
+                continue;
+            }
+            if event == "native-copy-applied" {
+                let Some(id) = p["task"].as_str().map(str::to_string) else { continue };
+                self.candidates_stale = true;
+                let patch = match p["error"].as_str() {
+                    Some(error) => json!({"state": "open", "result": {"tone": "error", "text": format!("가져오지 못했어요: {error}")}}),
+                    None => {
+                        let (files, conflicts) = (p["files"].as_array().map_or(0, Vec::len), p["conflicts"].as_array().cloned().unwrap_or_default());
+                        let result = if files == 0 {
+                            json!({"tone": "info", "text": "가져올 변경이 없어요."})
+                        } else if !conflicts.is_empty() {
+                            json!({"tone": "error", "text": format!("{files}개 파일을 가져왔어요. 폴더에서도 바뀐 {}개 파일에 충돌 표시가 생겼으니 확인해 주세요: {}", conflicts.len(), conflicts.iter().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", "))})
+                        } else {
+                            json!({"tone": "info", "text": format!("{files}개 파일을 원래 폴더에 가져왔어요. 커밋은 하지 않았어요.")})
+                        };
+                        let applied = self.tasks.iter().find(|t| t["id"] == *id).and_then(|t| t["worktree"]["applied"].as_u64()).unwrap_or(0) + u64::from(files > 0);
+                        json!({"state": "open", "base": p["base"], "result": result, "applied": applied})
+                    }
+                };
+                self.patch_copy(&id, patch);
+                if p["error"].is_null() && p["files"].as_array().is_some_and(|f| !f.is_empty()) && p["conflicts"].as_array().is_none_or(|c| c.is_empty()) {
+                    self.note_direct(&id, true, "brought-in");
+                }
+                // A board item closed on this work: with it in the folder, its files are committed
+                // and the copy, now holding nothing the folder lacks, goes. Trouble bringing it in
+                // puts the item back in front of the user.
+                if let Some(item) = p["item"].as_str().map(str::to_string) {
+                    let conflicts: Vec<&str> = p["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).take(20).collect();
+                    if let Some(error) = p["error"].as_str() {
+                        self.copy_trouble(&item, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {}", error.chars().take(300).collect::<String>()));
+                    } else if !conflicts.is_empty() {
+                        self.copy_trouble(&item, format!("복사본을 가져오다 폴더에서도 바뀐 파일에 충돌 표시가 생겼어요. 폴더에서 고친 뒤 다시 완료해 주세요: {}", conflicts.join(", ")));
+                    } else {
+                        let commits = self.board.commit && self.board.items.iter().any(|i| i.id == item && i.commit.is_empty() && i.changed.iter().any(|f| !f.starts_with('/') && !f.contains(':')));
+                        self.commit_item(&item);
+                        if !self.board.items.iter().any(|i| i.session == id && i.id != item && matches!(i.status.as_str(), "doing" | "review")) {
+                            if let Err(error) = self.remove_copy(&id) {
+                                self.error = error;
+                            }
+                        }
+                        // The next item's copy starts at the latest commit: after this one's, when there is one.
+                        if !commits {
+                            self.hand_next();
+                        }
+                    }
+                }
+                continue;
+            }
+            if event == "native-snapshot" {
+                if let (Some(run), Some(s)) = (p["run"].as_str(), p["snapshot"].as_str()) {
+                    self.snapshots.insert(run.into(), s.into());
+                    if let Some((id, _)) = self.runs.get(run) {
+                        if let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == *id) {
+                            task["state"]["nativeSnapshot"] = json!(s);
+                            task["state"]["nativeSnapshotEnd"] = Value::Null;
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(run) = p["id"].as_str() else {
+                continue;
+            };
+            let Some((id, kind)) = self.runs.get(run).cloned() else {
+                continue;
+            };
+            let Some(task) = self.tasks.iter_mut().find(|t| t["id"] == id) else {
+                continue;
+            };
+            if event == "agent-line" {
+                let Ok(message) = serde_json::from_str::<Value>(p["line"].as_str().unwrap_or(""))
+                else {
+                    continue;
+                };
+                // An agent that says how much of its limit is used: kept as it said it.
+                if let Some(windows) = pado_core::limits::reported_in(&message, now()) {
+                    if let Some((_, kind)) = self.runs.get(run) {
+                        self.limit_reported.insert(kind.clone(), windows);
+                    }
+                }
+                // An agent that speaks ACP: its line becomes things to do (acp.rs).
+                if let Some(turn) = self.acp.get_mut(run) {
+                    use crate::acp::Step;
+                    for step in crate::acp::step(turn, &message) {
+                        match step {
+                            Step::Send(line) => {
+                                let _ = agent::send(&self.state, run, line);
+                            }
+                            Step::Text(text) => {
+                                // Its words arrive in pieces: they continue the text being shown.
+                                let last = task["state"]["items"].as_array_mut().and_then(|items| items.last_mut()).filter(|last| turn.streaming && last["kind"] == "text");
+                                match last {
+                                    Some(last) => last["text"] = json!(format!("{}{}", last["text"].as_str().unwrap_or(""), text).chars().take(16000).collect::<String>()),
+                                    None => append(task, text_item(&text, "text")),
+                                }
+                                turn.streaming = true;
+                                task["state"]["status"] = json!("running");
+                            }
+                            Step::Tool(text) => {
+                                turn.streaming = false;
+                                append(task, text_item(&format!("· {text}"), "notice"));
+                            }
+                            Step::Ask(mut ask) => {
+                                ask["run"] = json!(run);
+                                // When it was asked: the wait for an answer is the user's time, not the agent's.
+                                ask["asked"] = json!(now());
+                                if self.permissions.len() >= 32 || ask["input"].to_string().len() > 128 * 1024 {
+                                    let _ = agent::send(&self.state, run, crate::acp::answer(&ask["request_id"], &ask["acp"], false));
+                                } else if self.pending.is_none() {
+                                    self.pending = Some(ask);
+                                } else {
+                                    self.permissions.push_back(ask);
+                                }
+                                task["state"]["status"] = json!("waiting");
+                            }
+                            Step::Session(session) => task["state"]["sessionId"] = json!(session),
+                            Step::Models(offered) => {
+                                self.agent_models.insert(kind.clone(), offered);
+                            }
+                            Step::Done { stop, usage } => {
+                                add_usage(task, &usage);
+                                match stop.as_str() {
+                                    "refusal" => append(task, text_item("에이전트가 이 요청을 거절했어요.", "notice")),
+                                    "max_tokens" | "max_turn_requests" => append(task, text_item("한도에 닿아 중간에 멈췄어요. 이어서 말하면 계속해요.", "notice")),
+                                    _ => {}
+                                }
+                                // The turn is over; the agent's process is ended, which closes the run.
+                                agent::kill(&self.state, run);
+                            }
+                            Step::Failed(error) => {
+                                task["state"]["status"] = json!("error");
+                                append(task, text_item(&error, "notice"));
+                                agent::kill(&self.state, run);
+                            }
+                        }
+                    }
+                }
+                if matches!(message["type"].as_str(), Some("turn.failed" | "error"))
+                    || message["is_error"] == true
+                {
+                    task["state"]["status"] = json!("error");
+                    // Said once: Codex tells the same failure in two lines, one of them without a text.
+                    let said = error_text(&message);
+                    if pado_core::limits::is_limit_message(&said) {
+                        if let Some(kind) = task["agent"]["kind"].as_str() {
+                            self.limit_seen.push(kind.to_string());
+                        }
+                    }
+                    let repeated = task["state"]["items"].as_array().and_then(|items| items.last()).is_some_and(|last| last["text"].as_str() == Some(said.as_str()));
+                    if !said.is_empty() && !repeated {
+                        append(task, text_item(&said, "notice"));
+                    }
+                }
+                if let Some(session) = message["session_id"]
+                    .as_str()
+                    .or(message["thread_id"].as_str())
+                {
+                    task["state"]["sessionId"] = json!(session);
+                }
+                if message["type"] == "control_request"
+                    && message["request"]["subtype"] == "can_use_tool"
+                {
+                    let ask = json!({"run":run,"request_id":message["request_id"],"tool":message["request"]["tool_name"],"input":message["request"]["input"],"asked":now()});
+                    if self.permissions.len() >= 32 || ask["input"].to_string().len() > 128 * 1024 {
+                        let _=agent::send(&self.state,run,json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":{"behavior":"deny","message":"권한 요청 대기 한도 초과"}}}).to_string());
+                    } else if self.pending.is_none() {
+                        self.pending = Some(ask);
+                    } else {
+                        self.permissions.push_back(ask);
+                    }
+                    task["state"]["status"] = json!("waiting");
+                }
+                for text in output_text(&message, &kind) {
+                    append(task, text_item(&text, "text"));
+                }
+                // What the turn cost, as each agent reports it at the end of a turn.
+                if (kind == "claude" && message["type"] == "result") || (kind == "codex" && message["type"] == "turn.completed") {
+                    add_usage(task, &message["usage"]);
+                }
+                if kind == "claude" && message["type"] == "result" {
+                    agent::close_input(&self.state, run);
+                }
+            } else if event == "agent-exit" || event == "native-failed" {
+                self.busy.remove(&id);
+                self.candidates_stale |= task["compare"]["group"].is_string();
+                self.runs.remove(run);
+                let stopped = self.cancelled.remove(run).is_some_and(|c| c.load(Ordering::Relaxed));
+                let snapshot = self.snapshots.remove(run).or_else(|| task["state"]["nativeSnapshot"].as_str().map(String::from));
+                self.permissions.retain(|p| p["run"] != run);
+                if self.pending.as_ref().is_some_and(|p| p["run"] == run) {
+                    self.pending = self.permissions.pop_front();
+                }
+                // An ACP turn that ended properly had its process ended by us: not a failure.
+                let finished = self.acp.remove(run).is_some_and(|turn| turn.done);
+                let said = task["state"]["status"] == "error";
+                let failed = event == "native-failed"
+                    || (p["code"].as_i64().is_some_and(|n| n != 0) && !finished)
+                    || said;
+                task["state"]["status"] = json!(if failed { "error" } else { "idle" });
+                // What went wrong is already on screen when the turn itself said it: the process
+                // ending after that adds nothing, unless it has words of its own.
+                let nothing_more = said && !stopped && [&p["error"], &p["stderr"]].iter().all(|text| text.as_str().is_none_or(|t| t.trim().is_empty()));
+                if failed && !nothing_more {
+                    append(
+                        task,
+                        text_item(
+                            // A stop the user asked for is said as that, not as an empty error.
+                            Some("멈췄어요.").filter(|_| stopped)
+                                .or(p["error"].as_str().filter(|e| !e.trim().is_empty()))
+                                .or(p["stderr"].as_str().filter(|e| !e.trim().is_empty()))
+                                .unwrap_or("에이전트 실행 오류"),
+                            "notice",
+                        ),
+                    );
+                }
+                if self.planning.as_deref() == Some(&id) {
+                    let answer = task["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str()).unwrap_or("").to_string();
+                    let snapshot = task.clone();
+                    if let Some(root) = self.root.as_ref() { if let Err(error) = save(&*self.host, &root.to_string_lossy(), &snapshot) { self.error = error; } }
+                    self.planning = None;
+                    let result = if failed || stopped { Err("계획 세우기가 멈췄어요. 작업판은 그대로예요".into()) } else { planned_items(&answer, self.board.items.len(), now()).map(|items| self.board.items.extend(items)) };
+                    if let Err(error) = result { self.error = error; }
+                    if let Err(error) = self.save_board() { self.error = error; }
+                    continue;
+                }
+                // The tests run only for work that says it is done and whose item asked for them.
+                let said_done = matches!(
+                    task["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str()).and_then(pado_board::rules::parse_reply),
+                    Some(pado_board::rules::Reply::Done(_))
+                );
+                let run_tests = !failed && said_done && self.board.items.iter().any(|i| i.session == id && i.status == "doing" && i.tests);
+                let mut waiting = false;
+                let failed_kind = task["agent"]["kind"].as_str().unwrap_or("").to_string();
+                for item in self
+                    .board
+                    .items
+                    .iter_mut()
+                    .filter(|i| i.session == id && i.status == "doing")
+                {
+                    if failed {
+                        // Remembered, so the item is not given to the same agent again. A stop
+                        // the user asked for is not the agent's failure.
+                        if !stopped && !failed_kind.is_empty() {
+                            self.share_failed.push((item.id.clone(), failed_kind.clone()));
+                            let extra = self.share_failed.len().saturating_sub(200);
+                            self.share_failed.drain(..extra);
+                        }
+                        item.status = "blocked".into();
+                        item.stopped = "work".into();
+                        item.reason = "에이전트가 오류로 멈췄어요. 대화에서 무슨 일인지 확인해 주세요.".into();
+                    } else {
+                        // What it changed is read off the folder first; the item is judged when that arrives.
+                        item.reason = if run_tests && item.tests { "테스트를 돌리고 바뀐 파일을 확인하는 중이에요…" } else { "바뀐 파일을 확인하는 중이에요…" }.into();
+                        waiting = true;
+                    }
+                }
+                // The folder as the turn left it, kept so that what changes afterwards (the user's
+                // own edits, say) is not taken for the turn's. Mostly the same tree the next turn
+                // starts from, so it costs next to nothing to keep.
+                if let (Some(root), true) = (self.root.clone(), snapshot.is_some()) {
+                    let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
+                    let (host, task_id) = (self.host.clone(), id.clone());
+                    std::thread::spawn(move || {
+                        if let Ok(tree) = pado_core::checkpoint::take(&*host, &place) {
+                            host.emit("native-turn-end", json!({"task": task_id, "tree": tree}));
+                        }
+                    });
+                }
+                // A task that isn't a board item's work gets a look of its own when its turn ends:
+                // what it changed is read for risk signals, and the project's confirmed tests run.
+                if !failed && !stopped && !waiting && !self.board.items.iter().any(|i| i.session == id) {
+                    if let (Some(root), Some(tree)) = (self.root.clone(), snapshot.clone()) {
+                        let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
+                        let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
+                        std::thread::spawn(move || {
+                            if let Some(check) = turn_check(&*host, &index, &root, &place, &tree) {
+                                host.emit("native-turn-check", json!({"task": task_id, "check": check}));
+                            }
+                        });
+                    }
+                }
+                if waiting {
+                    if let Some(root) = self.root.clone() {
+                        // A task in a copy of its own is judged there: its tests, and what it changed.
+                        let place = task_place(&*self.host, task, &root.to_string_lossy()).map(PathBuf::from).unwrap_or_else(|_| root.clone());
+                        let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
+                        let board = recast::<_, pado_board::Board>(&self.board).ok();
+                        let want_diff = !self.flow.cross_review.is_empty();
+                        std::thread::spawn(move || {
+                            let root_text = root.to_string_lossy().to_string();
+                            let place_text = place.to_string_lossy().to_string();
+                            let in_copy = place != root;
+                            let snapshot_for_read = snapshot.clone();
+                            // The command the user confirmed for this project, and no other.
+                            let tests = if !run_tests {
+                                json!({"state": "none"})
+                            } else {
+                                match pado_core::testrun::run(&*host, &place_text) {
+                                    Ok(run) if run.timed_out => json!({"state": "timeout", "command": run.command}),
+                                    Ok(run) if run.success => json!({"state": "pass", "command": run.command, "seconds": run.seconds}),
+                                    Ok(run) => json!({"state": "fail", "command": run.command, "output": run.output}),
+                                    Err(error) if error.contains("확인한 테스트 명령이 없어요") => json!({"state": "none"}),
+                                    Err(error) => json!({"state": "error", "message": error}),
+                                }
+                            };
+                            let changed = match snapshot {
+                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &place_text, &snapshot).map(|c| c.into_iter().take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()),
+                                None => Err("이 작업에는 시작할 때의 기록이 없어요".into()),
+                            };
+                            let before_tree = snapshot_for_read.clone();
+                            let (changed, error) = match changed {
+                                Ok(files) => (files, None),
+                                Err(error) => (vec![], Some(error)),
+                            };
+                            // The look at the changed text: each file as it was and as it is. Without
+                            // the folder's start there is nothing to compare, and no look is claimed.
+                            let mut diff = String::new();
+                            let check = match (&before_tree, &error) {
+                                (Some(tree), None) => {
+                                    let looked: Vec<pado_board::check::Changed> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).map(|(path, status)| pado_board::check::Changed {
+                                        path: path.clone(),
+                                        before: if status == "A" { None } else { pado_core::checkpoint::read(&*host, &place_text, tree, path).ok().flatten() },
+                                        after: if status == "D" { None } else { std::fs::read_to_string(place.join(path)).ok().map(|t| t.chars().take(400_000).collect()) },
+                                    }).collect();
+                                    let found: Vec<Value> = pado_board::check::risk_signals(&looked).into_iter().map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", _ => "info" }, "rule": f.rule, "text": f.text})).collect();
+                                    if want_diff {
+                                        diff = pado_board::check::diff_text(&looked, pado_core::crossreview::DIFF_LIMIT);
+                                    }
+                                    json!(found)
+                                }
+                                _ => Value::Null,
+                            };
+                            let changed: Vec<String> = changed.into_iter().map(|(path, _)| path).collect();
+                            // Each changed file as it was when the work began, to see what was reshaped.
+                            let mut breaches = vec![];
+                            if let (Some(mut board), Some(tree)) = (board, before_tree) {
+                                let before: Vec<(String, String)> = changed.iter().take(pado_index::board::CHANGED_LOOKED_AT).filter_map(|path| pado_core::checkpoint::read(&*host, &place_text, &tree, path).ok().flatten().map(|text| (path.clone(), text))).collect();
+                                let ids: Vec<String> = board.items.iter().filter(|i| i.session == task_id && i.status == pado_board::Status::Doing).map(|i| i.id.clone()).collect();
+                                for id in ids {
+                                    let own: Vec<String> = board.item(&id).map(|item| pado_board::rules::own_changes(item, &board, &changed).into_iter().map(String::from).collect()).unwrap_or_default();
+                                    if let Some(item) = board.items.iter_mut().find(|i| i.id == id) {
+                                        item.changed = own;
+                                    }
+                                    // The chart reads the open folder, which a copy's work has not reached yet:
+                                    // reshaped declarations are looked for only for work done in the folder.
+                                    let found = if in_copy { vec![] } else { index.with_index(&root, |index| pado_index::board::breaches(index, &root, &board, &id, &before)).unwrap_or_default() };
+                                    breaches.extend(found.into_iter().map(|b| json!({"item": id, "text": b.text, "conflict": b.conflict})));
+                                }
+                            }
+                            let look: Vec<String> = changed.iter().take(60).cloned().collect();
+                            let untested = index.with_index(&root, |i| i.untested(&look).unwrap_or_default().into_iter().map(String::from).collect::<Vec<_>>()).unwrap_or_default();
+                            host.emit("native-settled", json!({"task": task_id, "root": root_text, "changed": changed, "untested": untested, "breaches": breaches, "tests": tests, "check": check, "diff": diff, "error": error}));
+                        });
+                    }
+                }
+                let snapshot = task.clone();
+                if let Some(root) = self.root.as_ref() {
+                    if let Err(error) = save(&*self.host, &root.to_string_lossy(), &snapshot) {
+                        self.error = error;
+                    }
+                }
+                if let Err(error) = self.save_board() {
+                    self.error = error;
+                }
+                if event == "agent-exit" || event == "native-failed" {
+                    self.send_queued(&id);
+                }
+            }
+        }
+        changed
+    }
+}

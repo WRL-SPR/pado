@@ -1,0 +1,645 @@
+//! The work board: planning, handing items out, sharing out, checking finished work together, approving and closing.
+use super::*;
+
+impl Workspace {
+    /// One replaceable in-memory report; stale board/root results are discarded.
+    pub fn check_plan(&mut self, assign: Option<String>) -> Result<(), String> {
+        if self.plan_pending { return Err("계획을 검사하는 중이에요. 잠시 뒤 넘겨 주세요".into()); }
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        let board = recast::<_, pado_board::Board>(&self.board)?;
+        let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
+        let (index, host) = (self.index.clone(), self.host.clone());
+        self.plan_pending = true;
+        std::thread::spawn(move || {
+            let result = index.with_index(&root, |index| {
+                let problems = pado_board::plan::check(&board, &pado_index::board::facts(index, &board));
+                let code = assign.as_ref().and_then(|id| board.item(id)).map(|item| pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))).unwrap_or_default();
+                let stop = assign.as_ref().and_then(|id| plan_stop(&problems, id));
+                json!({"problems": problems, "code": code, "stop": stop})
+            });
+            host.emit("native-plan-check", json!({"stamp":stamp,"assign":assign,"result":result.as_ref().ok(),"error":result.as_ref().err()}));
+        });
+        Ok(())
+    }
+    pub fn plan_goal(&mut self, goal: String) -> Result<(), String> {
+        if self.planning.is_some() { return Err("계획을 기다리는 중이에요".into()); }
+        if goal.trim().is_empty() || goal.len() > 8192 { return Err("목표는 1~8192바이트로 적어 주세요".into()); }
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        let (index, host) = (self.index.clone(), self.host.clone());
+        let token = format!("brief-{}", now());
+        self.planning = Some(token.clone());
+        std::thread::spawn(move || {
+            let result = index.with_index(&root, |index| pado_index::board::plan_brief(index, &format!("native-{}", now()), &goal));
+            host.emit("native-plan-brief", json!({"root":root,"token":token,"goal":goal,"brief":result.as_ref().ok(),"error":result.as_ref().err()}));
+        });
+        Ok(())
+    }
+    pub fn add_contract(&mut self, n: usize) -> Result<(), String> {
+        let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+        if stamp != self.plan_stamp { return Err("작업판이 바뀌었어요. 계획을 다시 검사해 주세요".into()); }
+        let problem = self.plan_problems.get(n).ok_or("계획을 다시 검사해 주세요")?;
+        let contract = &problem["contract"];
+        if contract.is_null() || self.board.items.len() >= 200 { return Err("선언 일을 만들 수 없어요 (최대 200개)".into()); }
+        let ids: Vec<String> = serde_json::from_value(problem["items"].clone()).map_err(|e| e.to_string())?;
+        if ids.iter().any(|id| !self.board.items.iter().any(|i| &i.id == id && i.status == "todo")) { return Err("이미 시작한 일은 기다리게 할 수 없어요".into()); }
+        let id = format!("contract-{}", now());
+        let item = board::Item { id: id.clone(), title: contract["title"].as_str().unwrap_or("").into(), goal: contract["goal"].as_str().unwrap_or("").into(), files: serde_json::from_value(contract["files"].clone()).unwrap_or_default(), tests: true, output: "정한 선언의 목록".into(), status: "todo".into(), ..Default::default() };
+        for other in self.board.items.iter_mut().filter(|i| ids.contains(&i.id)) { other.after.push(id.clone()); }
+        self.board.items.insert(0, item);
+        self.save_board()
+    }
+    pub fn decide(&mut self, id: &str) -> Result<(), String> {
+        let item = self.board.items.iter_mut().find(|i| i.id == id && i.status == "todo").ok_or("시작 전의 일이 없어요")?;
+        item.decision = false;
+        self.save_board()
+    }
+    /// Only after the user approved these ids in the system dialog.
+    pub fn clear_done(&mut self, root: &Path, ids: &[String]) -> Result<(), String> {
+        if self.root.as_deref() != Some(root) { return Err("폴더가 바뀌었어요. 정리하지 않았어요".into()); }
+        let next = board::without_items(self.board.clone(), ids, true)?;
+        let previous = std::mem::replace(&mut self.board, next);
+        if let Err(error) = self.save_board() { self.board = previous; return Err(error); }
+        self.error.clear();
+        self.together = None;
+        Ok(())
+    }
+    pub fn add_board(&mut self, title: String) -> Result<(), String> {
+        if self.board.items.len() >= 200 || title.trim().is_empty() {
+            return Err("할 일을 확인해 주세요 (최대 200개)".into());
+        }
+        let id = format!("native-{}", now());
+        self.board.items.push(board::Item {
+            id,
+            title: title.chars().take(100).collect(),
+            goal: title,
+            manual: "네이티브 변경 검토에서 사용자가 확인".into(),
+            status: "todo".into(),
+            ..Default::default()
+        });
+        self.save_board()
+    }
+    /// Sets what an item may touch. Only before it is handed out: the worker was told its range
+    /// then, and changing it afterwards would judge the work by a rule it was never given.
+    pub fn set_range(&mut self, id: &str, text: &str) -> Result<(), String> {
+        let files = parse_range(text)?;
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        // A range that names nothing in the folder would let every change count as outside it.
+        if let Some(missing) = files.iter().find(|f| !root.join(f).exists()) {
+            return Err(format!("'{missing}'이(가) 폴더에 없어요. 새로 만들 파일이면 그 파일이 들어갈 폴더를 적어 주세요"));
+        }
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        if item.status != "todo" {
+            return Err("넘기기 전의 일만 범위를 바꿀 수 있어요".into());
+        }
+        item.files = files;
+        self.save_board()
+    }
+    /// Keeps the folder's test command. **Called only after the user said yes in the system's own
+    /// dialog** (`Editor::settings_submit`); None turns tests off and needs no dialog.
+    pub fn set_test_command(&mut self, command: Option<&str>) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        pado_core::testrun::store(&*self.host, &root, command)?;
+        self.tests = pado_core::testrun::info(&*self.host, &root);
+        Ok(())
+    }
+    /// Whether an item is done only once the tests pass. Only before it is handed out.
+    pub fn toggle_tests(&mut self, id: &str) -> Result<(), String> {
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        if item.status != "todo" {
+            return Err("넘기기 전의 일만 바꿀 수 있어요".into());
+        }
+        item.tests = !item.tests;
+        self.save_board()
+    }
+    pub fn assign(&mut self, id: &str) -> Result<(), String> {
+        self.check_plan(Some(id.into()))
+    }
+    /// Works out who would get which of the board's waiting items if they were handed out now,
+    /// as many as can run side by side (`pado_core::dispatch::share`: one item to an agent, no
+    /// two that may touch the same files). Nothing starts: the result is shown, and
+    /// [`Self::share_start`] starts it when the user says so. Items with a session profile of
+    /// their own are left for the user to hand over, and so are those the plan check stops.
+    pub fn share_out(&mut self) -> Result<(), String> {
+        if self.share_pending || self.plan_pending {
+            return Err("계획을 검사하는 중이에요. 잠시 뒤 다시 눌러 주세요".into());
+        }
+        let root = self.root.clone().ok_or("폴더 없음")?;
+        let board = recast::<_, pado_board::Board>(&self.board)?;
+        let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
+        // The agent chosen for new tasks comes first: where the record knows no difference, it is
+        // the one that gets the work, as it did before work was shared out.
+        let mut agents: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        agents.sort_by_key(|id| *id != self.agent);
+        // Who stopped on what: what was seen while this window was open, and for an item still
+        // stopped from before, the agent of the work it was given to.
+        let mut failed = self.share_failed.clone();
+        for item in self.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work") {
+            if let Some(kind) = self.tasks.iter().find(|t| t["id"] == item.session.as_str()).and_then(|t| t["agent"]["kind"].as_str()) {
+                if !failed.iter().any(|(id, agent)| *id == item.id && agent == kind) {
+                    failed.push((item.id.clone(), kind.to_string()));
+                }
+            }
+        }
+        // Where an item an agent stopped on was being worked, and the folder as that work found
+        // it: what the agent changed before it stopped is still there for whoever takes it next.
+        let root_text = root.to_string_lossy().to_string();
+        let stopped_at: Vec<(String, String, String)> = self.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work").filter_map(|i| {
+            let task = self.tasks.iter().find(|t| t["id"] == i.session.as_str())?;
+            let snapshot = task["state"]["nativeSnapshot"].as_str()?;
+            Some((i.id.clone(), task_place(&*self.host, task, &root_text).ok()?, snapshot.to_string()))
+        }).collect();
+        // What is being worked on, with the agent that has it.
+        let going: Vec<(String, String, Vec<String>)> = self.board.items.iter().filter(|i| i.status == "doing" || i.status == "review").filter_map(|i| {
+            let kind = self.tasks.iter().find(|t| t["id"] == i.session.as_str()).and_then(|t| t["agent"]["kind"].as_str())?;
+            Some((i.id.clone(), kind.to_string(), i.files.clone()))
+        }).collect();
+        let record = self.dispatch.clone();
+        let (index, host) = (self.index.clone(), self.host.clone());
+        self.share_pending = true;
+        self.share = None;
+        std::thread::spawn(move || {
+            let result = index.with_index(&root, |index| -> Result<Value, String> {
+                let problems = pado_board::plan::check(&board, &pado_index::board::facts(index, &board));
+                // What could start: items waiting with nothing in their way, and items an agent
+                // stopped on with an error, which may go to another agent.
+                let waiting: Vec<&pado_board::Item> = board.items.iter().filter(|i| (i.status == pado_board::Status::Todo && pado_board::rules::is_ready(i, &board)) || (i.status == pado_board::Status::Blocked && i.stopped == Some(pado_board::Stage::Work))).collect();
+                let mut held: Vec<Value> = vec![];
+                let mut open = vec![];
+                for item in &waiting {
+                    if !item.profile.is_empty() {
+                        held.push(json!({"id": item.id, "why": "세션 프로필이 정해진 일이에요. 카드에서 직접 넘겨 주세요"}));
+                    } else if let Some(stop) = plan_stop(&problems, &item.id) {
+                        held.push(json!({"id": item.id, "why": stop}));
+                    } else {
+                        open.push(pado_core::dispatch::Open { id: &item.id, title: &item.title, files: &item.files });
+                    }
+                }
+                let busy: Vec<pado_core::dispatch::Busy> = going.iter().map(|(id, agent, files)| pado_core::dispatch::Busy { id, agent, files }).collect();
+                let shared = pado_core::dispatch::share_again(&record, &open, &busy, &agents, &failed)?;
+                let given: Vec<Value> = shared.given.iter().filter_map(|(id, agent)| {
+                    let item = board.item(id)?;
+                    // Files the agent that stopped left changed (the first twenty).
+                    let left: Vec<String> = stopped_at.iter().find(|(stopped, _, _)| stopped == id)
+                        .and_then(|(_, place, snapshot)| pado_core::checkpoint::diff(&*host, place, snapshot).ok())
+                        .map(|changes| changes.into_iter().take(20).map(|change| change.path).collect())
+                        .unwrap_or_default();
+                    Some(json!({"id": id, "agent": agent, "left": left, "code": pado_index::board::packet(index, &item.files, &format!("{} {}", item.title, item.goal))}))
+                }).collect();
+                held.extend(shared.held.iter().map(|(id, why)| json!({"id": id, "why": why})));
+                Ok(json!({"given": given, "held": held, "waiting": waiting.len()}))
+            }).and_then(|inner| inner);
+            host.emit("native-share", json!({"stamp": stamp, "result": result.as_ref().ok(), "error": result.as_ref().err()}));
+        });
+        Ok(())
+    }
+    /// Starts the sharing-out that was shown: each item goes to its agent as if handed over one
+    /// by one, with the board's own rules checked again for each. Returns how many started; what
+    /// could not start is said in `error` and stays on the board as it was.
+    pub fn share_start(&mut self) -> Result<usize, String> {
+        let share = self.share.take().ok_or("나눈 것이 없어요. 다시 나눠 주세요")?;
+        let stamp = self.root.as_ref().map(|root| format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap())).unwrap_or_default();
+        if stamp != share.stamp {
+            return Err("나누는 동안 작업판이 바뀌었어요. 다시 나눠 주세요".into());
+        }
+        let (mut started, mut failed) = (0, vec![]);
+        for (id, title, agent, code) in &share.given {
+            // An item an agent stopped on goes back to waiting first, as it was before it was
+            // handed over; if it cannot start after all it stays as it was.
+            let stopped = self.board.items.iter().find(|i| i.id == *id && i.status == "blocked").cloned();
+            if let Some(item) = self.board.items.iter_mut().find(|i| i.id == *id && i.status == "blocked") {
+                item.status = "todo".into();
+                item.session.clear();
+                item.reason.clear();
+                item.stopped.clear();
+            }
+            match self.assign_checked(id, code, Some(agent)) {
+                Ok(()) => started += 1,
+                Err(error) => {
+                    if let (Some(was), Some(item)) = (stopped, self.board.items.iter_mut().find(|i| i.id == *id)) {
+                        *item = was;
+                    }
+                    failed.push(format!("{title}: {error}"));
+                }
+            }
+        }
+        if !failed.is_empty() {
+            self.error = failed.join(" · ");
+        }
+        Ok(started)
+    }
+    /// `agent`: the agent to give it to instead of the one chosen for new tasks (a sharing-out
+    /// names one for each item); an item's own session profile still comes first.
+    pub(super) fn assign_checked(&mut self, id: &str, code: &str, agent: Option<&str>) -> Result<(), String> {
+        let b: pado_board::Board =
+            serde_json::from_value(serde_json::to_value(&self.board).unwrap())
+                .map_err(|e| e.to_string())?;
+        let f: pado_board::Flow = serde_json::from_value(serde_json::to_value(&self.flow).unwrap())
+            .map_err(|e| e.to_string())?;
+        let item = b.item(id).ok_or("할 일이 없어요")?;
+        if !item.profile.is_empty() {
+            let profile = self.profiles.iter().find(|p| p.id == item.profile).ok_or("이 일의 세션 프로필이 없어요. 프로필을 다시 골라 주세요")?;
+            native_profile(profile)?;
+        }
+        // A copy starts at the folder's latest commit. Work the board closed without committing
+        // would be missing from the next item's copy, so the board's items go to copies only
+        // while it commits what it closes.
+        let in_copy = if item.profile.is_empty() { self.copy_new } else { self.profiles.iter().any(|p| p.id == item.profile && p.place == "copy") };
+        if in_copy && !self.board.commit {
+            return Err("작업판의 일을 따로 복사본에서 하려면 설정에서 \"끝나면 그 일의 파일만 커밋\"을 켜 주세요. 복사본은 최근 커밋에서 시작해서, 커밋하지 않은 앞선 일의 결과를 보지 못해요.".into());
+        }
+        if !pado_board::rules::is_ready(item, &b) {
+            return Err("선행 작업이나 결정을 먼저 완료해 주세요".into());
+        }
+        if !pado_board::rules::clashes(item, &b).is_empty() {
+            return Err("진행 중인 일과 파일 범위가 겹쳐요".into());
+        }
+        if f.review_limit > 0
+            && b.items
+                .iter()
+                .filter(|i| i.status == pado_board::Status::Review)
+                .count()
+                >= f.review_limit as usize
+        {
+            self.note_hold();
+            let _ = self.save_board();
+            return Err(format!("확인을 기다리는 일이 {}개예요. 먼저 그것들을 확인해 주세요.", f.review_limit));
+        }
+        // What Pado read of the code beforehand goes with the item, so the worker starts from the
+        // right files instead of searching for them: its range's outlines, or with no range the
+        // route for the goal's words.
+        let prompt = pado_board::rules::brief(item, &b, &pado_board::rules::Bundle { code, ..Default::default() }, &f);
+        let title: String = item.title.chars().take(28).collect();
+        self.selected = None;
+        let previous = std::mem::replace(&mut self.profile, item.profile.clone());
+        // For this one start only: the user's choice for new tasks is put back, and not saved over.
+        let chosen = agent.map(|agent| std::mem::replace(&mut self.agent, agent.to_string()));
+        let sent = self.send(prompt);
+        self.profile = previous;
+        if let Some(chosen) = chosen {
+            self.agent = chosen;
+        }
+        sent?;
+        // The work is known by what it is for, not by the first words of Pado's own brief.
+        if let Some(task) = self.selected.clone().and_then(|id| self.tasks.iter_mut().find(|t| t["id"] == id.as_str())) {
+            task["title"] = json!(title);
+        }
+        let item = self.board.items.iter_mut().find(|i| i.id == id).unwrap();
+        item.session = self.selected.clone().unwrap();
+        item.status = "doing".into();
+        // When it was handed over: what other items did before this is not this one's doing.
+        item.updated = now();
+        self.save_board()
+    }
+    /// What to look at first about an item's work, and under it what was checked.
+    pub fn report(&self, id: &str) -> (Vec<String>, Vec<String>) {
+        let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return Default::default() };
+        let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return Default::default() };
+        let report = pado_board::review::report(&item, &flow, self.board.commit);
+        // Why it waits is already on the card as its reason.
+        (report.look.into_iter().filter(|(kind, _)| *kind != pado_board::review::Look::Why).map(|(_, text)| text).collect(), report.rest)
+    }
+    /// Goes to the work an item was done in and reads what it changed.
+    pub fn review_item(&mut self, id: &str) {
+        let Some(session) = self.board.items.iter().find(|i| i.id == id).map(|i| i.session.clone()).filter(|s| !s.is_empty()) else { return };
+        self.selected = Some(session);
+        self.request_review();
+    }
+    /// Keeps what happened to a piece of work a task's agent did, for the advice on who to give
+    /// work to (`pado_core::dispatch`). Kept on this computer only.
+    pub(super) fn note_outcome(&mut self, task_id: &str, title: &str, files: Vec<String>, good: bool, how: &str, bounces: u32, risks: u32) {
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return };
+        let Some(task) = self.tasks.iter().find(|t| t["id"] == task_id) else { return };
+        let agent = task["agent"]["kind"].as_str().unwrap_or("").to_string();
+        // The model the task ran on: its profile's, else the one chosen for the agent.
+        let model = task["state"]["profile"]["id"].as_str().and_then(|id| self.profiles.iter().find(|p| p.id == id)).and_then(|p| p.options.get("model").cloned()).or_else(|| self.agent_model.get(&agent).cloned()).unwrap_or_default();
+        let tokens = &task["state"]["tokens"];
+        let role = task["state"]["role"].as_str().unwrap_or("").to_string();
+        let outcome = pado_core::dispatch::Outcome { role, at: now(), agent, model, title: title.to_string(), files, good, how: how.to_string(), bounces, seconds: turn_seconds(task), tokens: tokens["input"].as_u64().unwrap_or(0) + tokens["output"].as_u64().unwrap_or(0), risks };
+        match pado_core::dispatch::record(&*self.host, &root, outcome.clone()) {
+            Ok(()) => {
+                // What the agent was seen to use also counts toward its limit, whatever the folder.
+                match pado_core::limits::note_use(&*self.host, &outcome.agent, outcome.at, outcome.tokens) {
+                    Ok(Some(used)) => self.limit_uses.push(used),
+                    Ok(None) => {}
+                    Err(error) => self.error = error,
+                }
+                self.dispatch.push(outcome);
+                let extra = self.dispatch.len().saturating_sub(pado_core::dispatch::KEEP);
+                self.dispatch.drain(..extra);
+            }
+            Err(error) => self.error = error,
+        }
+    }
+    /// What the user did with the work of a task given directly (not a board item's, not a
+    /// comparison's candidate: those are recorded where they are decided): brought in, or put
+    /// back, or thrown away. The plainest signal there is of whether the work was wanted.
+    pub(super) fn note_direct(&mut self, task_id: &str, good: bool, how: &str) {
+        let Some(task) = self.tasks.iter().find(|t| t["id"] == task_id) else { return };
+        if task["compare"]["group"].is_string() || self.board.items.iter().any(|i| i.session == task_id) {
+            return;
+        }
+        let title = task["title"].as_str().unwrap_or("").to_string();
+        let checks: Vec<&Value> = task["state"]["items"].as_array().into_iter().flatten().filter(|i| i["kind"] == "check").collect();
+        let files: Vec<String> = checks.last().and_then(|check| check["names"].as_array()).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+        let risks = checks.iter().flat_map(|check| check["findings"].as_array().into_iter().flatten()).filter(|f| matches!(f["level"].as_str(), Some("danger" | "warn"))).count() as u32;
+        self.note_outcome(task_id, &title, files, good, how, 0, risks);
+    }
+    /// Who the folder's record would give a new task to, when it says enough (no files to go
+    /// by: the plain count). The agent as it is called on screen, and good/seen.
+    pub fn advice_plain(&self) -> Option<(String, u32, u32)> {
+        let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        pado_core::dispatch::advise(&self.dispatch, "", &[], &candidates).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+    }
+    /// Who the folder's record would give a board item to, when it says enough: the agent as it
+    /// is called on screen, and how many of its pieces of work were taken as they came. Advice
+    /// only: the user's profile and choice decide.
+    pub fn advice_for(&self, id: &str) -> Option<(String, u32, u32)> {
+        let item = self.board.items.iter().find(|i| i.id == id && i.status == "todo")?;
+        let candidates: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
+        pado_core::dispatch::advise(&self.dispatch, &item.title, &item.files, &candidates).map(|a| (crate::acp::label(&a.agent), a.good, a.seen))
+    }
+    /// Keeps the record of a look the user took, the newest two hundred of them.
+    pub(super) fn note_review(&mut self, id: &str, sent_back: bool) {
+        let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
+        // The same look, as an outcome of having given this work to that agent.
+        let (session, title, files, bounces, risks) = (item.session.clone(), item.title.clone(), if item.changed.is_empty() { item.files.clone() } else { item.changed.clone() }, item.bounces, item.signals.len() as u32);
+        if !session.is_empty() {
+            self.note_outcome(&session, &title, files, !sent_back && bounces == 0, if sent_back { "sent-back" } else if bounces == 0 { "approved" } else { "approved-after-rework" }, bounces, risks);
+        }
+        let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
+        let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return };
+        self.board.reviews.push(review_record(&item, &flow, self.board.commit, sent_back, now()));
+        let extra = self.board.reviews.len().saturating_sub(pado_board::REVIEW_KEEP);
+        self.board.reviews.drain(..extra);
+    }
+    /// The review queue's limit held new work back: counted, at most once a minute.
+    pub(super) fn note_hold(&mut self) {
+        let now = now();
+        if now.saturating_sub(self.board.holds.last().copied().unwrap_or(0)) < 60_000 {
+            return;
+        }
+        self.board.holds.push(now);
+        let extra = self.board.holds.len().saturating_sub(pado_board::REVIEW_KEEP);
+        self.board.holds.drain(..extra);
+    }
+    /// How many items have finished work in the folder that hasn't been committed for them: what a
+    /// look at them together is about.
+    pub fn finished_together(&self) -> usize {
+        self.board.items.iter().filter(|i| (i.status == "review" || i.status == "done") && i.commit.is_empty() && !i.changed.is_empty()).count()
+    }
+    /// Looks at the finished work together. Each item was checked on its own, with the folder as
+    /// it was then; this finds the checks that later work made stale and, with `run_tests`, runs
+    /// the confirmed test command once over the folder as it stands now. On another thread.
+    pub fn check_together(&mut self, run_tests: bool) {
+        let (Some(root), Ok(board)) = (self.root.clone(), recast::<_, pado_board::Board>(&self.board)) else { return };
+        if self.checking_together {
+            return;
+        }
+        self.checking_together = true;
+        let (host, index) = (self.host.clone(), self.index.clone());
+        let mixed = self.board.items.iter().filter(|i| i.status == "doing").count();
+        std::thread::spawn(move || {
+            let root_text = root.to_string_lossy().to_string();
+            let ids: Vec<String> = board.items.iter().filter(|i| matches!(i.status, pado_board::Status::Review | pado_board::Status::Done)).map(|i| i.id.clone()).collect();
+            let stale: Vec<Value> = index
+                .with_index(&root, |index| ids.iter().filter_map(|id| Some(pado_index::board::stale(index, &board, id)).filter(|said| !said.is_empty()).map(|said| json!({"item": id, "said": said}))).collect())
+                .unwrap_or_default();
+            let tests = if !run_tests {
+                Value::Null
+            } else {
+                match pado_core::testrun::run(&*host, &root_text) {
+                    Ok(run) if run.timed_out => json!({"line": format!("테스트가 시간 안에 끝나지 않았어요 ({})", run.command), "failed": true}),
+                    Ok(run) if run.success => json!({"line": format!("테스트 통과 ({}, {}초)", run.command, run.seconds), "failed": false}),
+                    Ok(run) => json!({"line": format!("테스트 실패 ({})", run.command), "failed": true, "output": run.output.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>()}),
+                    Err(error) => json!({"line": error, "failed": true}),
+                }
+            };
+            host.emit("native-together", json!({"root": root_text, "stale": stale, "tests": tests, "mixed": mixed}));
+        });
+    }
+    /// The week's numbers, for the board: None when there is nothing to say yet.
+    pub fn tally(&self) -> Option<pado_board::review::Tally> {
+        let board = recast::<_, pado_board::Board>(&self.board).ok()?;
+        let tally = pado_board::review::tally(&board.reviews, &board.holds, now().saturating_sub(WEEK));
+        (tally.reviews > 0 || tally.holds > 0).then_some(tally)
+    }
+    pub fn approve(&mut self, id: &str) -> Result<(), String> {
+        if self.board.items.iter().find(|i| i.id == id).ok_or("할 일이 없어요")?.status != "review" {
+            return Err("확인 대기 중인 일만 완료할 수 있어요".into());
+        }
+        self.note_review(id, false);
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        item.status = "done".into();
+        item.reason = String::new();
+        item.checked = if item.checked.is_empty() { "사용자가 확인".into() } else { format!("{}, 사용자가 확인", item.checked) };
+        item.stopped = String::new();
+        item.signals.clear();
+        item.waiting = 0;
+        item.updated = now();
+        self.save_board()?;
+        if !self.close_item(id) {
+            self.hand_next();
+        }
+        Ok(())
+    }
+    /// The user looked and it isn't right: back to the session that did it, with what is wrong.
+    pub fn send_back(&mut self, id: &str, why: &str) -> Result<(), String> {
+        let why = why.trim();
+        if why.is_empty() {
+            return Err("무엇이 잘못됐는지 적어 주세요".into());
+        }
+        let item = self.board.items.iter().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        if item.status != "review" {
+            return Err("확인을 기다리는 일만 돌려보낼 수 있어요".into());
+        }
+        let session = item.session.clone();
+        if !self.tasks.iter().any(|t| t["id"] == session.as_str()) {
+            return Err("이 일을 맡았던 작업이 없어요".into());
+        }
+        if self.busy.contains_key(&session) {
+            return Err("그 작업의 에이전트가 아직 일하는 중이에요".into());
+        }
+        let text = format!("{} 사용자가 확인했는데 아직 끝나지 않았어요: {}\n고친 뒤 마지막 줄에 `결과: `를 다시 적어 주세요.", pado_board::rules::tag(id), why.chars().take(2000).collect::<String>());
+        self.note_review(id, true);
+        self.selected = Some(session);
+        self.send(text)?;
+        let item = self.board.items.iter_mut().find(|i| i.id == id).ok_or("할 일이 없어요")?;
+        item.status = "doing".into();
+        item.reason = String::new();
+        item.bounces = 0;
+        if item.stopped.is_empty() {
+            item.stopped = "manual".into();
+        }
+        item.waiting = 0;
+        item.updated = now();
+        self.save_board()
+    }
+    /// The flow's "다음 일 자동": when an item closes, the next ready one is handed out without
+    /// being asked. Not past the review queue's limit, and never an item that clashes with work
+    /// in progress. Here the next item gets a session of its own.
+    pub(super) fn hand_next(&mut self) {
+        if !self.flow.auto_next {
+            return;
+        }
+        let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) else { return };
+        if pado_board::rules::next_for(&board, None).is_none() {
+            return;
+        }
+        if pado_board::review::queue_full(&board, &flow) {
+            self.note_hold();
+            self.error = format!("확인을 기다리는 일이 {}개라서 다음 일을 자동으로 넘기지 않았어요. 확인한 뒤에 넘겨 주세요.", flow.review_limit);
+            let _ = self.save_board();
+            return;
+        }
+        // The free places are filled by the same sharing-out the board's button asks for: one
+        // item to an agent, nothing that may touch the files of work going on.
+        match self.share_out() {
+            Ok(()) => self.share_auto = true,
+            // One is being worked out already: that one will find this item too.
+            Err(_) => {}
+        }
+    }
+    /// Whether the next ready item is handed out when one closes. Turning it on has Pado do more
+    /// on its own: `confirmed` says the user has just agreed to that in the system's own dialog.
+    pub fn set_auto_next(&mut self, on: bool, confirmed: bool) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        let mut flow = board::board_load(&*self.host, &self.places, root.clone())?.flow;
+        flow.auto_next = on;
+        let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
+        self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
+        Ok(())
+    }
+    /// What follows an item's closing. Work done in the open folder is committed (when the board
+    /// asks for it). Work done in a copy is brought into the folder first, and the rest follows
+    /// when that has happened: true then.
+    pub(super) fn close_item(&mut self, id: &str) -> bool {
+        let session = self.board.items.iter().find(|i| i.id == id).map(|i| i.session.clone()).unwrap_or_default();
+        let in_copy = self.tasks.iter().any(|t| t["id"] == session.as_str() && t["worktree"]["state"] == "open");
+        if in_copy {
+            // With a confirmed test command, the work is first tried with the folder as it stands.
+            let tried = if self.tests.command.is_some() { self.try_copy(&session, id) } else { self.bring_copy(&session, Some(id)) };
+            match tried {
+                Ok(()) => return true,
+                Err(error) => self.copy_trouble(id, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}")),
+            }
+            return true;
+        }
+        self.commit_item(id);
+        false
+    }
+    /// Before a closed item's copy comes into the folder: its work is put together with the folder
+    /// as it stands in a checkout of its own, and the confirmed tests run there
+    /// (`pado_core::trial`). The answer comes back as an event; only work that passes is brought in.
+    pub(super) fn try_copy(&mut self, id: &str, item: &str) -> Result<(), String> {
+        if self.busy.contains_key(id) {
+            return Err("실행 중인 작업은 먼저 멈춰 주세요".into());
+        }
+        let (root, path, base, _) = self.copy_of(id)?;
+        self.patch_copy(id, json!({"state": "trying", "result": null}));
+        let (host, id, item) = (self.host.clone(), id.to_string(), item.to_string());
+        std::thread::spawn(move || {
+            let payload = match pado_core::trial::run(&*host, &root, &path, &base) {
+                Ok(trial) => json!({"task": id, "item": item, "trial": trial}),
+                Err(error) => json!({"task": id, "item": item, "error": error}),
+            };
+            host.emit("native-trial", payload);
+        });
+        Ok(())
+    }
+    /// What a trial found decides whether the closed item's work comes into the folder.
+    pub(super) fn tried_copy(&mut self, p: &Value) {
+        let (Some(id), Some(item)) = (p["task"].as_str().map(str::to_string), p["item"].as_str().map(str::to_string)) else { return };
+        self.patch_copy(&id, json!({"state": "open"}));
+        let trial = &p["trial"];
+        let names = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).take(20).collect::<Vec<_>>().join(", ");
+        let keep = "열린 폴더는 그대로예요. 돌려보내거나, 그래도 가져오려면 작업의 '원래 폴더로 가져오기'를 눌러 주세요.";
+        let test = &trial["test"];
+        let trouble = if let Some(error) = p["error"].as_str() {
+            Some(format!("열린 폴더와 합쳐 보지 못했어요: {}. {keep}", error.chars().take(300).collect::<String>()))
+        } else if trial["conflicts"].as_array().is_some_and(|c| !c.is_empty()) {
+            Some(format!("열린 폴더와 합치면 충돌이 생겨요: {}. {keep}", names(&trial["conflicts"])))
+        } else if test["timed_out"] == true {
+            Some(format!("열린 폴더와 합쳐 본 상태에서 테스트가 시간 안에 끝나지 않았어요 ({}). {keep}", test["command"].as_str().unwrap_or("")))
+        } else if test.is_object() && test["success"] != true {
+            let output = test["output"].as_str().unwrap_or("");
+            let tail: String = output.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+            Some(format!("열린 폴더와 합쳐 본 상태에서 테스트가 실패했어요 ({}). {keep}\n{tail}", test["command"].as_str().unwrap_or("")))
+        } else {
+            None
+        };
+        if let Some(why) = trouble {
+            self.copy_trouble(&item, why);
+            return;
+        }
+        if test.is_object() {
+            if let Some(i) = self.board.items.iter_mut().find(|i| i.id == item) {
+                let line = format!("합친 뒤 테스트 통과 ({}초)", test["seconds"].as_u64().unwrap_or(0));
+                i.checked = if i.checked.is_empty() { line } else { format!("{}, {line}", i.checked) };
+            }
+            if let Err(error) = self.save_board() {
+                self.error = error;
+            }
+        }
+        if let Err(error) = self.bring_copy(&id, Some(&item)) {
+            self.copy_trouble(&item, format!("복사본의 변경을 원래 폴더로 가져오지 못했어요: {error}"));
+        }
+    }
+    /// A closed item whose work could not be brought in whole waits for the user again.
+    pub(super) fn copy_trouble(&mut self, id: &str, why: String) {
+        if let Some(item) = self.board.items.iter_mut().find(|i| i.id == id) {
+            item.status = "review".into();
+            item.reason = why;
+            item.waiting = now();
+            item.updated = now();
+        }
+        if let Err(error) = self.save_board() {
+            self.error = error;
+        }
+    }
+    /// Commits a finished item's own files as one commit, when the folder's board asks for it.
+    /// On another thread: a repository's hooks can take a while. The answer comes back as an event.
+    pub(super) fn commit_item(&mut self, id: &str) {
+        let (Some(root), Some(item)) = (self.root.clone(), self.board.items.iter().find(|i| i.id == id)) else { return };
+        // Only files inside the folder; the rest were named by absolute path and aren't the project's.
+        let files: Vec<String> = item.changed.iter().filter(|f| !f.starts_with('/') && !f.contains(':')).cloned().collect();
+        if !self.board.commit || item.status != "done" || !item.commit.is_empty() || files.is_empty() {
+            return;
+        }
+        let (host, places, id, message) = (self.host.clone(), self.places.clone(), id.to_string(), format!("{} (Pado 작업판)", item.title));
+        std::thread::spawn(move || {
+            let root_text = root.to_string_lossy().to_string();
+            let done = board::board_commit(&*host, &places, root_text.clone(), files, message);
+            host.emit("native-committed", match done {
+                Ok(commit) => json!({"root": root_text, "item": id, "commit": commit}),
+                Err(error) => json!({"root": root_text, "item": id, "error": error}),
+            });
+        });
+    }
+    /// Whether a finished item's files are committed for it.
+    pub fn set_commit(&mut self, on: bool) -> Result<(), String> {
+        self.board.commit = on;
+        self.save_board()
+    }
+    /// Who reads a finished item's diff before it closes: "claude", "codex", or "" for nobody.
+    /// Turning it on or changing the reader checks more and needs no asking. Turning it off
+    /// checks less: `confirmed` says the user has just agreed to that in the system's own dialog.
+    pub fn set_cross_review(&mut self, reviewer: &str, confirmed: bool) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        // From what is stored, not from memory: only this one setting changes, so the dialog the
+        // user answered was about everything that is being loosened.
+        let mut flow = board::board_load(&*self.host, &self.places, root.clone())?.flow;
+        flow.cross_review = reviewer.into();
+        let saved = if confirmed { board::board_flow_set(&Confirmed(&*self.host), &self.places, root, flow)? } else { board::board_flow_set(&*self.host, &self.places, root, flow)? };
+        self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
+        Ok(())
+    }
+    pub(super) fn save_board(&self) -> Result<(), String> {
+        let root = self
+            .root
+            .as_ref()
+            .ok_or("폴더 없음")?
+            .to_string_lossy()
+            .to_string();
+        board::board_save(&*self.host, &self.places, root, self.board.clone())
+    }
+}
