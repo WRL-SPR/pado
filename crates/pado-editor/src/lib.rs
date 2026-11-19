@@ -3,10 +3,12 @@
 //! and sends it keystrokes; nothing here knows a window, a font or a toolkit, so every shell
 //! edits the same way and the rules can be tested without one.
 //!
-//! Written from the documentation of ropey and tree-sitter. No editor's source was read for it.
+//! Written from the documentation of ropey, tree-sitter and similar. No editor's source was read for it.
 pub mod buffer;
 pub mod edit;
 pub mod files;
+pub mod hunk;
+pub mod multibuffer;
 pub mod search;
 pub mod cursors;
 pub mod syntax;
@@ -14,5 +16,7 @@ pub mod workspace;
 
 pub use buffer::Buffer;
 pub use cursors::Sel;
+pub use hunk::{Hunk, Review};
+pub use multibuffer::{MultiBuffer, Source};
 pub use syntax::{Kind, Span, Syntax};
 pub use workspace::{Change, Row, Tabs, Tree};
