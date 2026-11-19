@@ -1472,6 +1472,7 @@
   "work.turn.tests_pass": "Tests passed ({v}, {v2})",
   "work.turn.tests_timeout": "The tests didn't finish in time ({v})",
   "work.turn.title": "Turn check · {files} file(s) changed{v}",
+  "work.turn.unsure": "Maybe another task's · {files} file(s) no agent said it wrote: {v}",
   "work.verdict.no_result": "The agent stopped without a `Result:` line. Look at the conversation and ask it to go on, or check it yourself.",
   "work.verdict.no_result_short": "No result line",
   "work.verdict.no_tests": "Caution: no tests found for the changed code: {shown}",

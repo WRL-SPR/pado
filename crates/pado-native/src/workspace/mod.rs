@@ -123,12 +123,16 @@ const CHECK_OUTPUT: usize = 2000;
 /// The look at what a turn changed, as the check item kept in the task (the shape the page's own
 /// check items have): how many files, the risk signals in them (pado-board's rules), and how the
 /// project's confirmed tests went. `None` when the turn changed nothing. Reads files and runs
-/// the tests: off the UI thread.
-fn turn_check(host: &dyn pado_core::Host, index: &pado_index::service::Service, root: &Path, place: &str, tree: &str) -> Option<Value> {
-    let changed = pado_core::checkpoint::diff(host, place, tree).ok()?;
-    if changed.is_empty() {
+/// the tests: off the UI thread. With `scope` (another task worked in the folder meanwhile), only
+/// what this turn's agent said it wrote is read; another task's changes are left out, and changes
+/// nobody named are listed apart as maybe another task's.
+fn turn_check(host: &dyn pado_core::Host, index: &pado_index::service::Service, root: &Path, place: &str, tree: &str, scope: Option<&pado_core::turnfiles::Scope>) -> Option<Value> {
+    let all = pado_core::checkpoint::diff(host, place, tree).ok()?;
+    let split = pado_core::turnfiles::split(all.iter().map(|c| c.path.as_str()), scope);
+    if split.own.is_empty() && split.unsure.is_empty() {
         return None;
     }
+    let changed: Vec<pado_core::checkpoint::FileChange> = all.into_iter().filter(|c| split.own.contains(&c.path)).collect();
     let looked = changed_texts(host, place, tree, &changed);
     // Who outside this turn's files stands on what it reshaped or removed (the open folder's index).
     let texts: Vec<(String, Option<String>, Option<String>)> = looked.iter().map(|f| (f.path.clone(), f.before.clone(), f.after.clone())).collect();
@@ -137,6 +141,10 @@ fn turn_check(host: &dyn pado_core::Host, index: &pado_index::service::Service, 
     findings.extend(impact.map(|text| json!({"level": "warn", "rule": "impact", "text": text.chars().take(400).collect::<String>()})));
     // `tree`: the folder as the turn found it, so a cross review asked for later reads the same change.
     let mut check = json!({"files": changed.len(), "names": changed.iter().take(5).map(|c| c.path.clone()).collect::<Vec<_>>(), "findings": findings, "tree": tree});
+    if !split.unsure.is_empty() {
+        check["unsure"] = json!(split.unsure.len());
+        check["unsureNames"] = json!(split.unsure.iter().take(5).collect::<Vec<_>>());
+    }
     // The command the user confirmed for this project, and no other; none confirmed, none run.
     match pado_core::testrun::run(host, place) {
         Ok(run) => check["test"] = json!({"state": "done", "command": run.command, "success": run.success, "seconds": run.seconds, "output": tail(&run.output, CHECK_OUTPUT), "timedOut": run.timed_out}),
@@ -236,6 +244,12 @@ pub fn check_lines(item: &Value) -> (&'static str, Vec<String>) {
     }
     if lines.len() == 1 {
         lines.push(i18n::t("work.turn.no_risk").into());
+    }
+    // Changed while another task worked in the same folder, by nobody who said so.
+    let unsure = item["unsure"].as_u64().unwrap_or(0);
+    if unsure > 0 {
+        let names: Vec<&str> = item["unsureNames"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        lines.push(i18n::tr!("work.turn.unsure", files = unsure, v = format!("{}{}", names.join(", "), if unsure as usize > names.len() { " …" } else { "" })));
     }
     match (item["review"]["state"].as_str(), item["review"]["reviewer"].as_str().map(|r| if r == "codex" { "Codex" } else { "Claude Code" })) {
         (Some("running"), Some(who)) => lines.push(i18n::tr!("work.turn.reviewing", who = who)),
@@ -624,6 +638,9 @@ pub struct Workspace {
     // 작업 공간 복구·알림·문맥 (W6): workspace/layout.rs, workspace/tasks.rs.
     /// Who read which file, and what another task changed in it since (`filenotify`), by task id.
     pub files: pado_core::filenotify::FileTracker,
+    /// The turns working in the open folder now and the files their agents said they wrote, so a
+    /// turn's check leaves out what another task changed meanwhile (`turnfiles`).
+    turn_files: pado_core::turnfiles::SharedTurns,
     /// The user's last edits and commands, put before a message when `recent_context` is on.
     pub activity: pado_core::activity::ActivityRing,
     /// Where the user is in the editor and what is wrong there, as the window last said.
@@ -1183,6 +1200,7 @@ impl Workspace {
             share_failed: vec![],
             multibuffer: None,
             files: Default::default(),
+            turn_files: Default::default(),
             activity: Default::default(),
             place: None,
             recent_context: true,
@@ -1933,5 +1951,54 @@ mod desktop_fetch_tests {
         // A redirect away from GitHub's download hosts is not followed.
         let away = serve(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/x.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
         assert!(super::fetch_release(&away).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shared_folder_tests {
+    use super::*;
+
+    /// Two tasks change different files of one folder at once: each turn's check names only the
+    /// files its own agent wrote, and a change nobody named is set apart as maybe another's.
+    #[test]
+    fn two_tasks_in_one_folder_do_not_mix_in_each_others_turn_check() {
+        let base = std::env::temp_dir().join(format!("pado-w11-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (folder, data) = (base.join("repo"), base.join("data"));
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("README.md"), "# 시험\n").unwrap();
+        std::fs::write(folder.join("src/calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        let host = pado_core::DirHost(data);
+        let index = pado_index::service::Service::start().unwrap();
+        let place = folder.to_string_lossy().to_string();
+        // Both turns start on the same folder.
+        let (tree_a, tree_b) = (pado_core::checkpoint::take(&host, &place).unwrap(), pado_core::checkpoint::take(&host, &place).unwrap());
+        let mut turns = pado_core::turnfiles::SharedTurns::default();
+        turns.start("a-1", "a");
+        turns.start("b-1", "b");
+        // a (Claude) writes the README, b (Codex) the code; a build step leaves a file nobody named.
+        std::fs::write(folder.join("README.md"), "# 시험\n\n사용법\n").unwrap();
+        std::fs::write(folder.join("src/calc.py"), "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n").unwrap();
+        std::fs::write(folder.join("out.txt"), "built\n").unwrap();
+        let claude = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": folder.join("README.md").to_string_lossy()}}]}});
+        let codex = json!({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": folder.join("src").join("calc.py").to_string_lossy(), "kind": "update"}], "status": "completed"}});
+        for (run, line) in [("a-1", &claude), ("b-1", &codex)] {
+            let named: Vec<String> = tasks::wrote_paths(line).iter().filter_map(|p| tasks::in_folder(&folder, p)).collect();
+            turns.wrote(run, &named);
+        }
+        let b = turns.end("b-1");
+        let check_b = turn_check(&host, &index, &folder, &place, &tree_b, b.as_ref()).unwrap();
+        assert_eq!((check_b["files"].as_u64(), check_b["names"].clone()), (Some(1), json!(["src/calc.py"])));
+        assert_eq!((check_b["unsure"].as_u64(), check_b["unsureNames"].clone()), (Some(1), json!(["out.txt"])));
+        let a = turns.end("a-1");
+        let check_a = turn_check(&host, &index, &folder, &place, &tree_a, a.as_ref()).unwrap();
+        assert_eq!(check_a["names"], json!(["README.md"]));
+        let lines = check_lines(&check_a).1;
+        assert_eq!(lines[0], "차례 검사 · 바뀐 파일 1개: README.md");
+        assert!(lines.iter().any(|l| l == "다른 작업일 수 있음 · 어느 에이전트도 썼다고 하지 않은 파일 1개: out.txt"), "{lines:?}");
+        // Alone in the folder, the same change is all the turn's own.
+        let alone = turn_check(&host, &index, &folder, &place, &tree_a, None).unwrap();
+        assert_eq!((alone["files"].as_u64(), alone.get("unsure")), (Some(3), None));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -42,6 +42,7 @@ pub mod taskstore;
 pub mod team_mcp;
 pub mod testrun;
 pub mod trial;
+pub mod turnfiles;
 pub mod url;
 pub mod worktree;
 

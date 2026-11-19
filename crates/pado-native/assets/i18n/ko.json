@@ -1472,6 +1472,7 @@
   "work.turn.tests_pass": "테스트 통과 ({v}, {v2})",
   "work.turn.tests_timeout": "테스트가 제시간에 끝나지 않았어요 ({v})",
   "work.turn.title": "차례 검사 · 바뀐 파일 {files}개{v}",
+  "work.turn.unsure": "다른 작업일 수 있음 · 어느 에이전트도 썼다고 하지 않은 파일 {files}개: {v}",
   "work.verdict.no_result": "에이전트가 `결과:` 줄 없이 멈췄어요. 대화를 보고 이어서 시키거나 직접 확인해 주세요.",
   "work.verdict.no_result_short": "결과 줄 없음",
   "work.verdict.no_tests": "주의: 바뀐 코드를 다루는 테스트를 찾지 못했어요: {shown}",

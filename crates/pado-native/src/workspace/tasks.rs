@@ -22,9 +22,29 @@ fn read_paths(message: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The files an agent's line says it wrote (Claude's Edit and Write, Codex's file changes), as
+/// it named them: what its turn's check is about when another task shares the folder (`turnfiles`).
+pub(super) fn wrote_paths(message: &Value) -> Vec<String> {
+    if message["type"] == "assistant" {
+        return message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use" && matches!(b["name"].as_str(), Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit")))
+            .filter_map(|b| ["file_path", "notebook_path"].into_iter().find_map(|k| b["input"][k].as_str()))
+            .take(20)
+            .map(String::from)
+            .collect();
+    }
+    if matches!(message["type"].as_str(), Some("item.started" | "item.completed")) && message["item"]["type"] == "file_change" {
+        return message["item"]["changes"].as_array().into_iter().flatten().filter_map(|c| c["path"].as_str()).take(50).map(String::from).collect();
+    }
+    vec![]
+}
+
 /// A path an agent named, as the open folder's files are named in `filenotify`: relative, with
 /// forward slashes. None for one outside the folder.
-fn in_folder(root: &Path, path: &str) -> Option<String> {
+pub(super) fn in_folder(root: &Path, path: &str) -> Option<String> {
     let p = Path::new(path);
     let rel = if p.is_absolute() { p.strip_prefix(root).ok()?.to_path_buf() } else { p.to_path_buf() };
     let rel = rel.to_string_lossy().replace('\\', "/");
@@ -358,6 +378,10 @@ impl Workspace {
         let prompt = [notices, recent, prompt].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
         self.busy.insert(id.clone(), run.clone());
         self.runs.insert(run.clone(), (id.clone(), kind.clone()));
+        // Work in the open folder itself shares it with any other task working there now.
+        if !new_copy && place == root {
+            self.turn_files.start(&run, &id);
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
         self.cancelled.insert(run.clone(), cancelled.clone());
         self.error.clear();
@@ -1601,6 +1625,11 @@ impl Workspace {
                                     }
                                 }
                             }
+                            Step::Wrote(paths) => {
+                                if let Some(root) = self.root.as_deref() {
+                                    self.turn_files.wrote(run, &paths.iter().filter_map(|p| in_folder(root, p)).collect::<Vec<_>>());
+                                }
+                            }
                             Step::Ask(mut ask) => {
                                 ask["run"] = json!(run);
                                 // When it was asked: the wait for an answer is the user's time, not the agent's.
@@ -1680,6 +1709,9 @@ impl Workspace {
                         self.files.record_read(&id, &rel);
                     }
                 }
+                if let Some(root) = self.root.as_deref() {
+                    self.turn_files.wrote(run, &wrote_paths(&message).iter().filter_map(|p| in_folder(root, p)).collect::<Vec<_>>());
+                }
                 // What the turn cost, as each agent reports it at the end of a turn.
                 if (kind == "claude" && message["type"] == "result") || (kind == "codex" && message["type"] == "turn.completed") {
                     add_usage(task, &message["usage"]);
@@ -1693,6 +1725,8 @@ impl Workspace {
                 self.runs.remove(run);
                 let stopped = self.cancelled.remove(run).is_some_and(|c| c.load(Ordering::Relaxed));
                 let snapshot = self.snapshots.remove(run).or_else(|| task["state"]["nativeSnapshot"].as_str().map(String::from));
+                // Another task worked in the same folder meanwhile: what changed is split by who said they wrote it.
+                let scope = self.turn_files.end(run);
                 self.permissions.retain(|p| p["run"] != run);
                 if self.pending.as_ref().is_some_and(|p| p["run"] == run) {
                     self.pending = self.permissions.pop_front();
@@ -1771,10 +1805,13 @@ impl Workspace {
                     // tasks that read them (`filenotify`).
                     let shared = place == root.to_string_lossy();
                     let before = snapshot.clone();
+                    let scope = scope.clone();
                     std::thread::spawn(move || {
                         if let Ok(tree) = pado_core::checkpoint::take(&*host, &place) {
                             if let (true, Some(before)) = (shared, before) {
-                                let files: Vec<String> = pado_core::checkpoint::between(&*host, &place, &before, &tree).unwrap_or_default().into_iter().map(|c| c.path).collect();
+                                let changed = pado_core::checkpoint::between(&*host, &place, &before, &tree).unwrap_or_default();
+                                // Sharing the folder, only what this task's agent said it wrote is told as its.
+                                let files = pado_core::turnfiles::split(changed.iter().map(|c| c.path.as_str()), scope.as_ref()).own;
                                 if !files.is_empty() {
                                     host.emit("native-files-written", json!({"task": task_id, "files": files}));
                                 }
@@ -1788,9 +1825,9 @@ impl Workspace {
                 if !failed && !stopped && !waiting && !self.board.items.iter().any(|i| i.session == id) {
                     if let (Some(root), Some(tree)) = (self.root.clone(), snapshot.clone()) {
                         let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
-                        let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
+                        let (host, index, task_id, scope) = (self.host.clone(), self.index.clone(), id.clone(), scope.clone());
                         std::thread::spawn(move || {
-                            if let Some(check) = turn_check(&*host, &index, &root, &place, &tree) {
+                            if let Some(check) = turn_check(&*host, &index, &root, &place, &tree, scope.as_ref()) {
                                 host.emit("native-turn-check", json!({"task": task_id, "check": check}));
                             }
                         });
@@ -1803,6 +1840,7 @@ impl Workspace {
                         let (host, index, task_id) = (self.host.clone(), self.index.clone(), id.clone());
                         let board = recast::<_, pado_board::Board>(&self.board).ok();
                         let want_diff = !self.flow.cross_review.is_empty();
+                        let scope = scope.clone();
                         std::thread::spawn(move || {
                             let root_text = root.to_string_lossy().to_string();
                             let place_text = place.to_string_lossy().to_string();
@@ -1821,7 +1859,10 @@ impl Workspace {
                                 }
                             };
                             let changed = match snapshot {
-                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &place_text, &snapshot).map(|c| c.into_iter().take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()),
+                                // Sharing the folder, what another task's agent said it wrote is not this work's.
+                                Some(snapshot) => pado_core::checkpoint::diff(&*host, &place_text, &snapshot).map(|c| {
+                                    c.into_iter().filter(|c| !scope.as_ref().is_some_and(|s| s.is_other(&c.path))).take(500).map(|c| (c.path, c.status)).collect::<Vec<_>>()
+                                }),
                                 None => Err(i18n::t("work.tasks.no_start_record").into()),
                             };
                             let before_tree = snapshot_for_read.clone();
@@ -1907,5 +1948,19 @@ mod tests {
         assert_eq!(in_folder(root, "src/b").as_deref(), Some("src/b"));
         assert_eq!(in_folder(root, "D:\\q\\c.rs"), None);
         assert_eq!(in_folder(root, "../c.rs"), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_files_an_agent_wrote_are_named_from_claude_and_codex_lines() {
+        let claude = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "a.rs"}},
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": "C:\\p\\b.rs"}},
+            {"type": "tool_use", "name": "Write", "input": {"file_path": "c.rs"}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "rm d.rs"}},
+        ]}});
+        assert_eq!(wrote_paths(&claude), ["C:\\p\\b.rs", "c.rs"]);
+        let codex = json!({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "/p/x.py", "kind": "update"}, {"path": "/p/y.py", "kind": "add"}]}});
+        assert_eq!(wrote_paths(&codex), ["/p/x.py", "/p/y.py"]);
+        assert!(wrote_paths(&json!({"type": "item.completed", "item": {"type": "command_execution", "command": "touch z"}})).is_empty());
     }
 }

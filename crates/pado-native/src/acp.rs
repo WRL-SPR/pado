@@ -102,6 +102,9 @@ pub enum Step {
     Tool(String),
     /// Files it read, as it named them: a task told later when another changes one (`filenotify`).
     Read(Vec<String>),
+    /// Files it changes, as it named them: what its turn's check is about when another task
+    /// shares the folder (`turnfiles`).
+    Wrote(Vec<String>),
     /// A question for the user: {request_id, tool, input, acp: the options it offers}.
     Ask(Value),
     /// The conversation's id, to reopen it next turn.
@@ -111,6 +114,15 @@ pub enum Step {
     /// The turn is over: why it stopped, and what it used.
     Done { stop: String, usage: Value },
     Failed(String),
+}
+
+/// The files an edit, delete or move call names.
+fn wrote(update: &Value) -> Option<Step> {
+    if !matches!(update["kind"].as_str(), Some("edit" | "delete" | "move")) {
+        return None;
+    }
+    let paths: Vec<String> = update["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).take(20).map(String::from).collect();
+    (!paths.is_empty()).then_some(Step::Wrote(paths))
 }
 
 /// The first line: who we are. Files are the agent's own to read and write (in its folder).
@@ -283,8 +295,11 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
                 if !read.is_empty() {
                     steps.push(Step::Read(read));
                 }
+                steps.extend(wrote(update));
                 steps
             }
+            // Where an edit lands may be said only once it is under way.
+            Some("tool_call_update") => wrote(update).into_iter().collect(),
             _ => vec![],
         };
     }
@@ -371,6 +386,12 @@ mod tests {
         // A read that names its file says which, for the notice when another task changes it.
         let read = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "b 읽기", "kind": "read", "locations": [{"path": "C:/p/src/b.ts", "line": 3}]}}});
         assert_eq!(step(&mut run, &read), [Step::Tool("b 읽기".into()), Step::Read(vec!["C:/p/src/b.ts".into()])]);
+        // An edit names what it changes, at once or once it is under way.
+        let edit = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "a 고치기", "kind": "edit", "locations": [{"path": "C:/p/src/a.ts"}]}}});
+        assert_eq!(step(&mut run, &edit), [Step::Tool("a 고치기".into()), Step::Wrote(vec!["C:/p/src/a.ts".into()])]);
+        let later = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "kind": "delete", "locations": [{"path": "C:/p/old.ts"}]}}});
+        assert_eq!(step(&mut run, &later), [Step::Wrote(vec!["C:/p/old.ts".into()])]);
+        assert!(step(&mut run, &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "status": "completed"}}})).is_empty());
         // The turn ends.
         let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 5}}}));
         assert!(run.done && matches!(&steps[0], Step::Done { stop, .. } if stop == "end_turn"));
