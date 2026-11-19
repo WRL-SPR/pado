@@ -159,15 +159,17 @@ fn mark(s: &str) -> &str {
     s.strip_prefix("**").or_else(|| s.strip_prefix('`')).unwrap_or(s)
 }
 
-/// `결과: …` or `막힘: …` at the start of a line, after an optional list bullet and emphasis:
-/// whether it is a result, and the text after the colon.
+/// `결과: …` or `막힘: …` (or `Result: …` / `Blocked: …`, when the board speaks English) at the
+/// start of a line, after an optional list bullet and emphasis: whether it is a result, and the
+/// text after the colon.
 fn closing(line: &str, bullet: bool) -> Option<(bool, &str)> {
     let mut s = line.trim_start();
     if bullet {
         s = s.strip_prefix(['-', '*', '>'])?.trim_start();
     }
     s = mark(s);
-    let (done, rest) = match (s.strip_prefix("결과"), s.strip_prefix("막힘")) {
+    let word = |words: [&str; 2]| words.iter().find_map(|w| strip_word(s, w));
+    let (done, rest) = match (word(["결과", "Result"]), word(["막힘", "Blocked"])) {
         (Some(rest), _) => (true, rest),
         (_, Some(rest)) => (false, rest),
         _ => return None,
@@ -176,7 +178,14 @@ fn closing(line: &str, bullet: bool) -> Option<(bool, &str)> {
     Some((done, rest.strip_prefix([':', '：'])?.trim_start()))
 }
 
-/// The worker's closing line, if its answer has one: the last `결과:` or `막힘:` line and what follows it.
+/// `s` after `word`, whatever its case for an English one: `RESULT:` is still the closing line.
+fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let head = s.get(..word.len())?;
+    head.eq_ignore_ascii_case(word).then(|| &s[word.len()..])
+}
+
+/// The worker's closing line, if its answer has one: the last `결과:` or `막힘:` (`Result:` or
+/// `Blocked:`) line and what follows it.
 pub fn parse_reply(text: &str) -> Option<Reply> {
     let lines: Vec<&str> = text.lines().collect();
     for i in (0..lines.len()).rev() {
@@ -529,6 +538,19 @@ mod tests {
         assert_eq!(parse_reply("결과：전각 쌍점"), Some(done("전각 쌍점")));
         assert_eq!(parse_reply("테스트 결과는 좋아요. 계속할까요?"), None);
         assert_eq!(parse_reply("결과:"), None);
+    }
+
+    #[test]
+    fn an_english_closing_line_is_read_the_same_way() {
+        assert_eq!(parse_reply("Done.\n\nResult: changed two login functions"), Some(done("changed two login functions")));
+        assert_eq!(parse_reply("- **Result**: a\n  b"), Some(done("a b")));
+        assert_eq!(parse_reply("Result: first\r\nthen\r\nBlocked: no permission"), Some(Reply::Blocked("no permission".into())));
+        assert_eq!(parse_reply("result: lower case"), Some(done("lower case")));
+        // Either language closes either kind of answer, so a board can switch mid-task.
+        assert_eq!(parse_reply("결과: 처음\nBlocked: 권한이 없어요"), Some(Reply::Blocked("권한이 없어요".into())));
+        assert_eq!(parse_reply("The test results look good. Shall I go on?"), None);
+        assert_eq!(parse_reply("Results: not the word"), None);
+        assert_eq!(parse_reply("Blocked:"), None);
     }
 
     #[test]
