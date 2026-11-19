@@ -21,6 +21,8 @@ pub fn dispatch() -> bool {
     if matches!(std::env::args().nth(1).as_deref(),Some("--verify-native"|"--verify-agent")) {
         let with_agent=std::env::args().nth(1).as_deref()==Some("--verify-agent");
         let root=std::env::args_os().nth(2).map(PathBuf::from).expect("검증할 폴더를 지정해 주세요");
+        // What the check starts ends with it, however it was left: its caller waits for all of it.
+        if let Err(error)=pado_core::proc::end_with_this_process(){eprintln!("{error}");}
         let result=workspace::verify(root,with_agent);
         match result{Ok(value)=>println!("{value}"),Err(error)=>{eprintln!("{error}");std::process::exit(1);}}
         return true;

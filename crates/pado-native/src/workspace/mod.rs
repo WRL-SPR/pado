@@ -1567,7 +1567,7 @@ pub fn verify(root: PathBuf, with_agent: bool) -> Result<Value, String> {
             .and_then(|i| i["text"].as_str())
             .ok_or(i18n::t("work.verify.no_answer"))?;
         return Ok(
-            json!({"stored_tasks_loaded":tasks,"board_items_loaded":items,"graph_nodes":w.chart["nodes"].as_array().map(Vec::len),"agent_reply":reply,"gui_verified":false}),
+            json!({"stored_tasks_loaded":tasks,"board_items_loaded":items,"graph_nodes":w.chart["nodes"].as_array().map(Vec::len),"agent_reply":reply,"processes_left":pado_core::proc::still_running(),"gui_verified":false}),
         );
     }
     Ok(
