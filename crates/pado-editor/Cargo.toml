@@ -9,6 +9,8 @@ edition = "2024"
 [dependencies]
 ropey = "1"
 regex = "1"
+# Line diffs for reviewing changes, hunk by hunk. Apache-2.0.
+similar = "2"
 tree-sitter = "0.27.2"
 # The grammars live in one place, so the app carries each once.
 pado-index = { path = "../pado-index" }
