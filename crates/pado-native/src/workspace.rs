@@ -2882,6 +2882,41 @@ impl Workspace {
             self.error = error;
         }
     }
+    /// Steps through ready providers in the model picker (`delta` = -1 or +1).
+    pub fn step_picker_agent(&mut self, delta: isize) {
+        let ready: Vec<String> = self.installed.iter().filter(|(_, ok)| *ok).map(|(id, _)| id.clone()).collect();
+        if ready.is_empty() {
+            return;
+        }
+        let cur = ready.iter().position(|id| id == &self.agent).unwrap_or(0) as isize;
+        let next = &ready[(cur + delta).rem_euclid(ready.len() as isize) as usize];
+        self.choose_agent(next);
+    }
+    /// Steps through models (or Codex effort levels) for the active provider in the model picker.
+    pub fn step_picker_model(&mut self, delta: isize) {
+        if self.agent == "codex" {
+            let levels = ["", "low", "medium", "high"];
+            let cur_val = self.agent_effort.get("codex").map(String::as_str).unwrap_or("");
+            let cur = levels.iter().position(|&v| v == cur_val).unwrap_or(0) as isize;
+            let next = levels[(cur + delta).rem_euclid(levels.len() as isize) as usize];
+            self.choose_effort("codex", next);
+            return;
+        }
+        let mut choices: Vec<String> = vec![String::new()];
+        if self.agent == "claude" {
+            choices.extend(["opus", "sonnet", "haiku"].map(str::to_string));
+        } else if let Some(list) = self.agent_models.get(&self.agent) {
+            choices.extend(list.iter().map(|(id, _)| id.clone()));
+        }
+        if choices.len() <= 1 {
+            return;
+        }
+        let cur_val = self.agent_model.get(&self.agent).map(String::as_str).unwrap_or("");
+        let cur = choices.iter().position(|v| v == cur_val).unwrap_or(0) as isize;
+        let next = choices[(cur + delta).rem_euclid(choices.len() as isize) as usize].clone();
+        let kind = self.agent.clone();
+        self.choose_model(&kind, &next);
+    }
     /// Chooses the agent new tasks start with, and keeps the choice for the next run.
     pub fn choose_agent(&mut self, kind: &str) {
         self.agent = kind.to_string();

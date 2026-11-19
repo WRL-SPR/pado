@@ -172,9 +172,9 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
         .text_color(c(p.accent_fg))
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .hover(move |s| s.bg(c(p.accent_hover)))
+        .hover(move |s| s.bg(c(p.accent_hover)).shadow_sm())
         .focus(move |s| s.border_color(c(p.fg)))
-        .active(|s| s.opacity(0.86))
+        .active(move |s| s.bg(c(p.accent)).opacity(0.86))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
@@ -197,7 +197,7 @@ pub fn secondary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> St
         .text_size(px(12.5))
         .hover(move |s| s.bg(c(p.hover)).border_color(c(p.line_strong)).text_color(c(p.fg)))
         .focus(move |s| s.border_color(c(p.accent)))
-        .active(move |s| s.bg(c(p.sunken)))
+        .active(move |s| s.bg(c(p.sunken)).border_color(c(p.line_strong)).text_color(c(p.fg2)))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
@@ -219,7 +219,7 @@ pub fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statef
         .text_size(px(12.5))
         .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
         .focus(move |s| s.border_color(c(p.line_strong)))
-        .active(move |s| s.bg(c(p.raised)))
+        .active(move |s| s.bg(c(p.sunken)).text_color(c(p.fg)))
         .cursor(CursorStyle::PointingHand)
         .child(label.into())
 }
@@ -269,7 +269,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, size: f32, on: 
         .when(on, |v| v.bg(c(p.raised)))
         .hover(move |s| s.bg(c(p.hover)))
         .focus(move |s| s.border_color(c(p.line_strong)))
-        .active(move |s| s.bg(c(p.raised)))
+        .active(move |s| s.bg(c(p.sunken)))
         .cursor(CursorStyle::PointingHand)
         .child(icon(name, size, if on { p.fg } else { p.fg3 }).group_hover("icon-button", move |s| s.text_color(c(p.fg))))
 }
@@ -277,8 +277,9 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, size: f32, on: 
 /// reads at a glance without a colour of its own.
 pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     let p = pal();
+    let id: ElementId = id.into();
     div()
-        .id(id)
+        .id(id.clone())
         .w(px(36.))
         .h(px(22.))
         .flex_none()
@@ -289,8 +290,8 @@ pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .bg(c(if on { p.accent } else { p.sunken }))
         .hover(|s| s.opacity(0.92))
         .focus(move |s| s.border_color(c(p.fg)))
+        .active(|s| s.opacity(0.84))
         .cursor(CursorStyle::PointingHand)
-        .active(|s| s.opacity(0.85))
         .child(
             div()
                 .absolute()
@@ -301,8 +302,8 @@ pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
                 .bg(c(if on { p.accent_fg } else { p.fg3 }))
                 .shadow_sm()
                 .with_animation(
-                    ("switch-knob", on as usize),
-                    Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_in_out),
+                    SharedString::from(format!("switch-{id:?}-{}", on as usize)),
+                    Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_in_out),
                     move |el, delta| {
                         let x = if on { 2. + 14. * delta } else { 16. - 14. * delta };
                         el.left(px(x))
@@ -352,29 +353,32 @@ pub fn icon_segment(id: impl Into<ElementId>, name: &'static str, on: bool) -> S
         .border_1()
         .border_color(c(if on { p.line_strong } else { 0x00000000 }))
         .when(on, |v| v.bg(c(p.raised)).shadow_sm())
-        .when(!on, |v| v.hover(move |s| s.bg(c(p.hover))).active(move |s| s.bg(c(p.raised))))
+        .when(!on, |v| v.hover(move |s| s.bg(c(p.hover))).active(move |s| s.bg(c(p.sunken))))
         .cursor(CursorStyle::PointingHand)
         .child(icon(name, 16., if on { p.fg } else { p.fg3 }).group_hover("icon-segment", move |s| s.text_color(c(p.fg))))
 }
-/// One of a row of tabs under a panel's title: the chosen one has a line under it, drawn over the
-/// row's own line so the two meet without a gap.
-pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+/// One end of a joined Apple-style stepper (− / value / +).
+pub fn stepper_btn(id: impl Into<ElementId>, symbol: &'static str, enabled: bool) -> Stateful<Div> {
     let p = pal();
-    div()
+    let base = div()
         .id(id)
-        .h(px(34.))
-        .px(px(12.))
-        .mb(px(-1.))
+        .w(px(28.))
+        .h(px(24.))
         .flex()
         .items_center()
-        .border_b_2()
-        .border_color(c(if on { p.accent } else { 0x00000000 }))
-        .text_size(px(12.5))
-        .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-        .text_color(c(if on { p.fg } else { p.fg3 }))
-        .when(!on, |v| v.hover(move |s| s.text_color(c(p.fg2))).active(move |s| s.text_color(c(p.fg))))
-        .cursor(CursorStyle::PointingHand)
-        .child(label.into())
+        .justify_center()
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c(if enabled { p.fg2 } else { p.fg4 }));
+    if enabled {
+        base.hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
+            .active(move |s| s.bg(c(p.sunken)))
+            .cursor(CursorStyle::PointingHand)
+            .child(symbol)
+    } else {
+        disabled(base).child(symbol)
+    }
 }
 /// Monochrome provider icon without a surrounding tile, for compact inline controls.
 pub fn provider_icon(kind: &str, size: f32, color: u32) -> AnyElement {
@@ -448,6 +452,8 @@ pub fn picker_row_with(id: impl Into<ElementId>, name: impl Into<SharedString>, 
         .items_center()
         .gap(px(8.))
         .rounded(px(10.))
+        .border_1()
+        .border_color(c(if on { p.line } else { 0x00000000 }))
         .text_size(px(12.5))
         .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
         .text_color(c(if on { p.fg } else { p.fg2 }))
@@ -455,7 +461,7 @@ pub fn picker_row_with(id: impl Into<ElementId>, name: impl Into<SharedString>, 
         .when(!on, |v| v.hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).active(move |s| s.bg(c(p.panel))))
         .cursor(CursorStyle::PointingHand)
         .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(name.into()))
-        .when(!detail.is_empty(), |v| v.child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(p.fg3)).whitespace_nowrap().child(detail.clone())))
+        .when(!detail.is_empty(), |v| v.child(div().flex_none().font(font(MONO)).text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(p.fg3)).whitespace_nowrap().child(detail.clone())))
         .child(div().w(px(14.)).flex_none().when(on, |v| v.child(icon("check", 14., p.fg))))
 }
 /// A small rounded label saying what state something is in.

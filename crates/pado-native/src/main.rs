@@ -44,7 +44,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
     ]
 );
 
@@ -162,9 +162,6 @@ struct Editor {
     structure_view: bool,
     chat_options: bool,
     panel_width: f32,
-    mode_pill_from: f32,
-    mode_pill_to: f32,
-    mode_pill_at: Option<Instant>,
     /// Which of the two is being dragged: 1 the tree, 2 the work panel.
     resizing: u8,
     /// The scroll bar of the editor is being dragged.
@@ -225,15 +222,14 @@ impl Editor {
             }
         })
         .detach();
-        // Smooth 30fps animation only while an agent/measurement runs or the mode pill is sliding.
+        // Smooth 30fps animation only while an agent/measurement runs.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(33)).await;
                 if this
                     .update(cx, |editor, cx| {
                         let busy_anim = editor.workspace.as_ref().is_some_and(|w| !w.busy.is_empty() || w.measuring || w.checking_together);
-                        let pill_anim = editor.mode_pill_at.is_some();
-                        if busy_anim || pill_anim {
+                        if busy_anim {
                             cx.notify();
                         }
                     })
@@ -296,9 +292,6 @@ impl Editor {
             structure_view: true,
             chat_options: false,
             panel_width: 320.,
-            mode_pill_from: 1.,
-            mode_pill_to: 1.,
-            mode_pill_at: None,
             resizing: 0,
             scrolling: false,
             chat_scroll: gpui::ScrollHandle::new(),
@@ -1331,7 +1324,18 @@ impl Editor {
     }
 
     fn one_cursor(&mut self, _: &OneCursor, _: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.as_mut().is_some_and(|w| {let was=w.typing;w.typing=false;if w.ranging.take().is_some(){w.input=None;}was}) { return cx.notify(); }
+        if self.workspace.as_mut().is_some_and(|w| {
+            let was_picking = w.picking;
+            w.picking = false;
+            let was_typing = w.typing;
+            w.typing = false;
+            if w.ranging.take().is_some() {
+                w.input = None;
+            }
+            was_picking || was_typing
+        }) {
+            return cx.notify();
+        }
         if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() {
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
             self.note = "AI 제안을 취소했어요".into(); return cx.notify();
@@ -1767,6 +1771,35 @@ impl Editor {
             w.typing = true;
             w.input.get_or_insert_with(ai::Prompt::chat);
             window.focus(&self.native_input_focus);
+        }
+        cx.notify();
+    }
+    /// Ctrl+/: toggle the agent/model/effort sheet right above the composer.
+    fn toggle_model_picker(&mut self, _: &ToggleModelPicker, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        if let Some(w) = self.workspace.as_mut() {
+            if !w.open || w.view != workspace::View::Tasks {
+                w.open = true;
+                w.view = workspace::View::Tasks;
+                w.picking = true;
+            } else {
+                w.picking = !w.picking;
+            }
+            if w.picking {
+                w.typing = false;
+            }
+            window.focus(&self.native_input_focus);
+        }
+        cx.notify();
+    }
+    /// Ctrl+,: toggle the native settings panel.
+    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        if let Some(w) = self.workspace.as_mut() {
+            w.open = !(w.open && w.view == workspace::View::Settings);
+            w.view = workspace::View::Settings;
+            w.picking = false;
+            w.typing = false;
         }
         cx.notify();
     }
@@ -2410,82 +2443,7 @@ impl Render for Editor {
                 .tooltip(ui::tip("폴더 열기"))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child({
-                let target_idx = self.workspace.as_ref().map_or(0.0f32, |w| {
-                    if !w.open { 0.0 } else if w.view == workspace::View::Board { 2.0 } else { 1.0 }
-                });
-                let now_pos = if let Some(started) = self.mode_pill_at {
-                    let raw = (started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
-                    let eased = 1.0 - (1.0 - raw).powi(3);
-                    let pos = self.mode_pill_from + (self.mode_pill_to - self.mode_pill_from) * eased;
-                    if raw >= 1.0 {
-                        self.mode_pill_from = self.mode_pill_to;
-                        self.mode_pill_at = None;
-                    }
-                    pos
-                } else {
-                    self.mode_pill_to
-                };
-                if (self.mode_pill_to - target_idx).abs() > f32::EPSILON {
-                    self.mode_pill_from = now_pos;
-                    self.mode_pill_to = target_idx;
-                    self.mode_pill_at = Some(Instant::now());
-                }
-                let pill_x = if let Some(started) = self.mode_pill_at {
-                    let raw = (started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
-                    let eased = 1.0 - (1.0 - raw).powi(3);
-                    self.mode_pill_from + (self.mode_pill_to - self.mode_pill_from) * eased
-                } else {
-                    self.mode_pill_to
-                };
-                let tab_w = 34.0f32;
-                ui::segmented()
-                    .relative()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(3.))
-                            .left(px(3. + pill_x * tab_w))
-                            .w(px(tab_w))
-                            .h(px(26.))
-                            .rounded(px(7.))
-                            .bg(c(p.raised))
-                            .border_1()
-                            .border_color(c(p.line_strong))
-                            .shadow_sm(),
-                    )
-                    .children([
-                        (0usize, "pado-mode-code", "편집 · 코드에 집중해요 (패널 닫기)"),
-                        (1, "pado-tasks", "에이전트 · 에이전트와 대화해요"),
-                        (2, "pado-mode-board", "작업판 · 할 일 보드를 봐요"),
-                    ].into_iter().map(|(i, glyph, label)| {
-                        let selected = self.workspace.as_ref().is_some_and(|w| if i == 0 { !w.open } else { w.open && if i == 2 { w.view == workspace::View::Board } else { w.view != workspace::View::Board } });
-                        div()
-                            .id(("workspace-layout", i))
-                            .group("mode-segment")
-                            .w(px(tab_w))
-                            .h(px(26.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.))
-                            .when(!selected, |v| v.hover(move |s| s.bg(c(p.hover))))
-                            .cursor(CursorStyle::PointingHand)
-                            .tooltip(ui::tip(label))
-                            .child(ui::icon(glyph, 15., if selected { p.fg } else { p.fg3 }).group_hover("mode-segment", move |s| s.text_color(c(p.fg))))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                                if let Some(w) = this.workspace.as_mut() {
-                                    w.open = i != 0;
-                                    w.typing = false;
-                                    w.view = if i == 2 { workspace::View::Board } else { workspace::View::Tasks };
-                                }
-                                window.focus(if i == 0 { &this.focus } else { &this.native_input_focus });
-                                cx.notify();
-                            }))
-                    }))
-            })
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(div().id("quick-search").w(px(220.)).flex_shrink().min_w(px(40.)).h(px(28.)).mr(px(6.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(ui::CONTROL_RADIUS)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_size(px(12.5)).text_color(c(p.fg3))
+            .child(div().id("quick-search").w(px(280.)).flex_shrink().min_w(px(40.)).h(px(28.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(ui::CONTROL_RADIUS)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_size(px(12.5)).text_color(c(p.fg3))
                 .hover(move |style| style.border_color(c(p.line_strong)).text_color(c(p.fg2)))
                 .active(move |style| style.bg(c(p.raised)))
                 .cursor(CursorStyle::PointingHand)
@@ -2494,6 +2452,7 @@ impl Render for Editor {
                 .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child("파일 찾기"))
                 .child(ui::kbd("Ctrl P"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(div().flex().pr(px(8.))
                 .child(ui::icon_button("toggle-terminal", "panel-bottom", 16., self.terminal_open).tooltip(ui::tip("터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
@@ -2650,6 +2609,8 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::cursor_below))
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::one_cursor))
+                    .on_action(cx.listener(Self::toggle_model_picker))
+                    .on_action(cx.listener(Self::open_settings))
                     .on_action(cx.listener(Self::next_tab))
                     .on_action(cx.listener(Self::prev_tab))
                     .on_action(cx.listener(Self::close_active))
@@ -2671,6 +2632,7 @@ impl Render for Editor {
                         .child(div().flex().flex_col().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3))
                             .child(shortcut("파일 찾기", &["Ctrl", "P"]))
                             .child(shortcut("에이전트에게 요청", &["Ctrl", "L"]))
+                            .child(shortcut("모델 고르기", &["Ctrl", "/"]))
                             .child(shortcut("저장", &["Ctrl", "S"])))
                         // The two ways in, as things to press: nobody has to know a key first.
                         .child(div().flex().gap(px(8.)).pt(px(6.))
@@ -2731,6 +2693,8 @@ fn main() {
             KeyBinding::new("shift-enter", Newline, Some("NativePrompt")),
             KeyBinding::new("left", Left, Some("NativePrompt")),
             KeyBinding::new("right", Right, Some("NativePrompt")),
+            KeyBinding::new("up", Up, Some("NativePrompt")),
+            KeyBinding::new("down", Down, Some("NativePrompt")),
             KeyBinding::new("ctrl-a", SelectAll, Some("NativePrompt")),
             KeyBinding::new("ctrl-c", Copy, Some("NativePrompt")),
             KeyBinding::new("ctrl-v", Paste, Some("NativePrompt")),
@@ -2803,6 +2767,8 @@ fn main() {
             KeyBinding::new("f3", FindNext, Some("Editor")),
             KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
             KeyBinding::new("ctrl-l", FocusAgent, None),
+            KeyBinding::new("ctrl-/", ToggleModelPicker, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("ctrl-`", ToggleTerminal, None),
             KeyBinding::new("up", Up, Some("Finder")),
             KeyBinding::new("down", Down, Some("Finder")),

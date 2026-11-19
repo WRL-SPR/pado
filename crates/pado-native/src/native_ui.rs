@@ -315,7 +315,7 @@ impl Editor {
             .focus(move |s| s.border_color(c(p.line_strong)))
             .active(move |s| s.bg(c(p.sunken)))
             .cursor(CursorStyle::PointingHand)
-            .tooltip(ui::tip(if other_advised { "에이전트 · 모델 · 생각 깊이 (총괄이 다른 에이전트를 추천해요)" } else { "에이전트 · 모델 · 생각 깊이 고르기" }))
+            .tooltip(ui::tip(if other_advised { "에이전트 · 모델 · 생각 깊이 (Ctrl+/ · 총괄이 다른 에이전트를 추천해요)" } else { "에이전트 · 모델 · 생각 깊이 고르기 (Ctrl+/)" }))
             .child(ui::provider_icon(&kind, 13., if open { p.fg } else { p.fg2 }))
             .child(div().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
             .when(other_advised, |v| v.child(ui::dot(p.accent)))
@@ -426,21 +426,22 @@ impl Editor {
                     (s.avg_seconds > 0).then(|| ui::seconds_text(s.avg_seconds)),
                     Some(format!("{}/{}", s.good, s.seen)),
                 ].into_iter().flatten().collect::<Vec<_>>().join(" · "),
-                None => "기록 없음".to_string(),
+                None => String::new(),
             }
         };
         let row = |id: &'static str, i: usize, name: String, detail: String, on: bool| {
             ui::picker_row_with((id, i), name, detail, on)
         };
         let (kind_for_none, kind_for_read) = (kind.clone(), kind.clone());
-        div().id("native-pick-sheet").mx(px(10.)).mb(px(6.)).flex_none().max_h(px(340.)).overflow_y_scroll().flex().flex_col().gap(px(8.)).p(px(8.)).rounded(px(ui::RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md()
+        let active_label = crate::acp::label(&kind);
+        div().id("native-pick-sheet").mx(px(10.)).mb(px(6.)).flex_none().max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap(px(8.)).p(px(8.)).rounded(px(ui::RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md()
             .child(div().flex().flex_col().gap(px(6.)).p(px(10.)).rounded(px(10.)).bg(c(p.panel)).border_1().border_color(c(p.line))
-                .child(div().flex().items_center().gap(px(8.))
-                    .child(ui::icon("sparkles", 14., p.fg2))
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(ui::icon("sparkles", 13., p.fg2))
                     .child(div().flex_1().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg2)).child("총괄 추천"))
                     .child(div().text_size(px(11.)).text_color(c(p.fg4)).child("이 폴더의 기록")))
                 .child(match advice.clone() {
-                    None => ui::muted("기록이 아직 적어서 추천하지 않아요. 일이 쌓이면 이 폴더에서 누가 한 번에 끝냈는지, 토큰이 얼마나 들었는지로 골라 드려요.").text_size(px(12.)).into_any_element(),
+                    None => ui::muted("기록이 아직 적어서 추천하지 않아요. 일이 쌓이면 이 폴더에서 누가 한 번에 끝냈는지, 토큰이 얼마나 들었는지로 골라 드려요.").text_size(px(11.5)).into_any_element(),
                             Some(a) => {
                                 let (take_agent, take_model, who) = (a.pick.agent.clone(), a.pick.model.clone(), a.pick.agent.clone());
                                 let take_role = a.role.as_ref().map(|r| r.name.clone());
@@ -451,7 +452,10 @@ impl Editor {
                                         .child(div().flex_1().min_w(px(0.)).flex().flex_col()
                                             .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(advised_agent_name(&a.pick.agent, &a.pick.model))))
                                         .child(if same {
-                                            div().text_size(px(11.5)).text_color(c(p.fg3)).child("지금 이 조합이에요").into_any_element()
+                                            div().flex().items_center().gap(px(4.)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c(p.fg2))
+                                                .child(ui::icon("check", 12., p.ok))
+                                                .child("적용됨")
+                                                .into_any_element()
                                         } else {
                                             ui::secondary("native-director-take", "이 조합으로").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                                 if let Some(w) = this.workspace.as_mut() {
@@ -481,6 +485,7 @@ impl Editor {
                                                 })))))
                                     })
                                     .when_some(advice_limit.clone().filter(|s| s.ratio() >= 0.8), |v, s| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child(format!("{}는 한도의 {}%를 이미 썼어요. 추천이어도 여유를 보고 고르세요.", crate::acp::label(&a.pick.agent), (s.ratio() * 100.0).round() as u64))))
+                                    .child(div().text_size(px(11.)).text_color(c(p.fg4)).child("추천만 해요. 정하는 것은 사용자예요."))
                                     .into_any_element()
                             }
                         })
@@ -492,21 +497,21 @@ impl Editor {
                             let mut agents: Vec<String> = advised.left_out.iter().map(|pk| crate::acp::label(&pk.agent)).collect();
                             agents.dedup();
                             v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.warn)).child(format!("한도가 거의 다 차서 뺀 것: {}", agents.join(", "))))
-                        })
-                        .child(div().text_size(px(11.)).text_color(c(p.fg4)).child("추천만 해요. 정하는 것은 사용자예요.")))
-                    .child(div().flex().gap(px(4.)).children(installed.into_iter().enumerate().map(|(i, (id, ready))| {
+                        }))
+                    // Uniform icon-only segmented provider bar (Apple/Zed style): no layout jump or squeezed text on select.
+                    .child(div().flex().gap(px(3.)).p(px(3.)).rounded(px(10.)).bg(c(p.window)).border_1().border_color(c(p.line)).children(installed.into_iter().enumerate().map(|(i, (id, ready))| {
                         let on = id == kind;
                         let pick = id.clone();
                         let used = use_of.get(&id).copied();
+                        let label = crate::acp::label(&id);
                         div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
-                            .child(div().id(("native-pick-agent", i)).h(px(32.)).w_full().flex().items_center().justify_center().gap(px(6.)).rounded(px(8.))
-                            .border_1().border_color(c(if on { p.line_strong } else { 0x00000000 })).when(on, |v| v.bg(c(p.panel)))
-                            .opacity(if ready { 1. } else { 0.45 })
-                            .when(ready && !on, |v| v.hover(move |s| s.bg(c(p.hover))).active(move |s| s.bg(c(p.panel))))
+                            .child(div().id(("native-pick-agent", i)).h(px(28.)).w_full().flex().items_center().justify_center().rounded(px(7.))
+                            .border_1().border_color(c(if on { p.line_strong } else { 0x00000000 })).when(on, |v| v.bg(c(p.raised)).shadow_sm())
+                            .opacity(if ready { 1. } else { 0.4 })
+                            .when(ready && !on, |v| v.hover(move |s| s.bg(c(p.hover))).active(move |s| s.bg(c(p.sunken))))
                             .cursor(if ready { CursorStyle::PointingHand } else { CursorStyle::OperationNotAllowed })
-                            .tooltip(ui::tip(if ready { "이 에이전트로 새 작업을 시작해요" } else { "설치하거나 로그인해야 쓸 수 있어요" }))
-                            .child(ui::provider_tile(&id, 20.))
-                            .when(on, |v| v.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(crate::acp::label(&id))))
+                            .tooltip(ui::tip_owned(if ready { label } else { format!("{label} · 설치하거나 로그인해야 쓸 수 있어요") }))
+                            .child(ui::provider_icon(&id, 15., if on { p.fg } else { p.fg3 }))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut().filter(|_| ready) {
                                     w.choose_agent(&pick);
@@ -514,9 +519,25 @@ impl Editor {
                                 cx.notify();
                             })))
                             // A slim bar of how much of the agent's limit is used, when something says: none when nothing does.
-                            .child(div().h(px(3.)).mx(px(8.)).rounded(px(2.)).when(used.is_some(), |v| v.bg(c(p.line))).when_some(used, |v, ratio| v.child(div().h_full().w(relative(ratio.clamp(0.0, 1.0) as f32)).rounded(px(2.)).bg(c(if ratio >= 0.8 { p.warn } else { p.fg3 })))))
+                            .when(used.is_some(), |col| col.child(div().h(px(2.5)).mx(px(6.)).rounded(px(2.)).bg(c(p.line)).when_some(used, |v, ratio| v.child(div().h_full().w(relative(ratio.clamp(0.0, 1.0) as f32)).rounded(px(2.)).bg(c(if ratio >= 0.8 { p.warn } else { p.fg3 }))))))
                     })))
-                    .child(ui::section("모델"))
+                    .child(div().flex().items_center().gap(px(6.)).px(px(2.)).pt(px(2.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg)).child(active_label))
+                        .child(div().flex_1().text_size(px(11.5)).text_color(c(p.fg3)).child("· 모델"))
+                        .when(acp, |v| v.child(div().id("native-models-reread").px(px(7.)).py(px(2.)).rounded(px(6.)).text_size(px(11.)).text_color(c(p.fg2))
+                            .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
+                            .active(move |s| s.bg(c(p.sunken)))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui::tip("목록은 에이전트가 알려 준 대로예요"))
+                            .child(if reading { "읽는 중…" } else if models.is_empty() { "목록 읽기" } else { "다시 읽기" })
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut().filter(|w| !w.models_reading) {
+                                    if let Err(e) = w.read_agent_models(&kind_for_read) {
+                                        w.error = e;
+                                    }
+                                }
+                                cx.notify();
+                            })))))
                     .when(kind == "codex", |v| v.child(ui::muted("모델은 Codex CLI 설정을 따라요. 프로필에서는 model=로 정할 수 있어요.").text_size(px(12.))))
                     .when(kind != "codex" && !(acp && models.is_empty()), |v| v.child(
                         row("native-model-none", 0, "에이전트가 고름".into(), detail(""), model.is_empty()).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -535,16 +556,6 @@ impl Editor {
                         }))
                     }))
                     .when(acp && models.is_empty(), |v| v.child(ui::muted(if reading { "에이전트에게 모델 목록을 묻는 중…" } else { "아직 목록을 읽지 않았어요." }).text_size(px(12.))))
-                    .when(acp, |v| v.child(div().flex().items_center().gap(px(8.))
-                        .child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).text_color(c(p.fg3)).child("목록은 에이전트가 알려 준 대로예요"))
-                        .child(ui::secondary("native-models-reread", if reading { "읽는 중…" } else if models.is_empty() { "목록 읽기" } else { "다시 읽기" }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                            if let Some(w) = this.workspace.as_mut().filter(|w| !w.models_reading) {
-                                if let Err(e) = w.read_agent_models(&kind_for_read) {
-                                    w.error = e;
-                                }
-                            }
-                            cx.notify();
-                        })))))
                     .when(kind == "codex", |v| v.child(ui::section("생각 깊이 (effort)"))
                         .child(ui::segmented().w_full().children([("", "CLI 기본"), ("low", "Low"), ("medium", "Medium"), ("high", "High")].into_iter().enumerate().map(|(i, (value, label))| {
                             ui::segment(("native-effort", i), label, effort == value).flex_1().justify_center().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -564,10 +575,10 @@ impl Editor {
                         ].into_iter().filter(|chip| chip.3).map(|(which, label, value, _, hot)| {
                             let on = more == which;
                             div().id(("native-pick-more", which as usize)).h(px(26.)).flex_none().flex().items_center().gap(px(5.)).px(px(10.)).rounded(px(ui::CAPSULE))
-                                .border_1().border_color(c(if on { p.line_strong } else { p.line })).when(on, |v| v.bg(c(p.panel)))
-                                .text_size(px(12.)).text_color(c(p.fg2))
+                                .border_1().border_color(c(if on { p.line_strong } else { p.line })).when(on, |v| v.bg(c(p.panel)).shadow_sm())
+                                .text_size(px(12.)).font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(c(if on { p.fg } else { p.fg2 }))
                                 .hover(move |s| s.border_color(c(p.line_strong)).text_color(c(p.fg)))
-                                .active(move |s| s.bg(c(p.panel)))
+                                .active(move |s| s.bg(c(p.sunken)))
                                 .cursor(CursorStyle::PointingHand)
                                 .child(label)
                                 .child(div().text_color(c(if hot { p.warn } else { p.fg3 })).child(value))
@@ -657,6 +668,11 @@ impl Editor {
                             cx.notify();
                         }))
                     }))))
+                    .child(div().pt(px(6.)).mt(px(2.)).border_t_1().border_color(c(p.line)).flex().flex_wrap().items_center().gap(px(10.)).text_size(px(11.)).text_color(c(p.fg4))
+                        .child(div().flex().items_center().gap(px(4.)).child(ui::kbd("←→")).child("제공업체"))
+                        .child(div().flex().items_center().gap(px(4.)).child(ui::kbd("↑↓")).child("모델"))
+                        .child(div().flex().items_center().gap(px(4.)).child(ui::kbd("Enter")).child("확정"))
+                        .child(div().flex().items_center().gap(px(4.)).child(ui::kbd("Esc")).child("닫기")))
                     .into_any_element()
     }
     pub fn render_rail(&self, cx: &mut Context<Self>) -> Div {
@@ -692,7 +708,7 @@ impl Editor {
             .child(rail_divider())
             .children(self.rail_group(&[(View::Agents, "pado-agents", "에이전트 · 스킬 · MCP 연결 관리", 5)], selected, cx))
             .child(div().flex_1())
-            .child(rail_button("rail-settings", "settings", "설정 (모양·AI·저장 공간)", selected == Some(View::Settings)).on_mouse_down(
+            .child(rail_button("rail-settings", "settings", "설정 (Ctrl+, · 모양·AI·저장 공간)", selected == Some(View::Settings)).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
@@ -3327,7 +3343,7 @@ impl Editor {
                             .rounded(px(ui::CONTROL_RADIUS))
                             .border_1()
                             .border_color(c(if on { p.line } else { 0x00000000 }))
-                            .when(on, |s| s.bg(c(p.raised)))
+                            .when(on, |s| s.bg(c(p.raised)).shadow_sm())
                             .when(!on, |s| s.hover(move |h| h.bg(c(p.hover)).text_color(c(p.fg))).active(move |h| h.bg(c(p.sunken))))
                             .text_size(px(13.))
                             .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
@@ -3343,7 +3359,11 @@ impl Editor {
                             }))
                     }))
                     .child(div().pt(px(8.)).mt(px(6.)).border_t_1().border_color(c(p.line))
-                        .child(ui::ghost("native-settings-json", "settings.json 열기").w_full().justify_start().on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        .child(div().id("native-settings-json").h(px(28.)).px(px(10.)).w_full().flex().items_center().gap(px(8.)).rounded(px(ui::CONTROL_RADIUS)).text_size(px(12.5)).text_color(c(p.fg2))
+                            .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).active(move |s| s.bg(c(p.sunken))).cursor(CursorStyle::PointingHand)
+                            .child(ui::icon("code", 13., p.fg3))
+                            .child("settings.json 열기")
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                             let path = this.workspace.as_ref().map(|w| theme::settings_path(&w.host.data));
                             if let Some(path) = path {
                                 if !path.exists() {
@@ -3382,34 +3402,34 @@ impl Editor {
                                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
                                         .child(div().font_weight(FontWeight::MEDIUM).child("글꼴 크기"))
                                         .child(div().text_size(px(12.)).text_color(c(p.fg3)).child("코드 편집기의 본문 글꼴 크기 (11~24px)")))
-                                    .child(div().flex().items_center().gap(px(6.))
-                                        .child(ui::secondary("native-font-dec", "−").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    .child(ui::segmented().p(px(2.)).gap(px(2.)).items_center()
+                                        .child(ui::stepper_btn("native-font-dec", "−", prefs.font_size > 11.0).when(prefs.font_size > 11.0, |b| b.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             let mut next = prefs;
                                             next.font_size = (next.font_size - 1.0).max(11.0);
                                             update(this, next, cx);
-                                        })))
-                                        .child(div().w(px(48.)).text_center().font(font(ui::MONO)).text_size(px(12.5)).child(format!("{}px", prefs.font_size.round() as i32)))
-                                        .child(ui::secondary("native-font-inc", "+").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        }))))
+                                        .child(div().w(px(46.)).text_center().font(font(ui::MONO)).text_size(px(12.)).text_color(c(p.fg)).child(format!("{}px", prefs.font_size.round() as i32)))
+                                        .child(ui::stepper_btn("native-font-inc", "+", prefs.font_size < 24.0).when(prefs.font_size < 24.0, |b| b.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             let mut next = prefs;
                                             next.font_size = (next.font_size + 1.0).min(24.0);
                                             update(this, next, cx);
-                                        })))))
+                                        }))))))
                                 .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
                                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
                                         .child(div().font_weight(FontWeight::MEDIUM).child("줄 간격"))
                                         .child(div().text_size(px(12.)).text_color(c(p.fg3)).child("편집기 한 줄의 높이 (16~36px)")))
-                                    .child(div().flex().items_center().gap(px(6.))
-                                        .child(ui::secondary("native-lh-dec", "−").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    .child(ui::segmented().p(px(2.)).gap(px(2.)).items_center()
+                                        .child(ui::stepper_btn("native-lh-dec", "−", prefs.line_height > 16.0).when(prefs.line_height > 16.0, |b| b.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             let mut next = prefs;
                                             next.line_height = (next.line_height - 1.0).max(16.0);
                                             update(this, next, cx);
-                                        })))
-                                        .child(div().w(px(48.)).text_center().font(font(ui::MONO)).text_size(px(12.5)).child(format!("{}px", prefs.line_height.round() as i32)))
-                                        .child(ui::secondary("native-lh-inc", "+").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        }))))
+                                        .child(div().w(px(46.)).text_center().font(font(ui::MONO)).text_size(px(12.)).text_color(c(p.fg)).child(format!("{}px", prefs.line_height.round() as i32)))
+                                        .child(ui::stepper_btn("native-lh-inc", "+", prefs.line_height < 36.0).when(prefs.line_height < 36.0, |b| b.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                             let mut next = prefs;
                                             next.line_height = (next.line_height + 1.0).min(36.0);
                                             update(this, next, cx);
-                                        }))))))
+                                        })))))))
                             .child(ui::section("들여쓰기 · 표시"))
                             .child(ui::card().gap(px(10.))
                                 .child(div().flex().items_center().gap(px(12.))
@@ -3484,7 +3504,7 @@ impl Editor {
                                     .child(div().flex().flex_col().gap(px(2.))
                                         .child(div().font_weight(FontWeight::MEDIUM).child("기본 셸"))
                                         .child(div().text_size(px(12.)).text_color(c(p.fg3)).child("새로 여는 터미널부터 이 셸로 시작해요"))))
-                                .child(div().flex().flex_wrap().gap(px(5.)).children(shells.into_iter().enumerate().map(|(i, s)| {
+                                .child(ui::segmented().flex_wrap().gap(px(2.)).children(shells.into_iter().enumerate().map(|(i, s)| {
                                     ui::segment(("native-shell", i), s.name, s.id == chosen).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
                                             w.choose_shell(s.id);
@@ -3814,6 +3834,11 @@ impl Editor {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Enter, window, cx| {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking && !w.typing) {
+                        w.picking = false;
+                        cx.notify();
+                        return;
+                    }
                     if !this.settings_submit(window, cx) {
                         this.workspace_submit(cx);
                     }
@@ -3825,14 +3850,36 @@ impl Editor {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Left, _, cx| {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking && !w.typing) {
+                        w.step_picker_agent(-1);
+                        cx.notify();
+                        return;
+                    }
                     if let Some(p) = this.workspace_input_mut() {
                         p.move_cursor(false, false);
                         cx.notify();
                     }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Right, _, cx| {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking && !w.typing) {
+                        w.step_picker_agent(1);
+                        cx.notify();
+                        return;
+                    }
                     if let Some(p) = this.workspace_input_mut() {
                         p.move_cursor(true, false);
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &crate::Up, _, cx| {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking) {
+                        w.step_picker_model(-1);
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &crate::Down, _, cx| {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking) {
+                        w.step_picker_model(1);
                         cx.notify();
                     }
                 }))

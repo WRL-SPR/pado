@@ -30,3 +30,6 @@ src-tauri/.cargo/config.toml
 *.njsproj
 *.sln
 *.sw?
+
+# pado-native build output
+crates/pado-native/target
