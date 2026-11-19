@@ -28,7 +28,7 @@ git commit -s -m "고친 내용"
 
 ## Windows가 아닌 곳에서 확인하기
 
-Pado는 Windows가 먼저예요. 크레이트마다 `rust-toolchain.toml`이 Windows 도구 사슬을 고정해서, Linux나 macOS에서는 `cargo +stable`로 불러야 해요. 크레이트는 따로 빌드되고, 빌드 결과는 각 크레이트의 `target`에 쌓여요(git이 무시해요).
+Pado는 Windows가 먼저예요. 크레이트마다 `rust-toolchain.toml`이 Windows 도구 사슬을 고정해서, Linux나 macOS에서는 `cargo +stable`로 불러야 해요. `crates/` 아래 크레이트는 루트 `Cargo.toml`의 workspace 하나로 함께 빌드돼요. lock은 루트 `Cargo.lock` 하나이고, 빌드 결과는 루트 `target`에 쌓여요(git이 무시해요). `src-tauri`만 workspace 밖에서 자기 lock으로 따로 빌드돼요. 한꺼번에 시험하려면 저장소 루트에서 `cargo +stable test --workspace`를 불러요.
 
 - 창이 없는 크레이트는 그대로 시험할 수 있어요.
   - `crates/pado-core`: `cargo +stable test --lib`
@@ -43,4 +43,4 @@ Pado는 Windows가 먼저예요. 크레이트마다 `rust-toolchain.toml`이 Win
   cargo +stable check --config 'patch.crates-io.xattr.path="/고친/xattr/경로"'
   ```
 
-  이렇게 하면 `Cargo.lock`에 덧댄 기록이 남아요. 검사가 끝나면 `git checkout -- Cargo.lock`으로 되돌려 주세요. 시험 실행 파일은 시스템 라이브러리가 없으면 링크되지 않아요. 창과 키 입력은 Windows에서 확인해요.
+  이렇게 하면 `Cargo.lock`에 덧댄 기록이 남아요. 검사가 끝나면 루트에서 `git checkout -- Cargo.lock`으로 되돌려 주세요. 시험 실행 파일은 시스템 라이브러리가 없으면 링크되지 않아요. 창과 키 입력은 Windows에서 확인해요.
