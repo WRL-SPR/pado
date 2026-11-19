@@ -1,0 +1,18 @@
+# One lock file and one build for every crate. src-tauri, the old web shell, keeps its own lock
+# and profile: it builds on its own, as before (`npm run build:legacy`).
+[workspace]
+members = [
+    "crates/pado-board",
+    "crates/pado-core",
+    "crates/pado-editor",
+    "crates/pado-index",
+    "crates/pado-lsp",
+    "crates/pado-native",
+]
+exclude = ["src-tauri"]
+resolver = "3"
+
+# Was pado-native's own; a workspace keeps profiles here only.
+[profile.release]
+opt-level = 3
+strip = true

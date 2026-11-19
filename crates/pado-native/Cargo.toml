@@ -19,7 +19,3 @@ pado-index = { path = "../pado-index" }
 pado-board = { path = "../pado-board" }
 # The terminal panel's screen: what a shell prints, as a grid (Apache-2.0).
 alacritty_terminal = "0.26"
-
-[profile.release]
-opt-level = 3
-strip = true
