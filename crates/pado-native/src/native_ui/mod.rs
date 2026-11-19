@@ -111,6 +111,8 @@ impl Editor {
             w.input = Some(input);
         } else {
             w.typing = false;
+            // Sent: the agent sheet goes, or it hides what the agent asks next (a permission card).
+            w.picking = false;
             // What went wrong before has been put right.
             w.error.clear();
         }

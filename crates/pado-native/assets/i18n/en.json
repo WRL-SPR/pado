@@ -935,7 +935,7 @@
   "tasks.profile.note": "New tasks start with the profile's model, way of working, role and environment variables. Profiles are made and edited on the agent connections screen.",
   "tasks.profile.reload.btn": "Reload list",
   "tasks.profile.tip": "Click for the next profile · A profile's way of working beats the settings above",
-  "tasks.recent.empty": "Recent context (nothing to add now)",
+  "tasks.recent.empty": "Recent context (none yet)",
   "tasks.recent.n": "Recent context ({n} chars)",
   "tasks.recent.notices": "{notices} file change notices",
   "tasks.recent.off": "No recent context",
