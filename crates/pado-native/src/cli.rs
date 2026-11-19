@@ -11,6 +11,13 @@ pub fn dispatch() -> bool {
     if std::env::args().nth(1).as_deref() == Some("--mcp-memory") { std::process::exit(pado_core::memory::server_main()); }
     // The verification gate's relay: between an agent and its browser tool (pado-core, gate).
     if std::env::args().nth(1).as_deref() == Some("--mcp-gate") { std::process::exit(pado_core::gate::relay_main()); }
+    // The team board as a lead's or a worker's tool; who it is comes in its environment (pado-core, team_mcp).
+    if std::env::args().nth(1).as_deref() == Some("--mcp-team") { std::process::exit(pado_core::team_mcp::server_main()); }
+    // The terminals that outlive the window, when the user turned that on (pado-core, pty_daemon).
+    if std::env::args().nth(1).as_deref() == Some("--pty-daemon") {
+        let Some(data) = data_dir() else { std::process::exit(2) };
+        std::process::exit(pado_core::pty_daemon::server_main(&data));
+    }
     if matches!(std::env::args().nth(1).as_deref(),Some("--verify-native"|"--verify-agent")) {
         let with_agent=std::env::args().nth(1).as_deref()==Some("--verify-agent");
         let root=std::env::args_os().nth(2).map(PathBuf::from).expect("검증할 폴더를 지정해 주세요");
@@ -19,4 +26,9 @@ pub fn dispatch() -> bool {
         return true;
     }
     false
+}
+
+/// Pado's data folder, as the window's workspace finds it.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("dev.pado.app"))
 }

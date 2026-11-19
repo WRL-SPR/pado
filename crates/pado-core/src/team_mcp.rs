@@ -4,7 +4,7 @@
 //!
 //! The lead reads the board, adds items and may ask for another worker; a worker reads the board
 //! and reports on its own item only (a result, or why it is stuck). Neither can touch the flow
-//! (`flow.json`): only `board.json` is written, through [`crate::board::board_save`] and its
+//! (`flow.json`): only `board.json` is written, through [`crate::board::board_update`] and its
 //! checks. Pado, not an agent, still decides when an item is done (R5).
 //!
 //! `ask_user` and `request_worker` go through the verification gate's local connection
@@ -15,7 +15,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 
 use crate::DirHost;
-use crate::board::{Item, board_load, board_progress, board_save};
+use crate::board::{Item, board_load, board_progress, board_update};
 use crate::places::Workspaces;
 
 /// What an agent is told around what it reads from the board, so items can't act as instructions.
@@ -139,11 +139,13 @@ impl Context {
 
     /// Changes the worker's own item and saves the board; any other item is refused.
     fn own(&self, change: impl FnOnce(&mut Item)) -> Result<(), String> {
-        let mut board = board_load(&self.host, &self.places, self.root.clone())?.board;
-        let item = board.items.iter_mut().find(|i| i.id == self.item).ok_or("맡은 할 일이 작업판에 없어요")?;
-        change(item);
-        item.updated = now_ms();
-        board_save(&self.host, &self.places, self.root.clone(), board)
+        // Read and written under the board's lock, so what the app saves meanwhile stays.
+        board_update(&self.host, &self.places, self.root.clone(), |board| {
+            let item = board.items.iter_mut().find(|i| i.id == self.item).ok_or("맡은 할 일이 작업판에 없어요")?;
+            change(item);
+            item.updated = now_ms();
+            Ok(())
+        })
     }
 
     /// Asks the user through the gate and waits. No gate, or anything wrong on the way, is "no".
@@ -178,27 +180,27 @@ impl Context {
                 Ok(format!("{REFERENCE}{mine}\n{}", board.items.iter().map(Context::line).collect::<Vec<_>>().join("\n")))
             }
             "board_add" if lead => {
-                let mut board = board_load(&self.host, &self.places, self.root.clone())?.board;
                 let after = list("after");
-                if let Some(missing) = after.iter().find(|a| !board.items.iter().any(|i| i.id == **a)) {
-                    return Err(format!("먼저 할 일 {missing}이(가) 작업판에 없어요"));
-                }
-                let id = (1..).map(|n| format!("t{n}")).find(|id| !board.items.iter().any(|i| i.id == *id)).unwrap();
-                let item = Item {
-                    id: id.clone(),
-                    title: s("title"),
-                    goal: s("goal"),
-                    output: s("output"),
-                    files: list("files"),
-                    after,
-                    tests: args.get("tests").and_then(|v| v.as_bool()).unwrap_or(true),
-                    status: "todo".into(),
-                    updated: now_ms(),
-                    ..Default::default()
-                };
-                let title = item.title.clone();
-                board.items.push(item);
-                board_save(&self.host, &self.places, self.root.clone(), board)?;
+                let title = s("title");
+                let id = board_update(&self.host, &self.places, self.root.clone(), |board| {
+                    if let Some(missing) = after.iter().find(|a| !board.items.iter().any(|i| i.id == **a)) {
+                        return Err(format!("먼저 할 일 {missing}이(가) 작업판에 없어요"));
+                    }
+                    let id = (1..).map(|n| format!("t{n}")).find(|id| !board.items.iter().any(|i| i.id == *id)).unwrap();
+                    board.items.push(Item {
+                        id: id.clone(),
+                        title: title.clone(),
+                        goal: s("goal"),
+                        output: s("output"),
+                        files: list("files"),
+                        after,
+                        tests: args.get("tests").and_then(|v| v.as_bool()).unwrap_or(true),
+                        status: "todo".into(),
+                        updated: now_ms(),
+                        ..Default::default()
+                    });
+                    Ok(id)
+                })?;
                 let _ = board_progress(&self.host, &self.places, self.root.clone(), format!("조정자가 할 일 추가: {id} {title}"));
                 Ok(format!("작업판에 올렸어요: {id}"))
             }

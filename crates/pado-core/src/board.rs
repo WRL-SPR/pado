@@ -429,7 +429,9 @@ pub fn board_load(app: &dyn Host, state: &Workspaces, root: String) -> Result<Lo
     let dir = dir(app, &root)?;
     let board = if dir.exists() {
         let _guard = lock_file(&dir.join(LOCK_NAME), true)?;
-        read_board(&dir)?
+        let board = read_board(&dir)?;
+        seen(&dir, &board);
+        board
     } else {
         Board::default()
     };
@@ -463,7 +465,80 @@ pub fn board_save(
     replace_file(
         &dir.join("board.json"),
         &serde_json::to_string_pretty(&board).unwrap_or_default(),
-    )
+    )?;
+    seen(&dir, &board);
+    Ok(())
+}
+
+/// The board as this process last read or wrote it, per folder: what [`board_save_merging`]
+/// tells another process's changes by.
+static SEEN: std::sync::Mutex<Option<HashMap<PathBuf, Board>>> = std::sync::Mutex::new(None);
+
+fn seen(dir: &Path, board: &Board) {
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    all.get_or_insert_with(HashMap::new).insert(dir.to_path_buf(), board.clone());
+}
+
+/// `ours` with what someone else changed since `base` put back in: items they added, and each
+/// field of an item that they changed and we left as it was. Where both changed a field, ours
+/// stands; an item we removed stays removed.
+fn merged(base: &Board, ours: Board, theirs: &Board) -> Board {
+    let value = |i: &Item| serde_json::to_value(i).unwrap_or_default();
+    let mut out = ours;
+    for t in &theirs.items {
+        let b = base.items.iter().find(|i| i.id == t.id);
+        let Some(o) = out.items.iter_mut().find(|i| i.id == t.id) else {
+            if b.is_none() {
+                out.items.push(t.clone());
+            }
+            continue;
+        };
+        let Some(b) = b else { continue };
+        if b == t {
+            continue;
+        }
+        let (bv, tv, mut ov) = (value(b), value(t), value(o));
+        if let (Some(bm), Some(tm), Some(om)) = (bv.as_object(), tv.as_object(), ov.as_object_mut()) {
+            for (k, tval) in tm {
+                if bm.get(k) != Some(tval) && om.get(k) == bm.get(k) {
+                    om.insert(k.clone(), tval.clone());
+                }
+            }
+        }
+        if let Ok(item) = serde_json::from_value(ov) {
+            *o = item;
+        }
+    }
+    out
+}
+
+/// [`board_save`] for a shell that keeps the board in memory while a team MCP server writes the
+/// same file: what the server changed since this process last read or wrote it (a worker's
+/// result, an item blocked, one the lead added) is kept, not written over. Returns the board as
+/// written.
+pub fn board_save_merging(
+    app: &dyn Host,
+    state: &Workspaces,
+    root: String,
+    board: Board,
+) -> Result<Board, String> {
+    check_place(app, state, &root)?;
+    check(&board)?;
+    let dir = dir(app, &root)?;
+    let _guard = lock_file(&dir.join(LOCK_NAME), false)?;
+    let theirs = read_board(&dir)?;
+    let base = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|all| all.get(&dir).cloned());
+    let board = match base {
+        Some(base) => merged(&base, board, &theirs),
+        None => board,
+    };
+    check(&board)?;
+    replace_file(
+        &dir.join("board.json"),
+        &serde_json::to_string_pretty(&board).unwrap_or_default(),
+    )?;
+    seen(&dir, &board);
+    Ok(board)
 }
 
 /// Reads the board, lets `change` edit it, and writes it back, holding the folder's lock the
@@ -485,6 +560,7 @@ pub fn board_update<T>(
         &dir.join("board.json"),
         &serde_json::to_string_pretty(&board).unwrap_or_default(),
     )?;
+    seen(&dir, &board);
     Ok(out)
 }
 
@@ -904,6 +980,35 @@ mod tests {
         assert!(board_update(&host, &places, root.clone(), |b| { b.items.clear(); Err::<(), _>("no".into()) }).is_err());
         assert!(board_update(&host, &places, root, |b| { b.items[0].status = "?".into(); Ok(()) }).is_err());
         assert_eq!(ids(&data).len(), 100);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn saving_from_memory_keeps_what_another_process_wrote() {
+        let data = std::env::temp_dir().join(format!("pado-board-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let (host, places, root) = opened(&data);
+        board_save(&host, &places, root.clone(), board(vec![item("a", &[]), item("b", &[]), item("c", &[])])).unwrap();
+        // The app reads it and keeps it in memory.
+        let mut ours = board_load(&host, &places, root.clone()).unwrap().board;
+        // Meanwhile, in another process, a worker leaves a result on "a" and blocks "b"; the lead adds "d".
+        let mut theirs = ours.clone();
+        theirs.items[0].result = "끝".into();
+        theirs.items[1].status = "blocked".into();
+        theirs.items[1].reason = "막힘".into();
+        theirs.items.push(item("d", &[]));
+        let file = folder_dir(&data.join("boards"), &root).join("board.json");
+        replace_file(&file, &serde_json::to_string(&theirs).unwrap()).unwrap();
+        // The app changes "b" too, removes "c", and saves what it has.
+        ours.items[1].status = "doing".into();
+        ours.items.retain(|i| i.id != "c");
+        let saved = board_save_merging(&host, &places, root.clone(), ours).unwrap();
+        let on_disk = board_load(&host, &places, root).unwrap().board;
+        assert_eq!(saved, on_disk);
+        let get = |id: &str| on_disk.items.iter().find(|i| i.id == id).cloned();
+        assert_eq!(get("a").unwrap().result, "끝");
+        assert_eq!((get("b").unwrap().status.as_str(), get("b").unwrap().reason.as_str()), ("doing", "막힘"));
+        assert!(get("c").is_none() && get("d").is_some());
         let _ = std::fs::remove_dir_all(&data);
     }
 
