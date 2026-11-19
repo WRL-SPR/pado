@@ -19,7 +19,8 @@ mod agents;
 mod work_board;
 mod layout;
 mod review;
-mod settings;
+pub(crate) mod settings;
+pub(crate) mod onboarding;
 mod tasks;
 
 pub struct NativeHost {
@@ -624,6 +625,8 @@ pub struct Workspace {
     /// Where the user is in the editor and what is wrong there, as the window last said.
     pub place: Option<(pado_core::activity::Place, Vec<pado_core::activity::Diagnostic>)>,
     pub recent_context: bool,
+    /// The first-run guide, while it is open.
+    pub onboarding: Option<onboarding::Onboarding>,
     pub layout_saver: pado_core::appstate::LayoutSaver,
     /// The layout as last handed to `layout_saver`, so an unchanged one isn't handed again.
     pub layout_last: Option<pado_core::appstate::WorkspaceLayout>,
@@ -654,8 +657,8 @@ const AGENT_KEY: &str = "pado.native.agent";
 const PROFILE_KEY: &str = "pado.native.profile";
 /// Where the marketplaces to look through are kept (the old page keeps its list under the same key).
 const MARKETS_KEY: &str = "pado.marketSources";
-/// Where the shell chosen for new terminals is kept.
-const SHELL_KEY: &str = "pado.native.shell";
+/// Where the shell chosen for new terminals is kept (settings.json).
+const SHELL_KEY: &str = "pado.terminal.shell";
 /// Where the model chosen for an agent is kept (the agent's id follows).
 const MODEL_KEY: &str = "pado.native.model.";
 const EFFORT_KEY: &str = "pado.native.effort.";
@@ -999,18 +1002,29 @@ impl Workspace {
         // The agents the user registered are known before the kept choice is read: one of them
         // may be the choice.
         crate::acp::set_custom(pado_core::registry::load(&*host).custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
-        let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(|kind| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some()).unwrap_or("codex").to_string();
-        let models_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))).filter(|(kind, _)| kind == "claude" || crate::acp::program(kind).is_some()).collect();
-        let efforts_kept: HashMap<String, String> = pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(EFFORT_KEY)?.to_string(), value.as_str()?.to_string()))).filter(|(kind, effort)| kind == "codex" && ["low", "medium", "high"].contains(&effort.as_str())).collect();
+        // Settings older versions kept in state.json move to settings.json before any is read.
+        if let Err(error) = crate::theme::migrate(&host.data) {
+            eprintln!("[pado-native] settings: {error}");
+        }
+        // The last choice of agent, model and effort comes first; without one, the defaults set in
+        // the settings or the first-run guide.
+        let defaults = settings::AgentDefaults::load(&host.data);
+        let known = |kind: &&str| ["codex", "claude"].contains(kind) || crate::acp::program(kind).is_some();
+        let agent = pado_core::appstate::load(&*host).get(AGENT_KEY).and_then(|v| v.as_str()).filter(known).or(Some(defaults.agent.as_str()).filter(known)).unwrap_or("codex").to_string();
+        let mut models_kept: HashMap<String, String> = defaults.models.clone();
+        models_kept.extend(pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(MODEL_KEY)?.to_string(), value.as_str()?.chars().take(100).collect()))));
+        models_kept.retain(|kind, _| kind == "claude" || crate::acp::program(kind).is_some());
+        let mut efforts_kept: HashMap<String, String> = defaults.efforts.clone();
+        efforts_kept.extend(pado_core::appstate::load(&*host).iter().filter_map(|(key, value)| Some((key.strip_prefix(EFFORT_KEY)?.to_string(), value.as_str()?.to_string()))));
+        efforts_kept.retain(|kind, effort| kind == "codex" && ["low", "medium", "high"].contains(&effort.as_str()));
         let (limit_settings, limit_uses, limit_hits) = (pado_core::limits::settings(&*host), pado_core::limits::load_uses(&*host), pado_core::limits::load_hits(&*host));
         let time_limit = pado_core::appstate::load(&*host).get(TIME_LIMIT_KEY).and_then(|v| v.as_u64()).filter(|s| TIME_LIMITS.contains(s)).unwrap_or(0);
         let role: String = pado_core::appstate::load(&*host).get(ROLE_KEY).and_then(|v| v.as_str()).filter(|r| pado_core::library::valid_name(r)).unwrap_or("").to_string();
-        let shell: String = pado_core::appstate::load(&*host).get(SHELL_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(20).collect();
+        let shell: String = crate::theme::setting(&host.data, SHELL_KEY).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default().chars().take(20).collect();
         // The providers chosen in settings, for the editor's suggestions and instructed edits.
         {
-            let kept = pado_core::appstate::load(&*host);
-            let text = |key: &str| kept.get(key).and_then(|v| v.as_str()).unwrap_or("").chars().take(2000).collect::<String>();
-            crate::ai::set_provider(crate::ai::Provider { fim_url: text("pado.ai.fim_url"), edit_url: text("pado.ai.edit_url"), edit_model: text("pado.ai.edit_model") });
+            let text = |key: &str| crate::theme::setting(&host.data, key).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default().chars().take(2000).collect::<String>();
+            crate::ai::set_provider(crate::ai::Provider { fim_url: text(settings::TAB_URL_KEY), edit_url: text(settings::EDIT_URL_KEY), edit_model: text(settings::EDIT_MODEL_KEY) });
         }
         let markets = pado_core::skills::markets(pado_core::appstate::load(&*host).get(MARKETS_KEY));
         let profile_kept: String = pado_core::appstate::load(&*host).get(PROFILE_KEY).and_then(|v| v.as_str()).unwrap_or("").chars().take(100).collect();
@@ -1166,13 +1180,17 @@ impl Workspace {
             activity: Default::default(),
             place: None,
             recent_context: true,
+            onboarding: None,
             layout_saver: Default::default(),
             layout_last: None,
             terminals_kept: vec![],
             spaces: Default::default(),
             terminals_closing: vec![],
         };
-        this.recent_context = pado_core::appstate::load(&*this.host).get(tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
+        this.recent_context = crate::theme::setting(&this.host.data, tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
+        if !crate::theme::setup_done(&this.host.data) {
+            this.open_onboarding();
+        }
         let registered = pado_core::registry::load(&*this.host);
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         this.mcp = registered.mcp;

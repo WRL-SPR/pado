@@ -8,10 +8,12 @@ mod agents;
 mod board;
 mod dialogs;
 mod multibuffer;
+mod onboarding;
 mod rail;
 mod review;
 mod settings;
 mod tasks;
+pub(crate) use settings::SEARCH_FIELD;
 
 /// A number of bytes as a person reads it.
 pub fn size_text(bytes: u64) -> String {

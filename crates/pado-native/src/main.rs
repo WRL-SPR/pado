@@ -19,6 +19,7 @@ mod native_ui;
 mod chartview;
 mod terminal;
 mod theme;
+mod settings_meta;
 mod ui;
 
 use std::io::{BufReader, BufWriter};
@@ -95,6 +96,14 @@ struct Editor {
     workspace: Option<workspace::Workspace>,
     native_input_bounds: Option<Bounds<Pixels>>,
     native_input_focus: FocusHandle,
+    /// The first-run guide's card, which takes Enter and Esc while it is open.
+    onboarding_focus: FocusHandle,
+    /// The badges in the status bar: tasks that were running at the last frame, and how many
+    /// finished since the tasks were last looked at (the one selected, others in the background),
+    /// and the gate's questions with whether their badge is on.
+    badge_busy: Vec<String>,
+    badge_done: (usize, usize),
+    badge_gates: (usize, bool),
     /// The terminal under the editor, once one was opened; it keeps running while hidden.
     terminals: Vec<terminal::Terminal>,
     /// Which of them the panel shows.
@@ -258,6 +267,10 @@ impl Editor {
             workspace: None,
             native_input_bounds: None,
             native_input_focus: cx.focus_handle(),
+            onboarding_focus: cx.focus_handle(),
+            badge_busy: vec![],
+            badge_done: (0, 0),
+            badge_gates: (0, false),
             terminals: vec![],
             terminal_tab: 0,
             terminal_open: false,
@@ -2499,6 +2512,12 @@ impl Render for Editor {
         self.panel_width = chat_width;
         let rail = self.render_rail(cx);
         let finder = self.render_finder(cx);
+        let onboarding = self.render_onboarding(cx);
+        if onboarding.is_some() && !self.onboarding_focus.is_focused(window) {
+            window.focus(&self.onboarding_focus);
+        }
+        self.count_badges();
+        let (done_badge, gate_badge) = (self.badge_done, self.badge_gates);
         let wide = window.viewport_size().width;
         let tall = window.viewport_size().height;
         // What the agent is and may do, for the status bar.
@@ -2858,6 +2877,9 @@ impl Render for Editor {
                 .when(selection_count > 1, |view| view.child(div().flex_none().child(i18n::tr!("editor.status.cursors", selection_count = selection_count))))
                 // The agent kept for longer suggestions is a running program: said while it runs.
                 .when_some(self.ai_longer.as_ref().filter(|a| a.alive()).map(|a| i18n::tr!("editor.status.longer", label = a.label, shown = ai::provider::stats::get(ai::provider::stats::LONGER).shown)), |view, text| view.child(div().flex_none().text_color(c(p.fg4)).child(text)))
+                // What happened while the tasks were not in view: badges, in the window only.
+                .when(done_badge.0 + done_badge.1 > 0, |view| view.child(status_badge("status-badge-done", i18n::tr!("editor.status.badge.done", n = done_badge.0 + done_badge.1), p.ok).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.badge_done = (0, 0); this.focus_agent(&FocusAgent, window, cx); }))))
+                .when(gate_badge.1 && gate_badge.0 > 0, |view| view.child(status_badge("status-badge-gate", i18n::tr!("editor.status.badge.gate", n = gate_badge.0), p.warn).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx)))))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
                 .child(div().flex_none().child("UTF-8"))
@@ -2871,6 +2893,44 @@ impl Render for Editor {
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx))))),
         )
         .children(finder)
+        .children(onboarding)
+    }
+}
+
+/// A count in the status bar that takes the user to what it counts.
+fn status_badge(id: &'static str, text: String, color: u32) -> gpui::Stateful<gpui::Div> {
+    let p = ui::pal();
+    div().id(id).flex_none().h(px(20.)).px(px(7.)).flex().items_center().gap(px(5.)).rounded(px(ui::ITEM_RADIUS)).bg(ui::c(theme::blend(color, p.panel, 0.14))).text_color(ui::c(color)).cursor(CursorStyle::PointingHand)
+        .child(ui::dot(color))
+        .child(text)
+}
+
+impl Editor {
+    /// Counts the tasks that finished since the last frame, by the badge settings, and clears
+    /// the count once the tasks are in view.
+    fn count_badges(&mut self) {
+        let Some(w) = self.workspace.as_ref() else { return };
+        let busy: Vec<String> = w.busy.keys().cloned().collect();
+        let ended: Vec<&String> = self.badge_busy.iter().filter(|id| !busy.contains(id)).collect();
+        if !ended.is_empty() {
+            let data = &w.host.data;
+            let mine = ended.iter().filter(|id| w.selected.as_deref() == Some(id.as_str())).count();
+            let others = ended.len() - mine;
+            if workspace::settings::notify(data, workspace::settings::NOTIFY_KEYS[0].0) {
+                self.badge_done.0 += mine;
+            }
+            if workspace::settings::notify(data, workspace::settings::NOTIFY_KEYS[2].0) {
+                self.badge_done.1 += others;
+            }
+        }
+        if w.open && w.view == workspace::View::Tasks {
+            self.badge_done = (0, 0);
+        }
+        let gates = w.gate_asks().len();
+        if gates != self.badge_gates.0 {
+            self.badge_gates = (gates, gates > 0 && workspace::settings::notify(&w.host.data, workspace::settings::NOTIFY_KEYS[1].0));
+        }
+        self.badge_busy = busy;
     }
 }
 
@@ -2902,6 +2962,8 @@ fn main() {
             KeyBinding::new("ctrl-c", Copy, Some("NativePrompt")),
             KeyBinding::new("ctrl-v", Paste, Some("NativePrompt")),
             KeyBinding::new("escape", OneCursor, Some("NativePrompt")),
+            KeyBinding::new("enter", Enter, Some("Onboarding")),
+            KeyBinding::new("escape", OneCursor, Some("Onboarding")),
             KeyBinding::new("backspace", Backspace, Some("Editor")),
             KeyBinding::new("delete", Delete, Some("Editor")),
             KeyBinding::new("enter", Enter, Some("Editor")),

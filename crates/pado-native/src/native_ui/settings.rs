@@ -1,6 +1,7 @@
 //! The settings view and what its choices do.
 use crate::i18n;
 use super::*;
+use crate::settings_meta::Category;
 
 /// What a part of the data folder is, in the user's words.
 pub(super) fn part_name(name: &str) -> &str {
@@ -58,6 +59,18 @@ pub(super) fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String>
     lines
 }
 
+/// The field the settings' search box types into.
+pub(crate) const SEARCH_FIELD: &str = "search";
+
+/// A setting's words on the left; the caller adds its control on the right.
+fn row(label: &'static str, desc: &'static str) -> Div {
+    let p = pal();
+    div().flex().items_center().gap(px(12.))
+        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+            .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(desc)))
+}
+
 impl Editor {
     /// A test command typed in the settings: nothing is kept until the user says yes in the
     /// system's own dialog, with the command and the folder in front of them. It is a program
@@ -76,6 +89,13 @@ impl Editor {
         }
         // A provider setting. One on this computer is kept at once; an address elsewhere gets the
         // code around the cursor, so it is kept only after the system's own dialog.
+        if w.ai_field == Some(SEARCH_FIELD) {
+            if let Some(first) = crate::settings_meta::search(&input.text).first() {
+                w.show_settings(first.category.index());
+            }
+            cx.notify();
+            return true;
+        }
         if let Some(field) = w.ai_field {
             let text = input.text.trim().to_string();
             let elsewhere = match (field, text.is_empty()) {
@@ -298,27 +318,48 @@ impl Editor {
         // only while this tab is open), and the agent asked for longer suggestions.
         let completion_links = ai::chain();
         let completion_env = ai::from_environment(false);
-        if settings_tab == 1 && ai::detect::found().is_none() && !ai::detect::looking() {
+        // A search shows the settings that match instead of a category.
+        let query = input.clone().filter(|_| ai_field == Some(SEARCH_FIELD));
+        let searching = query.as_deref().is_some_and(|q| !q.trim().is_empty());
+        let tab = if searching { u8::MAX } else { settings_tab };
+        if tab == Category::Ai.index() && ai::detect::found().is_none() && !ai::detect::looking() {
             ai::detect::start();
         }
         let completion_found = ai::detect::found();
         let longer_agent = w.longer_agent().map(|(_, label, ..)| label);
         let paper = theme::name() == "Pado Paper";
-        let nav_items: [(u8, &'static str, &'static str); 5] = [
-            (0, "settings", i18n::t("settings.nav.general.tab")),
-            (4, "pado-mode-code", i18n::t("settings.nav.editor.tab")),
-            (1, "sparkles", i18n::t("settings.nav.ai.tab")),
-            (2, "pado-tasks", i18n::t("settings.nav.tasks.tab")),
-            (3, "box", i18n::t("settings.nav.storage.tab")),
-        ];
+        let data = w.host.data.clone();
+        let (agent_now, agent_models, agent_efforts, installed) = (w.agent.clone(), w.agent_model.clone(), w.agent_effort.clone(), w.installed.clone());
+        let defaults = crate::workspace::settings::AgentDefaults::load(&data);
+        let recent_on = w.recent_context;
+        let keep_on = self.terminal_keep();
+        let search_val = query.clone().unwrap_or_default();
+        let search_on = ai_field == Some(SEARCH_FIELD) && editing;
         let sidebar = div()
             .w(px(176.))
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .children(nav_items.into_iter().map(|(idx, icon_name, label)| {
-                let on = settings_tab == idx;
+            // The search box: any setting by its words in either language, its key, or another name.
+            .child(div().id("native-settings-search").mb(px(6.)).h(px(30.)).px(px(9.)).flex().items_center().gap(px(7.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(if search_on { p.fg4 } else { p.line })).bg(c(p.sunken)).cursor(CursorStyle::IBeam)
+                .child(ui::icon("search", 13., p.fg3))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).text_color(c(if search_val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if search_val.is_empty() { i18n::t("settings.search.placeholder").to_string() } else if search_on { format!("{search_val}\u{258f}") } else { search_val.clone() }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    if let Some(w) = this.workspace.as_mut() {
+                        if w.ai_field != Some(SEARCH_FIELD) {
+                            w.input = Some(ai::Prompt::default());
+                            w.ai_field = Some(SEARCH_FIELD);
+                        }
+                        w.typing = true; w.adding_agent = false;
+                        w.error.clear();
+                    }
+                    window.focus(&this.native_input_focus);
+                    cx.notify();
+                })))
+            .children(Category::ALL.into_iter().map(|category| {
+                let (idx, icon_name, label) = (category.index(), category.icon(), i18n::t(category.label_key()));
+                let on = tab == idx;
                 div()
                     .id(("native-settings-tab", idx as usize))
                     .h(px(32.))
@@ -339,7 +380,7 @@ impl Editor {
                     .child(label)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut() {
-                            w.settings_tab = idx;
+                            w.show_settings(idx);
                         }
                         cx.notify();
                     }))
@@ -372,8 +413,9 @@ impl Editor {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .when(settings_tab == 4, |col| {
+            .when(tab == Category::Editor.index(), |col| {
                 let prefs = theme::editor_prefs();
+                let keymap_now = crate::workspace::settings::keymap(&data);
                 let update = |this: &mut Editor, next: theme::EditorPrefs, cx: &mut Context<Editor>| {
                     if let Some(w) = this.workspace.as_mut() {
                         if let Err(e) = theme::set_editor_prefs(&w.host.data, next) {
@@ -453,14 +495,25 @@ impl Editor {
                                 next.line_blame = !next.line_blame;
                                 update(this, next, cx);
                             })))))
+                    .child(ui::section(i18n::t("settings.editor.keymap_section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.editor.keymap.label"), i18n::t("settings.editor.keymap.desc"))
+                            .child(ui::segmented().children(crate::workspace::settings::KEYMAPS.into_iter().enumerate().map(|(i, id)| {
+                                let label = match id { "vscode" => "VS Code", "jetbrains" => "JetBrains", _ => "Vim" };
+                                let ready = id == "vscode";
+                                let seg = ui::segment(("native-keymap", i), label, keymap_now == id);
+                                if ready {
+                                    seg.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::workspace::settings::KEYMAP_KEY, serde_json::json!(id)); } cx.notify(); }))
+                                } else {
+                                    seg.opacity(0.5).tooltip(ui::tip(i18n::t("settings.editor.keymap.soon.tip")))
+                                }
+                            })))))
                     .child(div().flex().justify_end()
                         .child(ui::ghost("native-editor-prefs-reset", i18n::t("settings.editor.reset.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             update(this, theme::EditorPrefs::DEFAULT, cx);
                         }))))
             })
-            .when(settings_tab == 0, |col| {
-                let shells = pado_core::pty::shells();
-                let chosen = shells.iter().find(|s| s.id == shell_now).or(shells.first()).map(|s| s.id).unwrap_or("");
+            .when(tab == Category::General.index(), |col| {
                 col.child(ui::section(i18n::t("settings.look.section")))
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
@@ -501,22 +554,26 @@ impl Editor {
                                 }
                                 cx.notify();
                             })))))))
-                    .child(ui::section(i18n::t("settings.terminal.section")))
-                    .child(ui::card().gap(px(8.))
-                        .child(div().flex().items_center().justify_between().gap(px(12.))
-                            .child(div().flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.terminal.shell.label")))
-                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.terminal.shell.desc")))))
-                        .child(ui::segmented().flex_wrap().gap(px(2.)).children(shells.into_iter().enumerate().map(|(i, s)| {
-                            ui::segment(("native-shell", i), s.name, s.id == chosen).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                if let Some(w) = this.workspace.as_mut() {
-                                    w.choose_shell(s.id);
-                                }
+                    // Badges in the window; Pado shows no system notifications.
+                    .child(ui::section(i18n::t("settings.notify.section")))
+                    .child(ui::card().gap(px(10.)).children(crate::workspace::settings::NOTIFY_KEYS.into_iter().enumerate().map(|(i, (key, _))| {
+                        let on = crate::workspace::settings::notify(&data, key);
+                        let (label, desc) = match i { 0 => (i18n::t("settings.notify.task_done.label"), i18n::t("settings.notify.task_done.desc")), 1 => (i18n::t("settings.notify.gate.label"), i18n::t("settings.notify.gate.desc")), _ => (i18n::t("settings.notify.workers.label"), i18n::t("settings.notify.workers.desc")) };
+                        row(label, desc).child(ui::switch(("native-notify", i), on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            if let Some(w) = this.workspace.as_mut() { w.put_setting(key, serde_json::json!(!on)); }
+                            cx.notify();
+                        })))
+                    })))
+                    .child(ui::section(i18n::t("settings.onboarding.section")))
+                    .child(ui::card()
+                        .child(row(i18n::t("settings.onboarding.label"), i18n::t("settings.onboarding.desc"))
+                            .child(ui::secondary("native-onboarding-open", i18n::t("settings.onboarding.open.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.open_onboarding(); }
+                                window.focus(&this.onboarding_focus);
                                 cx.notify();
-                            }))
-                        }))))
+                            })))))
             })
-            .when(settings_tab == 1, |col| {
+            .when(tab == Category::Ai.index(), |col| {
                 let chosen = ai::provider();
                 let said = |editing: bool, url: &str| if ai::from_environment(editing) { i18n::t("settings.ai.from_env").to_string() } else if url.is_empty() { i18n::t("settings.ai.off").to_string() } else { url.chars().take(120).collect() };
                 let ai_row = |id: &'static str, title: &'static str, value: String, on: bool, field: &'static str, start: String, tip: &'static str, cx: &mut Context<Self>| {
@@ -661,6 +718,47 @@ impl Editor {
                                     .child(ui::ghost("native-inline-cancel-model", i18n::t("common.cancel")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.input = None; w.typing = false; w.ai_field = None; w.error.clear(); } cx.notify(); })))
                             )
                         }))
+                    .child(ui::section(i18n::t("settings.ai.stats_section")))
+                    .child(ui::card().gap(px(8.))
+                        .child(row(i18n::t("settings.ai.stats.label"), i18n::t("settings.ai.stats.desc"))
+                            .child(ui::ghost("native-ai-stats-reset", i18n::t("settings.ai.stats.reset.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.reset_completion_stats(); } cx.notify(); }))))
+                        .children(completion_links.iter().map(|l| l.label()).chain([ai::provider::stats::LONGER.to_string()]).map(|label| {
+                            let n = ai::provider::stats::get(&label);
+                            let rate = if n.shown == 0 { "-".to_string() } else { i18n::fmt::percent(n.accepted as f64 / n.shown as f64) };
+                            div().flex().gap(px(8.)).text_size(px(12.)).text_color(c(p.fg2))
+                                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(i18n::core(&label).to_string()))
+                                .child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(i18n::tr!("settings.ai.stats.row", shown = n.shown, accepted = n.accepted, rate = rate)))
+                        })))
+            })
+            .when(tab == Category::Workspace.index(), |col| {
+                let ready: Vec<String> = installed.iter().filter(|(_, ok)| *ok).map(|(id, _)| id.clone()).collect();
+                let mut agents: Vec<String> = ["codex", "claude"].map(String::from).into_iter().chain(ready.iter().cloned()).collect();
+                agents.dedup();
+                let default_agent = if defaults.agent.is_empty() { agent_now.clone() } else { defaults.agent.clone() };
+                let claude_model = defaults.models.get("claude").cloned().or_else(|| agent_models.get("claude").cloned()).unwrap_or_default();
+                let codex_effort = defaults.efforts.get("codex").cloned().or_else(|| agent_efforts.get("codex").cloned()).unwrap_or_default();
+                col.child(ui::section(i18n::t("settings.agents.section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.agents.default.label"), i18n::t("settings.agents.default.desc"))
+                            .child(ui::segmented().flex_wrap().children(agents.into_iter().enumerate().map(|(i, id)| {
+                                let on = default_agent == id;
+                                ui::segment(("native-default-agent", i), crate::acp::label(&id), on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_default_agent(&id); } cx.notify(); }))
+                            }))))
+                        .child(row(i18n::t("settings.agents.model.label"), i18n::t("settings.agents.model.desc"))
+                            .child(ui::segmented().children([("", i18n::t("settings.agents.auto.btn")), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")].into_iter().enumerate().map(|(i, (id, label))| {
+                                ui::segment(("native-default-model", i), label, claude_model == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_agent_default("claude", "model", id); } cx.notify(); }))
+                            }))))
+                        .child(row(i18n::t("settings.agents.effort.label"), i18n::t("settings.agents.effort.desc"))
+                            .child(ui::segmented().children([("", i18n::t("settings.agents.auto.btn")), ("low", i18n::t("settings.agents.effort_low.btn")), ("medium", i18n::t("settings.agents.effort_medium.btn")), ("high", i18n::t("settings.agents.effort_high.btn"))].into_iter().enumerate().map(|(i, (id, label))| {
+                                ui::segment(("native-default-effort", i), label, codex_effort == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_agent_default("codex", "effort", id); } cx.notify(); }))
+                            })))))
+                    .child(ui::section(i18n::t("settings.agents.context_section")))
+                    .child(ui::card()
+                        .child(row(i18n::t("settings.agents.recent.label"), i18n::t("settings.agents.recent.desc"))
+                            .child(ui::switch("native-recent-context", recent_on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_recent_context(!recent_on); } cx.notify(); })))))
+            })
+            .when(tab == Category::Verify.index(), |col| {
+                col
                     .child(ui::section(i18n::t("settings.test.section")))
                     .child(ui::card().gap(px(8.))
                         .child(div().flex().items_center().gap(px(10.))
@@ -703,9 +801,7 @@ impl Editor {
                                     .child(ui::ghost("native-inline-cancel-test", i18n::t("common.cancel")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.input = None; w.typing = false; w.ai_field = None; w.error.clear(); } cx.notify(); })))
                             )
                         }))
-            })
-            .when(settings_tab == 2, |col| {
-                col.child(ui::section(i18n::t("settings.done.section")))
+                    .child(ui::section(i18n::t("settings.done.section")))
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
@@ -749,7 +845,31 @@ impl Editor {
                                 move |this, _, window, cx| this.choose_gate_policy(None, Some(!blocked), window, cx)
                             })))))
             })
-            .when(settings_tab == 3, |col| {
+            .when(tab == Category::Terminal.index(), |col| {
+                let shells = pado_core::pty::shells();
+                let chosen = shells.iter().find(|s| s.id == shell_now).or(shells.first()).map(|s| s.id).unwrap_or("");
+                col.child(ui::section(i18n::t("settings.terminal.section")))
+                    .child(ui::card().gap(px(8.))
+                        .child(div().flex().items_center().justify_between().gap(px(12.))
+                            .child(div().flex().flex_col().gap(px(2.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.terminal.shell.label")))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.terminal.shell.desc")))))
+                        .child(ui::segmented().flex_wrap().gap(px(2.)).children(shells.into_iter().enumerate().map(|(i, s)| {
+                            ui::segment(("native-shell", i), s.name, s.id == chosen).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    w.choose_shell(s.id);
+                                }
+                                cx.notify();
+                            }))
+                        }))))
+                    .child(ui::card()
+                        .child(row(i18n::t("settings.terminal.keep.label"), i18n::t("settings.terminal.keep.desc"))
+                            .child(ui::switch("native-terminal-keep", keep_on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::terminal::KEEP_ALIVE_KEY, serde_json::json!(!keep_on)); }
+                                cx.notify();
+                            })))))
+            })
+            .when(tab == Category::Storage.index(), |col| {
                 col.child(ui::section(i18n::t("settings.storage.section")))
                     .child(ui::card().gap(px(8.))
                         .child(match &storage {
@@ -811,6 +931,27 @@ impl Editor {
                                 cx.notify();
                             }))))
                             .child(if surveying { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() })))
+                    .child(ui::section(i18n::t("settings.privacy.label")))
+                    .child(ui::card().child(ui::muted(i18n::t("settings.privacy.desc")).text_size(px(12.))))
+            })
+            .when(searching, |col| {
+                let hits = crate::settings_meta::search(query.as_deref().unwrap_or(""));
+                col.child(ui::section(i18n::tr!("settings.search.results", n = hits.len())))
+                    .when(hits.is_empty(), |v| v.child(ui::card().child(ui::muted(i18n::t("settings.search.empty")).text_size(px(12.)))))
+                    .children(hits.into_iter().enumerate().map(|(i, m)| {
+                        let idx = m.category.index();
+                        div().id(("native-settings-hit", i)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover))).rounded(px(ui::CONTROL_RADIUS))
+                            .child(ui::card().gap(px(3.))
+                                .child(div().flex().items_center().gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::MEDIUM).child(i18n::t(m.label_key)))
+                                    .child(div().flex_none().px(px(6.)).py(px(1.)).rounded(px(ui::ITEM_RADIUS)).bg(c(p.sunken)).text_size(px(11.)).text_color(c(p.fg3)).child(i18n::t(m.category.label_key()))))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t(m.desc_key)))
+                                .when(!m.json_key.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.)).text_color(c(p.fg4)).child(m.json_key))))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.show_settings(idx); }
+                                cx.notify();
+                            }))
+                    }))
             });
         v.child(
             div()
