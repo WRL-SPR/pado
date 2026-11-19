@@ -290,13 +290,23 @@ impl Workspace {
         item.updated = now();
         self.save_board()
     }
-    /// What to look at first about an item's work, and under it what was checked.
-    pub fn report(&self, id: &str) -> (Vec<String>, Vec<String>) {
+    /// What to look at first about an item's work, each with the place it points at when it
+    /// names one (`pado_board::review::Report::anchor`), and under it what was checked.
+    pub fn report(&self, id: &str) -> (Vec<(String, Option<pado_board::review::Anchor>)>, Vec<String>) {
         let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return Default::default() };
         let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return Default::default() };
         let report = pado_board::review::report(&item, &flow, self.board.commit);
         // Why it waits is already on the card as its reason.
-        (report.look.into_iter().filter(|(kind, _)| *kind != pado_board::review::Look::Why).map(|(_, text)| text).collect(), report.rest)
+        let look = report.look.iter().enumerate().filter(|(_, (kind, _))| *kind != pado_board::review::Look::Why).map(|(i, (_, text))| (text.clone(), report.anchor(i).cloned())).collect();
+        (look, report.rest)
+    }
+    /// Goes to the place a line of an item's report points at: the work it was done in, its
+    /// last turn as one multibuffer, and there the file and line.
+    pub fn jump_to(&mut self, id: &str, path: &str, line: u32) -> Result<(), String> {
+        self.review_item(id);
+        self.open_multibuffer()?;
+        let found = self.multibuffer.as_mut().is_some_and(|m| m.jump(path, line));
+        if found { Ok(()) } else { Err(format!("{path}은(는) 그 일의 마지막 차례 변경에 없어요")) }
     }
     /// Goes to the work an item was done in and reads what it changed.
     pub fn review_item(&mut self, id: &str) {
@@ -362,9 +372,9 @@ impl Workspace {
     pub(super) fn note_review(&mut self, id: &str, sent_back: bool) {
         let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
         // The same look, as an outcome of having given this work to that agent.
-        let (session, title, files, bounces, risks) = (item.session.clone(), item.title.clone(), if item.changed.is_empty() { item.files.clone() } else { item.changed.clone() }, item.bounces, item.signals.len() as u32);
+        let (session, title, files, good, how, bounces, risks) = outcome_of(item, if sent_back { Closed::SentBack } else { Closed::Approved });
         if !session.is_empty() {
-            self.note_outcome(&session, &title, files, !sent_back && bounces == 0, if sent_back { "sent-back" } else if bounces == 0 { "approved" } else { "approved-after-rework" }, bounces, risks);
+            self.note_outcome(&session, &title, files, good, how, bounces, risks);
         }
         let Some(item) = self.board.items.iter().find(|i| i.id == id) else { return };
         let (Ok(item), Ok(flow)) = (recast::<_, pado_board::Item>(item), recast::<_, pado_board::Flow>(&self.flow)) else { return };
@@ -437,7 +447,7 @@ impl Workspace {
         item.waiting = 0;
         item.updated = now();
         self.save_board()?;
-        if !self.close_item(id) {
+        if !self.close_done(id) {
             self.hand_next();
         }
         Ok(())
@@ -509,10 +519,22 @@ impl Workspace {
         self.flow = saved.ok_or("확인이 필요한 변경이에요")?;
         Ok(())
     }
+    /// An item the board closed by its rules, nobody asked: kept as an outcome like one the user
+    /// approved ("auto-approved"), so the record isn't only the work someone looked at. Then
+    /// what follows its closing (`close_done`).
+    pub(super) fn close_item(&mut self, id: &str) -> bool {
+        if let Some(item) = self.board.items.iter().find(|i| i.id == id) {
+            let (session, title, files, good, how, bounces, risks) = outcome_of(item, Closed::Auto);
+            if !session.is_empty() {
+                self.note_outcome(&session, &title, files, good, how, bounces, risks);
+            }
+        }
+        self.close_done(id)
+    }
     /// What follows an item's closing. Work done in the open folder is committed (when the board
     /// asks for it). Work done in a copy is brought into the folder first, and the rest follows
     /// when that has happened: true then.
-    pub(super) fn close_item(&mut self, id: &str) -> bool {
+    pub(super) fn close_done(&mut self, id: &str) -> bool {
         let session = self.board.items.iter().find(|i| i.id == id).map(|i| i.session.clone()).unwrap_or_default();
         let in_copy = self.tasks.iter().any(|t| t["id"] == session.as_str() && t["worktree"]["state"] == "open");
         if in_copy {
@@ -641,5 +663,54 @@ impl Workspace {
             .to_string_lossy()
             .to_string();
         board::board_save(&*self.host, &self.places, root, self.board.clone())
+    }
+}
+
+/// How an item's work came to an end, for the record of who to give work to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Closed {
+    /// The user looked and took it.
+    Approved,
+    /// The user looked and sent it back.
+    SentBack,
+    /// The board's rules closed it without asking.
+    Auto,
+}
+
+/// What the record keeps of an item's work closed so: (session, title, files, good, how,
+/// bounces, risks).
+fn outcome_of(item: &board::Item, closed: Closed) -> (String, String, Vec<String>, bool, &'static str, u32, u32) {
+    let files = if item.changed.is_empty() { item.files.clone() } else { item.changed.clone() };
+    let first = item.bounces == 0;
+    let (good, how) = match closed {
+        Closed::SentBack => (false, "sent-back"),
+        Closed::Approved if first => (true, "approved"),
+        Closed::Approved => (false, "approved-after-rework"),
+        // Taken as it came only when the board hadn't sent it back first, as for a look.
+        Closed::Auto => (first, "auto-approved"),
+    };
+    (item.session.clone(), item.title.clone(), files, good, how, item.bounces, item.signals.len() as u32)
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn work_the_board_closed_itself_is_kept_as_auto_approved() {
+        let item = board::Item { id: "i1".into(), title: "목록 고치기".into(), session: "s1".into(), files: vec!["src".into()], changed: vec!["src/a.ts".into()], signals: vec!["주의: x".into()], ..Default::default() };
+        assert_eq!(outcome_of(&item, Closed::Auto), ("s1".into(), "목록 고치기".into(), vec!["src/a.ts".into()], true, "auto-approved", 0, 1));
+        assert!(!outcome_of(&board::Item { bounces: 2, ..item.clone() }, Closed::Auto).3);
+        assert_eq!((outcome_of(&item, Closed::Approved).4, outcome_of(&item, Closed::SentBack).4), ("approved", "sent-back"));
+        // As it goes to the folder's record, and comes back from it.
+        let data = std::env::temp_dir().join(format!("pado-w5-outcome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let host = pado_core::DirHost(data.clone());
+        let (_, title, files, good, how, bounces, risks) = outcome_of(&item, Closed::Auto);
+        let outcome = pado_core::dispatch::Outcome { at: 1, agent: "codex".into(), title, files, good, how: how.into(), bounces, risks, ..Default::default() };
+        pado_core::dispatch::record(&host, "C:/folder", outcome).unwrap();
+        let kept = pado_core::dispatch::load(&host, "C:/folder");
+        assert_eq!((kept.len(), kept[0].how.as_str(), kept[0].good), (1, "auto-approved", true));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

@@ -27,7 +27,7 @@ impl Editor {
         let (finished, checking, has_command) = (w.finished_together(), w.checking_together, w.tests.command.is_some());
         let stale_of: std::collections::HashMap<String, Vec<String>> = together.as_ref().map(|t| t.stale.iter().cloned().collect()).unwrap_or_default();
         // What to look at first about each item that waits or is stuck.
-        let reports: std::collections::HashMap<String, (Vec<String>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
+        let reports: std::collections::HashMap<String, (Vec<(String, Option<pado_board::review::Anchor>)>, Vec<String>)> = w.board.items.iter().filter(|i| i.status == "review" || i.status == "blocked").map(|i| (i.id.clone(), w.report(&i.id))).collect();
         let board_filter = w.board_filter;
         let profiles = w.profiles.iter().map(|p|(p.id.clone(),p.name.clone())).collect::<std::collections::HashMap<_,_>>();
         let done_count = w.board.items.iter().filter(|i| i.status == "done").count();
@@ -174,6 +174,7 @@ impl Editor {
                 let being_ranged = ranging.as_deref() == Some(item.id.as_str());
                 let id5 = id.clone();
                 let id6 = id.clone();
+                let look_id = id.clone();
                 let profile_id = id.clone();
                 let profile_name = if item.profile.is_empty() { "없음".to_string() } else { profiles.get(&item.profile).cloned().unwrap_or_else(|| "찾을 수 없음".into()) };
                 let decide_id = id.clone();
@@ -182,7 +183,7 @@ impl Editor {
                 let (mut look, rest) = reports.get(&item.id).cloned().unwrap_or_default();
                 // What later work did to this item's check comes first: it is the newest news.
                 if let Some(said) = stale_of.get(&item.id) {
-                    look.splice(0..0, said.iter().cloned());
+                    look.splice(0..0, said.iter().map(|line| (line.clone(), None)));
                 }
                 let has_work = !item.session.is_empty() && item.status != "todo";
                 let waiting = item.status == "review";
@@ -211,7 +212,12 @@ impl Editor {
                     // The report: where to look first, then what was checked.
                     .when(!look.is_empty(), |v| v.child(div().flex().flex_col().gap(px(3.)).pt(px(2.))
                         .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg3)).child("먼저 볼 곳"))
-                        .children(look.into_iter().map(|line| div().flex().items_start().gap(px(7.)).text_size(px(12.)).line_height(px(18.)).child(ui::dot(p.warn).mt(px(6.))).child(div().flex_1().min_w(px(0.)).child(line))))))
+                        // A line that names a file and line goes there, in the work's multibuffer.
+                        .children(look.into_iter().enumerate().map(|(n, (line, anchor))| div().id(("native-look", i * 100 + n)).flex().items_start().gap(px(7.)).text_size(px(12.)).line_height(px(18.)).child(ui::dot(p.warn).mt(px(6.))).child(div().flex_1().min_w(px(0.)).child(line))
+                            .when_some(anchor, |v, (path, line)| {
+                                let id = look_id.clone();
+                                v.cursor_pointer().child(div().flex_none().font(font(ui::MONO)).text_size(px(11.)).text_color(c(p.fg3)).child(format!("{path}:{line} →"))).tooltip(ui::tip("멀티버퍼에서 이 곳을 열어요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.jump_to_report(&id, &path, line, cx)))
+                            })))))
                     .when(!rest.is_empty(), |v| v.child(div().text_size(px(11.5)).line_height(px(17.)).text_color(c(p.fg4)).child(rest.join(" · "))))
                     // A finished item's own commit, when the board makes one.
                     .when(item.status == "done" && !item.commit.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg4)).child(format!("커밋 {}", item.commit))))

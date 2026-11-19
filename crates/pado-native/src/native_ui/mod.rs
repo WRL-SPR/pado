@@ -97,6 +97,7 @@ impl Editor {
                 Ok(())
             }
             View::Tasks if w.overview => w.send_to_sessions(input.text.clone()).map(|said| w.leftover_note = said),
+            View::Review if w.editing_row() => multibuffer::edit_row(w, multibuffer::Open { path: self.path.as_deref(), buffer: &mut self.buffer, syntax: &mut self.syntax, unsent: &mut self.unsent, parked: &mut self.parked }, &input.text),
             _ => w.send(input.text.clone()),
         };
         if let Err(error) = result {
@@ -435,6 +436,10 @@ impl Editor {
                         if w.ranging.take().is_some() | w.returning.take().is_some() || matches!(w.view, View::Settings | View::Agents) {
                             w.input = None;
                             w.draft_parts.clear();
+                        }
+                        // And a multibuffer line being changed: what is typed next is not for it.
+                        if w.leave_row() {
+                            w.input = None;
                         }
                     }
                     window.focus(&this.focus);
