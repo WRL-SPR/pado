@@ -613,6 +613,23 @@ pub struct Workspace {
     /// (board item, agent) for each time an agent stopped with an error on an item, so the item
     /// is not given to that agent again. Kept while the window is open, the last 200.
     share_failed: Vec<(String, String)>,
+    // 작업 공간 복구·알림·문맥 (W6): workspace/layout.rs, workspace/tasks.rs.
+    /// Who read which file, and what another task changed in it since (`filenotify`), by task id.
+    pub files: pado_core::filenotify::FileTracker,
+    /// The user's last edits and commands, put before a message when `recent_context` is on.
+    pub activity: pado_core::activity::ActivityRing,
+    /// Where the user is in the editor and what is wrong there, as the window last said.
+    pub place: Option<(pado_core::activity::Place, Vec<pado_core::activity::Diagnostic>)>,
+    pub recent_context: bool,
+    pub layout_saver: pado_core::appstate::LayoutSaver,
+    /// The layout as last handed to `layout_saver`, so an unchanged one isn't handed again.
+    pub layout_last: Option<pado_core::appstate::WorkspaceLayout>,
+    /// The terminals open when the folder was last closed: started again when the panel opens.
+    pub terminals_kept: Vec<pado_core::appstate::Terminal>,
+    /// Each task's own ports and the terminals started in it (`space`).
+    pub spaces: pado_core::space::Spaces,
+    /// Terminals of a task that was closed, for the window to end (`space::close`).
+    pub terminals_closing: Vec<String>,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -1139,7 +1156,17 @@ impl Workspace {
             share_pending: false,
             share_auto: false,
             share_failed: vec![],
+            files: Default::default(),
+            activity: Default::default(),
+            place: None,
+            recent_context: true,
+            layout_saver: Default::default(),
+            layout_last: None,
+            terminals_kept: vec![],
+            spaces: Default::default(),
+            terminals_closing: vec![],
         };
+        this.recent_context = pado_core::appstate::load(&*this.host).get(tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
         let registered = pado_core::registry::load(&*this.host);
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         this.mcp = registered.mcp;

@@ -1,7 +1,84 @@
 //! Tasks: sending to agents, sessions and their queues, task copies, comparisons, the gate's questions, and what comes back from running work (`poll`).
 use super::*;
 
+/// The setting that puts the user's recent work before a message (`pado_core::activity`); on
+/// unless the user turns it off.
+pub(super) const RECENT_CONTEXT_KEY: &str = "pado.agent.recentContext";
+
+/// The files an agent's line says it read (Claude's Read, Grep and the like), as it named them.
+fn read_paths(message: &Value) -> Vec<String> {
+    if message["type"] != "assistant" {
+        return vec![];
+    }
+    message["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "tool_use" && matches!(b["name"].as_str(), Some("Read" | "NotebookRead" | "Grep" | "Glob" | "Edit" | "MultiEdit" | "Write")))
+        .filter_map(|b| ["file_path", "notebook_path", "path"].into_iter().find_map(|k| b["input"][k].as_str()))
+        .take(20)
+        .map(String::from)
+        .collect()
+}
+
+/// A path an agent named, as the open folder's files are named in `filenotify`: relative, with
+/// forward slashes. None for one outside the folder.
+fn in_folder(root: &Path, path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let rel = if p.is_absolute() { p.strip_prefix(root).ok()?.to_path_buf() } else { p.to_path_buf() };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    (!rel.is_empty() && !rel.starts_with("../")).then_some(rel)
+}
+
 impl Workspace {
+    /// The user's recent work as it would go before a message now; "" when off or when there is
+    /// nothing to tell.
+    pub fn recent_block(&self) -> String {
+        if !self.recent_context {
+            return String::new();
+        }
+        let (place, errors) = match &self.place {
+            Some((place, errors)) => (Some(place), errors.as_slice()),
+            None => (None, &[][..]),
+        };
+        pado_core::activity::build_context_block(&self.activity, now(), place, errors)
+    }
+    /// Turns the recent-work block on or off, and keeps the choice.
+    pub fn set_recent_context(&mut self, on: bool) {
+        self.recent_context = on;
+        if let Err(error) = pado_core::appstate::set(&*self.host, RECENT_CONTEXT_KEY.into(), json!(on)) {
+            self.error = error;
+        }
+    }
+    /// The ports of task `id`'s space, opening the space when it isn't yet: a task with its own
+    /// copy gets ports of its own, for its agent and its terminals. Empty for any other task.
+    pub fn space_env(&self, id: &str) -> Vec<(String, String)> {
+        let Some(task) = self.tasks.iter().find(|t| t["id"] == id) else { return vec![] };
+        if !matches!(task["worktree"]["state"].as_str(), Some("new" | "open")) {
+            return vec![];
+        }
+        let Some(root) = self.root.as_ref().map(|r| r.to_string_lossy().to_string()) else { return vec![] };
+        let cwd = task["agent"]["cwd"].as_str().filter(|c| Path::new(c).is_dir()).unwrap_or(&root).to_string();
+        let copy = task["worktree"]["path"].as_str().filter(|_| task["worktree"]["state"] == "open").map(String::from);
+        if pado_core::space::open(&*self.host, &self.places, &self.spaces, id.to_string(), cwd, copy).is_err() {
+            return vec![];
+        }
+        pado_core::space::env(&self.spaces, id)
+    }
+    /// Task `id` is closing: its terminals and agents end with it, and its ports are free again.
+    fn close_space(&mut self, id: &str) {
+        let state = self.state.clone();
+        let mut ending = vec![];
+        pado_core::space::close(&self.spaces, id, &mut |process, terminal| {
+            if terminal {
+                ending.push(process.to_string());
+            } else {
+                agent::kill(&state, process);
+            }
+        });
+        self.terminals_closing.extend(ending);
+        self.files.forget(id);
+    }
     pub fn send(&mut self, prompt: String) -> Result<(), String> {
         if self.selected.is_none() && self.compare_picks.len() >= 2 {
             return self.start_compare(prompt);
@@ -238,6 +315,18 @@ impl Workspace {
             self.selected = Some(id);
         }
         let id = self.selected.clone().unwrap();
+        // A board item's worker, by its session or by Pado's own brief for it; or the lead that
+        // breaks a goal into items. Either gets the team board as a tool (`--mcp-team`).
+        let team = match self.board.items.iter().find(|i| i.session == id || prompt.starts_with(&pado_board::rules::tag(&i.id))) {
+            Some(item) => Some((pado_core::team_mcp::Role::Worker, item.id.clone())),
+            None if self.goal_mode => Some((pado_core::team_mcp::Role::Lead, String::new())),
+            None => None,
+        };
+        // Before the message, for the agent only: what other tasks changed in files this one
+        // read, and (for the user's own messages) what the user did lately.
+        let notices = pado_core::filenotify::preamble(&self.files.drain_notices(&id));
+        let recent = if team.is_none() { self.recent_block() } else { String::new() };
+        let space_env = self.space_env(&id);
         let task = self.tasks.iter_mut().find(|t| t["id"] == id).unwrap();
         let kind = task["agent"]["kind"]
             .as_str()
@@ -262,6 +351,10 @@ impl Workspace {
         let profile_id = task["state"]["profile"]["id"].as_str().map(str::to_string);
         let initial_task = task.clone();
         let run = format!("{}-{}", id, now());
+        if !space_env.is_empty() {
+            let _ = pado_core::space::join(&self.spaces, &id, &run, false);
+        }
+        let prompt = [notices, recent, prompt].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
         self.busy.insert(id.clone(), run.clone());
         self.runs.insert(run.clone(), (id.clone(), kind.clone()));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -339,7 +432,8 @@ impl Workspace {
                     .map_err(|e| e.to_string())?
                     .to_string_lossy()
                     .to_string();
-                let mut env = vec![];
+                // The task's own ports, when it works in a copy (`space::env`).
+                let mut env = space_env;
                 if exe.contains('\'') {
                     return Err("실행 경로에 작은따옴표가 있어요".into());
                 }
@@ -391,7 +485,15 @@ impl Workspace {
                 } else {
                     None
                 };
-                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(desktop).chain(memory).chain(pado_core::registry::enabled(&*host)).collect());
+                // The team board, for a lead or a worker: its questions wait at the gate as cards.
+                let team = match team {
+                    Some((role, item)) => {
+                        let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
+                        Some(pado_core::team_mcp::server(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &host.data, &root, &id, role, &item, way_in))
+                    }
+                    None => None,
+                };
+                let servers = pado_core::registry::keyed(std::iter::once(chart).chain(browser).chain(desktop).chain(memory).chain(team).chain(pado_core::registry::enabled(&*host)).collect());
                 let mut acp_servers = None;
                 if acp.is_some() {
                     acp_servers = Some(pado_core::registry::acp_servers(servers));
@@ -689,6 +791,8 @@ impl Workspace {
         let (root, path, _, cwd) = self.copy_of(id)?;
         // Changes nobody brought in go with the copy: that work was not wanted.
         let thrown = pado_core::worktree::unapplied(&path).is_ok_and(|waiting| !waiting.is_empty());
+        // Its terminals and dev servers go before the folder they run in.
+        self.close_space(id);
         pado_core::worktree::remove_copy(&*self.host, &root, &path, Some(&cwd))?;
         self.patch_copy(id, json!({"state": "removed", "result": null}));
         if thrown {
@@ -712,6 +816,7 @@ impl Workspace {
         // Its questions are answered "no" and what it was told not to ask again is forgotten.
         pado_core::gate::close_space(&self.gate, id);
         pado_core::taskbrowser::close(&self.browsers, id);
+        self.close_space(id);
         pado_core::taskstore::delete(&*self.host, &root, id)?;
         self.tasks.retain(|t| t["id"] != id);
         if self.selected.as_deref() == Some(id) {
@@ -728,7 +833,27 @@ impl Workspace {
     }
     /// The user's answer to one. `remember`: in that task, don't ask again about this on this site.
     pub fn gate_answer(&mut self, id: &str, allow: bool, remember: bool) -> Result<(), String> {
-        pado_core::gate::answer(&*self.host, &self.gate, id, allow, remember)
+        // A lead asking for another worker (`team_mcp`'s request_worker): once the user says yes,
+        // the item it named is started, as if the user had handed it out.
+        let worker = pado_core::gate::pending_all(&self.gate)
+            .into_iter()
+            .find(|r| r.id == id && r.kind == "team" && r.findings.first().is_some_and(|f| f.rule == "team-worker"))
+            .and_then(|r| r.place.strip_prefix("item:").map(String::from));
+        pado_core::gate::answer(&*self.host, &self.gate, id, allow, remember)?;
+        match worker {
+            Some(item) if allow => self.start_requested_worker(&item),
+            _ => Ok(()),
+        }
+    }
+    /// Starts the item a lead asked a worker for, from the board as it is on disk: the lead may
+    /// have added the item over MCP since the board was read.
+    fn start_requested_worker(&mut self, item: &str) -> Result<(), String> {
+        let root = self.root.as_ref().ok_or("폴더를 먼저 열어 주세요")?.to_string_lossy().to_string();
+        self.board = board::board_load(&*self.host, &self.places, root)?.board;
+        if !self.board.items.iter().any(|i| i.id == item && i.status == "todo") {
+            return Err(format!("요청한 일 {item}은(는) 지금 시작할 수 있는 상태가 아니에요"));
+        }
+        self.assign(item)
     }
     /// Whose request is waiting for an answer. With several tasks running at once, the card must
     /// say which one is asking: it is not always the one on screen.
@@ -1037,6 +1162,11 @@ impl Workspace {
                         }
                     }
                 }
+                continue;
+            }
+            if event == "native-files-written" {
+                let files: Vec<(String, Vec<(u32, u32)>)> = p["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| (f.to_string(), vec![])).collect();
+                self.files.record_write(p["task"].as_str().unwrap_or(""), &files);
                 continue;
             }
             if event == "native-turn-end" {
@@ -1462,6 +1592,14 @@ impl Workspace {
                                 turn.streaming = false;
                                 append(task, text_item(&format!("· {text}"), "notice"));
                             }
+                            Step::Read(paths) => {
+                                // Only in the open folder: a copy's files are its own.
+                                if let (Some(root), false) = (self.root.as_deref(), matches!(task["worktree"]["state"].as_str(), Some("new" | "open"))) {
+                                    for rel in paths.iter().filter_map(|p| in_folder(root, p)) {
+                                        self.files.record_read(&id, &rel);
+                                    }
+                                }
+                            }
                             Step::Ask(mut ask) => {
                                 ask["run"] = json!(run);
                                 // When it was asked: the wait for an answer is the user's time, not the agent's.
@@ -1534,6 +1672,12 @@ impl Workspace {
                 }
                 for text in output_text(&message, &kind) {
                     append(task, text_item(&text, "text"));
+                }
+                // What it read, so it is told when another task changes one of those files.
+                if let (Some(root), false) = (self.root.as_deref(), matches!(task["worktree"]["state"].as_str(), Some("new" | "open"))) {
+                    for rel in read_paths(&message).iter().filter_map(|p| in_folder(root, p)) {
+                        self.files.record_read(&id, &rel);
+                    }
                 }
                 // What the turn cost, as each agent reports it at the end of a turn.
                 if (kind == "claude" && message["type"] == "result") || (kind == "codex" && message["type"] == "turn.completed") {
@@ -1622,8 +1766,18 @@ impl Workspace {
                 if let (Some(root), true) = (self.root.clone(), snapshot.is_some()) {
                     let place = task_place(&*self.host, task, &root.to_string_lossy()).unwrap_or_else(|_| root.to_string_lossy().to_string());
                     let (host, task_id) = (self.host.clone(), id.clone());
+                    // Work in the open folder itself: the files it changed are told to the other
+                    // tasks that read them (`filenotify`).
+                    let shared = place == root.to_string_lossy();
+                    let before = snapshot.clone();
                     std::thread::spawn(move || {
                         if let Ok(tree) = pado_core::checkpoint::take(&*host, &place) {
+                            if let (true, Some(before)) = (shared, before) {
+                                let files: Vec<String> = pado_core::checkpoint::between(&*host, &place, &before, &tree).unwrap_or_default().into_iter().map(|c| c.path).collect();
+                                if !files.is_empty() {
+                                    host.emit("native-files-written", json!({"task": task_id, "files": files}));
+                                }
+                            }
                             host.emit("native-turn-end", json!({"task": task_id, "tree": tree}));
                         }
                     });
@@ -1730,5 +1884,27 @@ impl Workspace {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn the_files_an_agent_read_are_named_inside_the_folder() {
+        let line = json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "읽을게요"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "C:\\p\\src\\a.rs"}},
+            {"type": "tool_use", "name": "Grep", "input": {"pattern": "x", "path": "src/b"}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "cat c.rs"}},
+        ]}});
+        assert_eq!(read_paths(&line), ["C:\\p\\src\\a.rs", "src/b"]);
+        assert!(read_paths(&json!({"type": "user"})).is_empty());
+        let root = Path::new("C:\\p");
+        assert_eq!(in_folder(root, "C:\\p\\src\\a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(in_folder(root, "src/b").as_deref(), Some("src/b"));
+        assert_eq!(in_folder(root, "D:\\q\\c.rs"), None);
+        assert_eq!(in_folder(root, "../c.rs"), None);
     }
 }

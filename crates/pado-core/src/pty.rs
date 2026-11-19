@@ -117,6 +117,13 @@ pub fn spawn(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<Stri
 /// chosen, is the default shell.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_in(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16, shell: Option<&str>) -> Result<(), String> {
+    spawn_in_env(host, state, id, cwd, command, cols, rows, shell, &[])
+}
+
+/// [`spawn_in`], with variables set for the shell and what it starts: a task space's ports, say
+/// (`space::env`).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_in_env(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16, shell: Option<&str>, env: &[(String, String)]) -> Result<(), String> {
     let pair = native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
@@ -133,6 +140,9 @@ pub fn spawn_in(host: Arc<dyn Host>, state: &PtyState, id: String, cwd: Option<S
         cmd.cwd(dir);
     }
     cmd.env("TERM", "xterm-256color");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     // A terminal opened after installing something finds it right away.
     #[cfg(windows)]
     if let Some(path) = crate::proc::fresh_path() {

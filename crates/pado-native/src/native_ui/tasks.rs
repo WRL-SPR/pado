@@ -498,6 +498,10 @@ impl Editor {
         // Looked for only while the options are open: whether there is a driver to turn on.
         let (desktop_ready, desktop_fetching) = (self.chat_options && pado_core::desktop::driver(&*w.host).is_some(), w.desktop_fetching);
         let (copy_new, copy_ok) = (w.copy_new, w.copy_ok);
+        // What goes before the next message: the user's recent work (its length), and how many
+        // files other tasks changed that the selected one read.
+        let (recent_on, recent_len) = (w.recent_context, w.recent_block().chars().count());
+        let notices = selected.as_deref().map(|id| w.files.pending(id)).unwrap_or(0);
         // Who the folder's record would give a new task to, when it says enough.
         let advised_plain = w.advice_plain();
         // Agents a comparison can be given to, and whether each is picked.
@@ -596,6 +600,16 @@ impl Editor {
             .child(ui::segmented()
                 .child(ui::segment("native-place-folder", "열린 폴더", !copy_new).tooltip(ui::tip("열린 폴더의 파일을 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = false; } cx.notify(); })))
                 .child(ui::segment("native-place-copy", "따로 복사본", copy_new).tooltip(ui::tip("최근 커밋에서 만든 복사본에서 일하고, 끝나면 가져와요 · 여러 작업을 동시에 돌려도 서로 건드리지 않아요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.copy_new = true; } cx.notify(); })))))))
+        .child(div().flex().items_center().gap(px(10.))
+            .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(match (recent_on, recent_len) {
+                (false, _) => "최근 문맥 포함 안 함".to_string(),
+                (true, 0) => "최근 문맥 포함 (지금은 붙일 것 없음)".to_string(),
+                (true, n) => format!("최근 문맥 포함 ({n}자)"),
+            }))
+            .when(notices > 0, |v| v.child(ui::pill(format!("파일 바뀜 알림 {notices}건"), p.warn)))
+            .child(ui::segmented()
+                .child(ui::segment("native-recent-off", "끔", !recent_on).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_recent_context(false); } cx.notify(); })))
+                .child(ui::segment("native-recent-on", "켬", recent_on).tooltip(ui::tip("보내는 메시지 앞에 지금 보는 곳·오류·최근 고친 파일·터미널 명령의 끝을 2,000자 안으로 붙여요 · 비밀값은 가려요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.set_recent_context(true); } cx.notify(); })))))
         .when(!tasks.is_empty(), |v| v.child(div().flex().items_center().gap(px(10.))
             .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(format!("세션 {}개", tasks.len())))
             .child(ui::segmented()

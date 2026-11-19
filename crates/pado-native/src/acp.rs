@@ -99,6 +99,8 @@ pub enum Step {
     Text(String),
     /// Something it did, in a line.
     Tool(String),
+    /// Files it read, as it named them: a task told later when another changes one (`filenotify`).
+    Read(Vec<String>),
     /// A question for the user: {request_id, tool, input, acp: the options it offers}.
     Ask(Value),
     /// The conversation's id, to reopen it next turn.
@@ -275,7 +277,12 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
             Some("agent_message_chunk") => update["content"]["text"].as_str().filter(|t| !t.is_empty()).map(|t| vec![Step::Text(t.to_string())]).unwrap_or_default(),
             Some("tool_call") => {
                 let title: String = update["title"].as_str().or(update["kind"].as_str()).unwrap_or("도구 사용").chars().take(200).collect();
-                vec![Step::Tool(title)]
+                let read: Vec<String> = if update["kind"] == "read" { update["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).take(20).map(String::from).collect() } else { vec![] };
+                let mut steps = vec![Step::Tool(title)];
+                if !read.is_empty() {
+                    steps.push(Step::Read(read));
+                }
+                steps
             }
             _ => vec![],
         };
@@ -360,6 +367,9 @@ mod tests {
         let chunk = |text: &str| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}});
         assert_eq!(step(&mut run, &chunk("안녕")), [Step::Text("안녕".into())]);
         assert_eq!(step(&mut run, &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "src/a.ts 읽기", "kind": "read"}}})), [Step::Tool("src/a.ts 읽기".into())]);
+        // A read that names its file says which, for the notice when another task changes it.
+        let read = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "b 읽기", "kind": "read", "locations": [{"path": "C:/p/src/b.ts", "line": 3}]}}});
+        assert_eq!(step(&mut run, &read), [Step::Tool("b 읽기".into()), Step::Read(vec!["C:/p/src/b.ts".into()])]);
         // The turn ends.
         let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 5}}}));
         assert!(run.done && matches!(&steps[0], Step::Done { stop, .. } if stop == "end_turn"));
