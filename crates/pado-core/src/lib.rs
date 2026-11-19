@@ -37,6 +37,7 @@ pub mod space;
 pub mod storage;
 pub mod taskbrowser;
 pub mod taskstore;
+pub mod team_mcp;
 pub mod testrun;
 pub mod trial;
 pub mod url;
