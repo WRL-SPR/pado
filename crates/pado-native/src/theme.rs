@@ -101,6 +101,9 @@ pub fn load(data: &Path) {
         .as_ref()
         .is_some_and(|v| v["workbench.colorTheme"] == "Pado Paper");
     PAPER.store(paper, Ordering::Relaxed);
+    crate::i18n::choose(crate::i18n::Choice::parse(
+        val.as_ref().and_then(|v| v["pado.ui.language"].as_str()).unwrap_or("auto"),
+    ));
     if let Some(v) = val {
         let mut prefs = EditorPrefs::DEFAULT;
         if let Some(n) = v["editor.fontSize"].as_f64() {
@@ -177,6 +180,18 @@ pub fn toggle(data: &Path) -> Result<(), String> {
     );
     write_settings(data, &file, &settings)?;
     PAPER.store(paper, Ordering::Relaxed);
+    Ok(())
+}
+/// Keeps the screens' language (`pado.ui.language`) and switches to it; the caller redraws.
+pub fn set_language(data: &Path, choice: crate::i18n::Choice) -> Result<(), String> {
+    let file = settings_path(data);
+    let mut settings = read_settings(&file)?;
+    let object = settings
+        .as_object_mut()
+        .ok_or_else(|| crate::i18n::t("settings.file.bad_format").to_string())?;
+    object.insert("pado.ui.language".into(), Value::String(choice.name().into()));
+    write_settings(data, &file, &settings)?;
+    crate::i18n::choose(choice);
     Ok(())
 }
 /// Sets the theme by name; the same file the old shell keeps it in.

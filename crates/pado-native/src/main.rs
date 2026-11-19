@@ -5,6 +5,7 @@
 //! Written from gpui's own examples and documentation (Apache-2.0). Zed's `editor` crate (GPL) was
 //! not read.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod i18n;
 mod acp;
 mod cli;
 mod ai;
@@ -335,7 +336,7 @@ impl Editor {
             scroll: 0.,
             goal_col: None,
             selecting: false,
-            note: "Ctrl+O 열기 · Ctrl+S 저장".into(),
+            note: i18n::t("editor.note.start").into(),
             bounds: None,
             line_height: px(20.),
             rows: 1,
@@ -390,7 +391,7 @@ impl Editor {
                 self.serve(&target);
                 self.path = Some(target);
                 // What was said about the file before is not about this one.
-                self.note = format!("{}줄", self.text().len_lines()).into();
+                self.note = i18n::tr!("editor.note.lines", len_lines = self.text().len_lines()).into();
                 true
             }
             None => self.read_in(path),
@@ -428,7 +429,7 @@ impl Editor {
         let active = self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path));
         let dirty = if active { self.buffer.dirty() } else { self.parked.get(&path).is_some_and(|d| d.buffer.dirty()) };
         if dirty {
-            self.note = format!("{}에 저장하지 않은 변경이 있어요. Ctrl+S로 저장할 수 있어요.", file_name(&path)).into();
+            self.note = i18n::tr!("editor.note.unsaved", file_name = file_name(&path)).into();
             self.armed = Some(path);
             return cx.notify();
         }
@@ -485,7 +486,7 @@ impl Editor {
         let Ok(now) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
             // Gone from disk since Pado read it: the text stays, and saving puts the file back.
             if self.on_disk.remove(&path).is_some() && !path.exists() {
-                self.note = "이 파일이 밖에서 지워졌어요. 저장하면 지금 내용으로 다시 만들어요".into();
+                self.note = i18n::t("editor.note.deleted_outside").into();
                 cx.notify();
             }
             return;
@@ -495,7 +496,7 @@ impl Editor {
         }
         self.on_disk.insert(path.clone(), now);
         if self.buffer.dirty() {
-            self.note = "이 파일이 밖에서 바뀌었어요. 지금 저장하면 그 변경을 덮어써요".into();
+            self.note = i18n::t("editor.note.changed_outside").into();
             return cx.notify();
         }
         let Ok(text) = std::fs::File::open(&path).and_then(|f| Rope::from_reader(BufReader::new(f))) else { return };
@@ -519,7 +520,7 @@ impl Editor {
         self.scroll = self.scroll.min(self.text().len_lines().saturating_sub(1) as f32);
         self.problems.clear();
         self.unsent = true;
-        self.note = "밖에서 바뀐 내용을 다시 읽었어요".into();
+        self.note = i18n::t("editor.note.reloaded").into();
         cx.notify();
     }
     /// Reads a file from disk into the fields; false when it couldn't be read.
@@ -529,7 +530,7 @@ impl Editor {
                 self.crlf = text.lines().next().is_some_and(|l| l.len_chars() >= 2 && l.char(l.len_chars() - 2) == '\r');
                 self.syntax = if text.len_bytes() <= ASYNC_SYNTAX_BYTES { Syntax::new(&path.to_string_lossy(), &text) } else { None };
                 self.buffer = Buffer::from_rope(text);
-                self.note = format!("{}줄{}", self.text().len_lines(), if self.syntax.is_some() { "" } else if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { " · 2MB가 넘어 색 없음" } else { " · 색 없음" }).into();
+                self.note = i18n::tr!("editor.note.lines_more", len_lines = self.text().len_lines(), v = if self.syntax.is_some() { "" } else if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { i18n::t("editor.note.no_color_big") } else { i18n::t("editor.note.no_color") }).into();
                 self.serve(&path);
                 self.stamp(&path);
                 self.path = Some(path);
@@ -540,7 +541,7 @@ impl Editor {
                 true
             }
             Err(e) => {
-                self.note = format!("{}을(를) 열지 못했어요: {e}", file_name(&path)).into();
+                self.note = i18n::tr!("editor.note.open_failed", file_name = file_name(&path), e = e).into();
                 false
             }
         }
@@ -656,7 +657,7 @@ impl Editor {
                                 }
                                 self.note = Self::suggestion_note(&s, self.text()).into();
                                 self.suggestion = Some(s);
-                            } else if self.note.starts_with("AI 제안") {
+                            } else if self.note.starts_with(i18n::t("editor.ai.prefix")) {
                                 self.note = "".into();
                             }
                         }
@@ -681,7 +682,7 @@ impl Editor {
         if !ai::configured(false) && self.suggestion.as_ref().is_some_and(|s| !s.editing) {
             self.suggestion = None;
             // The status line's word about it goes with it.
-            if self.note.starts_with("AI 제안") {
+            if self.note.starts_with(i18n::t("editor.ai.prefix")) {
                 self.note = "".into();
             }
             cx.notify();
@@ -734,7 +735,7 @@ impl Editor {
                     self.server = Some((launch.clone(), client));
                     self.starting = None;
                     self.unsent = false;
-                    self.note = "언어 서버 연결됨".into();
+                    self.note = i18n::t("editor.lsp.connected").into();
                     cx.notify();
                 }
                 Ok(Err(why)) => {
@@ -761,21 +762,21 @@ impl Editor {
                     self.asked.0 = None;
                     match places.into_iter().next() {
                         Some(place) => go = Some(place),
-                        None => self.note = "정의를 찾지 못했어요".into(),
+                        None => self.note = i18n::t("editor.lsp.no_definition").into(),
                     }
                 }
                 Event::References { id, places } if self.asked.1 == Some(id) => {
                     self.asked.1 = None;
                     let list: Vec<String> = places.iter().take(4).map(|p| format!("{}:{}", p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p.line + 1)).collect();
-                    self.note = format!("쓰는 곳 {}곳: {}{}", places.len(), list.join(", "), if places.len() > 4 { " …" } else { "" }).into();
+                    self.note = i18n::tr!("editor.lsp.references", n = places.len(), v = list.join(", "), v2 = if places.len() > 4 { " …" } else { "" }).into();
                 }
                 Event::Hover { id, text } if self.asked.2 == Some(id) => {
                     self.asked.2 = None;
-                    let line = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).unwrap_or("설명이 없어요");
+                    let line = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).unwrap_or(i18n::t("editor.lsp.no_docs"));
                     self.note = line.chars().take(160).collect::<String>().into();
                 }
-                Event::Failed { message, .. } => self.note = format!("언어 서버: {message}").into(),
-                Event::Exited => self.note = "언어 서버가 끝났어요".into(),
+                Event::Failed { message, .. } => self.note = i18n::tr!("editor.lsp.failed", message = message).into(),
+                Event::Exited => self.note = i18n::t("editor.lsp.exited").into(),
                 _ => continue,
             }
             cx.notify();
@@ -1019,7 +1020,7 @@ impl Editor {
         }).cloned();
         if let Some(path) = dirty {
             self.armed = Some(path);
-            self.note = "저장하지 않은 파일이 있어요. 저장하거나 변경을 버린 뒤 종료해 주세요".into();
+            self.note = i18n::t("editor.close.unsaved").into();
             cx.notify();
             false
         } else { self.flush_layout(); true }
@@ -1077,7 +1078,7 @@ impl Editor {
         let file = path.clone();
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = send.send(git_info::patch(&file, &sha)); });
-        self.history_patch = Some("변경 내용을 읽고 있어요…".into());
+        self.history_patch = Some(i18n::t("editor.history.loading").into());
         self.patch_job = Some((path, receive));
         cx.notify();
     }
@@ -1096,7 +1097,7 @@ impl Editor {
         }
         self.suggestion = None;
         // The status line's word about the suggestion goes with it.
-        if self.note.starts_with("AI 제안 ·") {
+        if self.note.starts_with(&format!("{} ·", i18n::t("editor.ai.prefix"))) {
             self.note = "".into();
         }
     }
@@ -1115,26 +1116,26 @@ impl Editor {
     /// The status line's word for a suggestion on screen: the keys, who gave it, and how often.
     fn suggestion_note(s: &ai::Suggestion, text: &Rope) -> String {
         if s.editing {
-            return "AI 제안 · Tab 수락 · Esc 거절".into();
+            return i18n::t("editor.ai.editing_note").into();
         }
         let counts = ai::provider::stats::get(&s.provider);
         let jump = s.target.as_ref().map(|t| {
             let line = text.char_to_line(t.start.min(text.len_chars())) + ai::inline::first_changed_line(&text.slice(t.start.min(text.len_chars())..t.end.min(text.len_chars())).to_string(), &s.replacement);
-            format!(" · {}줄 고치기", line + 1)
+            i18n::tr!("editor.ai.jump", v = line + 1)
         });
-        let keys = if s.target.is_some() { "Tab 적용 · Esc 거절" } else { "Tab 수락 · Ctrl+→ 단어 · Ctrl+↓ 줄 · Esc 거절" };
-        format!("AI 제안{} · {keys} · {} 제안 {}회", jump.unwrap_or_default(), s.provider, counts.shown)
+        let keys = if s.target.is_some() { i18n::t("editor.ai.keys_jump") } else { i18n::t("editor.ai.keys") };
+        i18n::tr!("editor.ai.note", v = jump.unwrap_or_default(), keys = keys, provider = s.provider, shown = counts.shown)
     }
     fn start_ai(&mut self, instruction: Option<String>, cx: &mut Context<Self>) {
-        if self.ai_job.is_some() { self.note = "이전 AI 요청을 마무리하고 있어요".into(); return cx.notify(); }
+        if self.ai_job.is_some() { self.note = i18n::t("editor.ai.busy").into(); return cx.notify(); }
         let Some(stamp) = self.ai_stamp() else { return };
         if !self.more.is_empty() || self.marked.is_some() { return; }
         if !ai::configured(instruction.is_some()) {
-            self.note = "AI 제공자를 먼저 설정해 주세요 · docs/native-editor.md".into(); return cx.notify();
+            self.note = i18n::t("editor.ai.no_provider").into(); return cx.notify();
         }
         let text = self.text();
         let range = stamp.range.clone();
-        if range.len() > 16_000 { self.note = "AI 편집은 16,000자 이내로 선택해 주세요".into(); return cx.notify(); }
+        if range.len() > 16_000 { self.note = i18n::t("editor.ai.too_long").into(); return cx.notify(); }
         let prefix = text.slice(range.start.saturating_sub(6000)..range.start).to_string();
         let selected = text.slice(range.clone()).to_string();
         let suffix = text.slice(range.end..(range.end+2000).min(text.len_chars())).to_string();
@@ -1192,8 +1193,8 @@ impl Editor {
         // Said only for an edit the user asked for. A line completion is asked for at every
         // pause in typing: saying so each time made the status line flicker.
         if editing_request {
-            self.note = "AI 제안 요청 중… 계속 편집할 수 있어요".into();
-        } else if self.note.starts_with("AI 제안 ·") {
+            self.note = i18n::t("editor.ai.requesting").into();
+        } else if self.note.starts_with(&format!("{} ·", i18n::t("editor.ai.prefix"))) {
             self.note = "".into();
         }
         cx.notify();
@@ -1203,7 +1204,7 @@ impl Editor {
     }
     fn inline_edit(&mut self, _: &InlineEdit, _: &mut Window, cx: &mut Context<Self>) {
         if self.path.is_none() { return; }
-        if !ai::configured(true) { self.note = "지시 편집 제공자를 먼저 정해 주세요 (설정 → 줄 안 제안과 지시 편집)".into(); return cx.notify(); }
+        if !ai::configured(true) { self.note = i18n::t("editor.ai.no_edit_provider").into(); return cx.notify(); }
         self.invalidate_ai();
         self.ai_prompt = Some(ai::Prompt::default());
         cx.notify();
@@ -1222,7 +1223,7 @@ impl Editor {
         self.buffer.break_undo_group();
         // Taken as it came: no new request for the cursor it leaves.
         self.ai_requested = self.ai_stamp();
-        self.note = "AI 제안을 적용했어요 · Ctrl+Z로 되돌리기".into();
+        self.note = i18n::t("editor.ai.applied").into();
         true
     }
     /// Takes the first `take` bytes of the suggestion on screen and keeps the rest showing after
@@ -1268,7 +1269,7 @@ impl Editor {
         let shown_path = self.tree.as_ref().and_then(|t| stamp.path.strip_prefix(t.root()).ok()).unwrap_or(stamp.path.file_name().map(std::path::Path::new).unwrap_or(&stamp.path)).to_string_lossy().replace('\\', "/");
         // The agent is off this computer as far as the code is concerned.
         if text.len_bytes() > 400_000 || ai::sensitive(&shown_path, &text.to_string()) {
-            self.note = "민감한 파일이라 에이전트에 보내지 않았어요".into();
+            self.note = i18n::t("editor.ai.sensitive").into();
             return cx.notify();
         }
         if self.ai_longer.as_ref().is_none_or(|a| !a.alive() || a.kind != kind) {
@@ -1284,7 +1285,7 @@ impl Editor {
         self.suggestion = None;
         self.ai_requested = Some(stamp.clone());
         self.ai_longer_job = Some((stamp, suffix, job));
-        self.note = format!("{}에게 더 길게 제안을 묻는 중… (Esc 취소)", agent.label).into();
+        self.note = i18n::tr!("editor.ai.longer_asking", label = agent.label).into();
         cx.notify();
     }
     fn tick_longer(&mut self, cx: &mut Context<Self>) {
@@ -1292,7 +1293,7 @@ impl Editor {
         let answer = match job.try_recv() {
             Ok(answer) => answer,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("에이전트가 끝났어요".into()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(i18n::t("editor.ai.agent_ended").into()),
         };
         let (stamp, suffix) = (stamp.clone(), suffix.clone());
         self.ai_longer_job = None;
@@ -1304,7 +1305,7 @@ impl Editor {
                 let overlap = (1..=code.len().min(suffix.len())).rev().find(|n| code.is_char_boundary(code.len() - n) && suffix.is_char_boundary(*n) && code[code.len() - n..] == suffix[..*n]).unwrap_or(0);
                 let code = code[..code.len() - overlap].to_string();
                 if code.trim().is_empty() {
-                    self.note = "에이전트가 더할 코드가 없대요".into();
+                    self.note = i18n::t("editor.ai.agent_nothing").into();
                 } else {
                     ai::provider::stats::shown(label);
                     let s = ai::Suggestion { stamp, replacement: code, editing: false, target: None, provider: label.into() };
@@ -1369,7 +1370,7 @@ impl Editor {
                 self.goal_col = None;
                 self.reveal();
             }
-            None => self.note = "커서 옆에 짝을 찾을 괄호가 없어요".into(),
+            None => self.note = i18n::t("editor.bracket.none").into(),
         }
         cx.notify();
     }
@@ -1468,7 +1469,7 @@ impl Editor {
         // The newest one is the main cursor, so the window follows it.
         let main = now.iter().find(|s| !before.contains(s)).map_or(self.head, |s| s.head);
         self.set_sels(now, main);
-        self.note = if self.more.is_empty() { "".into() } else { format!("커서 {}개 · Esc로 하나만", self.more.len() + 1).into() };
+        self.note = if self.more.is_empty() { "".into() } else { i18n::tr!("editor.cursors", v = self.more.len() + 1).into() };
         self.reveal();
         cx.notify();
     }
@@ -1476,7 +1477,7 @@ impl Editor {
         let Some(sels) = sels else { return };
         let main = if down { sels.iter().map(|s| s.head).max() } else { sels.iter().map(|s| s.head).min() }.unwrap_or(self.head);
         self.set_sels(sels, main);
-        self.note = format!("커서 {}개 · Esc로 하나만", self.more.len() + 1).into();
+        self.note = i18n::tr!("editor.cursors", v = self.more.len() + 1).into();
         self.reveal();
         cx.notify();
     }
@@ -1502,7 +1503,7 @@ impl Editor {
                 // Shows what "at work" looks like without starting an agent: a made-up task, marked busy.
                 "show-working" => {
                     if let Some(w) = self.workspace.as_mut() {
-                        w.tasks.insert(0, serde_json::json!({"id": "show-working", "title": "일하는 모습 보기", "state": {"items": [{"kind": "user", "text": "store.ts의 load를 고쳐 줘"}]}}));
+                        w.tasks.insert(0, serde_json::json!({"id": "show-working", "title": i18n::t("editor.demo.task_title"), "state": {"items": [{"kind": "user", "text": i18n::t("editor.demo.task_text")}]}}));
                         w.selected = Some("show-working".into());
                         w.busy.insert("show-working".into(), String::new());
                         w.open = true;
@@ -1538,7 +1539,7 @@ impl Editor {
             }
             self.ai_longer_job = None;
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
-            self.note = "AI 제안을 취소했어요".into(); return cx.notify();
+            self.note = i18n::t("editor.ai.cancelled").into(); return cx.notify();
         }
         if !self.more.is_empty() {
             self.more.clear();
@@ -1587,7 +1588,7 @@ impl Editor {
     fn ask(&mut self, what: u8, cx: &mut Context<Self>) {
         let (line, col) = self.cursor_for_server();
         let (Some((_, client)), Some(path)) = (&mut self.server, self.path.clone()) else {
-            self.note = if self.starting.is_some() { "언어 서버가 아직 시작하는 중이에요".into() } else { "이 파일의 언어 서버가 없어요".into() };
+            self.note = if self.starting.is_some() { i18n::t("editor.lsp.starting").into() } else { i18n::t("editor.lsp.none").into() };
             return cx.notify();
         };
         // The server must have the text as it is now before it is asked about it.
@@ -1641,7 +1642,7 @@ impl Editor {
     }
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = &self.path else {
-            self.note = "열린 파일이 없어요".into();
+            self.note = i18n::t("editor.file.none_open").into();
             return cx.notify();
         };
         // A library procedure's own file: its text is checked and what is there is kept as a
@@ -1650,13 +1651,13 @@ impl Editor {
         // A memory note's own file: one that could not be read back as a note is not written.
         if let Some(notes) = self.workspace.as_ref().and_then(|w| pado_core::memory::dir(&*w.host).ok()) {
             if let Err(error) = pado_core::memory::writing(&notes, path, &self.buffer.text().to_string()) {
-                self.note = format!("저장하지 못했어요: {error}").into();
+                self.note = i18n::tr!("editor.save.failed", error = error).into();
                 return cx.notify();
             }
         }
         let procedure = match library.as_ref().map(|root| pado_core::library::writing(root, path, &self.buffer.text().to_string())) {
             Some(Err(error)) => {
-                self.note = format!("저장하지 못했어요: {error}").into();
+                self.note = i18n::tr!("editor.save.failed", error = error).into();
                 return cx.notify();
             }
             Some(Ok(name)) => name,
@@ -1679,7 +1680,7 @@ impl Editor {
                 if let Some(tree) = &mut self.tree {
                     tree.refresh();
                 }
-                self.note = "저장했어요".into();
+                self.note = i18n::t("editor.save.done").into();
                 if let (Some(root), Some(name)) = (&library, &procedure) {
                     if let Ok(roots) = pado_core::library::skill_roots() {
                         pado_core::library::wrote(root, &roots, name);
@@ -1687,10 +1688,10 @@ impl Editor {
                     if let Some(w) = self.workspace.as_mut() {
                         w.reload_library();
                     }
-                    self.note = "저장했어요 · 이전 내용은 버전으로 남겼어요".into();
+                    self.note = i18n::t("editor.save.done_versioned").into();
                 }
             }
-            Err(e) => self.note = format!("저장하지 못했어요: {e}").into(),
+            Err(e) => self.note = i18n::tr!("editor.save.failed_e", e = e).into(),
         }
         cx.notify();
     }
@@ -1702,10 +1703,10 @@ impl Editor {
     }
     fn open_text_search(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         let source = if folder {
-            let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else { self.note = "폴더를 먼저 열어 주세요".into(); return cx.notify() };
+            let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else { self.note = i18n::t("editor.folder.open_first").into(); return cx.notify() };
             search::Source::Folder(root)
         } else {
-            let Some(path) = self.path.clone() else { self.note = "파일을 먼저 열어 주세요".into(); return cx.notify() };
+            let Some(path) = self.path.clone() else { self.note = i18n::t("editor.file.open_first").into(); return cx.notify() };
             search::Source::Buffer { path, text: self.text().clone(), epoch: self.document_epoch, revision: self.buffer.revision() }
         };
         let selected = if self.selection().len() <= 2000 { self.selected_text().filter(|s| !s.contains(['\r', '\n']) && s.len() <= 8192) } else { None };
@@ -1757,22 +1758,22 @@ impl Editor {
         let Some(content) = &finder.content else { return };
         let search::Source::Buffer { path, epoch, revision, .. } = &content.source else { return };
         if content.waiting() {
-            self.note = "찾는 중이에요. 끝나면 바꿔 주세요".into();
+            self.note = i18n::t("editor.replace.still_searching").into();
             return cx.notify();
         }
         if self.path.as_ref() != Some(path) || self.document_epoch != *epoch || self.buffer.revision() != *revision {
-            self.note = "파일이 바뀌었어요. 다시 찾아 주세요".into();
+            self.note = i18n::t("editor.replace.file_changed").into();
             return cx.notify();
         }
         let path = path.clone();
         let (query, with, how, limited) = (finder.prompt.text.clone(), finder.replace.text.clone(), content.how(), content.results.limited);
         let hits: Vec<Range<usize>> = if all { content.results.hits.iter().map(|h| h.found.range.clone()).collect() } else { content.results.hits.get(finder.at).map(|h| h.found.range.clone()).into_iter().collect() };
         if hits.is_empty() || with.contains(['\r', '\n']) {
-            self.note = "바꿀 곳이 없어요".into();
+            self.note = i18n::t("editor.replace.nothing").into();
             return cx.notify();
         }
         if hits.iter().any(|r| r.end > self.text().len_chars() || !pado_editor::search::same_how(&self.text().slice(r.clone()).to_string(), &query, how)) {
-            self.note = "찾은 뒤 내용이 달라졌어요. 다시 찾아 주세요".into();
+            self.note = i18n::t("editor.replace.changed_since").into();
             return cx.notify();
         }
         let (count, first) = (hits.len(), hits[0].start);
@@ -1791,7 +1792,7 @@ impl Editor {
         self.head = (first + first_len).min(self.text().len_chars());
         self.anchor = self.head;
         self.last_find = query;
-        self.note = format!("{count}곳을 바꿨어요{} · Ctrl+Z로 되돌려요", if all && limited { " (한도까지만. 다시 찾으면 나머지가 나와요)" } else { "" }).into();
+        self.note = i18n::tr!("editor.replace.done", count = count, v = if all && limited { i18n::t("editor.replace.limited") } else { "" }).into();
         // What is left is looked for again, in the text as it is now.
         let source = search::Source::Buffer { path, text: self.text().clone(), epoch: self.document_epoch, revision: self.buffer.revision() };
         if let Some(f) = self.finder.as_mut() {
@@ -1814,7 +1815,7 @@ impl Editor {
     /// kept so it can be taken back ([`Self::undo_folder_replace`]).
     pub(crate) fn replace_in_folder(&mut self, cx: &mut Context<Self>) {
         let Some(stamp) = self.folder_replace_stamp() else {
-            self.note = "찾는 중이에요. 끝나면 바꿔 주세요".into();
+            self.note = i18n::t("editor.replace.still_searching").into();
             return cx.notify();
         };
         let Some((root, hits, query, with, how, limited)) = self.finder.as_ref().and_then(|f| {
@@ -1823,11 +1824,11 @@ impl Editor {
             Some((root.clone(), content.results.hits.clone(), f.prompt.text.clone(), f.replace.text.clone(), content.how(), content.results.limited))
         }) else { return };
         if hits.is_empty() {
-            self.note = "바꿀 곳이 없어요".into();
+            self.note = i18n::t("editor.replace.nothing").into();
             return cx.notify();
         }
         if self.tree.as_ref().is_none_or(|tree| tree.root() != root.as_path()) {
-            self.note = "폴더가 바뀌었어요. 다시 찾아 주세요".into();
+            self.note = i18n::t("editor.replace.folder_changed").into();
             return cx.notify();
         }
         if !self.folder_replace_armed() {
@@ -1839,8 +1840,8 @@ impl Editor {
         match search::replace_in_folder(&root, &hits, &query, &with, how, &open) {
             Ok(out) => {
                 let places: usize = out.done.iter().map(|f| f.places).sum();
-                let left = if out.skipped.is_empty() { String::new() } else { format!(" · 그대로 둔 파일 {}개 ({})", out.skipped.len(), out.skipped[0].1) };
-                self.note = format!("파일 {}개에서 {places}곳을 바꿨어요{}{left} · 찾기 상자에서 되돌릴 수 있어요", out.done.len(), if limited { " (한도까지만)" } else { "" }).into();
+                let left = if out.skipped.is_empty() { String::new() } else { i18n::tr!("editor.replace.left", n = out.skipped.len(), v = out.skipped[0].1) };
+                self.note = i18n::tr!("editor.replace.folder_done", n = out.done.len(), places = places, v = if limited { i18n::t("editor.replace.limited_short") } else { "" }, left = left).into();
                 if !out.done.is_empty() {
                     self.folder_undo = Some(out.done);
                 }
@@ -1857,7 +1858,7 @@ impl Editor {
     pub(crate) fn undo_folder_replace(&mut self, cx: &mut Context<Self>) {
         let Some(done) = self.folder_undo.take() else { return };
         let (back, left) = search::undo_folder(&done);
-        self.note = format!("파일 {back}개를 바꾸기 전으로 돌렸어요{}", if left > 0 { format!(" · 그 뒤에 바뀐 {left}개는 그대로 뒀어요") } else { String::new() }).into();
+        self.note = i18n::tr!("editor.replace.undone", back = back, v = if left > 0 { i18n::tr!("editor.replace.undone_left", left = left) } else { String::new() }).into();
         if let Some((root, f)) = self.tree.as_ref().map(|t| t.root().to_path_buf()).zip(self.finder.as_mut()) {
             if f.content.as_ref().is_some_and(|c| c.folder()) {
                 f.rescan(search::Source::Folder(root));
@@ -1888,22 +1889,22 @@ impl Editor {
         let how = content.how();
         self.last_find = query.clone();
         let Some(hit) = content.results.hits.get(finder.at).cloned() else {
-            self.note = if content.results.error.is_empty() { "맞는 내용이 없어요".into() } else { content.results.error.clone().into() };
+            self.note = if content.results.error.is_empty() { i18n::t("editor.search.no_content").into() } else { content.results.error.clone().into() };
             return cx.notify();
         };
         if let search::Source::Folder(root) = &content.source {
             if self.tree.as_ref().is_none_or(|tree| tree.root() != root) {
-                self.note = "폴더가 바뀌었어요. 다시 찾아 주세요".into(); return cx.notify();
+                self.note = i18n::t("editor.replace.folder_changed").into(); return cx.notify();
             }
         }
         if let search::Source::Buffer { path, epoch, revision, .. } = &content.source {
             if self.path.as_ref() != Some(path) || self.document_epoch != *epoch || self.buffer.revision() != *revision {
-                self.note = "파일이 바뀌었어요. 다시 찾아 주세요".into(); return cx.notify();
+                self.note = i18n::t("editor.replace.file_changed").into(); return cx.notify();
             }
         }
         if self.path.as_ref() != Some(&hit.path) { self.load(hit.path.clone(), cx); }
         if self.path.as_ref() != Some(&hit.path) || hit.found.range.end > self.text().len_chars() || !pado_editor::search::same_how(&self.text().slice(hit.found.range.clone()).to_string(), &query, how) {
-            self.note = "검색 뒤 파일 내용이 달라졌어요. 다시 찾아 주세요".into(); return cx.notify();
+            self.note = i18n::t("editor.search.changed").into(); return cx.notify();
         }
         self.invalidate_ai();
         self.more.clear();
@@ -1912,13 +1913,13 @@ impl Editor {
         self.marked = None;
         self.goal_col = None;
         self.scroll = (hit.found.line as f32 - (self.rows as f32 / 3.).floor()).max(0.);
-        self.note = format!("{}:{} · F3 다음 · Shift+F3 이전", file_name(&hit.path), hit.found.line+1).into();
+        self.note = i18n::tr!("editor.search.at", file_name = file_name(&hit.path), v = hit.found.line+1).into();
         cx.notify();
     }
     /// Ctrl+P: the box that opens a file by a few letters of its name.
     fn quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.tree.as_ref().map(|t| t.root().to_path_buf()) else {
-            self.note = "폴더를 열면 파일을 찾을 수 있어요".into();
+            self.note = i18n::t("editor.search.open_folder").into();
             return cx.notify();
         };
         if let Some(w) = self.workspace.as_mut() { w.typing = false; }
@@ -1956,7 +1957,7 @@ impl Editor {
     fn attach_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else { return };
         let relative = self.tree.as_ref().and_then(|t| path.strip_prefix(t.root()).ok()).unwrap_or(&path);
-        let context = format!("파일: {}\n", relative.display());
+        let context = i18n::tr!("editor.context.file", v = relative.display());
         self.focus_agent(&FocusAgent, window, cx);
         if let Some(w) = self.workspace.as_mut() {
             if let Some(prompt) = w.input.as_mut() { prompt.replace(None, &context, None, false); }
@@ -2020,7 +2021,7 @@ impl Editor {
     fn tree_root(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
         if root.is_none() {
-            self.note = "폴더를 먼저 열어 주세요".into();
+            self.note = i18n::t("editor.folder.open_first").into();
             cx.notify();
         }
         root
@@ -2055,11 +2056,11 @@ impl Editor {
     fn rename_file(&mut self, _: &RenameFile, _: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.tree_root(cx) else { return };
         let Some(path) = self.path.clone() else {
-            self.note = "이름을 바꿀 파일을 먼저 열어 주세요".into();
+            self.note = i18n::t("editor.rename.open_first").into();
             return cx.notify();
         };
         if self.buffer.dirty() {
-            self.note = "저장한 뒤에 이름을 바꿔 주세요 (Ctrl+S)".into();
+            self.note = i18n::t("editor.rename.save_first").into();
             return cx.notify();
         }
         let dir = path.parent().map(PathBuf::from).unwrap_or_else(|| root.clone());
@@ -2092,12 +2093,12 @@ impl Editor {
     fn delete_file(&mut self, _: &DeleteFile, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.tree_root(cx) else { return };
         let Some(path) = self.path.clone() else {
-            self.note = "지울 파일을 먼저 열어 주세요".into();
+            self.note = i18n::t("editor.delete.open_first").into();
             return cx.notify();
         };
-        let unsaved = if self.buffer.dirty() { "\n저장하지 않은 변경도 함께 사라져요." } else { "" };
-        let detail = format!("{}\n\n휴지통으로 가지 않고 바로 지워요. git에 커밋한 파일이면 git으로 되살릴 수 있어요.{unsaved}", path.display());
-        let answer = window.prompt(PromptLevel::Warning, &format!("{}을(를) 지울까요?", file_name(&path)), Some(&detail), &["지우기", "취소"], cx);
+        let unsaved = if self.buffer.dirty() { i18n::t("editor.delete.unsaved") } else { "" };
+        let detail = i18n::tr!("editor.delete.detail", v = path.display(), unsaved = unsaved);
+        let answer = window.prompt(PromptLevel::Warning, &i18n::tr!("editor.delete.title", file_name = file_name(&path)), Some(&detail), &[i18n::t("common.delete.btn"), i18n::t("common.cancel")], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update(cx, |this, cx| match pado_editor::files::delete(&root, &path) {
@@ -2109,7 +2110,7 @@ impl Editor {
                         if let Some(tree) = &mut this.tree {
                             tree.refresh();
                         }
-                        this.note = format!("{}을(를) 지웠어요", file_name(&path)).into();
+                        this.note = i18n::tr!("editor.delete.done", file_name = file_name(&path)).into();
                         cx.notify();
                     }
                     Err(error) => {
@@ -2147,7 +2148,7 @@ impl Editor {
             all.push(Sel::caret(at));
             self.set_sels(all, at);
             self.selecting = false;
-            self.note = format!("커서 {}개 · Esc로 하나만", self.more.len() + 1).into();
+            self.note = i18n::tr!("editor.cursors", v = self.more.len() + 1).into();
             return cx.notify();
         }
         self.move_to(self.offset_at(e.position), e.modifiers.shift, cx);
@@ -2507,8 +2508,8 @@ impl Render for Editor {
         let breadcrumb = self.path.as_ref().map(|path| {
             self.tree.as_ref().and_then(|t| path.strip_prefix(t.root()).ok()).unwrap_or(path).to_string_lossy().replace('\\', "/").split('/').map(String::from).collect::<Vec<_>>()
         }).unwrap_or_default();
-        let status = if self.note.is_empty() { here.as_deref().unwrap_or("준비됨") } else { &self.note };
-        let position = format!("줄 {}, 칸 {}", line + 1, col + 1);
+        let status = if self.note.is_empty() { here.as_deref().unwrap_or(i18n::t("editor.status.ready")) } else { &self.note };
+        let position = i18n::tr!("editor.status.position", v = line + 1, v2 = col + 1);
         let selection_count = self.more.len() + 1;
         let closing = self.armed.clone();
         let ai_prompt = self.ai_prompt.as_ref().map(|p| p.text.clone());
@@ -2594,15 +2595,15 @@ impl Render for Editor {
                 .text_size(px(12.5))
                 .child(ui::panel_header().child(ui::panel_title(root))
                     .child(div().flex_1())
-                    .child(ui::ghost("tree-new-file", "새 파일").tooltip(ui::tip("지금 파일이 있는 폴더에 새 파일 만들기 (Ctrl+Alt+N)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.new_file(&NewFile, window, cx))))
+                    .child(ui::ghost("tree-new-file", i18n::t("editor.tree.new_file.btn")).tooltip(ui::tip(i18n::t("editor.tree.new_file.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.new_file(&NewFile, window, cx))))
                     .when(self.path.is_some(), |v| v
-                        .child(ui::ghost("tree-rename-file", "이름").tooltip(ui::tip("지금 파일의 이름 바꾸기 (F2)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.rename_file(&RenameFile, window, cx))))
-                        .child(ui::ghost("tree-delete-file", "지우기").tooltip(ui::tip("지금 파일 지우기 (확인 창을 거쳐요)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.delete_file(&DeleteFile, window, cx)))))
-                    .child(ui::ghost("tree-view", if self.structure_view { "구조" } else { "파일" }).tooltip(ui::tip("폴더 이름 표시 전환 (구조 / 실제 이름)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
+                        .child(ui::ghost("tree-rename-file", i18n::t("editor.tree.rename.btn")).tooltip(ui::tip(i18n::t("editor.tree.rename.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.rename_file(&RenameFile, window, cx))))
+                        .child(ui::ghost("tree-delete-file", i18n::t("common.delete.btn")).tooltip(ui::tip(i18n::t("editor.tree.delete.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.delete_file(&DeleteFile, window, cx)))))
+                    .child(ui::ghost("tree-view", if self.structure_view { i18n::t("editor.tree.structure.btn") } else { i18n::t("editor.tree.files.btn") }).tooltip(ui::tip(i18n::t("editor.tree.view.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.structure_view = !this.structure_view; cx.notify(); }))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
                     let display_name = if self.structure_view && folder {
-                        match row.name.as_str() { "src" => "src · 소스", "tests" | "test" | "__tests__" => "테스트", "public" | "assets" | "res" => "리소스", "build" | "dist" | "target" => "빌드 출력", _ => &row.name }.to_string()
+                        match row.name.as_str() { "src" => i18n::t("editor.tree.src"), "tests" | "test" | "__tests__" => i18n::t("editor.tree.tests"), "public" | "assets" | "res" => i18n::t("editor.tree.resources"), "build" | "dist" | "target" => i18n::t("editor.tree.build"), _ => &row.name }.to_string()
                     } else { row.name.clone() };
                     // What git says of the file colours its name and puts a letter at the end.
                     let change = match row.change { Some(Change::Modified) => Some(("M", p.warn)), Some(Change::Added) => Some(("A", p.ok)), Some(Change::Conflict) => Some(("!", p.err)), None => None };
@@ -2645,22 +2646,22 @@ impl Render for Editor {
                 .active(move |style| style.bg(c(p.raised)))
                 .cursor(CursorStyle::PointingHand)
                 .child(ui::icon("folder-open", 14., p.fg3))
-                .child(project.clone().unwrap_or_else(|| "폴더 열기".into()))
-                .tooltip(ui::tip("폴더 열기"))
+                .child(project.clone().unwrap_or_else(|| i18n::t("editor.title.open_folder").into()))
+                .tooltip(ui::tip(i18n::t("editor.title.open_folder")))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::open_project)))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(div().id("quick-search").w(px(280.)).flex_shrink().min_w(px(40.)).h(px(28.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(6.)).rounded(px(ui::CONTROL_RADIUS)).bg(c(p.panel)).border_1().border_color(c(p.line)).text_size(px(12.5)).text_color(c(p.fg3))
                 .hover(move |style| style.border_color(c(p.line_strong)).text_color(c(p.fg2)))
                 .active(move |style| style.bg(c(p.raised)))
                 .cursor(CursorStyle::PointingHand)
-                .tooltip(ui::tip("파일 찾기 (Ctrl+P) · 파일 안 찾기 Ctrl+F · 폴더 전체 찾기 Ctrl+Shift+F"))
+                .tooltip(ui::tip(i18n::t("editor.title.find.tip")))
                 .child(ui::icon("search", 14., p.fg3))
-                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child("파일 찾기"))
+                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(i18n::t("editor.title.find")))
                 .child(ui::kbd("Ctrl P"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx))))
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(div().flex().pr(px(8.))
-                .child(ui::icon_button("toggle-terminal", "panel-bottom", 16., self.terminal_open).tooltip(ui::tip("터미널 보기/숨기기 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                .child(ui::icon_button("toggle-terminal", "panel-bottom", 16., self.terminal_open).tooltip(ui::tip(i18n::t("editor.title.terminal.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.toggle_terminal(&ToggleTerminal, window, cx);
                 }))))
@@ -2731,9 +2732,9 @@ impl Render for Editor {
             .when(!self.tabs.paths().is_empty(), |view| view.child(tab_row))
             .when_some(closing, |view, path| view.child(
                 div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().gap(px(8.)).bg(c(p.warn_bg)).border_b_1().border_color(c(p.warn_line)).text_size(px(12.5)).text_color(c(p.warn))
-                    .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(format!("{} · 저장하지 않은 변경이 있어요", file_name(&path))))
-                    .child(ui::secondary("cancel-close", "계속 편집").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
-                    .child(ui::destructive("discard-close", "변경 버리고 닫기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
+                    .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(i18n::tr!("editor.close.unsaved_bar", file_name = file_name(&path))))
+                    .child(ui::secondary("cancel-close", i18n::t("editor.close.keep.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
+                    .child(ui::destructive("discard-close", i18n::t("editor.close.discard.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
             ))
             .when(self.path.is_some(), |view| {
                 let last = breadcrumb.len().saturating_sub(1);
@@ -2743,21 +2744,21 @@ impl Render for Editor {
                             let part = div().flex_none().when(i == last, |v| v.text_color(c(p.fg2))).child(part);
                             if i == 0 { vec![part] } else { vec![div().flex_none().text_color(c(p.fg4)).child("›"), part] }
                         })))
-                    .child(ui::icon_button("context-agent", "sparkles", 14., false).tooltip(ui::tip("현재 파일을 대화에 첨부")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.attach_current_file(window, cx))))
-                    .child(ui::icon_button("context-terminal", "terminal", 14., self.terminal_open).tooltip(ui::tip("빌드·실행 터미널 (Ctrl+`)")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.toggle_terminal(&ToggleTerminal, window, cx))))
-                    .child(ui::icon_button("context-check", "check", 14., false).tooltip(ui::tip("작업 검증·테스트")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Board; w.typing = false; } window.focus(&this.native_input_focus); cx.notify(); })))
-                    .child(ui::icon_button("context-review", "git-compare-arrows", 14., false).tooltip(ui::tip("변경 검토")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Review; w.request_review(); } cx.notify(); }))))
+                    .child(ui::icon_button("context-agent", "sparkles", 14., false).tooltip(ui::tip(i18n::t("editor.context.attach.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.attach_current_file(window, cx))))
+                    .child(ui::icon_button("context-terminal", "terminal", 14., self.terminal_open).tooltip(ui::tip(i18n::t("editor.context.terminal.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.toggle_terminal(&ToggleTerminal, window, cx))))
+                    .child(ui::icon_button("context-check", "check", 14., false).tooltip(ui::tip(i18n::t("editor.context.check.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Board; w.typing = false; } window.focus(&this.native_input_focus); cx.notify(); })))
+                    .child(ui::icon_button("context-review", "git-compare-arrows", 14., false).tooltip(ui::tip(i18n::t("ui.view.review"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.open = true; w.view = workspace::View::Review; w.request_review(); } cx.notify(); }))))
             })
             .when(self.history_open, |view| view.child(div().h(px(200.)).flex_none().flex().flex_col().bg(c(p.sunken)).border_b_1().border_color(c(p.line)).px(px(16.)).py(px(8.)).gap(px(6.)).text_size(px(12.))
-                .child(div().flex().items_center().justify_between().text_color(c(p.fg3)).child("파일 기록 · 최근 30개 · 커밋을 누르면 변경 내용이 보여요").child(ui::icon_button("close-history", "x", 14., false).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
+                .child(div().flex().items_center().justify_between().text_color(c(p.fg3)).child(i18n::t("editor.history.title")).child(ui::icon_button("close-history", "x", 14., false).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx| {this.history_open=false;cx.notify();}))))
                 .child(div().id("file-history").flex_1().min_h(px(0.)).overflow_y_scroll().font(font(ui::MONO)).text_color(c(p.fg2))
                     .when_some(history_patch, |view, patch| view.child(patch))
                     .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c2)| div().id(("history-commit",i)).px(px(6.)).py(px(3.)).rounded(px(5.)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).child(format!("{}  {} · {}",c2.sha.chars().take(8).collect::<String>(),c2.author,c2.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c2.sha.clone(),cx)))))))))
-            .when_some(ai_prompt, |view, text| view.child(div().px(px(16.)).py(px(10.)).flex_none().bg(c(p.raised)).border_b_1().border_color(c(p.line)).child(div().flex().items_center().gap(px(8.)).child(ui::icon("sparkles", 14., p.fg3)).child(format!("{}▏", text))).child(div().mt(px(6.)).text_size(px(11.5)).text_color(c(p.fg3)).child("선택 영역에 원하는 변경을 적어요 · Enter 요청 · Esc 취소"))))
+            .when_some(ai_prompt, |view, text| view.child(div().px(px(16.)).py(px(10.)).flex_none().bg(c(p.raised)).border_b_1().border_color(c(p.line)).child(div().flex().items_center().gap(px(8.)).child(ui::icon("sparkles", 14., p.fg3)).child(format!("{}▏", text))).child(div().mt(px(6.)).text_size(px(11.5)).text_color(c(p.fg3)).child(i18n::t("editor.ai.edit_prompt")))))
             .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px(px(16.)).py(px(8.)).bg(c(p.sunken)).border_b_1().border_color(c(p.line)).text_size(px(12.))
-                .child(div().text_color(c(p.fg3)).child(if editing { "AI 편집 미리보기 · Tab 적용 · Esc 거절" } else { "AI 자동완성 · Tab 수락 · Esc 거절" }))
+                .child(div().text_color(c(p.fg3)).child(if editing { i18n::t("editor.ai.edit_preview") } else { i18n::t("editor.ai.completion_preview") }))
                 .when(editing && !before.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_color(c(p.err)).child(before)))
-                .child(div().font(font(ui::MONO)).text_color(c(p.ok)).child(if after.is_empty() { "(선택 영역 삭제)".to_string() } else { after }))))
+                .child(div().font(font(ui::MONO)).text_color(c(p.ok)).child(if after.is_empty() { i18n::t("editor.ai.delete_selection").to_string() } else { after }))))
             .child(
                 div()
                     .flex()
@@ -2837,26 +2838,26 @@ impl Render for Editor {
                     .when(self.path.is_none(), |view| view.font(font(ui::UI)).cursor(CursorStyle::Arrow).items_center().justify_center().gap(px(18.))
                         // The mark, faint: the seal too.
                         .child(ui::mark(72., p.line_strong, theme::blend(theme::SEAL, p.panel, 0.35)))
-                        .child(div().text_size(px(14.)).text_color(c(p.fg2)).child("생각에서 코드까지, 가볍게."))
+                        .child(div().text_size(px(14.)).text_color(c(p.fg2)).child(i18n::t("editor.empty.tagline")))
                         .child(div().flex().flex_col().gap(px(8.)).text_size(px(12.5)).text_color(c(p.fg3))
-                            .child(shortcut("파일 찾기", &["Ctrl", "P"]))
-                            .child(shortcut("에이전트에게 요청", &["Ctrl", "L"]))
-                            .child(shortcut("모델 고르기", &["Ctrl", "/"]))
-                            .child(shortcut("저장", &["Ctrl", "S"])))
+                            .child(shortcut(i18n::t("editor.title.find"), &["Ctrl", "P"]))
+                            .child(shortcut(i18n::t("editor.empty.ask_agent"), &["Ctrl", "L"]))
+                            .child(shortcut(i18n::t("editor.empty.pick_model"), &["Ctrl", "/"]))
+                            .child(shortcut(i18n::t("editor.empty.save"), &["Ctrl", "S"])))
                         // The two ways in, as things to press: nobody has to know a key first.
                         .child(div().flex().gap(px(8.)).pt(px(6.))
-                            .child(ui::primary("empty-open-folder", "폴더 열기").on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| { cx.stop_propagation(); this.open_project(e, window, cx); })))
-                            .child(ui::secondary("empty-open-file", "파일 열기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))),
+                            .child(ui::primary("empty-open-folder", i18n::t("editor.title.open_folder")).on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| { cx.stop_propagation(); this.open_project(e, window, cx); })))
+                            .child(ui::secondary("empty-open-file", i18n::t("editor.empty.open_file.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))),
             ),
         ).children(terminal_panel)).children(right_gap).children(panel))).child(
             div().h(px(28.)).flex_none().px(px(14.)).flex().items_center().gap(px(16.)).text_size(px(12.)).text_color(c(p.fg3))
                 .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(ui::dot(if here.is_some() { p.warn } else { p.ok })).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(status.to_string())))
                 // Who last changed the line gives way first when the window is narrow; where the cursor is never does.
                 .when_some(blame, |view, text| view.child(div().max_w(px(300.)).min_w(px(0.)).flex_shrink().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c(p.fg4)).child(text)))
-                .child(div().flex_none().text_color(c(if self.problems.is_empty() { p.fg3 } else { p.warn })).child(format!("문제 {}", self.problems.len())))
-                .when(selection_count > 1, |view| view.child(div().flex_none().child(format!("커서 {selection_count}"))))
+                .child(div().flex_none().text_color(c(if self.problems.is_empty() { p.fg3 } else { p.warn })).child(i18n::tr!("editor.status.problems", n = self.problems.len())))
+                .when(selection_count > 1, |view| view.child(div().flex_none().child(i18n::tr!("editor.status.cursors", selection_count = selection_count))))
                 // The agent kept for longer suggestions is a running program: said while it runs.
-                .when_some(self.ai_longer.as_ref().filter(|a| a.alive()).map(|a| format!("{} 세션 · 더 길게 {}회", a.label, ai::provider::stats::get(ai::provider::stats::LONGER).shown)), |view, text| view.child(div().flex_none().text_color(c(p.fg4)).child(text)))
+                .when_some(self.ai_longer.as_ref().filter(|a| a.alive()).map(|a| i18n::tr!("editor.status.longer", label = a.label, shown = ai::provider::stats::get(ai::provider::stats::LONGER).shown)), |view, text| view.child(div().flex_none().text_color(c(p.fg4)).child(text)))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
                 .child(div().flex_none().child("UTF-8"))
@@ -2865,8 +2866,8 @@ impl Render for Editor {
                     .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg)))
                     .cursor(CursorStyle::PointingHand)
                     .child(if busy { ui::wave(16., 11.).into_any_element() } else { ui::dot(p.fg4).into_any_element() })
-                    .child(format!("{} · {}{}", crate::acp::label(&name), if writable { "수정 허용" } else { "읽기 전용" }, if busy { " · 일하는 중" } else { "" }))
-                    .tooltip(ui::tip("에이전트에게 요청 (Ctrl+L)"))
+                    .child(format!("{} · {}{}", crate::acp::label(&name), if writable { i18n::t("ui.access.write.btn") } else { i18n::t("ui.access.read.btn") }, if busy { i18n::t("editor.status.working") } else { "" }))
+                    .tooltip(ui::tip(i18n::t("editor.status.agent.tip")))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx))))),
         )
         .children(finder)
@@ -2881,6 +2882,8 @@ impl Focusable for Editor {
 
 fn main() {
     if cli::dispatch() { return; }
+    // The language first, so even a workspace that fails to open says why in it.
+    if let Some(data) = cli::data_dir() { theme::load(&data); }
     START.set(Instant::now()).ok();
     let file = std::env::args_os().nth(1).map(PathBuf::from);
     Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {

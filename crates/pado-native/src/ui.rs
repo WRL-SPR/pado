@@ -2,6 +2,7 @@
 //! (`src/App.css`). Sizes, radii and gaps here are that stylesheet's, so the two shells match.
 //!
 //! Vermilion is kept for the mark and the cursor; what is pressed or chosen is ivory on ink.
+use crate::i18n;
 use crate::theme::{self, Palette, SEAL};
 use gpui::{div, prelude::*, px, svg, *};
 use std::borrow::Cow;
@@ -417,26 +418,26 @@ pub fn tokens_text(tokens: u64) -> String {
         return format!("{tokens}");
     }
     let tenths = tokens / 1000;
-    if tenths % 10 == 0 { format!("{}만", tenths / 10) } else { format!("{}.{}만", tenths / 10, tenths % 10) }
+    if tenths % 10 == 0 { i18n::tr!("widget.tokens.ten_thousands", v = tenths / 10) } else { i18n::tr!("widget.tokens.ten_thousands_tenths", v = tenths / 10, v2 = tenths % 10) }
 }
 /// How long from now, in a few words: 곧, 12분, 2시간 10분, 3일 4시간.
 pub fn until_text(ms: u64) -> String {
     let minutes = ms / 60_000;
     match (minutes / 1440, (minutes / 60) % 24, minutes % 60) {
-        (0, 0, 0) => "곧".to_string(),
-        (0, 0, m) => format!("{m}분"),
-        (0, h, 0) => format!("{h}시간"),
-        (0, h, m) => format!("{h}시간 {m}분"),
-        (d, 0, _) => format!("{d}일"),
-        (d, h, _) => format!("{d}일 {h}시간"),
+        (0, 0, 0) => i18n::t("widget.until.soon").to_string(),
+        (0, 0, m) => i18n::tr!("widget.until.minutes", m = m),
+        (0, h, 0) => i18n::tr!("widget.until.hours", h = h),
+        (0, h, m) => i18n::tr!("widget.until.hours_minutes", h = h, m = m),
+        (d, 0, _) => i18n::tr!("widget.until.days", d = d),
+        (d, h, _) => i18n::tr!("widget.until.days_hours", d = d, h = h),
     }
 }
 /// Seconds as 45초, 3분, 3분 20초.
 pub fn seconds_text(seconds: u64) -> String {
     match (seconds / 60, seconds % 60) {
-        (0, s) => format!("{s}초"),
-        (m, 0) => format!("{m}분"),
-        (m, s) => format!("{m}분 {s}초"),
+        (0, s) => i18n::tr!("widget.seconds.seconds", s = s),
+        (m, 0) => i18n::tr!("widget.until.minutes", m = m),
+        (m, s) => i18n::tr!("widget.seconds.minutes_seconds", m = m, s = s),
     }
 }
 /// One choice in a list, in one line: its name, what the record says of it at the right (short,

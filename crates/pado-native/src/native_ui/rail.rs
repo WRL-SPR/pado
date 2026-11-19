@@ -1,4 +1,5 @@
 //! The rail down the side: the views, and the tasks under them.
+use crate::i18n;
 use super::*;
 
 /// Compact tools with their names available on hover.
@@ -81,7 +82,7 @@ impl Editor {
             .gap(px(4.))
             .pt(px(2.))
             .pb(px(6.))
-            .child(rail_button("rail-files", "files", "탐색기 · 파일 트리 (Ctrl+B)", files).on_mouse_down(
+            .child(rail_button("rail-files", "files", i18n::t("rail.files.tip"), files).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.sidebar = !this.sidebar;
@@ -89,19 +90,19 @@ impl Editor {
                 }),
             ))
             .children(self.rail_group(&[
-                (View::Chart, "pado-chart", "해도 · 코드 구조 지도", 0),
-                (View::Review, "git-compare-arrows", "변경 검토 · 에이전트가 고친 diff", 1),
+                (View::Chart, "pado-chart", i18n::t("rail.chart.tip"), 0),
+                (View::Review, "git-compare-arrows", i18n::t("rail.review.tip"), 1),
             ], selected, cx))
             .child(rail_divider())
             .children(self.rail_group(&[
-                (View::Tasks, "pado-tasks", "에이전트 작업 · 맡긴 일", 2),
-                (View::Board, "layout-dashboard", "작업판 · 할 일 보드", 3),
-                (View::Memory, "pado-memory", "기억 · 프로젝트 메모", 4),
+                (View::Tasks, "pado-tasks", i18n::t("rail.tasks.tip"), 2),
+                (View::Board, "layout-dashboard", i18n::t("rail.board.tip"), 3),
+                (View::Memory, "pado-memory", i18n::t("rail.memory.tip"), 4),
             ], selected, cx))
             .child(rail_divider())
-            .children(self.rail_group(&[(View::Agents, "pado-agents", "에이전트 · 스킬 · MCP 연결 관리", 5)], selected, cx))
+            .children(self.rail_group(&[(View::Agents, "pado-agents", i18n::t("rail.agents.tip"), 5)], selected, cx))
             .child(div().flex_1())
-            .child(rail_button("rail-settings", "settings", "설정 (Ctrl+, · 모양·AI·저장 공간)", selected == Some(View::Settings)).on_mouse_down(
+            .child(rail_button("rail-settings", "settings", i18n::t("rail.settings.tip"), selected == Some(View::Settings)).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
