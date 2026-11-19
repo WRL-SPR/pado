@@ -80,6 +80,8 @@ impl Editor {
             return false;
         };
         let mut opened: Option<std::path::PathBuf> = None;
+        // A multibuffer line of a file not in a tab, written to disk.
+        let mut written: Option<std::path::PathBuf> = None;
         let result = match w.view {
             View::Board => match (w.ranging.clone(), w.returning.clone()) {
                 (Some(id), _) => w.set_range(&id, &input.text).map(|()| w.ranging = None),
@@ -101,7 +103,7 @@ impl Editor {
                 Ok(())
             }
             View::Tasks if w.overview => w.send_to_sessions(input.text.clone()).map(|said| w.leftover_note = said),
-            View::Review if w.editing_row() => multibuffer::edit_row(w, multibuffer::Open { path: self.path.as_deref(), buffer: &mut self.buffer, syntax: &mut self.syntax, unsent: &mut self.unsent, parked: &mut self.parked }, &input.text),
+            View::Review if w.editing_row() => multibuffer::edit_row(w, multibuffer::Open { path: self.path.as_deref(), buffer: &mut self.buffer, syntax: &mut self.syntax, unsent: &mut self.unsent, parked: &mut self.parked }, &input.text).map(|path| written = path),
             _ => w.send(input.text.clone()),
         };
         if let Err(error) = result {
@@ -112,8 +114,11 @@ impl Editor {
             // What went wrong before has been put right.
             w.error.clear();
         }
-        // A multibuffer line changed in the tab on screen.
+        // A multibuffer line changed in the tab on screen, or in a file written at once.
         self.edited_from_multi(revision);
+        if let Some(path) = written {
+            self.note_saved(&path);
+        }
         // A new note is opened to be written.
         if let Some(path) = opened {
             self.load(path, cx);

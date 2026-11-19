@@ -548,6 +548,31 @@ mod multi_tests {
     }
 
     #[test]
+    fn a_change_to_a_tab_moves_its_revision_and_a_refused_one_does_not() {
+        // The shell drops a suggestion when the tab's revision moved (`edited_from_multi`): every
+        // change from here must move it, and one refused must leave it, or the suggestion stays.
+        let root = folder("revision");
+        let a = source(&root, "a.txt", "a\nb\nc\n", "a\nB\nc\n");
+        let mut m = Multi::new("t", &root, vec![a]);
+        let mut tab = Buffer::from_text("a\nB\nc\n");
+        let row = m.view.row_of(0, 1).unwrap();
+        let before = tab.revision();
+        m.edit_row(row, "x", Some(&mut tab)).unwrap();
+        assert_ne!(tab.revision(), before, "typed in a row");
+        let before = tab.revision();
+        m.revert(0, 0, Some(&mut tab)).unwrap();
+        assert_ne!(tab.revision(), before, "a hunk put back");
+        let before = tab.revision();
+        m.undo(Some(&mut tab)).unwrap();
+        assert_ne!(tab.revision(), before, "the hunk taken back");
+        let before = tab.revision();
+        assert!(m.edit_row(0, "x", Some(&mut tab)).is_err());
+        assert!(m.edit_row(row, "two\nlines", Some(&mut tab)).is_err());
+        assert_eq!(tab.revision(), before, "refused");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn leaving_the_box_gives_up_the_line_being_changed() {
         let root = folder("leave");
         let a = source(&root, "a.txt", "a

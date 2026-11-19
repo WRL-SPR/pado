@@ -42,8 +42,9 @@ fn told(syntax: &mut Option<Syntax>, buffer: &Buffer, done: Option<Done>) {
 
 /// Does `act` to file `file` of the multibuffer, in its tab's buffer when it has one. When the
 /// tab changed since the rows were laid out they are laid out again first, and nothing is done:
-/// what was pressed may have moved.
-fn in_file(w: &mut Workspace, mut open: Open, file: usize, act: impl FnOnce(&mut Workspace, Option<&mut Buffer>) -> Result<Option<Done>, String>) -> Result<(), String> {
+/// what was pressed may have moved. A file not in a tab is written at once: its path comes back,
+/// for the edit to be noted as a save is (`note_saved`).
+fn in_file(w: &mut Workspace, mut open: Open, file: usize, act: impl FnOnce(&mut Workspace, Option<&mut Buffer>) -> Result<Option<Done>, String>) -> Result<Option<PathBuf>, String> {
     if w.multi_busy() {
         return Err(i18n::t("multibuffer.busy").into());
     }
@@ -55,14 +56,15 @@ fn in_file(w: &mut Workspace, mut open: Open, file: usize, act: impl FnOnce(&mut
             }
             let done = act(w, Some(&mut *buffer))?;
             told(syntax, buffer, done);
-            Ok(())
+            Ok(None)
         }
-        None => act(w, None).map(|_| ()),
+        None => act(w, None).map(|_| Some(path)),
     }
 }
 
 /// What was typed in the input box goes in place of the line being changed (`workspace_submit`).
-pub(super) fn edit_row(w: &mut Workspace, mut open: Open, text: &str) -> Result<(), String> {
+/// As `in_file`, the path comes back when the file was written.
+pub(super) fn edit_row(w: &mut Workspace, mut open: Open, text: &str) -> Result<Option<PathBuf>, String> {
     if w.multi_busy() {
         return Err(i18n::t("multibuffer.busy").into());
     }
@@ -76,9 +78,9 @@ pub(super) fn edit_row(w: &mut Workspace, mut open: Open, text: &str) -> Result<
             let row = m.view.row_of(file, line).ok_or(i18n::t("multibuffer.line_gone"))?;
             let done = m.edit_row(row, text, Some(&mut *buffer))?;
             told(syntax, buffer, done);
-            Ok(())
+            Ok(None)
         }
-        None => m.edit_row(m.editing.unwrap_or_default(), text, None).map(|_| ()),
+        None => m.edit_row(m.editing.unwrap_or_default(), text, None).map(|_| Some(path)),
     }
 }
 
@@ -142,10 +144,14 @@ impl Editor {
         }
         let result = in_file(w, open, file, act);
         if let Some(w) = self.workspace.as_mut() {
-            match result {
-                Ok(()) => w.error.clear(),
-                Err(e) => w.error = e,
+            match &result {
+                Ok(_) => w.error.clear(),
+                Err(e) => w.error = e.clone(),
             }
+        }
+        // A file not in a tab was written: among the user's edits, and a task that read it hears.
+        if let Ok(Some(path)) = result {
+            self.note_saved(&path);
         }
         self.edited_from_multi(revision);
         cx.notify();
