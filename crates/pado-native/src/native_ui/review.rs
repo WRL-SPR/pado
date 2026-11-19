@@ -13,12 +13,15 @@ impl Editor {
         let revert_undo = w.revert_undo.as_ref().filter(|(task, ..)| w.selected.as_deref() == Some(task.as_str())).map(|(_, path, _)| path.clone());
         let (some, whole) = (!review_files.is_empty(), revert_armed.as_deref() == Some(""));
         let any_later = review_files.iter().any(|file| file.later);
+        // The turn's changes open as one multibuffer below: the list of files gives way to it.
+        let multi_open = w.multibuffer.as_ref().is_some_and(|m| w.selected.as_deref() == Some(m.task.as_str()));
         v.child(div().flex().items_center().gap(px(6.)).child(ui::ghost("native-review-refresh", "변경 다시 읽기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             if let Some(w) = this.workspace.as_mut() {
                 w.request_review();
             }
             cx.notify();
         })))
+        .when(some && !multi_open, |v| v.child(ui::secondary("native-review-multi", "멀티버퍼로 검토").tooltip(ui::tip("바뀐 파일의 구역을 한 곳에 펼쳐요. 구역마다 수락하거나 되돌리고, 줄을 눌러 바로 고쳐요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.open_multibuffer(cx)))))
         .when(some, |v| {
             let label = if whole && any_later { "뒤에 고친 것도 사라져요 · 한 번 더" } else if whole { "한 번 더 누르면 모두 되돌려요" } else { "차례 전체 되돌리기" };
             let btn = if whole { ui::destructive("native-review-revert-all", label) } else { ui::secondary("native-review-revert-all", label) };
@@ -44,7 +47,7 @@ impl Editor {
                 }
                 cx.notify();
             })))))
-        .children(review_files.into_iter().enumerate().map(|(i, file)| {
+        .children(review_files.into_iter().filter(|_| !multi_open).enumerate().map(|(i, file)| {
             let armed = revert_armed.as_deref() == Some(file.path.as_str()) && !file.path.is_empty();
             let path = file.path.clone();
             let what = match file.status.as_str() { "A" => "새 파일", "D" => "지운 파일", _ => "고친 파일" };

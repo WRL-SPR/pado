@@ -613,6 +613,8 @@ pub struct Workspace {
     /// (board item, agent) for each time an agent stopped with an error on an item, so the item
     /// is not given to that agent again. Kept while the window is open, the last 200.
     share_failed: Vec<(String, String)>,
+    /// The review's multibuffer (멀티버퍼 검토 상태): the turn's changes as one text, while open.
+    pub multibuffer: Option<review::Multi>,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -1139,6 +1141,7 @@ impl Workspace {
             share_pending: false,
             share_auto: false,
             share_failed: vec![],
+            multibuffer: None,
         };
         let registered = pado_core::registry::load(&*this.host);
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
