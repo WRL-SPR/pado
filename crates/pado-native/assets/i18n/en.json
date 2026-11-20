@@ -687,7 +687,7 @@
   "review.file.deleted": "Deleted file",
   "review.file.later": "{what} · Changed again later",
   "review.file.modified": "Changed file",
-  "review.folder.all": "{folder_total} uncommitted changes in the folder",
+  "review.folder.all": "{folder_total} uncommitted change(s) in the folder",
   "review.folder.other": "{folder_total} other uncommitted change(s)",
   "review.folder.vs_commit": "Compared with the last commit",
   "review.folder.vs_commit_some": "Compared with the last commit · Showing the first {n}",
