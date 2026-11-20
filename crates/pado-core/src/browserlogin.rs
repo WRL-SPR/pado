@@ -942,8 +942,16 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut jar = Jar(vec![cookie("pref", "dark", ".example.com")]);
             for stream in listener.incoming().flatten() {
-                let mut first = [0u8; 64];
-                let n = stream.peek(&mut first).unwrap();
+                // The request may come in pieces: look until its head is all there.
+                let mut first = [0u8; 1024];
+                let mut n = 0;
+                for _ in 0..200 {
+                    n = stream.peek(&mut first).unwrap();
+                    if first[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 if String::from_utf8_lossy(&first[..n]).starts_with("GET /json/version") {
                     let body = json!({ "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/x") }).to_string();
                     let mut stream = stream;
