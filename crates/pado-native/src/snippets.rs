@@ -214,22 +214,28 @@ impl Editor {
             TabAction::NextStop => self.snippet_step(true, cx),
             TabAction::Expand => {
                 let Some((range, expansion)) = here else { return };
-                self.buffer.break_undo_group();
-                let done = self.buffer.edit_many(&[(range.clone(), expansion.text.clone())]);
-                self.buffer.break_undo_group();
-                self.settle(done, 0, cx);
-                let session = Session::start(&expansion, range.start, self.buffer.text());
-                self.snippet = Some(Active { session, path: self.path.clone() });
-                let sels = self.snippet.as_ref().map(|a| a.session.sels()).unwrap_or_default();
-                self.snippet_select(sels, cx);
-                if self.snippet.as_ref().is_some_and(|a| a.session.done()) {
-                    self.snippet = None;
-                }
+                self.snippet_lay_out(range, expansion, cx);
             }
             TabAction::Indent => {
                 let indent = Self::indent_unit();
                 self.insert(&indent, cx);
             }
+        }
+    }
+
+    /// Puts a laid-out snippet in place of `range` and selects its first place; Tab goes on
+    /// from there. A completion that is a snippet comes in this way too.
+    pub(crate) fn snippet_lay_out(&mut self, range: Range<usize>, expansion: Expansion, cx: &mut Context<Self>) {
+        self.buffer.break_undo_group();
+        let done = self.buffer.edit_many(&[(range.clone(), expansion.text.clone())]);
+        self.buffer.break_undo_group();
+        self.settle(done, 0, cx);
+        let session = Session::start(&expansion, range.start, self.buffer.text());
+        self.snippet = Some(Active { session, path: self.path.clone() });
+        let sels = self.snippet.as_ref().map(|a| a.session.sels()).unwrap_or_default();
+        self.snippet_select(sels, cx);
+        if self.snippet.as_ref().is_some_and(|a| a.session.done()) {
+            self.snippet = None;
         }
     }
 

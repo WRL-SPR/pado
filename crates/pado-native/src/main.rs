@@ -22,6 +22,7 @@ mod terminal;
 mod theme;
 mod settings_meta;
 mod snippets;
+mod completion;
 mod ui;
 
 use std::io::{BufReader, BufWriter};
@@ -49,7 +50,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
     ]
 );
 
@@ -139,6 +140,8 @@ struct Editor {
     suggestion: Option<ai::Suggestion>,
     /// The snippet being filled in (`snippets`), with Tab going from place to place.
     snippet: Option<snippets::Active>,
+    /// The list of what could go at the cursor, and the help with a call's arguments (`completion`).
+    completion: completion::State,
     ai_job: Option<Receiver<Result<ai::Suggestion, String>>>,
     ai_epoch: u64,
     ai_changed: Instant,
@@ -303,6 +306,7 @@ impl Editor {
             patch_job: None,
             suggestion: None,
             snippet: None,
+            completion: completion::State::default(),
             ai_job: None,
             ai_epoch: 0,
             ai_changed: Instant::now(),
@@ -786,6 +790,11 @@ impl Editor {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_server(cx);
+    }
+
+    /// What the server has said since it was last looked at; it is told of the text first.
+    fn poll_server(&mut self, cx: &mut Context<Self>) {
         let Some((_, client)) = &mut self.server else { return };
         if self.unsent {
             if let Some(path) = &self.path {
@@ -813,6 +822,10 @@ impl Editor {
                     self.asked.2 = None;
                     let line = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).unwrap_or(i18n::t("editor.lsp.no_docs"));
                     self.note = line.chars().take(160).collect::<String>().into();
+                }
+                event @ (Event::Completion { .. } | Event::Resolved { .. } | Event::Signature { .. }) => {
+                    self.completion_event(event, cx);
+                    continue;
                 }
                 Event::Failed { message, .. } => self.note = i18n::tr!("editor.lsp.failed", message = message).into(),
                 Event::Exited => self.note = i18n::t("editor.lsp.exited").into(),
@@ -1027,6 +1040,8 @@ impl Editor {
             self.ai_requested = Some(stamp.clone());
             self.suggestion = Some(ai::Suggestion { stamp, replacement, editing: false, target: None, provider });
         }
+        // The list narrows, opens or closes with what was typed.
+        self.completion_typed(new, cx);
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -1243,6 +1258,10 @@ impl Editor {
         }
         cx.notify();
     }
+    fn show_completions(&mut self, _: &ShowCompletions, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_input().is_some() { return; }
+        self.completion_invoke(cx);
+    }
     fn request_completion(&mut self, _: &RequestCompletion, _: &mut Window, cx: &mut Context<Self>) {
         if self.ai_prompt.is_none() && self.selection().is_empty() { self.start_ai(None, cx); }
     }
@@ -1365,10 +1384,12 @@ impl Editor {
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.backspace(); return cx.notify(); }
         self.edit_all(|ed, s| (if s.is_empty() { ed.before(s.head)..s.head } else { s.range() }, String::new()), cx);
+        self.completion_deleted(cx);
     }
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.delete(); return cx.notify(); }
         self.edit_all(|ed, s| (if s.is_empty() { s.head..ed.after(s.head) } else { s.range() }, String::new()), cx);
+        self.completion_deleted(cx);
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_submit(cx) { return; }
@@ -1378,6 +1399,10 @@ impl Editor {
         }
         if self.workspace_input_mut().is_some() || self.ai_prompt.is_some() {
             return self.insert(if self.crlf { "\r\n" } else { "\n" }, cx);
+        }
+        // The list's choice, while it is up (`completion::enter_takes_list`).
+        if completion::enter_takes_list(self.completion_shown()) && self.completion_accept(cx) {
+            return;
         }
         // Each new line keeps its line's indentation, one step in after an opening bracket
         // (`pado_editor::edit::enter`).
@@ -1421,7 +1446,11 @@ impl Editor {
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) { self.insert("\n",cx); }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.as_ref().is_some_and(|w| w.typing) { return; }
-        // A suggestion, a snippet's next place, a snippet's prefix, else indentation.
+        // The list's choice, then a suggestion, a snippet's next place, a snippet's prefix, else
+        // indentation (`completion::tab_key`; the rest of the order is `snippet_tab`'s).
+        if completion::tab_key(self.completion_shown(), false, false, false) == completion::TabKey::List && self.completion_accept(cx) {
+            return;
+        }
         self.snippet_tab(cx);
     }
     fn snippet_back_action(&mut self, _: &SnippetBack, _: &mut Window, cx: &mut Context<Self>) {
@@ -1444,9 +1473,11 @@ impl Editor {
         self.move_all(true, |ed, s| ed.after(s.head), cx);
     }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(-1, cx) { return; }
         self.vertical(-1, false, cx);
     }
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(1, cx) { return; }
         self.vertical(1, false, cx);
     }
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -1456,9 +1487,11 @@ impl Editor {
         self.vertical(1, true, cx);
     }
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(-(completion::ROWS as isize - 1), cx) { return; }
         self.vertical(-(self.rows.max(2) as isize - 1), false, cx);
     }
     fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(completion::ROWS as isize - 1, cx) { return; }
         self.vertical(self.rows.max(2) as isize - 1, false, cx);
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -1576,6 +1609,10 @@ impl Editor {
             }
             was_picking || was_typing
         }) {
+            return cx.notify();
+        }
+        // The list, then the help with the arguments, before the suggestion (`completion::esc_key`).
+        if self.completion_escape() {
             return cx.notify();
         }
         if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() || self.ai_longer_job.is_some() {
@@ -2408,7 +2445,8 @@ impl Element for Lines {
         let mut problems = ed.problems.clone();
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
-        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none()).map(|s| (s.stamp.range.start, s.replacement.clone()));
+        // Not under the completion list: the two would sit on each other.
+        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none() && completion::ghost_shown(ed.completion_shown())).map(|s| (s.stamp.range.start, s.replacement.clone()));
         // A suggestion for a cursor inside a line, drawn once the lines are: on a plate under it.
         let mut floating = None;
         let palette = ui::pal();
@@ -2556,6 +2594,8 @@ impl Element for Lines {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The list and the help go once the cursor has left where they were for.
+        self.completion_check();
         let wide = window.viewport_size().width;
         let board_space = self.workspace.as_ref().is_some_and(|w| w.open && matches!(w.view, workspace::View::Board | workspace::View::Settings | workspace::View::Agents));
         let chat_width = self.panel_width;
@@ -2863,6 +2903,7 @@ impl Render for Editor {
                     .line_height(px(prefs.line_height))
                     .on_action(cx.listener(Self::backspace))
                     .on_action(cx.listener(Self::request_completion))
+                    .on_action(cx.listener(Self::show_completions))
                     .on_action(cx.listener(Self::accept_word))
                     .on_action(cx.listener(Self::accept_line))
                     .on_action(cx.listener(Self::suggest_longer))
@@ -2926,6 +2967,7 @@ impl Render for Editor {
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_scroll_wheel(cx.listener(Self::wheel))
                     .when(self.path.is_some(), |view| view.child(Lines { editor: cx.entity() }))
+                    .children(self.completion_overlay(window, cx))
                     .when(self.path.is_none(), |view| view.font(font(ui::UI)).cursor(CursorStyle::Arrow).items_center().justify_center().gap(px(18.))
                         // The mark, faint: the seal too.
                         .child(ui::mark(72., p.line_strong, theme::blend(theme::SEAL, p.panel, 0.35)))
@@ -3095,6 +3137,7 @@ fn main() {
             KeyBinding::new("f2", RenameFile, Some("Editor")),
             KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
             KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
+            KeyBinding::new("ctrl-space", ShowCompletions, Some("Editor")),
             KeyBinding::new("ctrl-right", AcceptWord, Some("Editor")),
             KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
             KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),

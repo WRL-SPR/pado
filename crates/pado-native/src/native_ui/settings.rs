@@ -495,6 +495,7 @@ impl Editor {
             .when(tab == Category::Editor.index(), |col| {
                 let prefs = theme::editor_prefs();
                 let keymap_now = crate::workspace::settings::keymap(&data);
+                let completion_now = crate::completion::prefs(&data);
                 let update = |this: &mut Editor, next: theme::EditorPrefs, cx: &mut Context<Editor>| {
                     if let Some(w) = this.workspace.as_mut() {
                         if let Err(e) = theme::set_editor_prefs(&w.host.data, next) {
@@ -586,6 +587,22 @@ impl Editor {
                                 } else {
                                     seg.opacity(0.5).tooltip(ui::tip(i18n::t("settings.editor.keymap.soon.tip")))
                                 }
+                            })))))
+                    .child(ui::section(i18n::t("settings.completion.section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.completion.auto.label"), i18n::t("settings.completion.auto.desc"))
+                            .child(ui::switch("native-completion-auto", completion_now.auto).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::completion::AUTO_KEY, serde_json::json!(!completion_now.auto)); }
+                                this.completion_prefs_changed();
+                                cx.notify();
+                            }))))
+                        .child(row(i18n::t("settings.completion.delay.label"), i18n::t("settings.completion.delay.desc")).pt(px(8.)).border_t_1().border_color(c(p.line))
+                            .child(ui::segmented().children(crate::completion::DELAYS.into_iter().enumerate().map(|(i, ms)| {
+                                ui::segment(("native-completion-delay", i), i18n::tr!("settings.completion.delay.ms", n = ms), completion_now.delay.as_millis() as u64 == ms).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::completion::DELAY_KEY, serde_json::json!(ms)); }
+                                    this.completion_prefs_changed();
+                                    cx.notify();
+                                }))
                             })))))
                     .child(self.lsp_servers_section(cx))
                     .child(ui::section(i18n::t("settings.themes.snippets.section")))

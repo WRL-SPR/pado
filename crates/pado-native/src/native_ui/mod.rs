@@ -8,6 +8,7 @@ pub(crate) mod agent_log;
 mod agents;
 mod board;
 mod compare;
+mod completion;
 mod browser_login;
 mod dialogs;
 mod lsp_servers;
