@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,9 @@ pub const SCROLLBACK_BYTES: usize = 1 << 20;
 /// How long the daemon stays with no shell before it ends itself.
 pub const IDLE: Duration = Duration::from_secs(30);
 const FILE: &str = "pty-daemon.json";
+/// The most connections that have not given the token yet, each held up to
+/// `gate::FIRST_LINE_TIME`; past it a new one is closed at once rather than given a thread.
+const MAX_WAITING: usize = 32;
 
 /// The end of what a terminal printed, as it printed it (control codes and all), within its limits.
 #[derive(Default)]
@@ -178,6 +181,25 @@ struct Daemon {
     host: Arc<DaemonHost>,
     pty: PtyState,
     token: String,
+    /// Connections that have not given the token yet.
+    waiting: AtomicUsize,
+}
+
+/// One connection counted in `Daemon::waiting` until it gives the token or ends.
+struct Waiting<'a>(Option<&'a AtomicUsize>);
+
+impl Waiting<'_> {
+    fn done(&mut self) {
+        if let Some(count) = self.0.take() {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.done();
+    }
 }
 
 impl Daemon {
@@ -256,6 +278,7 @@ impl Daemon {
     }
 
     fn serve(&self, conn: u64, stream: TcpStream) -> std::io::Result<()> {
+        let mut waiting = Waiting(Some(&self.waiting));
         let (tx, rx) = mpsc::channel::<String>();
         let mut writer = stream.try_clone()?;
         std::thread::spawn(move || {
@@ -284,6 +307,7 @@ impl Daemon {
                     break;
                 }
                 trusted = true;
+                waiting.done();
                 input.get_ref().set_read_timeout(None)?;
             }
             let Ok(req) = req else { continue };
@@ -327,11 +351,16 @@ pub fn run(data: &Path, idle: Duration) -> Result<(), String> {
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
 
     let shared = Arc::new(Shared { empty_since: Mutex::new(Some(Instant::now())), ..Default::default() });
-    let daemon = Arc::new(Daemon { host: Arc::new(DaemonHost { data: data.to_path_buf(), shared: shared.clone() }), pty: PtyState::default(), token });
+    let daemon = Arc::new(Daemon { host: Arc::new(DaemonHost { data: data.to_path_buf(), shared: shared.clone() }), pty: PtyState::default(), token, waiting: AtomicUsize::new(0) });
     let accepting = daemon.clone();
     std::thread::spawn(move || {
         static CONN: AtomicU64 = AtomicU64::new(0);
         for stream in listener.incoming().flatten() {
+            // Dropped, so closed, when too many are still to give the token.
+            if accepting.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
+                accepting.waiting.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
             let d = accepting.clone();
             let conn = CONN.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
@@ -542,6 +571,50 @@ mod tests {
         daemon.join().unwrap().unwrap();
         assert!(!way_in_file(&data).exists());
         assert!(Client::connect(&data).is_err());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn connections_that_never_give_the_token_are_few_and_a_window_still_gets_in_after() {
+        let data = std::env::temp_dir().join(format!("pado-pty-daemon-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let d = data.clone();
+        let daemon = std::thread::spawn(move || run(&d, Duration::from_secs(4)));
+        let mut way = None;
+        for _ in 0..100 {
+            if let Some(w) = std::fs::read_to_string(way_in_file(&data)).ok().and_then(|t| serde_json::from_str::<WayIn>(&t).ok()) {
+                way = Some(w);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let way = way.expect("the daemon wrote where it listens");
+        // Silent connections up to the limit are each held; the next one is closed at once.
+        let silent: Vec<TcpStream> = (0..MAX_WAITING).map(|_| TcpStream::connect(("127.0.0.1", way.port)).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut over = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let started = Instant::now();
+        let read = std::io::Read::read(&mut over, &mut [0u8; 1]);
+        assert!(matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset), "{read:?}");
+        assert!(started.elapsed() < Duration::from_secs(4), "it was held, not closed");
+        // Once they are gone, a window gets in again.
+        drop(silent);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut window = None;
+        for _ in 0..100 {
+            if let Ok(c) = Client::connect(&data) {
+                window = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut c = window.expect("a window gets in once the silent ones are gone");
+        c.list().unwrap();
+        let mut seen = String::new();
+        wait(&mut c, &mut seen, |e, _| matches!(e, Event::List(_)));
+        drop(c);
+        daemon.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&data);
     }
 

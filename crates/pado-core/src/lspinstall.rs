@@ -360,17 +360,31 @@ pub fn install(servers: &Path, server: &Server, files: &[Vec<u8>], offline: bool
             return Err("받은 파일에 언어 서버가 없어요".into());
         }
         std::fs::write(staging.join("VERSION"), server.version).map_err(|e| e.to_string())?;
-        let old = servers.join(format!("{}.old", server.id));
-        let _ = std::fs::remove_dir_all(&old);
-        if target.exists() {
-            std::fs::rename(&target, &old).map_err(|_| "언어 서버가 지금 쓰이고 있어요. 그 언어의 파일을 닫은 뒤에 다시 해 주세요".to_string())?;
-        }
-        std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&old);
+        swap(&staging, &target, &servers.join(format!("{}.old", server.id)))?;
         Ok(server.entry.iter().fold(target.clone(), |p, s| p.join(s)))
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Moves `staging` to `target`, the copy there aside to `old` first. When the new one can't be
+/// moved in (an antivirus holding it, say), the old one goes back, so a failed update leaves the
+/// server that was there.
+#[cfg(feature = "lsp-install")]
+fn swap(staging: &Path, target: &Path, old: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(old);
+    let had = target.exists();
+    if had {
+        std::fs::rename(target, old).map_err(|_| "언어 서버가 지금 쓰이고 있어요. 그 언어의 파일을 닫은 뒤에 다시 해 주세요".to_string())?;
+    }
+    if let Err(e) = std::fs::rename(staging, target) {
+        if had {
+            let _ = std::fs::rename(old, target);
+        }
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_dir_all(old);
+    Ok(())
 }
 
 /// Unpacks one download into a fresh folder inside `staging`, with Windows' own tar (it reads zip
@@ -382,12 +396,35 @@ fn unpack(staging: &Path, bytes: &[u8], name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
     let file = staging.join(name);
     std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-    let out = crate::proc::hidden_command("tar").arg("-xf").arg(&file).arg("-C").arg(&into).output().map_err(|e| format!("압축을 풀지 못했어요: {e}"))?;
+    let out = crate::proc::hidden_command(&system_program("tar.exe")).arg("-xf").arg(&file).arg("-C").arg(&into).output().map_err(|e| format!("압축을 풀지 못했어요: {e}"))?;
     let _ = std::fs::remove_file(&file);
     if !out.status.success() {
         return Err(format!("압축을 풀지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(into)
+}
+
+/// Windows' own program `name` (`tar.exe`, `msiexec.exe`) by its full path in System32, which
+/// Windows names, not the environment: by name alone, the folder Pado runs from is looked in first.
+/// Just `name` where Windows doesn't say.
+pub fn system_program(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+        let mut buffer = [0u16; 260];
+        // SAFETY: Windows writes at most `buffer.len()` units into the buffer and returns how many.
+        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if len > 0 && len < buffer.len() {
+            let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len])).join(name);
+            if path.is_file() {
+                return path.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.into()
 }
 
 /// Takes Pado's own copy of a server away. One on the PATH is the user's, and stays.
@@ -474,6 +511,36 @@ mod tests {
         assert!(matches(Check::Sri("sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="), b""));
         assert!(!matches(Check::Sri("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="), b""));
         let _ = std::fs::remove_dir_all(&servers);
+    }
+
+    #[cfg(feature = "lsp-install")]
+    #[test]
+    fn a_swap_that_fails_halfway_puts_the_old_server_back() {
+        let servers = temp("swap");
+        let (staging, target, old) = (servers.join("rust.new"), servers.join("rust"), servers.join("rust.old"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("VERSION"), "old").unwrap();
+        // No new copy to move in: the move fails after the old one went aside.
+        assert!(swap(&staging, &target, &old).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("VERSION")).unwrap(), "old");
+        assert!(!old.exists());
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("VERSION"), "new").unwrap();
+        swap(&staging, &target, &old).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("VERSION")).unwrap(), "new");
+        assert!(!old.exists() && !staging.exists());
+        let _ = std::fs::remove_dir_all(&servers);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_programs_are_taken_from_system32_whatever_the_environment_says() {
+        let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32")).unwrap();
+        for name in ["tar.exe", "msiexec.exe"] {
+            let found = PathBuf::from(system_program(name));
+            assert!(found.is_absolute() && found.to_string_lossy().eq_ignore_ascii_case(&system.join(name).to_string_lossy()), "{}", found.display());
+        }
+        assert_eq!(system_program("pado-no-such-program.exe"), "pado-no-such-program.exe");
     }
 
     #[cfg(feature = "lsp-install")]

@@ -33,9 +33,11 @@ jobs:
       contents: write
       # SignPath reads which run made the artifacts it signs.
       actions: read
+    # Whether the secrets are set, and not the secrets: each is in the env of the one step that uses
+    # it, so the tests, the build scripts and the other actions never see it.
     env:
-      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-      PADO_UPDATE_MINISIGN_KEY: ${{ secrets.PADO_UPDATE_MINISIGN_KEY }}
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+      HAS_MINISIGN_KEY: ${{ secrets.PADO_UPDATE_MINISIGN_KEY != '' }}
       # minisign 0.12's Windows build, as jedisct1/minisign published it.
       MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip
       MINISIGN_SHA256: 37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479
@@ -68,13 +70,13 @@ jobs:
 
       - name: Upload pado.exe for signing
         id: exe-unsigned
-        if: env.SIGNPATH_API_TOKEN != ''
+        if: env.HAS_SIGNPATH == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pado-exe-unsigned
           path: stage/pado.exe
       - name: Sign pado.exe
-        if: env.SIGNPATH_API_TOKEN != ''
+        if: env.HAS_SIGNPATH == 'true'
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -93,13 +95,13 @@ jobs:
 
       - name: Upload the MSI for signing
         id: msi-unsigned
-        if: env.SIGNPATH_API_TOKEN != ''
+        if: env.HAS_SIGNPATH == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pado-msi-unsigned
           path: dist/*.msi
       - name: Sign the MSI
-        if: env.SIGNPATH_API_TOKEN != ''
+        if: env.HAS_SIGNPATH == 'true'
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -124,9 +126,10 @@ jobs:
       # is uploaded, so a key that doesn't match the code fails the release. Without the key's
       # secrets there is no manifest, and Pado offers this release to no one.
       - name: Update manifest
-        if: env.PADO_UPDATE_MINISIGN_KEY != ''
+        if: env.HAS_MINISIGN_KEY == 'true'
         shell: pwsh
         env:
+          PADO_UPDATE_MINISIGN_KEY: ${{ secrets.PADO_UPDATE_MINISIGN_KEY }}
           PADO_UPDATE_MINISIGN_PASS: ${{ secrets.PADO_UPDATE_MINISIGN_PASS }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |

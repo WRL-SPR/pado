@@ -103,6 +103,13 @@ fn main() {
     let built = started.elapsed();
     let stats = index.stats();
     match mode.as_str() {
+        // Where the index's memory goes, part by part.
+        "size" => {
+            println!("built in {:.0} ms: {} files ({} left out), {} symbols, {} chunks, {:.1} MB of source", built.as_secs_f64() * 1000.0, stats.files, stats.left_out, stats.symbols, stats.chunks, stats.bytes as f64 / 1e6);
+            for (part, bytes) in index.footprint() {
+                println!("{part}: {:.1} MB", bytes as f64 / 1e6);
+            }
+        }
         "bench" => {
             println!("built in {:.0} ms: {} files, {} symbols, {} chunks, {:.1} MB of source", built.as_secs_f64() * 1000.0, stats.files, stats.symbols, stats.chunks, stats.bytes as f64 / 1e6);
             // Ask at a spread of cursors in the largest files, as typing would.

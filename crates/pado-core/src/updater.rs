@@ -279,10 +279,11 @@ pub fn check_download(path: &Path, manifest: &Manifest) -> Result<(), String> {
 
 /// The installer's command for a checked MSI: Windows Installer with its progress shown and no
 /// restart, a log beside the file. Started after the check and only then; Pado quits so its files
-/// can be replaced. The installer touches the program's folder only, never the data folder.
+/// can be replaced. The installer touches the program's folder only, never the data folder. Windows'
+/// own msiexec, by its full path.
 pub fn install_command(msi: &Path) -> (String, Vec<String>) {
     let log = msi.with_file_name("install.log");
-    ("msiexec".into(), vec!["/i".into(), msi.to_string_lossy().into_owned(), "/passive".into(), "/norestart".into(), "/l*v".into(), log.to_string_lossy().into_owned()])
+    (crate::lspinstall::system_program("msiexec.exe"), vec!["/i".into(), msi.to_string_lossy().into_owned(), "/passive".into(), "/norestart".into(), "/l*v".into(), log.to_string_lossy().into_owned()])
 }
 
 #[cfg(test)]
@@ -414,7 +415,9 @@ mod tests {
         let msi = m.download_path();
         assert!(msi.starts_with(std::env::temp_dir()) && msi.ends_with("pado-update/Pado-1.0.1-x64.msi"));
         let (program, args) = install_command(&msi);
-        assert_eq!(program, "msiexec");
+        assert_eq!(program, crate::lspinstall::system_program("msiexec.exe"));
+        #[cfg(windows)]
+        assert!(Path::new(&program).is_absolute() && program.to_ascii_lowercase().ends_with(r"\system32\msiexec.exe"), "{program}");
         assert_eq!(args[..4], ["/i".to_string(), msi.to_string_lossy().into_owned(), "/passive".into(), "/norestart".into()]);
         assert!(args.iter().all(|a| !a.contains("dev.pado.app")));
     }

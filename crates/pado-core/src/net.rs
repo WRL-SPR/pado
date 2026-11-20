@@ -220,6 +220,17 @@ mod tests {
     }
 
     #[test]
+    fn a_backslash_does_not_pass_another_host_off_as_this_computer() {
+        let _one = serial();
+        set(true, &[]);
+        for no in [r"http://evil.com\@127.0.0.1/", r"https://evil.com\@localhost:8080/", r"http://evil.com\\@[::1]/", r"http:\\evil.com\@127.0.0.1/", r"http:/\evil.com\@127.0.0.1/"] {
+            assert!(allow(no).is_err(), "{no}");
+        }
+        assert!(allow(r"http://127.0.0.1:8080\x").is_ok());
+        set(false, &[]);
+    }
+
+    #[test]
     fn the_list_takes_only_private_ranges_and_plain_names() {
         assert!(parse_allow("10.0.0.0/8, 172.16.0.0/12\n192.168.1.0/24 fd00::/8 .corp llm.corp").is_ok());
         for bad in ["8.8.8.8", "0.0.0.0/0", "10.0.0.0/4", "172.0.0.0/8", "2001:db8::/32", "evil", "a/b", "*.", "llm .corp", "10.0.0.0/40"] {

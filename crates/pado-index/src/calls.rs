@@ -188,6 +188,7 @@ impl Graph {
                 continue;
             };
             let imports = imports::of(&file.path, &text);
+            let lines = crate::Lines::new(&text);
             for (line, name, receiver) in sites(tree.root_node(), &text) {
                 let owner = file
                     .symbols
@@ -243,8 +244,8 @@ impl Graph {
                 {
                     // Only explicit module/type paths, not `value.method()` whose type is unknown.
                     let static_path = lang == Lang::Rust
-                        && file
-                            .slice_in(&text, line as usize, line as usize + 1)
+                        && lines
+                            .slice(line as usize, line as usize + 1)
                             .contains(&format!("{r}::{name}"));
                     if static_path {
                         candidates.extend(

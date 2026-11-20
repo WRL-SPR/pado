@@ -19,14 +19,15 @@ pub struct RawLog {
 }
 
 impl RawLog {
-    /// Keeps a line the agent of `task` sent, masked and cut.
+    /// Keeps a line the agent of `task` sent, masked and then cut: cut first, a credential across
+    /// the cut would be too short to be seen as one, and its start would be kept.
     pub fn push(&mut self, task: &str, line: &str) {
         if line.trim().is_empty() {
             return;
         }
-        let cut: String = line.chars().take(LINE_CHARS).collect();
+        let masked = pado_core::activity::mask_secrets(line).replace('\n', " ");
         let kept = self.lines.entry(task.to_string()).or_default();
-        kept.push_back(pado_core::activity::mask_secrets(&cut).replace('\n', " "));
+        kept.push_back(masked.chars().take(LINE_CHARS).collect());
         while kept.len() > LOG_LINES {
             kept.pop_front();
         }
@@ -94,5 +95,8 @@ mod tests {
         }
         assert_eq!(log.len("t3"), LOG_LINES);
         assert!(log.text("t3").starts_with("{\"n\":25}"));
+        // A credential across the cut: none of it is kept.
+        log.push("t4", &format!("{} {key}", "x".repeat(LINE_CHARS - 13)));
+        assert!(!log.text("t4").contains(&key[..12]), "the start of the key is kept: {}", log.text("t4"));
     }
 }

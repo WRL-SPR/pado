@@ -10,8 +10,8 @@
 //! The app owns the shared chart; agent processes only forward MCP requests. Filesystem events
 //! invalidate changed files. A periodic adaptive scan repairs lost events, without disk indexes.
 use crate::symbols::Lang;
-use crate::{CHUNK, File, Index, MAX_FILE, STRIDE, hash, identifiers, is_source, norm_path};
-use std::collections::{HashMap, HashSet};
+use crate::{CHUNK, File, Index, MAX_FILE, STRIDE, Stamp, hash, identifiers, indexable, norm_path};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -27,6 +27,10 @@ pub struct Reference {
     pub line: u32,
     pub text: String,
 }
+
+/// The most rows one page of an answer can hold: each is at least a few characters and a page
+/// holds about 7,600.
+const PAGE_ROWS: usize = 1000;
 
 /// Keep a tool answer small, without hiding the fact that more rows remain.
 fn page(lines: impl IntoIterator<Item = String>, offset: usize) -> String {
@@ -77,29 +81,36 @@ fn word_at(line: &str, at: usize, len: usize) -> bool {
 }
 
 impl Index {
-    /// Where `name` is used, apart from where it is defined: whole words only, found through the
-    /// same token lists similar code is found by, so no file is read that doesn't hold the word.
+    /// Where `name` is used, apart from where it is defined, in path and line order, the first
+    /// `limit` of them: whole words only, found through the same token lists similar code is
+    /// found by, so no file is read that doesn't hold the word. Each file is read once, and none
+    /// after the first `limit` are found.
     pub fn references(&self, name: &str, limit: usize) -> Vec<Reference> {
-        let mut seen: HashSet<(u32, u32)> = HashSet::new();
+        let mut chunks: HashMap<u32, Vec<u32>> = HashMap::new();
+        self.posted(hash(name), |f, c| chunks.entry(f).or_default().push(c));
+        let mut files: Vec<(&File, Vec<u32>)> = chunks.into_iter().filter_map(|(f, c)| Some((self.files[f as usize].as_ref()?, c))).collect();
+        files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
         let mut out = vec![];
-        for (file_id, chunk) in self.postings.get(&hash(name)).into_iter().flatten() {
-            let Some(file) = self.files[*file_id as usize].as_ref() else { continue };
-            let from = *chunk as usize * STRIDE;
+        for (file, chunks) in files {
+            if out.len() >= limit {
+                break;
+            }
             let whole = file.text();
-            for line in from..(from + CHUNK).min(file.line_count()) {
-                if !seen.insert((*file_id, line as u32)) {
-                    continue;
-                }
-                let text = file.slice_in(&whole, line, line + 1);
-                let used = text.match_indices(name).any(|(at, _)| word_at(text, at, name.len()));
-                let defined = file.symbols.iter().any(|s| s.name == name && s.line as usize == line);
-                if used && !defined {
+            let lines = crate::Lines::new(&whole);
+            let mut look: Vec<usize> = chunks.iter().flat_map(|c| *c as usize * STRIDE..(*c as usize * STRIDE + CHUNK).min(lines.count())).collect();
+            look.sort_unstable();
+            look.dedup();
+            let defined: HashSet<usize> = file.symbols.iter().filter(|s| s.name == name).map(|s| s.line as usize).collect();
+            for line in look {
+                let text = lines.slice(line, line + 1);
+                if !defined.contains(&line) && text.match_indices(name).any(|(at, _)| word_at(text, at, name.len())) {
                     out.push(Reference { path: file.path.clone(), line: line as u32, text: text.trim().chars().take(160).collect() });
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
-        out.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
-        out.truncate(limit);
         out
     }
 
@@ -139,7 +150,7 @@ impl Index {
         for term in &terms {
             // A declaration of that name. A name many files declare (`add`, `new`) says little
             // about which of them is meant.
-            let mut declared: Vec<u32> = self.names.get(*term).into_iter().flatten().map(|(f, _)| *f).collect();
+            let mut declared: Vec<u32> = self.named(term).into_iter().map(|(f, _)| f).collect();
             declared.sort_unstable();
             declared.dedup();
             for f in &declared {
@@ -147,7 +158,8 @@ impl Index {
             }
             // The word in the code, only when few places have it: a word found everywhere
             // (`dict`, `max`) would put the whole project on the route.
-            let mut holders: Vec<u32> = self.postings.get(&hash(term)).into_iter().flatten().map(|(f, _)| *f).collect();
+            let mut holders: Vec<u32> = vec![];
+            self.posted(hash(term), |f, _| holders.push(f));
             holders.sort_unstable();
             holders.dedup();
             if !holders.is_empty() && holders.len() <= 12 {
@@ -246,34 +258,35 @@ pub fn route_text(index: &Index, goal: &str, limit: usize) -> Option<String> {
     Some(out.join("\n"))
 }
 
+/// How often the whole folder is looked at again while the watcher is alive: only to repair
+/// events it lost, and in the background, so no question waits for it.
+const REPAIR: Duration = Duration::from_secs(600);
+
 /// The chart of one folder, kept current by looking at the folder again before it is asked.
 pub struct Chart {
     root: PathBuf,
     index: Index,
-    /// Each indexed file's time and size when it was last read.
-    stamps: HashMap<String, (SystemTime, u64)>,
+    /// Each indexed file's time and size when it was last read, in path order (so the files
+    /// under a folder are found together).
+    stamps: BTreeMap<String, Stamp>,
     pending: Arc<Mutex<Pending>>,
     _watcher: Option<notify::RecommendedWatcher>,
     scanned: Instant,
+    /// A look over the whole folder going on in the background, to come back to the next question.
+    walking: Option<std::sync::mpsc::Receiver<(Vec<(String, Stamp)>, usize)>>,
     graph: Option<crate::calls::Graph>,
 }
 
 #[derive(Default)]
-struct Pending { paths: HashSet<PathBuf>, rescan: bool }
+struct Pending {
+    paths: HashSet<PathBuf>,
+    /// Paths that appeared (made, or renamed to): a folder among them is looked into. Any other
+    /// event on a folder only says something in it changed, and that has its own event.
+    fresh: HashSet<PathBuf>,
+    rescan: bool,
+}
 
 impl Chart {
-    fn walk(root: &Path) -> Vec<(String, (SystemTime, u64))> {
-        let mut out = vec![];
-        for entry in ignore::WalkBuilder::new(root).build().flatten() {
-            let Some(rel) = entry.path().strip_prefix(root).ok().and_then(|p| p.to_str()) else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
-            if entry.file_type().is_some_and(|t| t.is_file()) && meta.is_file() && is_source(rel) && meta.len() <= MAX_FILE {
-                out.push((norm_path(rel), (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len())));
-            }
-        }
-        out
-    }
-
     pub fn open(root: &Path) -> Chart {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let changes = pending.clone();
@@ -282,8 +295,10 @@ impl Chart {
             match event {
                 Ok(e) if !matches!(e.kind, notify::EventKind::Access(_)) => {
                     pending.rescan |= e.need_rescan();
+                    let fresh = matches!(e.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)));
                     for path in e.paths {
                         if pending.paths.len() >= 4096 { pending.rescan = true; break; }
+                        if fresh { pending.fresh.insert(path.clone()); }
                         pending.paths.insert(path);
                     }
                 }
@@ -291,26 +306,59 @@ impl Chart {
                 _ => {}
             }
         }).ok().and_then(|mut watcher| watcher.watch(root, notify::RecursiveMode::Recursive).ok().map(|_| watcher));
-        Chart { root: root.to_path_buf(), index: Index::build(root), stamps: Chart::walk(root).into_iter().collect(), pending, _watcher: watcher, scanned: Instant::now(), graph: None }
+        // One walk gives both what is indexed and the stamps it is checked against.
+        let (found, left_out) = crate::chosen(root);
+        let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
+        let index = Index::build_from(root, &paths, left_out);
+        Chart { root: root.to_path_buf(), index, stamps: found.into_iter().collect(), pending, _watcher: watcher, scanned: Instant::now(), walking: None, graph: None }
     }
 
-    /// CBM's adaptive interval: 5 seconds + 1 per 500 files, at most one minute.
-    /// Watch events are processed immediately on a query; this scan only repairs missed events.
+    /// Watch events are taken in on every question, each for the files it names. The whole folder
+    /// is looked at again only to repair what the watcher missed: with a watcher, every
+    /// [`REPAIR`] in the background; without one, CBM's adaptive interval (5 seconds + 1 per 500
+    /// files, at most one minute) before the question.
     pub fn sync(&mut self) {
         let pending = self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or(Pending { rescan: true, ..Default::default() });
-        let interval = Duration::from_secs((5 + self.stamps.len() as u64 / 500).min(60));
-        if pending.rescan || self.scanned.elapsed() >= interval || pending.paths.iter().any(|p| {
-            p.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore" || n == "exclude") || p.is_dir()
-                || (!p.is_file() && self.stamps.keys().any(|rel| self.root.join(rel).starts_with(p) && self.root.join(rel) != *p))
-        }) {
+        if let Some(walked) = self.walking.as_ref().and_then(|w| w.try_recv().ok()) {
+            self.walking = None;
+            self.apply(walked, true);
+        }
+        let ignores = pending.paths.iter().any(|p| p.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore" || n == "exclude"));
+        let adaptive = Duration::from_secs((5 + self.stamps.len() as u64 / 500).min(60));
+        if pending.rescan || ignores || (self._watcher.is_none() && self.scanned.elapsed() >= adaptive) {
             self.refresh();
             return;
         }
+        if self._watcher.is_some() && self.walking.is_none() && self.scanned.elapsed() >= REPAIR {
+            let (send, receive) = std::sync::mpsc::channel();
+            let root = self.root.clone();
+            self.scanned = Instant::now();
+            self.walking = Some(receive);
+            std::thread::spawn(move || {
+                let _ = send.send(crate::chosen(&root));
+            });
+        }
         for path in pending.paths {
+            if path.is_dir() {
+                if pending.fresh.contains(&path) {
+                    self.look_under(&path);
+                }
+                continue;
+            }
             let Ok(relative) = path.strip_prefix(&self.root) else { continue };
             let Some(relative) = relative.to_str() else { continue };
             let relative = norm_path(relative);
-            if !is_source(&relative) { continue; }
+            // A folder that went: what was indexed under it goes too.
+            if !path.exists() && !self.stamps.contains_key(&relative) {
+                let under: Vec<String> = self.stamps.range(format!("{relative}/")..).take_while(|(p, _)| p.starts_with(&format!("{relative}/"))).map(|(p, _)| p.clone()).collect();
+                for gone in under {
+                    self.index.remove(&gone);
+                    self.stamps.remove(&gone);
+                    self.graph = None;
+                }
+                continue;
+            }
+            if !indexable(&relative) { continue; }
             // Walk only the ancestors of a new path, preserving gitignore and symlink rules.
             let target = path.clone();
             let visible = path.canonicalize().is_ok_and(|p| p.starts_with(self.root.canonicalize().unwrap_or_else(|_| self.root.clone()))) && (self.stamps.contains_key(&relative) || ignore::WalkBuilder::new(&self.root)
@@ -334,9 +382,55 @@ impl Chart {
         }
     }
 
+    /// A folder appeared (made, or moved in with what it holds): its files are read, through the
+    /// same rules as the whole folder's walk, and nothing outside it is looked at.
+    fn look_under(&mut self, dir: &Path) {
+        let Ok(relative) = dir.strip_prefix(&self.root) else { return };
+        let prefix = format!("{}/", norm_path(&relative.to_string_lossy()));
+        let target = dir.to_path_buf();
+        let mut found = HashSet::new();
+        for entry in ignore::WalkBuilder::new(&self.root).filter_entry(move |e| target.starts_with(e.path()) || e.path().starts_with(&target)).build().flatten() {
+            let Some(rel) = entry.path().strip_prefix(&self.root).ok().and_then(|p| p.to_str()).map(norm_path) else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            if !rel.starts_with(&prefix) || !entry.file_type().is_some_and(|t| t.is_file()) || !indexable(&rel) || meta.len() > MAX_FILE {
+                continue;
+            }
+            let stamp = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
+            if self.stamps.get(&rel) != Some(&stamp) {
+                match std::fs::read_to_string(entry.path()) {
+                    Ok(text) => {
+                        self.index.update(&rel, &text);
+                        self.stamps.insert(rel.clone(), stamp);
+                    }
+                    Err(_) => {
+                        self.index.remove(&rel);
+                        self.stamps.remove(&rel);
+                    }
+                }
+                self.graph = None;
+            }
+            found.insert(rel);
+        }
+        let gone: Vec<String> = self.stamps.range(prefix.clone()..).take_while(|(p, _)| p.starts_with(&prefix)).filter(|(p, _)| !found.contains(*p)).map(|(p, _)| p.clone()).collect();
+        for path in gone {
+            self.index.remove(&path);
+            self.stamps.remove(&path);
+            self.graph = None;
+        }
+    }
+
     /// Rereads what changed on disk since the last look; returns how many files that was.
     pub fn refresh(&mut self) -> usize {
-        let now = Chart::walk(&self.root);
+        let walked = crate::chosen(&self.root);
+        self.walking = None;
+        self.scanned = Instant::now();
+        self.apply(walked, false)
+    }
+
+    /// Brings the index to a walk of the folder: files whose stamp differs are read again, files
+    /// the walk no longer has are taken out. `late`: the walk ran in the background while events
+    /// were taken in, so a file it missed is taken out only if it is really gone.
+    fn apply(&mut self, (now, left_out): (Vec<(String, Stamp)>, usize), late: bool) -> usize {
         let mut changed = 0;
         let mut failed = HashSet::new();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -350,13 +444,14 @@ impl Chart {
                 changed += 1;
             }
         }
-        let gone: Vec<String> = self.stamps.keys().filter(|p| !seen.contains(p.as_str())).cloned().collect();
+        let gone: Vec<String> = self.stamps.keys().filter(|p| !seen.contains(p.as_str()) && !(late && self.root.join(p).is_file())).cloned().collect();
         for path in &gone {
             self.index.remove(path);
             changed += 1;
         }
-        self.stamps = now.into_iter().filter(|(p,_)| !failed.contains(p)).collect();
-        self.scanned = Instant::now();
+        let kept: Vec<(String, Stamp)> = if late { self.stamps.iter().filter(|(p, _)| !seen.contains(p.as_str()) && !gone.contains(p)).map(|(p, s)| (p.clone(), *s)).collect() } else { vec![] };
+        self.stamps = now.into_iter().filter(|(p,_)| !failed.contains(p)).chain(kept).collect();
+        self.index.left_out = left_out;
         if changed > 0 { self.graph = None; }
         changed
     }
@@ -390,12 +485,20 @@ impl Chart {
         files.truncate(120);
         let files: Vec<_> = files.iter().map(|f| serde_json::json!({"path":f.path,"lines":f.lines,"names":f.names.iter().take(6).collect::<Vec<_>>(),"takes":f.takes.iter().take(12).collect::<Vec<_>>(),"users":f.users})).collect();
         let route: Vec<_> = self.index.route(goal,8).iter().map(|s| serde_json::json!({"path":s.path,"takes":s.takes,"why":s.why})).collect();
-        Ok(serde_json::json!({"files":files,"route":route,"total":total,"symbols":stats.symbols,"bytes":stats.bytes}))
+        Ok(serde_json::json!({"files":files,"route":route,"total":total,"symbols":stats.symbols,"bytes":stats.bytes,"left_out":stats.left_out}))
     }
 
     fn file(&self, path: &str) -> Option<&File> {
         let want = norm_path(path.trim()).to_lowercase();
         self.index.all().map(|(_, f)| f).find(|f| f.path.to_lowercase() == want)
+    }
+
+    /// What an answer adds when the folder was more than one index holds: that it may miss things.
+    fn partial(&self) -> String {
+        match self.index.left_out {
+            0 => String::new(),
+            n => format!("\n(이 폴더는 해도 한 장에 다 담기에 커서 큰 파일 {n}개는 빼고 그렸어요. 여기서 못 찾으면 직접 검색해 보세요.)"),
+        }
     }
 
     /// Answers one tool call in words an agent reads.
@@ -412,7 +515,7 @@ impl Chart {
                 if goal.is_empty() {
                     return Err("goal이 비어 있어요".into());
                 }
-                Ok(route_text(&self.index, &goal, 8).unwrap_or_else(|| "목표에서 이 프로젝트의 파일이나 선언 이름을 찾지 못했어요. 파일 이름이나 함수·타입 이름을 넣어 다시 물어 주세요.".into()))
+                Ok(route_text(&self.index, &goal, 8).unwrap_or_else(|| "목표에서 이 프로젝트의 파일이나 선언 이름을 찾지 못했어요. 파일 이름이나 함수·타입 이름을 넣어 다시 물어 주세요.".into()) + &self.partial())
             }
             "chart_find" => {
                 let what = s("name");
@@ -420,9 +523,12 @@ impl Chart {
                     return Err("name이 비어 있어요".into());
                 }
                 let defs = self.index.definitions(&what);
-                let refs = self.index.references(&what, usize::MAX);
+                // Only as many uses as this page can show, and one more to know there are more:
+                // a name used everywhere is not gathered whole for one page of it.
+                let want = offset.saturating_add(PAGE_ROWS + 1);
+                let refs = self.index.references(&what, want);
                 if defs.is_empty() && refs.is_empty() {
-                    return Ok(format!("'{what}'을(를) 정의하거나 쓰는 곳을 찾지 못했어요. 대소문자까지 같은 이름이어야 해요."));
+                    return Ok(format!("'{what}'을(를) 정의하거나 쓰는 곳을 찾지 못했어요. 대소문자까지 같은 이름이어야 해요.{}", self.partial()));
                 }
                 let mut out = vec![];
                 if !defs.is_empty() {
@@ -430,10 +536,11 @@ impl Chart {
                     out.extend(defs.iter().map(|(path, sym)| format!("- {path}:{} {}{}", sym.line + 1, sym.signature, sym.parent.as_ref().map(|p| format!(" // in {p}")).unwrap_or_default())));
                 }
                 if !refs.is_empty() {
-                    out.push(format!("쓰는 곳 {}곳 (이름이 같은 곳, 의미상 참조와 다를 수 있어요):", refs.len()));
+                    let many = if refs.len() >= want { format!("{}곳 넘게", want - 1) } else { format!("{}곳", refs.len()) };
+                    out.push(format!("쓰는 곳 {many} (이름이 같은 곳, 의미상 참조와 다를 수 있어요):"));
                     out.extend(refs.iter().map(|r| format!("- {}:{} {}", r.path, r.line + 1, r.text)));
                 }
-                Ok(page(out, offset))
+                Ok(format!("{}{}", page(out, offset), self.partial()))
             }
             "chart_outline" => {
                 let path = s("path");
@@ -471,7 +578,7 @@ impl Chart {
                 if kept.len() < total {
                     out.push(format!("(파일 {}개는 자리가 모자라 뺐어요. under로 폴더를 좁혀 물어 보세요.)", total - kept.len()));
                 }
-                Ok(out.join("\n"))
+                Ok(out.join("\n") + &self.partial())
             }
             "chart_calls" | "chart_trace" => {
                 let graph = self.graph.get_or_insert_with(|| crate::calls::Graph::build(&self.index));
@@ -619,6 +726,73 @@ mod tests {
         assert!(chart.index.definitions("fresh").is_empty());
         drop(chart);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A folder made, changed in and taken away while the chart is open: only what is in it is
+    /// read, and the whole folder is not walked again for any of it.
+    #[test]
+    fn folders_that_come_and_go_are_read_without_walking_the_whole_folder() {
+        let root = std::env::temp_dir().join(format!("pado-chart-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.py"), "def first():\n    pass\n").unwrap();
+        let mut chart = Chart::open(&root);
+        assert!(chart._watcher.is_some());
+        let scanned = chart.scanned;
+        let until = |chart: &mut Chart, done: &dyn Fn(&Index) -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done(&chart.index) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+                chart.sync();
+            }
+            assert!(done(&chart.index));
+        };
+        // Made with a file in it at once (as a checkout or a move does).
+        let made = std::env::temp_dir().join(format!("pado-chart-dirs-made-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&made);
+        std::fs::create_dir_all(made.join("deep")).unwrap();
+        std::fs::write(made.join("deep/b.py"), "def second():\n    pass\n").unwrap();
+        std::fs::rename(&made, root.join("pkg")).unwrap();
+        until(&mut chart, &|i| i.definitions("second").len() == 1);
+        // Files written in it again and again: each is read, and the folder's own event is let be.
+        for n in 0..5 {
+            std::fs::write(root.join("pkg/deep/b.py"), format!("def second_{n}():\n    pass\n")).unwrap();
+            until(&mut chart, &|i| i.definitions(&format!("second_{n}")).len() == 1);
+        }
+        // Taken away whole.
+        std::fs::remove_dir_all(root.join("pkg")).unwrap();
+        until(&mut chart, &|i| i.definitions("second_4").is_empty() && i.stats().files == 1);
+        assert_eq!(chart.scanned, scanned, "the whole folder was walked again");
+        assert!(chart.stamps.keys().all(|p| p == "a.py"));
+        drop(chart);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A name used in thousands of places: the first page is found without gathering them all,
+    /// and the next pages go on from where it stopped.
+    #[test]
+    fn a_common_name_is_paged_without_gathering_every_use() {
+        let lines: String = (0..1500).map(|n| format!("x{n} = probe({n})\n")).collect();
+        let i = index(&[("a.py", "def probe(n):\n    return n\n"), ("b.py", &lines), ("c.py", "probe(0)\n")]);
+        assert_eq!(i.references("probe", 10).iter().map(|r| r.line).collect::<Vec<_>>(), (0..10).collect::<Vec<_>>());
+        let mut chart = Chart { root: PathBuf::new(), index: i, stamps: BTreeMap::new(), pending: Default::default(), _watcher: None, scanned: Instant::now(), walking: None, graph: None };
+        let mut offset = 0;
+        let mut rows = vec![];
+        loop {
+            let answer = chart.call("chart_find", &serde_json::json!({ "name": "probe", "offset": offset })).unwrap();
+            if offset == 0 {
+                assert!(answer.contains("쓰는 곳 1000곳 넘게"), "{}", &answer[..200]);
+            }
+            let got: Vec<String> = answer.lines().filter(|l| l.starts_with("- ")).map(str::to_string).collect();
+            offset += answer.lines().filter(|l| !l.starts_with("(더 있어요")).count();
+            rows.extend(got);
+            if !answer.contains("(더 있어요") {
+                break;
+            }
+        }
+        // The definition, then every use: 1,500 in b.py and one in c.py.
+        assert_eq!(rows.len(), 1 + 1501);
+        assert_eq!(rows.last().unwrap(), "- c.py:1 probe(0)");
     }
 
     #[test]

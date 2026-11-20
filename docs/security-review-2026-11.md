@@ -14,7 +14,7 @@
 | 3 | 중간 | 로컬 TCP | 관문·PTY 데몬이 토큰을 확인하기 전에 첫 줄을 크기·시간 제한 없이 읽음 (아무 로컬 프로세스나 메모리·스레드를 고갈시킬 수 있음) | 고침 (`9dcce3f`) |
 | 4 | 중간 | 비밀값 | 최근 작업 문맥이 셸의 따옴표 없는 비밀(`KEY=…`, `--password=…`, `Bearer …`, URL 비밀번호 등)을 가리지 않고 AI 제공자에게 보냄 | 고침 (`d03c8bb`) |
 | 5 | 낮음 | 로컬 TCP | 토큰 비교가 상수 시간이 아님 | 3번과 함께 고침 |
-| 6 | 낮음 | 로컬 TCP | 연결마다 스레드를 하나씩 만들고 동시 연결 수에 상한이 없음 | 문서만 (3번 수정으로 연결당 10초로 묶임) |
+| 6 | 낮음 | 로컬 TCP | 연결마다 스레드를 하나씩 만들고 동시 연결 수에 상한이 없음 | PTY 데몬은 해결 (`390041d`). 관문(`gate.rs`)은 R5c로 넘김 |
 | 7 | 낮음 | 토큰 저장 | `pty-daemon.json`의 권한이 상속 ACL에만 기대고 명시 ACL이 없음 | 문서만 |
 | 8 | 낮음 | 파일 처리 | 체크포인트 복원이 작업 폴더 안의 심볼릭 링크·정션을 따라가 씀 | 문서만 |
 | 9 | 낮음 | 로그 | 관문 로그(`gate-log/*.jsonl`)에 URL이 쿼리 문자열째 남음 | 고침 (R5c, `0882106`) |
@@ -76,6 +76,7 @@
 ## 문서에만 남긴 것 (낮음)
 
 6. **연결당 스레드**: 관문과 데몬은 `incoming()`마다 스레드를 만든다. 3번 수정 뒤에는 토큰 없는 연결이 10초 안에 끝나지만, 동시에 수천 개를 열면 그 시간 동안 스레드가 그만큼 생긴다. 필요하면 동시 미인증 연결 수에 상한을 둔다.
+    - **PTY 데몬은 해결** (`390041d`, R5d): 토큰을 아직 주지 않은 연결이 32개면 새 연결은 스레드 없이 바로 닫는다. 그동안 창도 못 붙지만 길어야 10초다. 회귀 테스트: `pty_daemon::tests::connections_that_never_give_the_token_are_few_and_a_window_still_gets_in_after`. 관문(`gate.rs`)은 R5c로 넘겼다.
 7. **토큰 파일 권한**: `pty-daemon.json`은 `std::fs::write`로 만들어 `%LOCALAPPDATA%`의 상속 ACL(본인·SYSTEM·Administrators)에 기댄다. Windows 기본 설정에서는 다른 표준 사용자가 읽을 수 없어 문제없다. 다른 OS를 지원하게 되면 0600으로 만들어야 한다(지금 데이터 폴더가 `LOCALAPPDATA` 전용이라 다른 OS 코드 경로는 없음). 같은 사용자의 다른 프로세스는 읽을 수 있지만, 그 프로세스는 이미 사용자 권한으로 셸을 띄울 수 있다.
 8. **체크포인트 복원과 링크**: `checkpoint::restore`/`put_back`은 `Path::new(root).join(rel)`에 `std::fs::write`/`remove_file`을 쓴다. 작업 폴더 안의 디렉터리가 바깥을 가리키는 정션으로 바뀌어 있으면 바깥에 쓴다. 그렇게 바꿀 수 있는 것은 사용자나 그 사용자 권한의 에이전트뿐이라 경계를 넘지는 않는다. `rel`은 `clean`이 `..`·절대 경로·`.git`을 막고, `restore`의 경로는 git이 만든 것이다.
 9. **관문 로그의 URL**: `gate-log/<날짜>.jsonl`의 `place`에 이동한 URL이 쿼리 문자열째 저장된다(입력한 값은 저장하지 않음). `?token=…`처럼 URL에 비밀을 담는 사이트라면 디스크에 남는다. 로그는 사용자 데이터 폴더에 있고 오래된 것부터 지워진다(`storage.rs`). 쿼리를 잘라 기록하는 것을 검토할 만하다.
@@ -126,12 +127,12 @@
 | 12 | 중간 | P3 원본 기록·R6a 충돌 보고 | 비밀 가림이 JSON의 `"DB_PASSWORD":"…"`, `"Authorization":"…"` 형태를 가리지 못함. 원본 기록은 JSON 줄 그대로이고, 복사해 버그 보고에 붙여도 된다고 약속함 | 고침 (`5bfe1ec`) |
 | 13 | 중간 | P1 로그인 빌려주기 | 빌려준 쿠키가 든 작업 브라우저의 DevTools 포트(`127.0.0.1`, 인증 없음)에 같은 PC의 다른 Windows 사용자도 접속해 쿠키를 읽을 수 있음 | 고침 (R5c, `8483724`) |
 | 14 | 낮음 | P1 | 파이프를 상속 가능한 핸들로 만듦. 그 사이 다른 스레드가 띄운 프로세스가 파이프 끝을 물려받을 수 있음 | 고침 (R5c, `8483724`, 아래 14번) |
-| 15 | 낮음 | P2 | 교체 설치 중 마지막 `rename`이 실패하면 기존 서버는 `.old`로 밀려나고 새 것도 없음 | 문서만 |
-| 16 | 낮음 | P2·R3 | `tar`·`msiexec`를 이름으로 찾음(Rust는 실행 파일 폴더를 System32보다 먼저 봄) | 문서만 |
-| 17 | 낮음 | P4 | 테마·스니펫 항목 수에 상한이 없어 같은 8 MiB JSON을 수만 번 읽게 할 수 있음. 끝이 `.`인 확장 id가 다른 확장 폴더와 겹침 | 문서만 |
-| 18 | 낮음 | R3 `release.yml` | minisign 비밀 키(암호로 잠긴 것)와 SignPath 토큰이 잡(job) 단위 환경 변수라 `cargo test`·빌드 스크립트·외부 액션 모두에 보임 | 문서만 |
-| 19 | 낮음 | R4 | `url::host_of`가 `\`를 경로 구분자로 보지 않음. 그래서 `http://evil.com\@127.0.0.1/`을 로컬로 판정하지만 reqwest는 `evil.com`으로 감. 지금 도달하는 호출부는 없음 | 문서만 |
-| 20 | 낮음 | P3 | 원본 기록이 줄을 4,000자로 자른 뒤 가림. 경계에 걸린 토큰의 앞부분이 남을 수 있음 | 문서만 |
+| 15 | 낮음 | P2 | 교체 설치 중 마지막 `rename`이 실패하면 기존 서버는 `.old`로 밀려나고 새 것도 없음 | 해결 (`045baa2`) |
+| 16 | 낮음 | P2·R3 | `tar`·`msiexec`를 이름으로 찾음(Rust는 실행 파일 폴더를 System32보다 먼저 봄) | 해결 (`045baa2`, `4c4fa36`) |
+| 17 | 낮음 | P4 | 테마·스니펫 항목 수에 상한이 없어 같은 8 MiB JSON을 수만 번 읽게 할 수 있음. 끝이 `.`인 확장 id가 다른 확장 폴더와 겹침 | 해결 (`36ca5c7`) |
+| 18 | 낮음 | R3 `release.yml` | minisign 비밀 키(암호로 잠긴 것)와 SignPath 토큰이 잡(job) 단위 환경 변수라 `cargo test`·빌드 스크립트·외부 액션 모두에 보임 | 해결 (`3136034`) |
+| 19 | 낮음 | R4 | `url::host_of`가 `\`를 경로 구분자로 보지 않음. 그래서 `http://evil.com\@127.0.0.1/`을 로컬로 판정하지만 reqwest는 `evil.com`으로 감. 지금 도달하는 호출부는 없음 | 해결 (`bd4fff7`) |
+| 20 | 낮음 | P3 | 원본 기록이 줄을 4,000자로 자른 뒤 가림. 경계에 걸린 토큰의 앞부분이 남을 수 있음 | 해결 (`fbe9567`) |
 | 21 | 낮음 | 의존성 | Rust 취약점 0건(유지보수 중단 14건은 1차와 같음), npm 배포 의존성 0건 | 문서만 |
 | — | 정보 | — | 확인했고 문제없는 항목 (아래) | — |
 
@@ -218,6 +219,8 @@
 
 ### 문서에만 남긴 것 (낮음)
 
+15~20번은 R5d에서 고쳤다. 각 항목 끝의 "해결"에 커밋과 회귀 테스트를 적었다.
+
 14. **파이프 핸들 상속 경쟁** (`browserlogin.rs`의 `pipe::spawn`):
     - `CreatePipe`가 상속 가능한 핸들을 만들고, `CreateProcessW`로 Edge를 띄운 뒤에 닫는다. Edge에는 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 두 핸들만 넘긴다.
     - 그러나 그사이 Pado의 다른 스레드가 `std::process::Command`(상속 허용, 목록 없음)로 띄운 프로세스(git, 셸, 언어 서버)는 이 두 끝을 모두 물려받는다.
@@ -231,15 +234,18 @@
     - `install`은 기존 폴더를 `<id>.old`로 옮긴 뒤 새 폴더를 제자리로 옮긴다. 두 번째 `rename`이 실패하면(백신이 잡고 있는 등) 서버가 없는 상태가 되고 `.old`가 남는다. 다음 설치가 `.old`를 지우므로 쌓이지는 않는다.
     - 안전 문제는 아니다. 실패하면 `.old`를 되돌리기를 권한다.
     - 해시는 압축을 풀기 전에 검사한다. 내용이 고정돼 있으므로 zip slip·정션 문제는 고정된 공식 파일에만 해당한다. Windows `tar`는 `..`와 절대 경로를 거부한다.
+    - **해결** (`045baa2`, R5d): 교체를 `swap`으로 떼어, 새 폴더를 옮기지 못하면 `.old`를 제자리로 되돌린다. 회귀 테스트: `lspinstall::tests::a_swap_that_fails_halfway_puts_the_old_server_back`.
 16. **이름으로 찾는 실행 파일**:
     - `lspinstall::unpack`의 `tar`, `updater::install_command`의 `msiexec`는 이름만 준다. Rust는 Windows에서 실행 파일 폴더, System32, Windows 폴더, PATH 순으로 찾고 현재 폴더는 찾지 않는다.
     - Pado는 사용자별 설치(`%LOCALAPPDATA%\Programs`)라 그 폴더에 `msiexec.exe`를 둘 수 있는 것은 같은 사용자뿐이다. `%SystemRoot%\System32\…` 전체 경로를 쓰면 더 단단하다.
     - `lspinstall::on_path`는 PATH의 상대 경로 항목도 따른다(같은 사용자의 설정).
+    - **해결** (`045baa2`, `4c4fa36`, R5d): 새 `lspinstall::system_program`이 `GetSystemDirectoryW`로 Windows가 알려 주는 System32 경로에서 `tar.exe`·`msiexec.exe`를 쓴다(환경 변수 `SystemRoot`에 기대지 않음). 거기 없을 때만 이름으로 찾는다. 회귀 테스트: `lspinstall::tests::windows_programs_are_taken_from_system32_whatever_the_environment_says`, `updater::tests::the_installer_runs_from_the_temporary_folder_and_never_names_the_data_folder`.
 17. **P4 자원과 이름**:
     - `unzip`은 파일 하나 8 MiB, 합계 32 MiB, 압축 해제 상한(`decompress_to_vec_with_limit`)을 지키므로 압축 폭탄은 막힌다.
     - 그러나 `contributes.themes`·`snippets`의 항목 수에는 상한이 없다. 8 MiB짜리 `package.json`에 같은 8 MiB 파일을 가리키는 항목 수만 개를 두면, 가져오기 스레드가 그만큼 읽고 파싱한다(CPU 사용, 앱이 멈춘 듯 보임). 항목 수를 200개 정도로 자르기를 권한다.
     - 확장 id `a.b.`는 Windows가 끝의 `.`를 버려 `a.b` 폴더와 겹친다(다른 확장에서 가져온 것을 덮음). `extension_id`에서 끝 `.`를 거부하면 된다.
     - 로컬 확장 폴더에서는 마지막 파일의 심볼릭 링크만 거부하고 중간 폴더의 정션은 따라간다. 그 폴더는 같은 사용자의 다른 편집기 것이라 경계를 넘지 않는다.
+    - **해결** (`36ca5c7`, R5d): 테마·스니펫은 각각 200개까지만 가져오고 나머지는 "`themes: +N`"으로 목록에 남긴다. 가져오기 한 번에 읽는 바이트를 64 MiB로 묶어(`Budget`), 넘으면 그 항목을 읽을 수 없음으로 둔다. VSIX에서 꺼내 두는 JSON 파일은 4,096개까지다(합계 32 MiB 상한은 원래 있음). 확장 id는 끝이 `.`이면 거부한다. 회귀 테스트: `vsix::tests::one_file_named_thousands_of_times_is_read_only_so_far`, `a_vsix_of_many_small_files_is_refused`, `an_id_that_windows_would_shorten_is_refused`.
 18. **`release.yml`의 비밀 범위와 R3**:
     - `PADO_UPDATE_MINISIGN_KEY`와 `SIGNPATH_API_TOKEN`이 잡의 `env`에 있다. 그래서 `cargo test`·`cargo build`(모든 의존성의 build.rs·proc-macro), `Swatinem/rust-cache`, `upload-artifact`, `action-gh-release`가 모두 읽을 수 있다.
     - minisign 키는 암호로 잠겨 있고, 암호(`PADO_UPDATE_MINISIGN_PASS`)는 그 단계에만 있다. 바로 서명할 수는 없지만, 키 파일이 밖으로 나가면 암호를 오프라인에서 대입해 볼 수 있다.
@@ -247,13 +253,16 @@
     - 그 밖의 R3는 확인했고 문제없다: 서명 확인 → 파싱 → 주소·크기 확인 순서, 다운그레이드 거부(`newer_than`), 이 저장소 릴리스 주소 고정, 받은 뒤와 `msiexec` 직전의 두 번 해시 확인, 고정된 `msiexec` 인자.
     - 임시 폴더 `%TEMP%\pado-update`는 사용자별이라 다른 사용자가 바꿔치기할 수 없다. 같은 사용자는 해시 확인과 `msiexec`가 파일을 여는 사이에 바꿀 수 있지만, 경계를 넘지 않는다.
     - 오래된 매니페스트만 계속 보여 주는 동결 공격은 업데이트 알림을 막을 뿐 설치시키지는 못한다.
+    - **해결** (`3136034`, R5d): 잡의 `env`에는 설정 여부(`HAS_SIGNPATH`, `HAS_MINISIGN_KEY`, 불 값)만 둔다. `PADO_UPDATE_MINISIGN_KEY`는 `Update manifest` 단계의 `env`로 옮겼다. SignPath 토큰은 원래 서명 단계의 `with:`로만 넘기고 있었다. `actionlint` 통과. 출시 흐름 자체는 실제 태그로 돌려 보지 않았다.
 19. **R4 `host_of`와 역슬래시**:
     - WHATWG URL(reqwest)은 `http(s)` 주소의 `\`를 `/`로 읽지만 `host_of`는 그렇지 않다. 그래서 `http://evil.com\@127.0.0.1/`을 `allow`는 `127.0.0.1`(로컬, 허용)로 보고 reqwest는 `evil.com`에 연결한다.
     - 지금 `net::allow`를 부르는 곳은 모두 고정 주소(`detect`, `lsp_servers`, 데스크톱 도구, `flows`)이거나 `reqwest::Url`로 정규화한 문자열(`provider`, `skillfetch`, `vsixfetch`, 리다이렉트 정책)이다. 업데이트의 `get`은 오프라인이면 먼저 거부한다. 그래서 도달하는 우회는 없다.
     - 다만 앞으로 원문 문자열을 넘기는 호출부가 생기면 우회가 된다. `host_of`가 `\`도 구분자로 보거나 `allow`가 `url` 크레이트로 파싱하기를 권한다.
     - 10진수 IP(`http://2130706433/`), 퍼센트 인코딩, 전각 문자, IPv4 매핑 IPv6(`::ffff:127.0.0.1`)는 `host_of`가 로컬로 보지 않으므로 거부 쪽으로 실패한다. `localhost.`는 로컬로 본다(Windows에서 루프백으로 풀림).
     - 허용 목록의 이름은 DNS로 푼다. 사용자가 회사 이름을 적는 것이므로, DNS 리바인딩은 그 회사 DNS를 믿는 선택의 문제다. 로컬 판정 자체는 DNS를 쓰지 않는다.
+    - **해결** (`bd4fff7`, R5d): `host_of`(`crates/pado-core/src/url.rs`)가 `\`도 `/`처럼 호스트의 끝으로 본다. 그래서 위 주소는 `evil.com`이 되어 오프라인에서 거부된다. `http:\\evil.com…`·`http:/\evil.com…`처럼 `://`가 없는 변형은 호스트가 비어 거부된다. 회귀 테스트: `url::tests::a_backslash_ends_the_host_as_reqwest_reads_it`, `net::tests::a_backslash_does_not_pass_another_host_off_as_this_computer`.
 20. **원본 기록의 자르기 순서**: `RawLog::push`는 4,000자로 자른 뒤 가린다. 경계에서 잘린 `ghp_…` 토큰이 최소 길이에 못 미치면 앞부분이 남는다. 가린 뒤에 자르기를 권한다.
+    - **해결** (`fbe9567`, R5d): 줄 전체를 가린 뒤 4,000자로 자른다. 회귀 테스트: `native_ui::agent_log::tests::what_looks_like_a_credential_is_masked_and_only_the_last_lines_are_kept`(경계에 걸린 `ghp_…`의 앞 12자가 남지 않는지).
 21. **의존성** (2026-11-20, `cargo-audit` 0.23.0, `npm audit --omit=dev`):
     - 루트 `Cargo.lock`(771개): 취약점 0건. 유지보수 중단 경고 14건은 1차와 같다.
     - R7로 기존 화면이 빠져 `src-tauri/Cargo.lock`이 없다. npm 배포 의존성 취약점도 0건이다(1차의 `fflate`·`minimatch`·`katex` 건이 사라짐).

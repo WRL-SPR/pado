@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 pub const MAX_VSIX: u64 = 64 * 1024 * 1024;
 const MAX_FILE: usize = 8 * 1024 * 1024;
 const MAX_KEPT: usize = 32 * 1024 * 1024;
+/// The most JSON files kept from one VSIX, however small.
+const MAX_FILES: usize = 4096;
+/// The most themes, and the most snippet files, taken from one extension, and all the bytes read
+/// for them: a manifest can name one large file thousands of times.
+const MAX_PARTS: usize = 200;
+const MAX_READ: usize = 64 * 1024 * 1024;
 /// How deep a theme's `include` chain may go.
 const MAX_INCLUDE: usize = 6;
 /// The folder under Pado's data folder that holds what was taken, one folder per extension.
@@ -131,6 +137,20 @@ impl Files for PathBuf {
     }
 }
 
+/// Another `Files` that stops giving files once `left` bytes have been read through it.
+struct Budget<'a> {
+    files: &'a dyn Files,
+    left: std::cell::Cell<usize>,
+}
+
+impl Files for Budget<'_> {
+    fn read(&self, rel: &str) -> Option<Vec<u8>> {
+        let bytes = self.files.read(rel)?;
+        self.left.set(self.left.get().checked_sub(bytes.len())?);
+        Some(bytes)
+    }
+}
+
 /// A path an extension names, made plain and kept inside it: `./a/../b.json` is `b.json`, and
 /// one that climbs out, names a drive or is empty is None. `base` is the folder it is relative to.
 pub fn inside(base: &str, path: &str) -> Option<String> {
@@ -231,7 +251,7 @@ pub fn unzip(zip: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
             return Err(bad());
         }
         kept += bytes.len();
-        if kept > MAX_KEPT {
+        if kept > MAX_KEPT || files.len() >= MAX_FILES {
             return Err("확장에 든 테마·스니펫 파일이 너무 커요".into());
         }
         files.insert(rel.to_string(), bytes);
@@ -256,12 +276,14 @@ fn localized(text: &str, nls: &Value) -> String {
 fn extension_id(manifest: &Value) -> Result<String, String> {
     let (publisher, name) = (manifest["publisher"].as_str().unwrap_or(""), manifest["name"].as_str().unwrap_or(""));
     let id = format!("{publisher}.{name}");
-    let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !s.starts_with('.') && !s.contains("..");
+    // Windows drops a last `.`, so `a.b.` would be the folder of `a.b`.
+    let ok = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !s.starts_with('.') && !s.ends_with('.') && !s.contains("..");
     if ok(publisher) && ok(name) { Ok(id.to_ascii_lowercase()) } else { Err(format!("확장 이름이 올바르지 않아요: {id}")) }
 }
 
 /// Takes the themes and snippets an extension declares, and lists what was not taken.
 pub fn extract(files: &dyn Files) -> Result<Extracted, String> {
+    let files = &Budget { files, left: std::cell::Cell::new(MAX_READ) };
     let manifest = read_json(files, "package.json").ok_or("확장에 package.json이 없거나 읽을 수 없어요")?;
     let nls = read_json(files, "package.nls.json").unwrap_or(Value::Null);
     let id = extension_id(&manifest)?;
@@ -282,8 +304,15 @@ pub fn extract(files: &dyn Files) -> Result<Extracted, String> {
             skipped.push(Skipped { what: key.into(), why: Why::Contribution });
         }
     }
+    // Past MAX_PARTS, one line says how many more there were.
+    for key in ["themes", "snippets"] {
+        let more = contributes.get(key).and_then(Value::as_array).map_or(0, |a| a.len().saturating_sub(MAX_PARTS));
+        if more > 0 {
+            skipped.push(Skipped { what: format!("{key}: +{more}"), why: Why::Unreadable });
+        }
+    }
     let mut themes = Vec::new();
-    for theme in contributes.get("themes").and_then(Value::as_array).into_iter().flatten() {
+    for theme in contributes.get("themes").and_then(Value::as_array).into_iter().flatten().take(MAX_PARTS) {
         let label = localized(theme["label"].as_str().or(theme["id"].as_str()).unwrap_or(""), &nls);
         let Some(path) = theme["path"].as_str().and_then(|p| inside("", p)) else {
             skipped.push(Skipped { what: label, why: Why::Unreadable });
@@ -299,7 +328,7 @@ pub fn extract(files: &dyn Files) -> Result<Extracted, String> {
         }
     }
     let mut snippets: Vec<(String, Value)> = Vec::new();
-    for entry in contributes.get("snippets").and_then(Value::as_array).into_iter().flatten() {
+    for entry in contributes.get("snippets").and_then(Value::as_array).into_iter().flatten().take(MAX_PARTS) {
         let language = entry["language"].as_str().filter(|l| !l.is_empty()).unwrap_or("*");
         let language: String = language.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '*')).take(60).collect();
         let found = entry["path"].as_str().and_then(|p| inside("", p)).and_then(|p| read_json(files, &p).map(|v| (p, v)));
@@ -775,6 +804,50 @@ mod tests {
         assert_eq!((day["type"].as_str(), day["pado"]["captures"]["comment"].as_str()), (Some("light"), Some("#989fb1")));
         assert_eq!(color("#abc").as_deref(), Some("#aabbcc"));
         assert!(color("rgb(1,2,3)").is_none() && color("#12345").is_none());
+    }
+
+    #[test]
+    fn one_file_named_thousands_of_times_is_read_only_so_far() {
+        let manifest = |themes: usize, snippets: usize| {
+            json!({"publisher": "a", "name": "many", "contributes": {
+                "themes": (0..themes).map(|i| json!({"label": format!("T{i}"), "path": "./t.json"})).collect::<Vec<_>>(),
+                "snippets": (0..snippets).map(|_| json!({"language": "rust", "path": "./s.json"})).collect::<Vec<_>>(),
+            }})
+            .to_string()
+        };
+        let small = BTreeMap::from([
+            ("package.json".to_string(), manifest(300, 250).into_bytes()),
+            ("t.json".to_string(), br##"{"colors": {"editor.background": "#000000"}}"##.to_vec()),
+            ("s.json".to_string(), br#"{"fn": {"prefix": "fn", "body": "fn"}}"#.to_vec()),
+        ]);
+        let taken = extract(&small).unwrap();
+        assert_eq!(taken.themes.len(), MAX_PARTS);
+        let skipped: Vec<_> = taken.skipped.iter().map(|s| s.what.as_str()).collect();
+        assert_eq!(skipped, ["themes: +100", "snippets: +50"]);
+        // A large file, named again and again: past MAX_READ it is not read, and is listed.
+        let mut large = small.clone();
+        large.insert("package.json".into(), manifest(150, 0).into_bytes());
+        let padding = " ".repeat(MAX_FILE - 100);
+        large.insert("t.json".into(), format!(r##"{{"colors": {{"editor.background": "#000000"}}}}{padding}"##).into_bytes());
+        let taken = extract(&large).unwrap();
+        assert!(taken.themes.len() < MAX_READ / (MAX_FILE - 100) && !taken.themes.is_empty());
+        assert_eq!(taken.themes.len() + taken.skipped.iter().filter(|s| s.why == Why::Unreadable).count(), 150);
+    }
+
+    #[test]
+    fn a_vsix_of_many_small_files_is_refused() {
+        let names: Vec<String> = (0..=MAX_FILES).map(|i| format!("extension/{i}.json")).collect();
+        let entries: Vec<(&str, &[u8], bool)> = names.iter().map(|n| (n.as_str(), &b"{}"[..], false)).collect();
+        assert!(unzip(&zip(&entries)).is_err());
+        assert_eq!(unzip(&zip(&entries[..MAX_FILES])).unwrap().len(), MAX_FILES);
+    }
+
+    #[test]
+    fn an_id_that_windows_would_shorten_is_refused() {
+        for (publisher, name) in [("a", "b."), ("a.", "b"), ("a", "b"), ("a", ".b")] {
+            let ok = extension_id(&json!({"publisher": publisher, "name": name}));
+            assert_eq!(ok.is_ok(), (publisher, name) == ("a", "b"), "{publisher}.{name}");
+        }
     }
 
     #[test]

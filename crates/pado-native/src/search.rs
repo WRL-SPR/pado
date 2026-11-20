@@ -99,6 +99,42 @@ impl Search {
 impl Drop for Search {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
 }
+/// Whether `text` may have a match: false only when it surely has none. A regular expression, or
+/// a search that ignores case in text that isn't all ASCII, is always looked for in full.
+fn might_hold(text: &str, query: &str, how: pado_editor::search::How) -> bool {
+    if how.regex || query.is_empty() {
+        true
+    } else if !how.ignore_case {
+        text.contains(query)
+    } else if query.is_ascii() && text.is_ascii() {
+        let q = query.as_bytes();
+        text.as_bytes().windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
+    } else {
+        true
+    }
+}
+
+/// One file of a folder search: how many bytes were read of it, and what was found in it (None
+/// when it was passed over: not a plain file in the folder, too large, binary or not UTF-8).
+fn look(root: &std::path::Path, relative: &str, query: &str, how: pado_editor::search::How, cancel: &AtomicBool) -> (usize, Option<Vec<Match>>) {
+    let path = root.join(relative);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return (0, None) };
+    if !pado_core::places::inside(root, &path) || !meta.is_file() || meta.file_type().is_symlink() || meta.len() > FILE_BYTES { return (0, None); }
+    let read = std::fs::File::open(&path).and_then(|f| {
+        let mut data = vec![];
+        f.take(FILE_BYTES + 1).read_to_end(&mut data)?;
+        Ok(data)
+    });
+    let Ok(data) = read else { return (0, None) };
+    let len = data.len();
+    if len as u64 > FILE_BYTES || data.contains(&0) { return (len, None); }
+    let Ok(text) = String::from_utf8(data) else { return (len, None) };
+    // Most files don't hold what is looked for: that is found out on the text as it is, before
+    // it is made into a rope.
+    if !might_hold(&text, query, how) { return (len, Some(vec![])); }
+    (len, Some(pado_editor::search::find_how(&Rope::from_str(&text), query, how, HITS + 1, cancel).unwrap_or_default()))
+}
+
 fn run(source: &Source, query: &str, how: pado_editor::search::How, cancel: &AtomicBool) -> Results {
     let mut out = Results::default();
     // A regular expression that can't be read is said once, before any file is opened.
@@ -116,27 +152,36 @@ fn run(source: &Source, query: &str, how: pado_editor::search::How, cancel: &Ato
             let (files, limited) = crate::finder::listing(root, Some(cancel));
             out.limited = limited;
             let mut bytes = 0;
-            for relative in files {
+            // Opening a file is most of a search's time on Windows (a scanner looks at each), so
+            // a batch of files is read on several threads at once. What they found is taken in
+            // the listing's order, and the limits are kept as if one thread had read them.
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+            'batches: for batch in files.chunks(threads * 32) {
                 if cancel.load(Ordering::Relaxed) { break; }
                 if began.elapsed() > Duration::from_secs(3) || bytes >= TOTAL_BYTES { out.limited = true; break; }
-                let path = root.join(&relative);
-                let Ok(meta) = std::fs::symlink_metadata(&path) else { out.skipped += 1; continue };
-                if !pado_core::places::inside(root, &path) || !meta.is_file() || meta.file_type().is_symlink() || meta.len() > FILE_BYTES { out.skipped += 1; continue; }
-                let allowance = (TOTAL_BYTES - bytes).min(FILE_BYTES as usize);
-                let read = std::fs::File::open(&path).and_then(|f| {
-                    let mut data = vec![];
-                    f.take(allowance as u64+1).read_to_end(&mut data)?;
-                    Ok(data)
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let mut looked: Vec<(usize, usize, Option<Vec<Match>>)> = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..threads).map(|_| scope.spawn(|| {
+                        let mut mine = vec![];
+                        loop {
+                            let at = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(relative) = batch.get(at) else { break };
+                            let (read, found) = look(root, relative, query, how, cancel);
+                            mine.push((at, read, found));
+                        }
+                        mine
+                    })).collect();
+                    workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
                 });
-                let Ok(data) = read else { out.skipped += 1; continue };
-                if data.len() > allowance { out.limited = true; break; }
-                bytes += data.len();
-                if data.len() as u64 > FILE_BYTES || data.contains(&0) { out.skipped += 1; continue; }
-                let Ok(text) = String::from_utf8(data) else { out.skipped += 1; continue };
-                let text = Rope::from_str(&text);
-                let found = pado_editor::search::find_how(&text, query, how, HITS+1-out.hits.len(), cancel).unwrap_or_default();
-                out.hits.extend(found.into_iter().map(|found| Hit { path: path.clone(), found }));
-                if out.hits.len() > HITS { break; }
+                looked.sort_by_key(|(at, _, _)| *at);
+                for (at, read, found) in looked {
+                    if bytes + read > TOTAL_BYTES { out.limited = true; break 'batches; }
+                    bytes += read;
+                    let Some(found) = found else { out.skipped += 1; continue };
+                    let path = root.join(&batch[at]);
+                    out.hits.extend(found.into_iter().map(|found| Hit { path: path.clone(), found }));
+                    if out.hits.len() > HITS { break 'batches; }
+                }
             }
         }
     }
@@ -297,6 +342,18 @@ mod tests {
         assert!(none.done.is_empty() && none.skipped.len() == 1 && std::fs::read_to_string(&outside).unwrap() == "sum(9)\n");
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// A file is passed over before it is searched only when it surely has no match.
+    #[test]
+    fn a_file_without_the_text_is_passed_over_and_one_that_may_have_it_is_not() {
+        let how = |ignore_case, regex| pado_editor::search::How { ignore_case, word: false, regex };
+        assert!(might_hold("let needle = 1;", "needle", how(false, false)));
+        assert!(!might_hold("let Needle = 1;", "needle", how(false, false)));
+        assert!(might_hold("let NEEDLE = 1;", "needle", how(true, false)));
+        assert!(!might_hold("let other = 1;", "needle", how(true, false)));
+        // Case folded beyond ASCII, and patterns, are left to the search itself.
+        assert!(might_hold("ＮＥＥＤＬＥ 한글", "needle", how(true, false)));
+        assert!(might_hold("let n = 1;", "ne+dle", how(false, true)));
     }
     #[test]
     fn folder_search_skips_binary_large_and_generated_files_and_bounds_matches() {
