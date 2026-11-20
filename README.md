@@ -49,7 +49,7 @@ Claude Code, Codex, OpenCode와 ACP 에이전트 등과 연결해 작업합니�
 
 ### 편집과 개발을 한곳에서
 
-네이티브 화면에서 파일 탐색과 편집, 검색, 언어 서버, 터미널을 사용합니다. 인라인 지시 편집과 제안 제공자도 개발 중입니다. 기존 Tauri 화면은 Monaco와 확장 연동을 사용하며, 네이티브 화면의 지원 범위는 다릅니다.
+네이티브 화면에서 파일 탐색과 편집, 검색, 언어 서버, 터미널을 사용합니다. 인라인 지시 편집과 제안 제공자도 개발 중입니다.
 
 ### 브라우저와 재사용 가능한 도구
 
@@ -59,12 +59,11 @@ Claude Code, Codex, OpenCode와 ACP 에이전트 등과 연결해 작업합니�
 
 ## 시작하기
 
-> **개발 중인 소프트웨어입니다.** 공개 설치 파일은 아직 없으며 현재 소스에서 실행합니다. Windows 10/11, Node.js 20 이상, Rust와 MSVC 빌드 도구, Git, WebView2가 필요합니다.
+> **개발 중인 소프트웨어입니다.** 공개 설치 파일은 아직 없으며 현재 소스에서 실행합니다. Windows 10/11, Rust와 MSVC 빌드 도구, Git이 필요합니다. 아래 `npm run` 명령은 Node.js 20 이상만 있으면 되고 npm 패키지를 설치하지 않습니다.
 
 ```bash
 git clone https://github.com/WRL-SPR/pado.git
 cd pado
-npm install
 npm run dev
 ```
 
@@ -73,13 +72,12 @@ npm run dev
 | `npm run dev` | GPUI 네이티브 개발 화면 실행 |
 | `npm run test:native` | 네이티브 검사 |
 | `npm run build` | 네이티브 빌드 |
-| `npm run dev:legacy` | 기존 Tauri 화면 실행 |
 
 에이전트 연결에는 해당 도구의 설치와 인증이 필요할 수 있습니다. 제공자와 모델에 따라 별도의 구독 또는 API 요금이 발생합니다. 로컬 모델 연결도 지원 범위에 따라 사용할 수 있습니다.
 
 ## 개발 현황
 
-Pado는 Tauri·React 기반 화면에서 Rust·GPUI 네이티브 화면으로 전환하고 있습니다. 기존 화면의 모든 기능이 네이티브에서 동일하게 검증된 것은 아닙니다. 실제 Windows 창에서의 입력·권한·변경 검토와 기존 데이터 호환성을 확인한 뒤 구형 화면을 제거할 계획입니다.
+Pado는 Tauri·React 기반 화면에서 Rust·GPUI 네이티브 화면으로 옮겨 왔고, 구형 화면은 저장소에서 제거했습니다.
 
 앞으로는 세션 복구와 병렬 작업 관리, 제공자 연결을 개선하고, 프로젝트와 에이전트의 능력·사용 한도에 맞춰 역할을 추천하는 **초소형 로컬 AI 조율 계층**을 연구합니다. 이 모델은 개발 중인 계획이며 탭 자동완성과 별개입니다. 진행 순서와 완료 기준은 [로드맵](ROADMAP.md)에 있습니다.
 
@@ -99,4 +97,4 @@ Pado는 Tauri·React 기반 화면에서 Rust·GPUI 네이티브 화면으로 �
 
 ## 라이선스
 
-앱 본체는 [GPL-3.0-or-later](LICENSE)로 배포합니다. 기본 테마는 [MIT](src/themes/LICENSE), Pado 이름과 로고는 별도의 [브랜드 정책](brand/README.md)을 따릅니다. 사용한 오픈소스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에서 확인할 수 있습니다.
+앱 본체는 [GPL-3.0-or-later](LICENSE)로 배포합니다. 기본 테마는 [MIT](crates/pado-native/assets/themes/LICENSE), Pado 이름과 로고는 별도의 [브랜드 정책](brand/README.md)을 따릅니다. 사용한 오픈소스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에서 확인할 수 있습니다.
