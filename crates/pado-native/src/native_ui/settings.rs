@@ -2,6 +2,8 @@
 use crate::i18n;
 use super::*;
 use crate::settings_meta::Category;
+use crate::workspace::updater::{State as UpdateState, Updater};
+use crate::{Save, file_name};
 
 /// What a part of the data folder is, in the user's words.
 pub(super) fn part_name(name: &str) -> &str {
@@ -72,6 +74,65 @@ fn row(label: &'static str, desc: &'static str) -> Div {
 }
 
 impl Editor {
+    /// The update badge or button pressed (workspace::updater): a release found is downloaded
+    /// once the user says yes to its version, notes and hash; a downloaded one is installed once
+    /// the user says yes again, with what would close named first. Nothing happens on its own.
+    pub(crate) fn update_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_ref() else { return };
+        match w.update.state.clone() {
+            UpdateState::Available(m) => {
+                let detail = i18n::tr!("update.ask.detail", notes = Updater::notes(&m), size = i18n::fmt::bytes(m.size), hash = m.short_hash());
+                let answer = ui::ask(window, PromptLevel::Info, &i18n::tr!("update.ask.title", version = m.version), Some(&detail), &[i18n::t("update.ask.download.btn"), i18n::t("common.cancel")], cx);
+                cx.spawn(async move |this, cx| {
+                    if answer.await == Ok(0) {
+                        this.update(cx, |this, cx| {
+                            if let Some(w) = this.workspace.as_mut() { w.update.download(); }
+                            cx.notify();
+                        }).ok();
+                    }
+                }).detach();
+            }
+            UpdateState::Ready(m, msi) => {
+                // What quitting would end: unsaved files (saved first), agents at work, terminals.
+                let dirty: Vec<std::path::PathBuf> = self.tabs.paths().iter().filter(|p| if self.path.as_ref() == Some(*p) { self.buffer.dirty() } else { self.parked.get(*p).is_some_and(|d| d.buffer.dirty()) }).cloned().collect();
+                let terminals: Vec<String> = self.terminals.iter().filter(|t| t.alive).map(|t| if t.title().is_empty() { t.cwd.clone() } else { t.title().to_string() }).collect();
+                let mut closing = vec![];
+                if !dirty.is_empty() { closing.push(i18n::tr!("update.install.unsaved", v = dirty.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", "))); }
+                if !w.busy.is_empty() { closing.push(i18n::tr!("update.install.agents", n = w.busy.len())); }
+                if !terminals.is_empty() { closing.push(i18n::tr!("update.install.terminals", v = terminals.join(", "))); }
+                let mut detail = i18n::t("update.install.detail").to_string();
+                if !closing.is_empty() { detail = format!("{detail}\n\n{}", i18n::tr!("update.install.closing", v = closing.join("\n"))); }
+                let yes = if dirty.is_empty() { i18n::t("update.install.btn") } else { i18n::t("update.install.save.btn") };
+                let answer = ui::ask(window, PromptLevel::Warning, &i18n::tr!("update.install.title", version = m.version), Some(&detail), &[yes, i18n::t("common.cancel")], cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    if answer.await != Ok(0) { return; }
+                    this.update_in(cx, |this, window, cx| {
+                        let shown = this.path.clone();
+                        let mut unsaved = vec![];
+                        for path in dirty {
+                            this.load(path.clone(), cx);
+                            this.save(&Save, window, cx);
+                            if this.path.as_ref() != Some(&path) || this.buffer.dirty() { unsaved.push(file_name(&path)); }
+                        }
+                        if let Some(path) = shown { this.load(path, cx); }
+                        let started = match unsaved.is_empty() {
+                            false => Err(i18n::tr!("update.install.save_failed", v = unsaved.join(", "))),
+                            true => crate::workspace::updater::install(&m, &msi),
+                        };
+                        match started {
+                            Ok(()) => {
+                                this.flush_layout();
+                                cx.quit();
+                            }
+                            Err(why) => if let Some(w) = this.workspace.as_mut() { w.update.state = UpdateState::Failed(why); },
+                        }
+                        cx.notify();
+                    }).ok();
+                }).detach();
+            }
+            _ => {}
+        }
+    }
     /// Puts the cursor in the settings' search box (Ctrl+F while the settings are shown).
     pub fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(w) = self.workspace.as_mut() {
@@ -348,6 +409,7 @@ impl Editor {
         let recent_on = w.recent_context;
         let keep_on = self.terminal_keep();
         let (offline_on, allow_now) = (pado_core::net::offline(), pado_core::net::allowed().join(", "));
+        let (update_settings, update_state, update_signed) = (pado_core::updater::Settings::load(&data), w.update.state.clone(), pado_core::updater::Source::github().signed());
         let search_val = query.clone().unwrap_or_default();
         let search_on = ai_field == Some(SEARCH_FIELD) && editing;
         let (entity, focus) = (cx.entity(), self.native_input_focus.clone());
@@ -619,6 +681,39 @@ impl Editor {
                                     .child(ui::ghost("native-inline-cancel-net-allow", i18n::t("common.cancel")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.input = None; w.typing = false; w.ai_field = None; w.error.clear(); } cx.notify(); })))
                             )
                         }))
+                    // Pado's own updates (workspace::updater): whether to look on its own, which
+                    // releases, and what the last look found.
+                    .child(ui::section(i18n::t("settings.update.section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.update.check.label"), i18n::t("settings.update.check.desc"))
+                            .child(ui::switch("native-update-check", update_settings.check).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.put_setting(pado_core::updater::CHECK_KEY, if update_settings.check { serde_json::json!(false) } else { serde_json::Value::Null }); }
+                                cx.notify();
+                            }))))
+                        .child(row(i18n::t("settings.update.prerelease.label"), i18n::t("settings.update.prerelease.desc"))
+                            .child(ui::switch("native-update-prerelease", update_settings.channel == pado_core::updater::Channel::Prerelease).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                let pre = update_settings.channel == pado_core::updater::Channel::Prerelease;
+                                if let Some(w) = this.workspace.as_mut() { w.put_setting(pado_core::updater::CHANNEL_KEY, if pre { serde_json::Value::Null } else { serde_json::json!("prerelease") }); }
+                                cx.notify();
+                            }))))
+                        .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::tr!("settings.update.current", version = pado_core::updater::current())))
+                                .child(div().text_size(px(12.)).text_color(c(if matches!(update_state, UpdateState::Failed(_)) { p.warn } else { p.fg3 })).child(match &update_state {
+                                    _ if !update_signed => i18n::t("settings.update.no_key").to_string(),
+                                    UpdateState::Idle => String::new(),
+                                    UpdateState::Checking => i18n::t("settings.update.checking").to_string(),
+                                    UpdateState::Latest => i18n::t("settings.update.latest").to_string(),
+                                    UpdateState::Available(m) => i18n::tr!("settings.update.available", version = m.version),
+                                    UpdateState::Downloading(m) => i18n::tr!("settings.update.downloading", version = m.version),
+                                    UpdateState::Ready(m, _) => i18n::tr!("settings.update.ready", version = m.version),
+                                    UpdateState::Failed(why) => why.clone(),
+                                })))
+                            .when(matches!(update_state, UpdateState::Available(_) | UpdateState::Ready(..)), |row| row.child(ui::primary("native-update-get", if matches!(update_state, UpdateState::Ready(..)) { i18n::t("settings.update.install.btn") } else { i18n::t("settings.update.get.btn") }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.update_pressed(window, cx)))))
+                            .when(update_signed, |row| row.child(ui::secondary("native-update-now", i18n::t("settings.update.now.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { let data = w.host.data.clone(); w.update.check_now(&data); }
+                                cx.notify();
+                            }))))))
                     .child(ui::section(i18n::t("settings.onboarding.section")))
                     .child(ui::card()
                         .child(row(i18n::t("settings.onboarding.label"), i18n::t("settings.onboarding.desc"))

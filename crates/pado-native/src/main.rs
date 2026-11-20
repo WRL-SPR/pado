@@ -615,6 +615,7 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
+        if self.workspace.as_mut().is_some_and(|w| w.update.poll()) { cx.notify(); }
         // How far the guide's list reaches past its box is known only once it is drawn.
         let more = self.workspace.as_ref().is_some_and(|w| w.onboarding.is_some()) && self.onboarding_scroll.max_offset().height + self.onboarding_scroll.offset().y > px(4.);
         if more != self.onboarding_more {
@@ -2556,6 +2557,13 @@ impl Render for Editor {
         let (done_badge, gate_badge) = (self.badge_done, self.badge_gates);
         let wide = window.viewport_size().width;
         let tall = window.viewport_size().height;
+        // A newer Pado, signed (workspace::updater), for the status bar.
+        let update_badge = self.workspace.as_ref().and_then(|w| match &w.update.state {
+            workspace::updater::State::Available(m) => Some(i18n::tr!("editor.status.update.badge", version = m.version)),
+            workspace::updater::State::Downloading(m) => Some(i18n::tr!("editor.status.update.downloading.badge", version = m.version)),
+            workspace::updater::State::Ready(m, _) => Some(i18n::tr!("editor.status.update.ready.badge", version = m.version)),
+            _ => None,
+        });
         // What the agent is and may do, for the status bar.
         let agent = self.workspace.as_ref().map(|w| (w.agent.clone(), w.writable, !w.busy.is_empty()));
         let (line, col) = self.position(self.head);
@@ -2927,6 +2935,8 @@ impl Render for Editor {
                 // What happened while the tasks were not in view: badges, in the window only.
                 .when(done_badge.0 + done_badge.1 > 0, |view| view.child(status_badge("status-badge-done", i18n::tr!("editor.status.badge.done", n = done_badge.0 + done_badge.1), p.ok).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.badge_done = (0, 0); this.focus_agent(&FocusAgent, window, cx); }))))
                 .when(pado_core::net::offline(), |view| view.child(status_badge("status-badge-offline", i18n::t("editor.status.offline.badge").into(), p.warn).tooltip(ui::tip(i18n::t("editor.status.offline.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.show_settings(settings_meta::Category::General.index()); } cx.notify(); }))))
+                // A press asks before downloading, and again before installing.
+                .when_some(update_badge, |view, text| view.child(status_badge("status-badge-update", text, p.ok).tooltip(ui::tip(i18n::t("editor.status.update.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.update_pressed(window, cx)))))
                 .when(gate_badge.1 && gate_badge.0 > 0, |view| view.child(status_badge("status-badge-gate", i18n::tr!("editor.status.badge.gate", n = gate_badge.0), p.warn).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx)))))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))

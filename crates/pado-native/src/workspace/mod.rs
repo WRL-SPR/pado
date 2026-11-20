@@ -22,6 +22,7 @@ mod review;
 pub(crate) mod settings;
 pub(crate) mod onboarding;
 mod tasks;
+pub(crate) mod updater;
 
 pub struct NativeHost {
     pub data: PathBuf,
@@ -657,6 +658,8 @@ pub struct Workspace {
     pub spaces: pado_core::space::Spaces,
     /// Terminals of a task that was closed, for the window to end (`space::close`).
     pub terminals_closing: Vec<String>,
+    /// Pado's own updates: what the last check found, and a download under way.
+    pub update: updater::Updater,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -1213,6 +1216,7 @@ impl Workspace {
             terminals_kept: vec![],
             spaces: Default::default(),
             terminals_closing: vec![],
+            update: updater::Updater::default(),
         };
         this.recent_context = crate::theme::setting(&this.host.data, tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
         if !crate::theme::setup_done(&this.host.data) {
@@ -1235,6 +1239,10 @@ impl Workspace {
                 }
             }
         });
+        // A look for a newer Pado, on a thread of its own once the window is up; tests make none.
+        if !cfg!(test) {
+            this.update.start(&this.host.data);
+        }
         if let Some(root) = root {
             this.set_root(root)?;
         }

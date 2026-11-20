@@ -94,7 +94,7 @@ impl Manifest {
     /// Whether it is newer than `current` and on the channel: a release candidate only on
     /// `prerelease`. An older or equal version is never offered (no downgrade by a replayed file).
     pub fn newer_than(&self, current: &str, channel: Channel) -> bool {
-        let (Ok(new), Ok(now)) = (semver::Version::parse(&self.version), semver::Version::parse(current)) else { return false };
+        let (Some(new), Some(now)) = (Version::parse(&self.version), Version::parse(current)) else { return false };
         new > now && (new.pre.is_empty() || channel == Channel::Prerelease)
     }
 
@@ -102,6 +102,48 @@ impl Manifest {
     /// system's temporary folder, never Pado's data folder.
     pub fn download_path(&self) -> PathBuf {
         download_dir().join(format!("Pado-{}-x64.msi", self.version))
+    }
+}
+
+/// A SemVer 2.0 version as releases are tagged (`1.0.1`, `1.1.0-rc.2`), ordered as SemVer orders
+/// them; build metadata is not taken.
+#[derive(Debug, PartialEq, Eq)]
+struct Version {
+    core: [u64; 3],
+    pre: Vec<String>,
+}
+
+impl Version {
+    fn parse(text: &str) -> Option<Self> {
+        let (core, pre) = text.split_once('-').map_or((text, None), |(c, p)| (c, Some(p)));
+        let numbers: Vec<u64> = core.split('.').map(|n| n.parse().ok().filter(|_| n.len() == 1 || !n.starts_with('0'))).collect::<Option<_>>()?;
+        let pre: Vec<String> = pre.map_or(Some(Vec::new()), |p| p.split('.').map(|id| Some(id.to_string()).filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))).collect())?;
+        Some(Version { core: numbers.try_into().ok()?, pre })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        // A release candidate comes before its release; identifiers compare as numbers when both are.
+        let pre = match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => self.pre.iter().zip(&other.pre).map(|(a, b)| match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.cmp(&b),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                _ => a.cmp(b),
+            }).find(|o| o.is_ne()).unwrap_or(self.pre.len().cmp(&other.pre.len())),
+        };
+        self.core.cmp(&other.core).then(pre)
     }
 }
 
@@ -153,7 +195,7 @@ impl Source {
             .filter(|r| !r["draft"].as_bool().unwrap_or(false))
             .filter(|r| r["assets"].as_array().is_some_and(|a| a.iter().any(|a| a["name"] == "latest.json")))
             .filter_map(|r| r["tag_name"].as_str())
-            .find(|t| t.starts_with('v') && semver::Version::parse(&t[1..]).is_ok())
+            .find(|t| t.starts_with('v') && Version::parse(&t[1..]).is_some())
             .ok_or("업데이트가 담긴 릴리스가 없어요")?;
         Ok(format!("{}/releases/download/{tag}/latest.json", self.base))
     }
@@ -178,14 +220,29 @@ impl Source {
         key.verify(json, &signature, false).map_err(|_| "업데이트 서명이 맞지 않아요. 아무것도 받지 않았어요".to_string())?;
         let manifest: Manifest = serde_json::from_slice(json).map_err(|_| "업데이트 정보를 읽지 못했어요".to_string())?;
         let hex = manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-        if semver::Version::parse(&manifest.version).is_err() || !hex || manifest.size == 0 || manifest.size > MSI_MAX {
+        if Version::parse(&manifest.version).is_none() || !hex || manifest.size == 0 || manifest.size > MSI_MAX {
             return Err("업데이트 정보가 올바르지 않아요".into());
         }
-        if !self.url_ok(&manifest.msi_url) {
-            return Err("업데이트 파일 주소가 GitHub이 아니에요".into());
-        }
+        self.msi_ok(&manifest)?;
         Ok(manifest)
     }
+
+    /// Whether the MSI a manifest names may be fetched: from a trusted host, within [`MSI_MAX`].
+    pub fn msi_ok(&self, manifest: &Manifest) -> Result<(), String> {
+        if !self.url_ok(&manifest.msi_url) || manifest.size > MSI_MAX {
+            return Err("업데이트 파일 주소가 GitHub이 아니에요".into());
+        }
+        Ok(())
+    }
+}
+
+/// Said of a download that isn't the file the manifest signed for.
+pub const NOT_SIGNED_FILE: &str = "받은 파일이 서명된 것과 달라요(SHA-256이 맞지 않아요). 설치하지 않았어요";
+
+/// Bytes' SHA-256, in lower-case hex.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file's SHA-256, in lower-case hex.
@@ -212,7 +269,7 @@ pub fn check_download(path: &Path, manifest: &Manifest) -> Result<(), String> {
     let hash = sha256_file(path).unwrap_or_default();
     if size != manifest.size || hash != manifest.sha256 {
         let _ = std::fs::remove_file(path);
-        return Err("받은 파일이 서명된 것과 달라요(SHA-256이 맞지 않아요). 설치하지 않았어요".into());
+        return Err(NOT_SIGNED_FILE.into());
     }
     Ok(())
 }
@@ -283,7 +340,9 @@ mod tests {
         assert!(!m("1.1.0-rc.1").newer_than("1.0.0", Channel::Stable));
         assert!(m("1.1.0-rc.1").newer_than("1.0.0", Channel::Prerelease));
         assert!(m("1.0.0").newer_than("1.0.0-rc.2", Channel::Stable));
-        assert!(!m("x").newer_than("1.0.0", Channel::Prerelease));
+        assert!(!m("x").newer_than("1.0.0", Channel::Prerelease) && !m("1.0").newer_than("0.9.0", Channel::Stable) && !m("01.0.0").newer_than("0.9.0", Channel::Stable));
+        assert!(m("1.0.0-rc.10").newer_than("1.0.0-rc.9", Channel::Prerelease) && m("1.0.0-rc.1").newer_than("1.0.0-beta", Channel::Prerelease) && m("1.0.0-rc.1.1").newer_than("1.0.0-rc.1", Channel::Prerelease));
+        assert!(m("1.10.0").newer_than("1.9.9", Channel::Stable));
     }
 
     #[test]
