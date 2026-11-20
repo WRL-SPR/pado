@@ -56,14 +56,14 @@ fn source(paper: bool) -> &'static Value {
     if paper {
         LIGHT.get_or_init(|| {
             serde_json::from_str(include_str!(
-                "../../../src/themes/pado-paper-color-theme.json"
+                "../assets/themes/pado-paper-color-theme.json"
             ))
             .expect("Pado Paper")
         })
     } else {
         INK.get_or_init(|| {
             serde_json::from_str(include_str!(
-                "../../../src/themes/pado-ink-color-theme.json"
+                "../assets/themes/pado-ink-color-theme.json"
             ))
             .expect("Pado Ink")
         })
