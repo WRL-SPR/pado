@@ -683,6 +683,7 @@ impl Editor {
                     })))))
         })))
         .when(!tasks.is_empty() && !overview, |v| v.child(self.task_tabs(tasks.clone(), selected, cx)))
+        .children(self.agent_log_card(cx).filter(|_| !overview))
         .when_some(comparison.filter(|_| !overview), |v, (current, rows, chosen, can_choose, others)| {
             let (decide, clear) = (current.clone(), current.clone());
             v.child(ui::card().gap(px(7.))
@@ -702,6 +703,7 @@ impl Editor {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(i18n::tr!("tasks.trial.candidate_row", v = i + 1, name = name, v2 = if lead { i18n::t("tasks.trial.lead") } else { "" })))
                         .children(cells.into_iter().map(|(text, best)| div().text_color(c(if best { p.fg } else { p.fg3 })).when(best, |v| v.font_weight(FontWeight::SEMIBOLD)).child(text)))))
                     .child(div().text_color(c(p.fg4)).child(i18n::t("tasks.trial.bold_note")))))
+                .children(self.auto_check_line(cx))
                 .when(can_choose || others > 0, |v| v.child(div().flex().items_center().gap(px(6.))
                     .when(can_choose, |v| v.child(ui::secondary("native-candidate-choose", i18n::t("tasks.trial.choose.btn")).tooltip(ui::tip(i18n::t("tasks.trial.choose.tip"))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut() {
