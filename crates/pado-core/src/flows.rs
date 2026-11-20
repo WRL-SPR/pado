@@ -3,7 +3,7 @@
 //! step goes through the verification gate (gate.rs), so a risky one stops and asks as it would
 //! for an agent.
 //!
-//! A shell says which browser (a DevTools port on this computer) and which gate; this module
+//! A shell says which browser (a task browser's relay, taskbrowser.rs) and which gate; this module
 //! installs the runner, starts it under Node's permission model and reads its steps.
 //!
 //! Installing downloads playwright-core from npm: [`ensure_runner`] does that only when the
@@ -261,8 +261,8 @@ pub struct Run<'a> {
     /// The runner script ([`ensure_runner`]).
     pub script: &'a Path,
     pub flow: &'a Path,
-    /// The DevTools port of the browser to run in, on this computer.
-    pub cdp_port: u16,
+    /// Where the browser to run in is reached (`taskbrowser::ensure`), its token and all.
+    pub cdp: &'a str,
     /// The address of the tab to run in, when known; else the last tab.
     pub page_url: &'a str,
     /// Whose task this is: the gate's questions wait there.
@@ -290,7 +290,9 @@ pub fn run(r: Run, mut step: impl FnMut(serde_json::Value)) -> Result<serde_json
         .env("TMP", &tmp)
         .env("TEMP", &tmp)
         .arg(r.script)
-        .args([format!("http://127.0.0.1:{}", r.cdp_port), r.flow.to_string_lossy().into_owned(), r.space.to_string(), r.page_url.to_string()])
+        .args([r.flow.to_string_lossy().into_owned(), r.space.to_string(), r.page_url.to_string()])
+        // The browser's address holds its token: never on a command line.
+        .env("PADO_CDP_ENDPOINT", r.cdp)
         .env("PADO_GATE_PORT", r.gate.0.to_string())
         .current_dir(dir)
         .stdin(std::process::Stdio::piped())
@@ -404,4 +406,75 @@ mod tests {
         assert!(draft("x", "y", &[]).is_err() && draft("../x", "y", &twice).is_err() && draft("x", " ", &twice).is_err());
         assert!(inputs("# x\n\n입력값: url\n").is_empty());
     }
+
+    /// The runner Pado installed (the app's data folder), copied: a test needs no download.
+    #[cfg(all(windows, feature = "cdp"))]
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A flow in a real task browser, reached through its relay: the runner gets the address in
+    /// its environment and attaches with the token. Needs Node.js 23+ and the runner installed by
+    /// Pado once; starts Edge. Not run by default: `cargo test --features cdp -- --ignored real_flow`.
+    #[cfg(all(windows, feature = "cdp"))]
+    #[test]
+    #[ignore]
+    fn real_flow_runs_through_a_task_browsers_relay() {
+        use serde_json::{Value, json};
+        let installed_at = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("dev.pado.app").join("servers").join("flow-runner");
+        assert!(installed(&installed_at), "install the flow runner in Pado first");
+        let host = std::sync::Arc::new(crate::DirHost(std::env::temp_dir().join(format!("pado-flows-real-{}", std::process::id()))));
+        let dir = runner_dir(&*host).unwrap();
+        copy_dir(&installed_at.join("node_modules"), &dir.join("node_modules"));
+        std::fs::write(dir.join("package.json"), r#"{ "private": true, "type": "module" }"#).unwrap();
+        let script = ensure_runner(&dir).unwrap();
+        let flow = host.0.join("flow.js");
+        std::fs::write(&flow, "export default async function run(page) { return await page.title(); }").unwrap();
+        let browsers = crate::taskbrowser::Browsers::default();
+        let result = (|| -> Result<Value, String> {
+            let endpoint = crate::taskbrowser::ensure(&*host, &browsers, "flow-test")?;
+            // A page with a title, opened through the relay too.
+            let (mut ws, _) = tungstenite::connect(&endpoint).map_err(|e| e.to_string())?;
+            let mut id = 0;
+            let mut call = |method: &str, params: Value, session: Option<&str>| -> Result<Value, String> {
+                id += 1;
+                let mut message = json!({ "id": id, "method": method, "params": params });
+                if let Some(s) = session {
+                    message["sessionId"] = json!(s);
+                }
+                ws.send(tungstenite::Message::Text(message.to_string().into())).map_err(|e| e.to_string())?;
+                loop {
+                    if let tungstenite::Message::Text(t) = ws.read().map_err(|e| e.to_string())? {
+                        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+                        if v["id"] == id {
+                            return Ok(v["result"].clone());
+                        }
+                    }
+                }
+            };
+            let targets = call("Target.getTargets", json!({}), None)?;
+            let page = targets["targetInfos"].as_array().into_iter().flatten().find(|t| t["type"] == "page").ok_or("no page")?.clone();
+            let session = call("Target.attachToTarget", json!({ "targetId": page["targetId"], "flatten": true }), None)?["sessionId"].as_str().ok_or("no session")?.to_string();
+            call("Page.navigate", json!({ "url": "data:text/html,<title>relay-flow</title>" }), Some(&session))?;
+            std::thread::sleep(Duration::from_secs(1));
+            let gate = crate::gate::Gate::default();
+            let way_in = crate::gate::ensure(host.clone(), &gate)?;
+            run(Run { script: &script, flow: &flow, cdp: &endpoint, page_url: "", space: "flow-test", gate: way_in, input: Default::default() }, |_| {})
+        })();
+        crate::taskbrowser::close_all(&browsers);
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&host.0);
+        let done = result.unwrap();
+        assert_eq!(done["ok"], true, "{done}");
+        assert_eq!(done["result"], "relay-flow");
+    }
+
 }

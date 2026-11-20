@@ -28,9 +28,10 @@ pub struct LoginLend {
 
 /// The site of the page a task's browser window shows, when it has one open on a web site.
 fn page_site(browsers: &pado_core::taskbrowser::Browsers, space: &str) -> Option<String> {
-    let port = pado_core::taskbrowser::port(browsers, space)?;
-    let list: serde_json::Value = serde_json::from_str(&pado_core::taskbrowser::devtools_get(port, "/json/list").ok()?).ok()?;
-    list.as_array()?.iter().filter(|t| t["type"] == "page").find_map(|t| browserlogin::site_for(t["url"].as_str()?).ok())
+    use browserlogin::Devtools;
+    let endpoint = pado_core::taskbrowser::endpoint(browsers, space)?;
+    let targets = browserlogin::Socket::connect(&endpoint).ok()?.call("Target.getTargets", serde_json::json!({})).ok()?;
+    targets["targetInfos"].as_array()?.iter().filter(|t| t["type"] == "page").find_map(|t| browserlogin::site_for(t["url"].as_str()?).ok())
 }
 
 impl Workspace {
@@ -53,7 +54,7 @@ impl Workspace {
         if self.login.menu {
             self.login.note.clear();
             if let Some(id) = self.selected.clone() {
-                // A local port that answers at once, or nothing.
+                // The task browser's relay, which answers at once, or nothing.
                 self.login.page_site = page_site(&self.browsers, &id);
             }
         }

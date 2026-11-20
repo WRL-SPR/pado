@@ -1,6 +1,7 @@
 // Pado's flow runner (docs/code-mode-plan.md). Written next to a pinned playwright-core and started
-// by Pado under Node's permission model: `node --permission ... runner.mjs <cdp url> <flow.js>
-// <space> <page url>`; stdin carries the gate token on the first line, then the flow's input as JSON.
+// by Pado under Node's permission model: `node --permission ... runner.mjs <flow.js> <space>
+// <page url>`, with the task browser's address (its token in it) in PADO_CDP_ENDPOINT; stdin carries
+// the gate token on the first line, then the flow's input as JSON.
 // It attaches to the task's Pado browser and runs the flow with no AI. One JSON line per step on
 // stdout, then a "done" line.
 //
@@ -253,7 +254,8 @@ export function makeHost(getPage, gated, out) {
 async function main() {
   const require = createRequire(import.meta.url);
   const { chromium } = require("playwright-core");
-  const [cdp, flowPath, space, pageUrl] = process.argv.slice(2);
+  const [flowPath, space, pageUrl] = process.argv.slice(2);
+  const cdp = process.env.PADO_CDP_ENDPOINT ?? "";
   const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
   let stdin = "";
   for await (const chunk of process.stdin) stdin += chunk;

@@ -479,18 +479,25 @@ impl Workspace {
                 // action until the user answers in the task. Its own browser and profile, per task.
                 let browser = if browser {
                     let dir = pado_core::space::browser_dir(&*host, Some(&id))?;
+                    let mut endpoint = None;
                     let command = match std::env::var("PADO_BROWSER_MCP").ok().map(|line| pado_core::registry::split_command(&line)).filter(|parts| !parts.is_empty()) {
                         // A browser tool of the user's own choosing (installed locally, say).
                         Some(parts) => parts,
                         // Attached to the task's own browser window, which stays open between
                         // turns: the pages it has open are still there on the next one.
                         None => {
-                            let port = pado_core::taskbrowser::ensure(&*host, &browsers, &id)?;
-                            pado_core::gate::playwright(vec!["--cdp-endpoint".into(), format!("http://127.0.0.1:{port}"), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()])
+                            endpoint = Some(pado_core::taskbrowser::ensure(&*host, &browsers, &id)?);
+                            pado_core::gate::playwright(vec!["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()])
                         }
                     };
                     let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
-                    Some(pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default()))
+                    let mut server = pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default());
+                    // The browser's address holds its token: handed over as a secret, never on a
+                    // command line or in a file.
+                    if let Some(endpoint) = endpoint {
+                        server.given.push((pado_core::gate::PLAYWRIGHT_CDP_ENDPOINT.into(), endpoint));
+                    }
+                    Some(server)
                 } else {
                     None
                 };

@@ -275,7 +275,7 @@ pub(crate) fn same_token(given: &str, token: &str) -> bool {
 }
 
 /// Randomness for the token without another crate: the OS-seeded hasher keys.
-fn rand_u128() -> u128 {
+pub(crate) fn rand_u128() -> u128 {
     use std::hash::{BuildHasher, Hasher};
     let a = std::collections::hash_map::RandomState::new().build_hasher().finish() as u128;
     let b = std::collections::hash_map::RandomState::new().build_hasher().finish() as u128;
@@ -460,6 +460,10 @@ pub fn relayed_desktop(exe: String, space: &str, way_in: (u16, String), command:
     server.args.insert(1, "--desktop".into());
     server
 }
+
+/// The variable that tells the browser tool which browser to attach to (a task browser's relay,
+/// taskbrowser.rs). Its value holds the browser's token, so it goes as a secret, not an argument.
+pub const PLAYWRIGHT_CDP_ENDPOINT: &str = "PLAYWRIGHT_MCP_CDP_ENDPOINT";
 
 /// How the browser tool is started through the package runner. Agents start MCP servers without
 /// a shell, and npx is a .cmd file on Windows.

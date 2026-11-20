@@ -39,6 +39,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -174,42 +175,28 @@ fn answer_of(message: &[u8], id: u64) -> Option<Result<Value, String>> {
     })
 }
 
-/// DevTools over a pipe (`--remote-debugging-pipe`): JSON messages, each ending in a NUL byte.
-pub struct Pipe<R: Read, W: Write> {
-    read: R,
+/// DevTools over a pipe (`--remote-debugging-pipe`): JSON messages, each ending in a NUL byte,
+/// read on a thread of their own ([`crate::taskbrowser::messages`]).
+pub struct Pipe<W: Write> {
+    messages: Receiver<Vec<u8>>,
     write: W,
     next: u64,
-    buf: Vec<u8>,
 }
 
-impl<R: Read, W: Write> Pipe<R, W> {
-    pub fn new(read: R, write: W) -> Self {
-        Pipe { read, write, next: 0, buf: Vec::new() }
+impl<W: Write> Pipe<W> {
+    pub fn new(read: impl Read + Send + 'static, write: W) -> Self {
+        Pipe::reading(crate::taskbrowser::messages(read).0, write)
+    }
+
+    fn reading(messages: Receiver<Vec<u8>>, write: W) -> Self {
+        Pipe { messages, write, next: 0 }
     }
 
     fn message(&mut self) -> Result<Vec<u8>, String> {
-        let mut chunk = [0u8; 16384];
-        loop {
-            if let Some(end) = self.buf.iter().position(|b| *b == 0) {
-                let rest = self.buf.split_off(end + 1);
-                let mut message = std::mem::replace(&mut self.buf, rest);
-                message.pop();
-                return Ok(message);
-            }
-            // A browser's whole cookie jar is far below this.
-            if self.buf.len() > 64 << 20 {
-                return Err("DevTools answer too large".into());
-            }
-            match self.read.read(&mut chunk) {
-                Ok(0) => return Err("브라우저가 끝났어요".into()),
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
+        // A browser that stops answering is ended (see [`piped`]), which ends this too.
+        self.messages.recv().map_err(|_| "브라우저가 끝났어요".to_string())
     }
-}
 
-impl<R: Read, W: Write> Pipe<R, W> {
     /// Sends a call without waiting for its answer.
     fn send(&mut self, method: &str, params: Value) -> Result<(), String> {
         self.next += 1;
@@ -219,7 +206,7 @@ impl<R: Read, W: Write> Pipe<R, W> {
     }
 }
 
-impl<R: Read, W: Write> Devtools for Pipe<R, W> {
+impl<W: Write> Devtools for Pipe<W> {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.send(method, params)?;
         loop {
@@ -230,7 +217,7 @@ impl<R: Read, W: Write> Devtools for Pipe<R, W> {
     }
 }
 
-/// DevTools of a browser on a local port, over its WebSocket (a task browser's window).
+/// DevTools of a task browser's window, over its relay ([`crate::taskbrowser::ensure`]).
 #[cfg(feature = "cdp")]
 pub struct Socket {
     socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
@@ -239,13 +226,11 @@ pub struct Socket {
 
 #[cfg(feature = "cdp")]
 impl Socket {
-    pub fn connect(port: u16) -> Result<Self, String> {
-        let version: Value = serde_json::from_str(&crate::taskbrowser::devtools_get(port, "/json/version")?).map_err(|e| e.to_string())?;
-        let url = version["webSocketDebuggerUrl"].as_str().ok_or("no browser endpoint")?;
-        if !url.starts_with(&format!("ws://127.0.0.1:{port}/")) {
-            return Err("the browser's endpoint is not on this computer's port".into());
+    pub fn connect(endpoint: &str) -> Result<Self, String> {
+        if !endpoint.starts_with("ws://127.0.0.1:") {
+            return Err("the browser's endpoint is not on this computer".into());
         }
-        let (socket, _) = tungstenite::connect(url).map_err(|e| e.to_string())?;
+        let (socket, _) = tungstenite::connect(endpoint).map_err(|e| e.to_string())?;
         if let tungstenite::stream::MaybeTlsStream::Plain(s) = socket.get_ref() {
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         }
@@ -448,8 +433,9 @@ fn in_use(profile: &Path) -> bool {
 
 /// A browser started on a profile with DevTools on a pipe, closed when this is dropped.
 pub struct Piped {
-    pipe: Pipe<std::fs::File, std::fs::File>,
-    pid: u32,
+    pipe: Pipe<std::fs::File>,
+    #[cfg(windows)]
+    child: Arc<crate::taskbrowser::pipe::Child>,
     done: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -465,9 +451,7 @@ impl Drop for Piped {
         // Not waited for: it may end before it answers.
         let _ = self.pipe.send("Browser.close", json!({}));
         #[cfg(windows)]
-        pipe::end(self.pid);
-        #[cfg(not(windows))]
-        let _ = self.pid;
+        self.child.end();
     }
 }
 
@@ -479,10 +463,10 @@ fn piped(profile: &Path) -> Result<Piped, String> {
     let program = crate::taskbrowser::edge().ok_or("Microsoft Edge를 찾지 못했어요")?;
     #[cfg(windows)]
     {
-        let (read, write, pid) = pipe::spawn(&program, &piped_args(profile))?;
+        let (child, messages, write) = crate::taskbrowser::pipe::spawn(&program, &piped_args(profile))?;
         // A browser that stops answering is ended, which ends the pipe and whatever waits on it.
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watching = done.clone();
+        let (watching, ending) = (done.clone(), child.clone());
         std::thread::spawn(move || {
             for _ in 0..150 {
                 std::thread::sleep(Duration::from_millis(200));
@@ -490,9 +474,9 @@ fn piped(profile: &Path) -> Result<Piped, String> {
                     return;
                 }
             }
-            pipe::end(pid);
+            ending.end();
         });
-        let mut browser = Piped { pipe: Pipe::new(read, write), pid, done };
+        let mut browser = Piped { pipe: Pipe::reading(messages, write), child, done };
         // Ready when it answers; one that handed over to another browser on the profile ends
         // instead, and the pipe with it.
         browser.call("Browser.getVersion", json!({}))?;
@@ -505,224 +489,11 @@ fn piped(profile: &Path) -> Result<Piped, String> {
     }
 }
 
-/// A child process with two pipes as its descriptors 3 and 4, the way Chromium reads
-/// `--remote-debugging-pipe`, and no other handle of Pado's.
-#[cfg(windows)]
-mod pipe {
-    use std::ffi::c_void;
-    use std::os::windows::io::FromRawHandle;
-    use std::path::Path;
-
-    type Handle = isize;
-    #[repr(C)]
-    struct SecurityAttributes {
-        length: u32,
-        descriptor: *mut c_void,
-        inherit: i32,
-    }
-    #[repr(C)]
-    struct StartupInfo {
-        cb: u32,
-        reserved: *mut u16,
-        desktop: *mut u16,
-        title: *mut u16,
-        x: u32,
-        y: u32,
-        x_size: u32,
-        y_size: u32,
-        x_chars: u32,
-        y_chars: u32,
-        fill: u32,
-        flags: u32,
-        show: u16,
-        cb_reserved2: u16,
-        reserved2: *mut u8,
-        stdin: Handle,
-        stdout: Handle,
-        stderr: Handle,
-    }
-    #[repr(C)]
-    struct StartupInfoEx {
-        info: StartupInfo,
-        attributes: *mut c_void,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct ProcessInformation {
-        process: Handle,
-        thread: Handle,
-        pid: u32,
-        tid: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreatePipe(read: *mut Handle, write: *mut Handle, attributes: *const SecurityAttributes, size: u32) -> i32;
-        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
-        fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, attribute: usize, value: *const c_void, size: usize, previous: *mut c_void, returned: *mut usize) -> i32;
-        fn DeleteProcThreadAttributeList(list: *mut c_void);
-        fn CreateProcessW(app: *const u16, command: *mut u16, pa: *const c_void, ta: *const c_void, inherit: i32, flags: u32, env: *const c_void, dir: *const u16, info: *const StartupInfoEx, out: *mut ProcessInformation) -> i32;
-        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-    }
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x20002;
-    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    /// The C runtime's marks for a descriptor that is open and a pipe.
-    const FOPEN_PIPE: u8 = 0x01 | 0x08;
-
-    /// One argument as Windows splits a command line back.
-    fn quote(arg: &str) -> String {
-        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
-            return arg.to_string();
-        }
-        let mut out = String::from("\"");
-        let mut slashes = 0;
-        for ch in arg.chars() {
-            match ch {
-                '\\' => slashes += 1,
-                '"' => {
-                    out.push_str(&"\\".repeat(slashes * 2 + 1));
-                    slashes = 0;
-                }
-                _ => {
-                    out.push_str(&"\\".repeat(slashes));
-                    slashes = 0;
-                }
-            }
-            if ch != '\\' {
-                out.push(ch);
-            }
-        }
-        out.push_str(&"\\".repeat(slashes * 2));
-        out.push('"');
-        out
-    }
-
-    /// Starts `program`; Pado's ends of the pipes (what it reads from the child, what it writes to
-    /// it) and the child's id.
-    pub fn spawn(program: &Path, args: &[String]) -> Result<(std::fs::File, std::fs::File, u32), String> {
-        let attributes = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: std::ptr::null_mut(), inherit: 1 };
-        let (mut child_in, mut to_child, mut from_child, mut child_out) = (0, 0, 0, 0);
-        // Safety: each call writes two handles; the attributes outlive it.
-        unsafe {
-            if CreatePipe(&mut child_in, &mut to_child, &attributes, 0) == 0 {
-                return Err("파이프를 만들지 못했어요".into());
-            }
-            if CreatePipe(&mut from_child, &mut child_out, &attributes, 0) == 0 {
-                CloseHandle(child_in);
-                CloseHandle(to_child);
-                return Err("파이프를 만들지 못했어요".into());
-            }
-            // Pado's own ends stay with Pado.
-            SetHandleInformation(to_child, HANDLE_FLAG_INHERIT, 0);
-            SetHandleInformation(from_child, HANDLE_FLAG_INHERIT, 0);
-        }
-        // Descriptors 0–4 for the C runtime: three closed, then the two pipes.
-        let mut fds = Vec::with_capacity(4 + 5 + 5 * 8);
-        fds.extend_from_slice(&5i32.to_le_bytes());
-        fds.extend_from_slice(&[0, 0, 0, FOPEN_PIPE, FOPEN_PIPE]);
-        for handle in [-1isize, -1, -1, child_in, child_out] {
-            fds.extend_from_slice(&handle.to_le_bytes());
-        }
-        // Only these two are inherited, whatever else Pado has open that could be.
-        let inherited = [child_in, child_out];
-        let mut size = 0usize;
-        let result = unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
-            let mut list = vec![0u8; size];
-            let list = list.as_mut_ptr() as *mut c_void;
-            let made = InitializeProcThreadAttributeList(list, 1, 0, &mut size) != 0
-                && UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.as_ptr() as *const c_void, std::mem::size_of_val(&inherited), std::ptr::null_mut(), std::ptr::null_mut()) != 0;
-            let result = if made {
-                let info = StartupInfoEx {
-                    info: StartupInfo {
-                        cb: std::mem::size_of::<StartupInfoEx>() as u32,
-                        reserved: std::ptr::null_mut(),
-                        desktop: std::ptr::null_mut(),
-                        title: std::ptr::null_mut(),
-                        x: 0,
-                        y: 0,
-                        x_size: 0,
-                        y_size: 0,
-                        x_chars: 0,
-                        y_chars: 0,
-                        fill: 0,
-                        flags: 0,
-                        show: 0,
-                        cb_reserved2: fds.len() as u16,
-                        reserved2: fds.as_mut_ptr(),
-                        stdin: 0,
-                        stdout: 0,
-                        stderr: 0,
-                    },
-                    attributes: list,
-                };
-                let line = std::iter::once(program.to_string_lossy().into_owned()).chain(args.iter().cloned()).map(|a| quote(&a)).collect::<Vec<_>>().join(" ");
-                let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
-                let mut out = ProcessInformation::default();
-                let ok = CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, std::ptr::null(), std::ptr::null(), &info, &mut out) != 0;
-                ok.then(|| {
-                    CloseHandle(out.thread);
-                    CloseHandle(out.process);
-                    out.pid
-                })
-            } else {
-                None
-            };
-            if made {
-                DeleteProcThreadAttributeList(list);
-            }
-            // The child has its own copies now (or there is no child).
-            CloseHandle(child_in);
-            CloseHandle(child_out);
-            result
-        };
-        match result {
-            // Safety: both handles are Pado's own and owned by the files from here on.
-            Some(pid) => Ok(unsafe { (std::fs::File::from_raw_handle(from_child as _), std::fs::File::from_raw_handle(to_child as _), pid) }),
-            None => {
-                unsafe {
-                    CloseHandle(to_child);
-                    CloseHandle(from_child);
-                }
-                Err("브라우저를 띄우지 못했어요".into())
-            }
-        }
-    }
-
-    /// Waits a moment for the browser to end by itself, then ends it and what it started.
-    pub fn end(pid: u32) {
-        // Safety: a handle of our own, closed below.
-        let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-        if process != 0 {
-            let ended = unsafe { WaitForSingleObject(process, 5000) } == 0;
-            unsafe { CloseHandle(process) };
-            if ended {
-                return;
-            }
-        }
-        let _ = crate::proc::hidden_command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn arguments_reach_the_child_whole() {
-        assert_eq!(quote("--headless=new"), "--headless=new");
-        assert_eq!(quote(r"--user-data-dir=C:\My Data\profile"), r#""--user-data-dir=C:\My Data\profile""#);
-        assert_eq!(quote(r"C:\a b\"), r#""C:\a b\\""#);
-        assert_eq!(quote(""), r#""""#);
-    }
-}
-
 /// A task's browser to work on: its window when it is open, otherwise its profile for a moment.
 fn task_browser(host: &dyn Host, browsers: &Browsers, space: &str) -> Result<Box<dyn Devtools>, String> {
     #[cfg(feature = "cdp")]
-    if let Some(port) = crate::taskbrowser::port(browsers, space) {
-        return Ok(Box::new(Socket::connect(port)?));
+    if let Some(endpoint) = crate::taskbrowser::endpoint(browsers, space) {
+        return Ok(Box::new(Socket::connect(&endpoint)?));
     }
     #[cfg(not(feature = "cdp"))]
     let _ = browsers;
@@ -756,8 +527,8 @@ pub fn lend(host: &dyn Host, browsers: &Browsers, loans: &Loans, space: &str, ad
     if in_use(&profile) {
         return Err("개인 브라우저 창을 닫고 다시 해 주세요. 열려 있는 동안에는 읽을 수 없어요".into());
     }
-    let port = crate::taskbrowser::ensure(host, browsers, space)?;
-    let mut task = Socket::connect(port)?;
+    let endpoint = crate::taskbrowser::ensure(host, browsers, space)?;
+    let mut task = Socket::connect(&endpoint)?;
     let count = {
         let mut personal = piped(&profile).map_err(|e| format!("개인 브라우저를 읽지 못했어요: {e}"))?;
         copy_site(&mut personal, &mut task, &site)?
@@ -803,7 +574,7 @@ pub fn sweep(host: &dyn Host, browsers: &Browsers, loans: &Loans) {
     for dir in dirs.flatten() {
         let space = dir.file_name().to_string_lossy().into_owned();
         let Ok(text) = std::fs::read_to_string(dir.path().join("lent.json")) else { continue };
-        if task_id(&space).is_err() || !loans.sites(&space).is_empty() || crate::taskbrowser::port(browsers, &space).is_some() {
+        if task_id(&space).is_err() || !loans.sites(&space).is_empty() || crate::taskbrowser::endpoint(browsers, &space).is_some() {
             continue;
         }
         let sites: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
@@ -923,7 +694,7 @@ mod tests {
     }
 
     /// A fake browser on a pipe, in a thread: events between answers, as a real one sends.
-    fn fake_pipe(jar: Jar) -> (Pipe<std::io::PipeReader, std::io::PipeWriter>, std::thread::JoinHandle<Jar>) {
+    fn fake_pipe(jar: Jar) -> (Pipe<std::io::PipeWriter>, std::thread::JoinHandle<Jar>) {
         let (from_pado, pado_writes) = std::io::pipe().unwrap();
         let (pado_reads, to_pado) = std::io::pipe().unwrap();
         let thread = std::thread::spawn(move || {
@@ -978,41 +749,23 @@ mod tests {
     /// The same over a task browser's WebSocket: a fake DevTools server on a local port.
     #[cfg(feature = "cdp")]
     #[test]
-    fn a_task_browser_window_is_reached_over_its_port() {
+    fn a_task_browser_window_is_reached_over_its_relay() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let mut jar = Jar(vec![cookie("pref", "dark", ".example.com")]);
-            for stream in listener.incoming().flatten() {
-                // The request may come in pieces: look until its head is all there.
-                let mut first = [0u8; 1024];
-                let mut n = 0;
-                for _ in 0..200 {
-                    n = stream.peek(&mut first).unwrap();
-                    if first[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                if String::from_utf8_lossy(&first[..n]).starts_with("GET /json/version") {
-                    let body = json!({ "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/x") }).to_string();
-                    let mut stream = stream;
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-                    continue;
-                }
-                let mut ws = tungstenite::accept(stream).unwrap();
-                while let Ok(tungstenite::Message::Text(text)) = ws.read() {
-                    let request: Value = serde_json::from_str(&text).unwrap();
-                    ws.send(tungstenite::Message::Text(jar.answer(&request).to_string().into())).unwrap();
-                }
-                return jar;
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            while let Ok(tungstenite::Message::Text(text)) = ws.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                ws.send(tungstenite::Message::Text(jar.answer(&request).to_string().into())).unwrap();
             }
             jar
         });
-        let mut task = Socket::connect(port).unwrap();
+        // Only an address on this computer.
+        assert!(Socket::connect("ws://example.com:80/devtools/browser/x").is_err());
+        let mut task = Socket::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/x")).unwrap();
         let (mut personal, personal_thread) = fake_pipe(Jar(vec![cookie("sid", "s", ".github.com"), cookie("sid", "b", ".mybank.co.kr")]));
         assert_eq!(copy_site(&mut personal, &mut task, "github.com").unwrap(), 1);
         assert_eq!(site_cookies(&mut task, "github.com").unwrap().len(), 1);
@@ -1101,7 +854,7 @@ mod tests {
             let (site, n) = lend(&host, &browsers, &loans, "loan-test", "https://github.com/login")?;
             assert_eq!((site.as_str(), n), ("github.com", 1));
             assert!(loans.is_lent("loan-test", "github.com") && record_file(&host, "loan-test")?.exists());
-            let mut task = Socket::connect(crate::taskbrowser::port(&browsers, "loan-test").ok_or("no task browser")?)?;
+            let mut task = Socket::connect(&crate::taskbrowser::endpoint(&browsers, "loan-test").ok_or("no task browser")?)?;
             assert_eq!(site_cookies(&mut task, "github.com")?.len(), 1);
             assert!(site_cookies(&mut task, "mybank.co.kr")?.is_empty(), "another site's login was copied");
             assert_eq!(take_back(&host, &browsers, &loans, "loan-test", "github.com")?, 1);
@@ -1114,7 +867,7 @@ mod tests {
             assert!(refused.contains("개인 브라우저 창을 닫고"), "{refused}");
             Ok(())
         })();
-        crate::taskbrowser::close(&browsers, "loan-test");
+        crate::taskbrowser::close_all(&browsers);
         let _ = crate::proc::hidden_command("powershell").args(["-NoProfile", "-Command", &format!("Get-CimInstance Win32_Process -Filter \"name='msedge.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}", host.0.display())]).output();
         std::thread::sleep(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&host.0);

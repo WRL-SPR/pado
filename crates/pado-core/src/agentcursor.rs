@@ -9,7 +9,7 @@
 //!
 //! Only how a page asks differs. The old shell's pages ask Pado over its own scheme
 //! (src-tauri/src/browser.rs). A task browser that is a window of its own (the native app's,
-//! [`crate::taskbrowser`]) is watched over its DevTools port ([`watch`], feature `cdp`): Pado puts
+//! [`crate::taskbrowser`]) is watched over its DevTools relay ([`watch`], feature `cdp`): Pado puts
 //! the script in a world of its own beside each page's, which the page can't see or reach, and
 //! answers there. Pado never sends input, never takes the focus and never moves the mouse.
 
@@ -76,13 +76,15 @@ const CDP_ASK: &str = r#"(() => {
   });
 })()"#;
 
-/// Draws the agent's cursor in every page of the browser on a DevTools port (127.0.0.1 only),
-/// from now until the browser ends: one thread, which ends with the browser's connection.
+/// Draws the agent's cursor in every page of the task browser reached at `endpoint` (its relay,
+/// [`crate::taskbrowser::ensure`]), from now until the browser ends: one thread, which ends with
+/// the browser's connection.
 #[cfg(feature = "cdp")]
-pub fn watch(port: u16) {
+pub fn watch(endpoint: String) {
     let _ = std::thread::Builder::new().name("pado-agent-cursor".into()).spawn(move || {
-        if let Err(e) = cdp::run(port) {
-            eprintln!("agent cursor on port {port}: {e}");
+        // The address holds the browser's token: never printed.
+        if let Err(e) = cdp::run(&endpoint) {
+            eprintln!("agent cursor: {e}");
         }
     });
 }
@@ -101,13 +103,11 @@ mod cdp {
         Frames(String),
     }
 
-    pub(super) fn run(port: u16) -> Result<(), String> {
-        let version: Value = serde_json::from_str(&crate::taskbrowser::devtools_get(port, "/json/version")?).map_err(|e| e.to_string())?;
-        let url = version["webSocketDebuggerUrl"].as_str().ok_or("no browser endpoint")?;
-        if !url.starts_with(&format!("ws://127.0.0.1:{port}/")) {
-            return Err("the browser's endpoint is not on this computer's port".into());
+    pub(super) fn run(endpoint: &str) -> Result<(), String> {
+        if !endpoint.starts_with("ws://127.0.0.1:") {
+            return Err("the browser's endpoint is not on this computer".into());
         }
-        let (mut socket, _) = tungstenite::connect(url).map_err(|e| e.to_string())?;
+        let (mut socket, _) = tungstenite::connect(endpoint).map_err(|e| e.to_string())?;
         // Once per world, however many times it is handed over.
         let script = format!("if (!globalThis.__padoPointerReply) {{ {} }}", super::page_script(CDP_ASK));
         let mut next = 0u64;
@@ -225,15 +225,18 @@ mod tests {
         use serde_json::{Value, json};
         let host = crate::DirHost(std::env::temp_dir().join(format!("pado-agentcursor-{}", std::process::id())));
         let browsers = crate::taskbrowser::Browsers::default();
-        let port = crate::taskbrowser::ensure(&host, &browsers, "cursor-test").unwrap();
+        let endpoint = crate::taskbrowser::ensure(&host, &browsers, "cursor-test").unwrap();
         let result = (|| -> Result<(bool, String, bool), String> {
-            let list: Vec<Value> = serde_json::from_str(&crate::taskbrowser::devtools_get(port, "/json/list")?).map_err(|e| e.to_string())?;
-            let page = list.iter().find(|t| t["type"] == "page" && t["url"] == "about:blank").ok_or("no page")?;
-            let (mut ws, _) = tungstenite::connect(page["webSocketDebuggerUrl"].as_str().ok_or("no endpoint")?).map_err(|e| e.to_string())?;
+            // Through the relay, as the agent's browser tool: the page on a session of this connection's.
+            let (mut ws, _) = tungstenite::connect(&endpoint).map_err(|e| e.to_string())?;
             let mut id = 0;
-            let mut call = |method: &str, params: Value| -> Result<Value, String> {
+            let mut call = |method: &str, params: Value, session: &Option<String>| -> Result<Value, String> {
                 id += 1;
-                ws.send(tungstenite::Message::Text(json!({"id": id, "method": method, "params": params}).to_string().into())).map_err(|e| e.to_string())?;
+                let mut message = json!({"id": id, "method": method, "params": params});
+                if let Some(s) = session {
+                    message["sessionId"] = json!(s);
+                }
+                ws.send(tungstenite::Message::Text(message.to_string().into())).map_err(|e| e.to_string())?;
                 loop {
                     if let tungstenite::Message::Text(t) = ws.read().map_err(|e| e.to_string())? {
                         let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
@@ -243,6 +246,10 @@ mod tests {
                     }
                 }
             };
+            let targets = call("Target.getTargets", json!({}), &None)?;
+            let page = targets["targetInfos"].as_array().into_iter().flatten().find(|t| t["type"] == "page" && t["url"] == "about:blank").ok_or("no page")?;
+            let session = Some(call("Target.attachToTarget", json!({"targetId": page["targetId"], "flatten": true}), &None)?["sessionId"].as_str().ok_or("no session")?.to_string());
+            let mut call = |method: &str, params: Value| call(method, params, &session);
             call("Page.navigate", json!({"url": "data:text/html,<body style='margin:0'><button style='width:400px;height:300px'>press</button></body>"}))?;
             std::thread::sleep(std::time::Duration::from_millis(1500));
             for (kind, x) in [("mouseMoved", 150), ("mouseMoved", 200), ("mousePressed", 200), ("mouseReleased", 200)] {
@@ -257,7 +264,7 @@ mod tests {
             let clicked = eval(&mut call, "document.activeElement && document.activeElement.tagName === 'BUTTON'")?.as_bool().unwrap_or(false);
             Ok((drawn, seen, clicked))
         })();
-        crate::taskbrowser::close(&browsers, "cursor-test");
+        crate::taskbrowser::close_all(&browsers);
         let (drawn, seen, clicked) = result.unwrap();
         assert!(drawn, "the agent's cursor was not drawn");
         assert_eq!(seen, "undefined,undefined", "the page can see Pado's functions");

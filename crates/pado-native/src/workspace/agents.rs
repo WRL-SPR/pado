@@ -262,12 +262,12 @@ impl Workspace {
                 // Unwatched: a light browser of the task's own (no window, no logins, no images),
                 // gone when the run ends. The gate's questions still wait in the task.
                 let light = if unwatched { Some(pado_core::taskbrowser::light(&*host, &task)?) } else { None };
-                let cdp_port = match &light {
-                    Some(light) => light.port,
+                let cdp = match &light {
+                    Some(light) => light.endpoint.clone(),
                     None => pado_core::taskbrowser::ensure(&*host, &browsers, &task)?,
                 };
                 let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
-                pado_core::flows::run(pado_core::flows::Run { script: &script, flow: &flow, cdp_port, page_url: "", space: &task, gate: way_in, input }, |step| host.emit("native-flow", json!({"step": step})))
+                pado_core::flows::run(pado_core::flows::Run { script: &script, flow: &flow, cdp: &cdp, page_url: "", space: &task, gate: way_in, input }, |step| host.emit("native-flow", json!({"step": step})))
             })();
             host.emit("native-flow", json!({"done": done.as_ref().ok(), "error": done.as_ref().err()}));
         });
