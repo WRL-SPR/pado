@@ -17,7 +17,7 @@
 | 6 | 낮음 | 로컬 TCP | 연결마다 스레드를 하나씩 만들고 동시 연결 수에 상한이 없음 | 문서만 (3번 수정으로 연결당 10초로 묶임) |
 | 7 | 낮음 | 토큰 저장 | `pty-daemon.json`의 권한이 상속 ACL에만 기대고 명시 ACL이 없음 | 문서만 |
 | 8 | 낮음 | 파일 처리 | 체크포인트 복원이 작업 폴더 안의 심볼릭 링크·정션을 따라가 씀 | 문서만 |
-| 9 | 낮음 | 로그 | 관문 로그(`gate-log/*.jsonl`)에 URL이 쿼리 문자열째 남음 | 문서만 |
+| 9 | 낮음 | 로그 | 관문 로그(`gate-log/*.jsonl`)에 URL이 쿼리 문자열째 남음 | 고침 (R5c, `0882106`) |
 | 10 | 낮음 | 의존성 | Rust 취약점 0건. 유지보수 중단 경고와 unsound 1건(Linux 전용), npm 중간 4·낮음 3 | 문서만 |
 | — | 정보 | — | 이상이 없었거나 같은 사용자 권한 안의 일인 항목 (아래 "확인했고 문제없음") | — |
 
@@ -79,6 +79,7 @@
 7. **토큰 파일 권한**: `pty-daemon.json`은 `std::fs::write`로 만들어 `%LOCALAPPDATA%`의 상속 ACL(본인·SYSTEM·Administrators)에 기댄다. Windows 기본 설정에서는 다른 표준 사용자가 읽을 수 없어 문제없다. 다른 OS를 지원하게 되면 0600으로 만들어야 한다(지금 데이터 폴더가 `LOCALAPPDATA` 전용이라 다른 OS 코드 경로는 없음). 같은 사용자의 다른 프로세스는 읽을 수 있지만, 그 프로세스는 이미 사용자 권한으로 셸을 띄울 수 있다.
 8. **체크포인트 복원과 링크**: `checkpoint::restore`/`put_back`은 `Path::new(root).join(rel)`에 `std::fs::write`/`remove_file`을 쓴다. 작업 폴더 안의 디렉터리가 바깥을 가리키는 정션으로 바뀌어 있으면 바깥에 쓴다. 그렇게 바꿀 수 있는 것은 사용자나 그 사용자 권한의 에이전트뿐이라 경계를 넘지는 않는다. `rel`은 `clean`이 `..`·절대 경로·`.git`을 막고, `restore`의 경로는 git이 만든 것이다.
 9. **관문 로그의 URL**: `gate-log/<날짜>.jsonl`의 `place`에 이동한 URL이 쿼리 문자열째 저장된다(입력한 값은 저장하지 않음). `?token=…`처럼 URL에 비밀을 담는 사이트라면 디스크에 남는다. 로그는 사용자 데이터 폴더에 있고 오래된 것부터 지워진다(`storage.rs`). 쿼리를 잘라 기록하는 것을 검토할 만하다.
+   - 고침 (R5c, `0882106`): `gate::log`가 기록 직전에 `place`와 `subject`(이동은 "`<URL>` 열기"라 URL이 들어 있음) 안의 모든 주소(`://`가 있는 단어)를 `?`·`#`에서 자르고 `?…`·`#…`로 표시한다. 화면에 보이는 보고는 그대로다. 테스트: `gate::tests::the_log_keeps_no_query_of_an_address`(`?token=SECRET#also=SECRET`가 기록된 줄에 없고, `https://x.test/cb?…`로 남는지).
 10. **의존성** (2026-11-20, `cargo-audit` 0.23.0, `npm audit --omit=dev`):
     - 루트 `Cargo.lock`: 취약점 0건. 유지보수 중단 14건: `async-std` (RUSTSEC-2025-0052), `instant` (2024-0384), `paste` (2024-0436), `pin-utils` (2026-0441), `proc-macro-error2` (2026-0173), `rustls-pemfile` (2025-0134), `rustybuzz` 0.14/0.20 (2026-0206), `ttf-parser` 0.20/0.21/0.25 (2026-0192), `zbus_names`·`zvariant`·`zvariant_derive` (2026-0370~0372). 대부분 GPUI·글꼴·Linux D-Bus 쪽에서 딸려 온 간접 의존성이라 바로 바꿀 수 없다.
     - `src-tauri/Cargo.lock`(기존 화면): 취약점 0건. 유지보수 중단 5건(`chrono` 2026-0543, `proc-macro-error`, `zbus_names`·`zvariant`·`zvariant_derive`). unsound 1건: `glib` 0.18.5 (RUSTSEC-2024-0429). `glib`은 Linux GTK 경로에서만 컴파일되고 Windows 빌드에는 들어가지 않는다.
@@ -123,8 +124,8 @@
 |---|---|---|---|---|
 | 11 | 중간 | P1 로그인 빌려주기 | `github.io`·`co.nz`처럼 남들이 그 아래에 이름을 등록하는 이름을 한 사이트로 봄. 그래서 `me.github.io`나 `shop.co.nz`를 빌려주면 그 아래 모든 사이트의 쿠키가 작업 브라우저로 복사됨 | 고침 (`9bee589`) |
 | 12 | 중간 | P3 원본 기록·R6a 충돌 보고 | 비밀 가림이 JSON의 `"DB_PASSWORD":"…"`, `"Authorization":"…"` 형태를 가리지 못함. 원본 기록은 JSON 줄 그대로이고, 복사해 버그 보고에 붙여도 된다고 약속함 | 고침 (`5bfe1ec`) |
-| 13 | 중간 | P1 로그인 빌려주기 | 빌려준 쿠키가 든 작업 브라우저의 DevTools 포트(`127.0.0.1`, 인증 없음)에 같은 PC의 다른 Windows 사용자도 접속해 쿠키를 읽을 수 있음 | **미해결 → R5c** (1.0 전 필수, 아래) |
-| 14 | 낮음 | P1 | 파이프를 상속 가능한 핸들로 만듦. 그 사이 다른 스레드가 띄운 프로세스가 파이프 끝을 물려받을 수 있음 | 문서만 |
+| 13 | 중간 | P1 로그인 빌려주기 | 빌려준 쿠키가 든 작업 브라우저의 DevTools 포트(`127.0.0.1`, 인증 없음)에 같은 PC의 다른 Windows 사용자도 접속해 쿠키를 읽을 수 있음 | 고침 (R5c, `8483724`) |
+| 14 | 낮음 | P1 | 파이프를 상속 가능한 핸들로 만듦. 그 사이 다른 스레드가 띄운 프로세스가 파이프 끝을 물려받을 수 있음 | 고침 (R5c, `8483724`, 아래 14번) |
 | 15 | 낮음 | P2 | 교체 설치 중 마지막 `rename`이 실패하면 기존 서버는 `.old`로 밀려나고 새 것도 없음 | 문서만 |
 | 16 | 낮음 | P2·R3 | `tar`·`msiexec`를 이름으로 찾음(Rust는 실행 파일 폴더를 System32보다 먼저 봄) | 문서만 |
 | 17 | 낮음 | P4 | 테마·스니펫 항목 수에 상한이 없어 같은 8 MiB JSON을 수만 번 읽게 할 수 있음. 끝이 `.`인 확장 id가 다른 확장 폴더와 겹침 | 문서만 |
@@ -170,7 +171,7 @@
 - 테스트: `activity::tests::credentials_in_terminal_output_are_masked`에 위 형태들을 더했다. `input_tokens`, `author`, `"token":"$GITHUB_TOKEN"`, `keyboard`처럼 비밀이 아닌 것은 그대로 남는지도 본다.
 - 남은 한계: 이름이 비밀처럼 보이지 않는 키(`"value":"…"`, `"p":"…"`) 아래의 비밀은 여전히 못 가린다. 규칙 기반이다.
 
-### 13. 빌려준 로그인이 든 작업 브라우저의 포트 (중간, 미해결 → R5c)
+### 13. 빌려준 로그인이 든 작업 브라우저의 포트 (중간, 고침 → R5c `8483724`)
 
 - 위치: `crates/pado-core/src/taskbrowser.rs`의 `args`(`--remote-debugging-port`), `browserlogin.rs`의 `lend`·`Socket::connect`.
 - 내용:
@@ -202,6 +203,18 @@
     - "살아 있는지"는 포트 응답 대신 자식 프로세스 핸들로 판단한다. 닫기는 `taskkill`/`edge_on` 대신 그 핸들로 한다. 이러면 `netstat` 파싱과 포트 바꿔치기 문제도 사라진다.
     - 토큰은 MCP 인자(`--cdp-endpoint ws://…/<토큰>`)로만 넘긴다. 다른 사용자는 남의 프로세스 명령줄을 읽을 수 없다. 같은 사용자는 원래 경계 밖이다.
     - 회귀 테스트: 토큰 없이 또는 틀린 토큰으로 붙으면 업그레이드가 거부되는지, `/json/version`이 아무것도 주지 않는지, 맞는 토큰으로 `Storage.getCookies`가 되는지, 두 클라이언트의 `id`가 섞이지 않는지 본다.
+- 수정 (R5c, `8483724`, 위 설계대로):
+  - 작업 브라우저와 가벼운 브라우저 모두 `--remote-debugging-pipe`(+ `--edge-skip-compat-layer-relaunch`)로 띄운다. `--remote-debugging-port`·`--remote-allow-origins`는 없다. 파이프 실행(`pipe::spawn`)은 `browserlogin.rs`에서 `taskbrowser.rs`로 옮겨 개인 브라우저 읽기와 같이 쓴다.
+  - `taskbrowser::relay`가 `127.0.0.1:0`에서 `ws://127.0.0.1:<p>/devtools/browser/<64자 16진수 토큰>`만 받는다. 요청 머리는 `read_line_within`으로 1 MiB·10초(`FIRST_LINE_BYTES`·`FIRST_LINE_TIME`) 안에서 읽고, 토큰은 `gate::same_token`으로 비교한다. 경로·토큰이 틀리거나, `Upgrade: websocket`·`Sec-WebSocket-Key`가 없거나, `Origin` 머리가 있으면(웹 페이지의 요청) 아무 답 없이 끊는다. `/json/*`는 없다.
+  - 클라이언트마다 `Target.attachToBrowserTarget`으로 브라우저 세션을 따로 연다. 세션 없는 호출은 그 세션으로 보내고, `id`는 파이프에서 다시 매겨 답에서 되돌린다. 이벤트는 세션 주인에게만 가고, 그 세션에서 열린 세션(`Target.attachedToTarget`, 답의 `sessionId`)도 같은 주인 것이 된다. 남의 세션을 지목한 호출은 `-32001`로 거절한다. 클라이언트가 나가면 그 세션을 `Target.detachFromTarget`으로 닫는다.
+  - 주소(토큰 포함)를 넘기는 곳: Playwright MCP에는 명령줄 대신 비밀값(`McpServer::given`)으로 `PLAYWRIGHT_MCP_CDP_ENDPOINT`(`gate::PLAYWRIGHT_CDP_ENDPOINT`)를 준다. 이 값은 Claude Code 설정에 `${PADO_MCP_…}`로, Codex에는 `env_vars`로, ACP에는 stdin으로만 간다. 흐름 실행기에는 환경 변수 `PADO_CDP_ENDPOINT`로 준다. 에이전트 커서(`agentcursor::watch`), 로그인 빌려주기(`browserlogin::Socket::connect`), 열쇠 메뉴의 현재 사이트(`page_site`, `/json/list` 대신 `Target.getTargets`)도 같은 중계로 붙는다.
+  - 살아 있는지는 중계(파이프)와 프로세스 핸들로 판단하고, 닫기는 `Browser.close` 뒤 그 핸들로 기다리고 남으면 `taskkill /T`로 끝낸다. 핸들을 쥐고 있어 PID가 재사용되지 않는다. `netstat` 파싱(`edge_on`)과 `devtools_get`은 없어졌다. 사용자가 창을 닫으면 Edge가 끝나고, 다음 사용 때 새로 띄운다.
+- 테스트:
+  - `taskbrowser::tests::only_the_token_reaches_a_task_browser`: `/json/version`·`/json/list`, 토큰 없음·빈 토큰·한 글자 틀린 토큰·절반 토큰·`/devtools/page/<토큰>`, `Origin` 있는 요청, 줄바꿈 없는 2 MiB가 모두 아무 바이트도 받지 못하고 닫히는지. 맞는 토큰으로 `Storage.getCookies`가 되는지. 중계를 멈추면 연결이 끊기는지.
+  - `taskbrowser::tests::clients_of_one_browser_dont_mix`: 두 클라이언트가 같은 `id` 1을 써도 각자 답을 받고, 파이프에서는 다른 `id`·다른 세션인지. A가 붙인 페이지 이벤트는 A만 받고, B가 A의 페이지나 브라우저 세션을 쓰면 `-32001`인지. JSON이 아닌 것을 보낸 클라이언트만 끊기는지.
+  - `taskbrowser::tests::the_relay_upgrades_only_its_own_request`, `messages_on_a_pipe_are_split_at_their_nul`, `a_task_browser_has_no_port_and_its_own_profile`(인자에 포트·허용 출처가 없음).
+  - 실제 Edge(`--ignored`, 2026-11-20 통과): `taskbrowser::tests::real_task_browser_has_no_port`(창 있는 작업 브라우저와 가벼운 브라우저를 띄운 뒤 그 프로필을 쓰는 모든 `msedge.exe` PID가 `netstat -ano`에서 LISTENING 0개, 토큰 없는 주소 거부, 토큰으로 `Target.getTargets`·`Storage.getCookies`, 창을 닫으면 닫힌 것으로 보고 새로 띄움, 닫은 뒤 Edge 프로세스 0개), `real_playwright_attaches_through_the_relay`(고정한 Playwright MCP 0.0.83이 환경 변수의 주소로 붙어 `browser_navigate`, 에이전트 커서가 같은 브라우저에 붙은 채), `flows::tests::real_flow_runs_through_a_task_browsers_relay`(흐름 실행기 `connectOverCDP`), `agentcursor::tests::agent_cursor_is_drawn_in_a_task_browser`, `browserlogin::tests::real_edge_loan_end_to_end`·`real_edge_profile_is_read_through_a_pipe`, `taskbrowser::tests::a_task_browser_never_signs_in_to_the_users_account`.
+- 남은 한계: 다른 Windows 계정으로 실제 접속해 보는 재현은 하지 않았다(포트가 없으므로 netstat로 대신 확인). 같은 사용자의 프로그램은 Pado나 Playwright MCP 프로세스의 환경 변수를 읽어 토큰을 얻을 수 있다. 이는 원래 경계 밖이다.
 
 ### 문서에만 남긴 것 (낮음)
 
@@ -211,6 +224,9 @@
     - 그 프로세스가 오래 살면 Edge가 끝나도 Pado의 읽기가 EOF를 받지 못한다. 감시 스레드는 Edge만 끝내므로 빌려주기 스레드가 멈추고, 열쇠 메뉴가 "진행 중"에 머문다.
     - 물려받은 프로세스가 가짜 응답을 쓸 수도 있지만, 그것은 Pado의 자식이고 같은 사용자다.
     - 고치려면 핸들을 상속 불가로 만들고, Pado의 다른 프로세스 생성과 같은 잠금 아래에서만 상속으로 바꾸거나 `DuplicateHandle`로 넘겨야 한다.
+    - 고침 (R5c, `8483724`, `taskbrowser::pipe::spawn`):
+      - 파이프를 상속 불가로 만들고, 자식 쪽 두 끝만 `CreateProcessW` 바로 앞에서 상속 가능으로 바꿨다가 바로 뒤에 닫는다. Pado 자신의 파이프 실행끼리는 잠금으로 한 번에 하나다.
+      - 표준 라이브러리 `Command`는 Pado가 잡을 수 없는 자기 잠금을 쓰므로 그 짧은 구간의 경쟁은 남는다. 그래서 끝남을 파이프 EOF가 아니라 프로세스 핸들로 판단한다. Edge가 끝나면 감시 스레드가 읽기 스레드의 막힌 `ReadFile`을 `CancelSynchronousIo`로 취소한다. 개인 브라우저 읽기(`Piped`)도 채널로 받으므로, 다른 프로세스가 끝을 쥐고 있어도 빌려주기가 멈추지 않는다.
 15. **P2 교체 설치의 중간 실패**:
     - `install`은 기존 폴더를 `<id>.old`로 옮긴 뒤 새 폴더를 제자리로 옮긴다. 두 번째 `rename`이 실패하면(백신이 잡고 있는 등) 서버가 없는 상태가 되고 `.old`가 남는다. 다음 설치가 `.old`를 지우므로 쌓이지는 않는다.
     - 안전 문제는 아니다. 실패하면 `.old`를 되돌리기를 권한다.
