@@ -1030,10 +1030,7 @@ pub fn fetch_release(url: &str) -> Result<Vec<u8>, String> {
 impl Workspace {
     pub fn new(root: Option<PathBuf>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(256);
-        let data = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or(i18n::t("work.no_app_data"))?
-            .join("dev.pado.app");
+        let data = crate::cli::data_dir().ok_or(i18n::t("work.no_app_data"))?;
         let host = Arc::new(NativeHost { data, tx });
         // The agent chosen last time, when it is still one Pado knows.
         // The agents the user registered are known before the kept choice is read: one of them
@@ -1249,7 +1246,7 @@ impl Workspace {
         this.mcp = registered.mcp;
         this.reload_library();
         this.login_start();
-        // What task browsers and the compatibility screen fetched for themselves is cleared as the
+        // What task browsers and an earlier version's webview fetched for themselves is cleared as the
         // app starts: it comes back when wanted and nothing else is touched
         // (`storage::clear_rebuildable`, `storage::clear_compat_caches`).
         let host = this.host.clone();
