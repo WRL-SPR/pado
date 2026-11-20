@@ -1562,8 +1562,24 @@ impl Editor {
     /// For checking the window without a person at it: runs the steps named in PADO_TEST_STEPS
     /// (comma-separated; `type:text` types) through the same handlers the keys call.
     fn run_steps(&mut self, steps: &str, window: &mut Window, cx: &mut Context<Self>) {
-        for step in steps.split(',').map(str::trim) {
+        for (at, step) in steps.split(',').map(str::trim).enumerate() {
             match step {
+                // The rest of the steps wait (up to a minute) for the file's language server.
+                "wait-server" => {
+                    let rest = steps.split(',').skip(at + 1).collect::<Vec<_>>().join(",");
+                    cx.spawn_in(window, async move |this, cx| {
+                        for _ in 0..600 {
+                            cx.background_executor().timer(Duration::from_millis(100)).await;
+                            if this.update(cx, |ed, _| ed.server.is_some()).unwrap_or(true) {
+                                break;
+                            }
+                        }
+                        let _ = this.update_in(cx, |ed, window, cx| ed.run_steps(&rest, window, cx));
+                    })
+                    .detach();
+                    return;
+                }
+                "complete" => self.completion_invoke(cx),
                 "below" => self.cursor_below(&CursorBelow, window, cx),
                 "above" => self.cursor_above(&CursorAbove, window, cx),
                 "next" => self.select_next(&SelectNext, window, cx),

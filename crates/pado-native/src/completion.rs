@@ -447,10 +447,11 @@ impl Editor {
             self.signature_ask(Some(t), cx);
         }
         let several = new.chars().count() > 1;
+        let head = self.head;
         if let Some(list) = self.completion.list.as_mut() {
-            if trigger.is_none() && !several && is_word(last) {
+            if trigger.is_none() && !several && is_word(last) && list.start <= head && self.buffer.text().slice(list.start..head).chars().all(is_word) {
                 // Narrowed now; asked again when the server said its list was not all of it.
-                let typed = self.buffer.text().slice(list.start..self.head).to_string();
+                let typed = self.buffer.text().slice(list.start..head).to_string();
                 list.narrow(&typed, false);
                 if list.incomplete {
                     self.completion_ask(Trigger::Incomplete, cx);
@@ -556,7 +557,7 @@ impl Editor {
         }
         self.completion.polling = true;
         cx.spawn(async move |this, cx| {
-            let mut loading = false;
+            let (mut loading, started) = (false, Instant::now());
             loop {
                 cx.background_executor().timer(Duration::from_millis(15)).await;
                 let go_on = this.update(cx, |ed, cx| {
@@ -566,7 +567,8 @@ impl Editor {
                         loading = now;
                         cx.notify();
                     }
-                    let go_on = ed.completion.waiting() && ed.server.is_some();
+                    // A server that never answers is left to the window's own tick.
+                    let go_on = ed.completion.waiting() && ed.server.is_some() && started.elapsed() < Duration::from_secs(10);
                     if !go_on {
                         ed.completion.polling = false;
                     }
@@ -950,6 +952,71 @@ mod tests {
         let help = taken.unwrap();
         let s = &help.signatures[help.active];
         assert_eq!((s.active, &s.label[s.params[1].clone()]), (Some(1), "b"));
+    }
+
+    /// A real server, put in place by Pado's own installer in a folder of its own: after `obj.`
+    /// the list has the object's methods, and taking one writes it in. Fetches basedpyright
+    /// from npm, so it runs only when asked: `cargo test -- --ignored a_real_server`.
+    #[test]
+    #[ignore]
+    fn a_real_server_lists_an_objects_members_after_a_dot() {
+        let base = std::env::temp_dir().join(format!("pado-p6-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let servers = base.join("servers");
+        let python = pado_core::lspinstall::for_file("a.py").unwrap();
+        crate::workspace::lsp_servers::install_into(&servers, python, false).expect("basedpyright is put in place");
+        let launch = pado_lsp::launch_for("app.py", &servers).expect("the installed server is found");
+        let dir = base.join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("app.py");
+        let text = "class Greeter:\n    def hello(self, name: str) -> str:\n        \"\"\"Says hello.\"\"\"\n        return name\n\n\nobj = Greeter()\nobj.\n";
+        std::fs::write(&app, text).unwrap();
+        let mut client = Client::start(&launch, &dir, Duration::from_secs(60)).unwrap();
+        assert!(client.abilities().completion && client.abilities().completion_triggers.iter().any(|t| t == "."), "{:?}", client.abilities());
+        client.open(&app, text);
+        let id = client.completion(&app, 7, 4, &Trigger::Char(".".into()));
+        let (id, incomplete, items) = client
+            .wait(Duration::from_secs(60), |e| match e {
+                Event::Completion { id: got, incomplete, items } if *got == id => Some((*got, *incomplete, items.clone())),
+                _ => None,
+            })
+            .expect("an answer after the dot");
+        let buffer = Buffer::from_text(text);
+        let at = text.find("obj.\n").unwrap() + 4;
+        let mut list = List::new(Some(app.clone()), at, at, vec![]);
+        list.pending = Some((id, Instant::now()));
+        assert!(list.take(id, incomplete, items));
+        list.narrow("he", false);
+        let chosen = list.chosen().expect("something matches he").item.clone();
+        assert_eq!(chosen.label, "hello");
+        // Its documentation comes when it is asked for.
+        if client.abilities().resolve {
+            let id = client.resolve(&chosen);
+            let doc = client.wait(Duration::from_secs(30), |e| match e {
+                Event::Resolved { id: got, item } if *got == id => Some(item.doc.clone()),
+                _ => None,
+            });
+            eprintln!("resolved documentation: {doc:?}");
+        }
+        let mut typed = buffer;
+        typed.edit_many(&[(at..at, "he".into())]);
+        let p = plan(&chosen, typed.text(), at, at, at + 2);
+        apply(&mut typed, &p);
+        assert!(typed.text().to_string().contains("\nobj.hello"), "{}", typed.text());
+        // And `(` after it: the help names the argument being typed.
+        let called = text.replace("obj.\n", "obj.hello(\n");
+        client.change(&app, &called);
+        let id = client.signature_help(&app, 7, 10, Some("("), false);
+        let help = client.wait(Duration::from_secs(30), |e| match e {
+            Event::Signature { id: got, help } if *got == id => Some(help.clone()),
+            _ => None,
+        });
+        let help = help.flatten().expect("help with the arguments");
+        let s = &help.signatures[help.active];
+        let active = s.active.and_then(|a| s.params.get(a)).cloned().expect("an argument marked");
+        assert_eq!(s.label.chars().skip(active.start).take(active.len()).collect::<String>(), "name: str", "{s:?}");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -25,7 +25,10 @@ fn tint(t: Tint) -> u32 {
 /// Documentation, read as the little Markdown servers write.
 fn doc_view(text: &str) -> Div {
     let p = pal();
-    div().flex().flex_col().gap(px(6.)).children(md::blocks(text).into_iter().map(move |block| match block {
+    // A rule (`---`) between the signature and the words is the gap between blocks here.
+    let rule = |l: &str| l.trim().len() >= 3 && l.trim().chars().all(|c| c == '-' || c == '*' || c == '_');
+    let text = text.lines().map(|l| if rule(l) { "" } else { l }).collect::<Vec<_>>().join("\n");
+    div().flex().flex_col().gap(px(6.)).children(md::blocks(&text).into_iter().map(move |block| match block {
         Block::Text(t) => div().text_color(c(p.fg2)).child(md::inline(&t)),
         Block::Heading(t) => div().font_weight(FontWeight::SEMIBOLD).text_color(c(p.fg)).child(md::inline(&t)),
         Block::Item(t) => div().text_color(c(p.fg2)).child(format!("• {}", md::inline(&t))),
