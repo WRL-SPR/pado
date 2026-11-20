@@ -18,10 +18,14 @@ portable-pty = "0.9"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
 # Checking the desktop tool Pado fetches against its published SHA-256 (MIT/Apache-2.0).
 sha2 = { version = "0.10", optional = true }
+# Unpacking the JSON files of a VSIX in memory (vsix.rs). Already in the tree through gpui and
+# flate2 (MIT/Apache-2.0/Zlib).
+miniz_oxide = { version = "0.8", optional = true }
 
 [features]
 cdp = ["dep:tungstenite"]
 desktop-install = ["dep:sha2"]
+vsix = ["dep:sha2", "dep:miniz_oxide"]
 
 [target.'cfg(windows)'.dependencies]
 # PATH read from the registry without starting reg.exe, and the checks' processes ended with them

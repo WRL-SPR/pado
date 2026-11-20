@@ -44,6 +44,8 @@ pub mod testrun;
 pub mod trial;
 pub mod turnfiles;
 pub mod url;
+#[cfg(feature = "vsix")]
+pub mod vsix;
 pub mod worktree;
 
 pub use host::{Confirm, DirHost, Host};
