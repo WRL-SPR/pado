@@ -253,6 +253,27 @@ pub fn ensure(host: Arc<dyn Host>, gate: &Gate) -> Result<(u16, String), String>
     Ok((port, token))
 }
 
+/// The most a line on a local connection may hold before the token is known, and how long the
+/// line may take: any process on the machine can connect, so what it sends unasked is bounded.
+pub(crate) const FIRST_LINE_BYTES: u64 = 1 << 20;
+pub(crate) const FIRST_LINE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One line of at most `limit` bytes; a longer one is an error, not read further.
+pub(crate) fn read_line_within(input: &mut impl BufRead, line: &mut String, limit: u64) -> std::io::Result<usize> {
+    use std::io::Read;
+    let n = input.take(limit).read_line(line)?;
+    if n as u64 >= limit && !line.ends_with('\n') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(n)
+}
+
+/// Whether `given` is the token, in time that doesn't tell how much of it was right.
+pub(crate) fn same_token(given: &str, token: &str) -> bool {
+    let (a, b) = (given.as_bytes(), token.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Randomness for the token without another crate: the OS-seeded hasher keys.
 fn rand_u128() -> u128 {
     use std::hash::{BuildHasher, Hasher};
@@ -263,9 +284,10 @@ fn rand_u128() -> u128 {
 
 fn serve(host: &dyn Host, gate: &Gate, token: &str, stream: TcpStream) -> std::io::Result<()> {
     let mut line = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+    stream.set_read_timeout(Some(FIRST_LINE_TIME))?;
+    read_line_within(&mut BufReader::new(stream.try_clone()?), &mut line, FIRST_LINE_BYTES)?;
     let Ok(mut ask) = serde_json::from_str::<Ask>(&line) else { return Ok(()) };
-    if ask.token != token {
+    if !same_token(&ask.token, token) {
         return Ok(());
     }
     if ask.classify {
@@ -1116,6 +1138,30 @@ rl.on("line", (l) => { const m = JSON.parse(l);
         let policy = |ask_at, block: bool| Policy { ask_at, block_at: block.then_some(Level::Danger) };
         assert!(loosens(&policy(Level::Warn, false), &policy(Level::Danger, false)) && loosens(&policy(Level::Warn, true), &policy(Level::Warn, false)));
         assert!(!loosens(&policy(Level::Warn, false), &policy(Level::Info, true)) && !loosens(&policy(Level::Warn, false), &policy(Level::Warn, false)));
+    }
+
+    #[test]
+    fn a_stranger_cannot_make_the_gate_read_without_end() {
+        assert!(same_token("abc", "abc") && !same_token("abd", "abc") && !same_token("ab", "abc") && !same_token("", "abc"));
+        let host: Arc<dyn Host> = Arc::new(crate::DirHost(std::env::temp_dir().join(format!("pado-gate-long-{}", std::process::id()))));
+        let (port, _) = ensure(host, &Gate::default()).unwrap();
+        let stranger = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut writer = stranger.try_clone().unwrap();
+        // More than a line may hold, and no line break: the gate stops reading and hangs up.
+        std::thread::spawn(move || {
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..(2 * FIRST_LINE_BYTES as usize / chunk.len()) {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        stranger.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+        let mut line = String::new();
+        match BufReader::new(stranger).read_line(&mut line) {
+            Ok(n) => assert_eq!(n, 0, "{line}"),
+            Err(e) => assert!(!matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "the gate kept reading: {e}"),
+        }
     }
 
     #[test]
