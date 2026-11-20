@@ -152,6 +152,13 @@ impl Service {
         .into())
     }
 
+    /// Whether the folder's index is already built (and not let go for being unused): asking it
+    /// then costs nothing like building it does.
+    pub fn built(&self, root: &Path) -> bool {
+        let Ok(root) = root.canonicalize() else { return false };
+        self.cache.lock().is_ok_and(|cache| cache.entries.get(&root).is_some_and(|e| e.used.elapsed() < IDLE))
+    }
+
     pub fn with_index<T>(&self, root: &Path, f: impl FnOnce(&Index) -> T) -> Result<T, String> {
         self.with_chart(root, |chart| f(chart.index()))
     }

@@ -990,10 +990,7 @@ impl Workspace {
                 changed = true;
             }
         }
-        if !self.loading && !self.plan_pending && self.root.is_some() {
-            let stamp = format!("{}:{}", self.root.as_ref().unwrap().display(), serde_json::to_string(&self.board).unwrap());
-            if stamp != self.plan_stamp { let _ = self.check_plan(None); }
-        }
+        self.follow_plan();
         for _ in 0..128 {
             let Ok((event, p)) = self.rx.try_recv() else {
                 break;

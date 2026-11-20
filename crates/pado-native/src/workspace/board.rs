@@ -31,12 +31,39 @@ impl Workspace {
             _ => false,
         }
     }
+    /// Whether checking the plan asks the code anything: only an item still to do that names
+    /// its files does (the size of its range, what in it can't be read, whose declarations it
+    /// uses). Without one the board's own rules are the whole check, and no index is built.
+    pub fn plan_needs_code(&self) -> bool {
+        self.board.items.iter().any(|i| i.status == "todo" && !i.files.is_empty())
+    }
+    /// The plan as it stands is to be checked again: on its own when the board says nothing the
+    /// code is needed for, or the folder's index is already there; otherwise only while the board
+    /// is on screen, so opening a big folder never builds an index nobody looks at.
+    pub(super) fn follow_plan(&mut self) {
+        if self.loading || self.plan_pending {
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
+        if stamp == self.plan_stamp {
+            return;
+        }
+        if !self.plan_needs_code() || self.index.built(&root) || (self.open && self.view == View::Board) {
+            let _ = self.check_plan(None);
+        }
+    }
     /// One replaceable in-memory report; stale board/root results are discarded.
     pub fn check_plan(&mut self, assign: Option<String>) -> Result<(), String> {
         if self.plan_pending { return Err(i18n::t("work.board.plan_checking").into()); }
         let root = self.root.clone().ok_or(i18n::t("work.tasks.no_folder"))?;
         let board = recast::<_, pado_board::Board>(&self.board)?;
         let stamp = format!("{}:{}", root.display(), serde_json::to_string(&self.board).unwrap());
+        if assign.is_none() && !self.plan_needs_code() {
+            self.plan_problems = serde_json::to_value(pado_board::plan::check(&board, &Default::default())).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            self.plan_stamp = stamp;
+            return Ok(());
+        }
         let (index, host) = (self.index.clone(), self.host.clone());
         self.plan_pending = true;
         std::thread::spawn(move || {
@@ -764,5 +791,50 @@ mod follow_tests {
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
         assert!(written_since(&file, &mut written));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a folder checks its plan without building the folder's index when the board asks
+    /// nothing of the code, and leaves a check that does for when the board is on screen.
+    #[test]
+    fn opening_a_folder_builds_no_index_for_a_plan_that_asks_nothing_of_the_code() {
+        let root = std::env::temp_dir().join(format!("pado-r6b-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn a() {}
+").unwrap();
+        let mut w = Workspace::new(Some(root.clone())).unwrap();
+        let settle = |w: &mut Workspace| {
+            for _ in 0..500 {
+                w.poll();
+                if !w.loading && !w.plan_pending {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        settle(&mut w);
+        let checked = |w: &Workspace| w.plan_stamp == format!("{}:{}", root.display(), serde_json::to_string(&w.board).unwrap());
+        w.board.items.clear();
+        settle(&mut w);
+        assert!(checked(&w) && w.plan_problems.is_empty());
+        assert!(!w.index.built(&root), "an empty board built the index");
+        // Items without files: the board's own rules answer, still without the index.
+        for id in ["x", "y"] {
+            w.board.items.push(board::Item { id: id.into(), title: id.into(), status: "todo".into(), ..Default::default() });
+        }
+        settle(&mut w);
+        assert!(checked(&w) && w.plan_problems.iter().any(|p| p["kind"] == "norange"), "{:?}", w.plan_problems);
+        assert!(!w.index.built(&root));
+        // An item that names its files asks the code: not while the board is off screen.
+        w.board.items[0].files = vec!["src/a.rs".into()];
+        w.view = View::Tasks;
+        settle(&mut w);
+        assert!(!checked(&w) && !w.index.built(&root));
+        w.open = true;
+        w.view = View::Board;
+        settle(&mut w);
+        assert!(checked(&w) && w.index.built(&root));
+        drop(w);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
