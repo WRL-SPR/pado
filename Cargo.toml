@@ -12,7 +12,7 @@ resolver = "3"
 
 # The one version every crate takes: a release changes it here only.
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0-rc.1"
 
 # Was pado-native's own; a workspace keeps profiles here only.
 [profile.release]

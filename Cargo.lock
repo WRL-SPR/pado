@@ -3854,7 +3854,7 @@ dependencies = [
 
 [[package]]
 name = "pado-board"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "pado-core"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "keyring",
  "minisign",
@@ -3880,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "pado-editor"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "pado-index",
  "regex",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "pado-index"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "ignore",
@@ -3916,14 +3916,14 @@ dependencies = [
 
 [[package]]
 name = "pado-lsp"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "pado-native"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "alacritty_terminal",
  "futures-channel",
