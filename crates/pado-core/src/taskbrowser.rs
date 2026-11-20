@@ -2,8 +2,7 @@
 //! own profile. The agent's browser tool attaches to it each turn, so the pages a task has open
 //! stay open between turns, and the user can watch and take over in the window.
 //!
-//! For a shell that has no browser view of its own (the native app). The old shell shows its
-//! task browsers inside its window instead (src-tauri/src/browser.rs).
+//! The native app has no browser view of its own, so this window is the task's browser.
 //!
 //! No DevTools port: a port on 127.0.0.1 has no password, and any program on the computer, another
 //! Windows user's among them, could read the logins lent to the task there. Edge's DevTools are on

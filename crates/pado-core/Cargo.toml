@@ -1,7 +1,7 @@
 [package]
 name = "pado-core"
 version.workspace = true
-description = "Pado's backend without a window: what every Pado shell (Tauri now, native next) shares"
+description = "Pado's backend without a window: what the native app and its command-line tools share"
 authors = ["The Pado authors"]
 license = "GPL-3.0-or-later"
 edition = "2024"
@@ -39,5 +39,5 @@ minisign = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # PATH read from the registry without starting reg.exe, and the checks' processes ended with them
-# (proc.rs). Already in the tree through gpui and the legacy shell (MIT/Apache-2.0).
+# (proc.rs). Already in the tree through gpui (MIT/Apache-2.0).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading"] }

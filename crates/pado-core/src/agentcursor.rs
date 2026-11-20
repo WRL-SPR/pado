@@ -7,9 +7,7 @@
 //! - how the cursor is drawn ([`page_script`], `agentcursor.js`): in a closed shadow root that
 //!   takes no clicks, so neither the page nor anyone's clicks are affected.
 //!
-//! Only how a page asks differs. The old shell's pages ask Pado over its own scheme
-//! (src-tauri/src/browser.rs). A task browser that is a window of its own (the native app's,
-//! [`crate::taskbrowser`]) is watched over its DevTools relay ([`watch`], feature `cdp`): Pado puts
+//! A task browser, a window of its own ([`crate::taskbrowser`]), is watched over its DevTools relay ([`watch`], feature `cdp`): Pado puts
 //! the script in a world of its own beside each page's, which the page can't see or reach, and
 //! answers there. Pado never sends input, never takes the focus and never moves the mouse.
 

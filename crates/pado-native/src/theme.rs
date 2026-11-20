@@ -1,4 +1,4 @@
-//! Pado's existing Ink/Paper assets, shared with the legacy UI rather than a new visual language.
+//! Pado's Ink/Paper themes, and a VS Code extension's theme when the user takes one, as the window's colours.
 use crate::i18n;
 use pado_editor::Kind;
 use serde_json::Value;
@@ -175,7 +175,7 @@ pub fn setup_done(data: &Path) -> bool {
 }
 
 /// Settings older versions kept in `state.json` (key there, key here). Copied once; the old keys
-/// stay for the old shell.
+/// stay, so an older version still reads them.
 pub const FROM_STATE: [(&str, &str); 7] = [
     ("pado.native.shell", "pado.terminal.shell"),
     ("pado.ai.fim_url", "pado.ai.tab.url"),
@@ -328,8 +328,7 @@ pub fn set_language(data: &Path, choice: crate::i18n::Choice) -> Result<(), Stri
     crate::i18n::choose(choice);
     Ok(())
 }
-/// Sets the theme by name; the same file the old shell keeps it in. Choosing one stops following
-/// the system.
+/// Sets the theme by name, in `settings.json`. Choosing one stops following the system.
 pub fn set(data: &Path, paper: bool) -> Result<(), String> {
     if SYSTEM.load(Ordering::Relaxed) {
         put_setting(data, FOLLOW_SYSTEM_KEY, Value::Null)?;

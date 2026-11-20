@@ -286,23 +286,8 @@ fn matches<'t>(template: &'t str, text: &'t str) -> Option<Vec<(&'t str, &'t str
     at.is_empty().then_some(out)
 }
 
-/// Numbers, sizes and times as the current language writes them.
+/// Shares and sizes as the screens write them.
 pub mod fmt {
-    use super::{Lang, lang};
-
-    /// `1234567` as `1,234,567`.
-    pub fn number(n: u64) -> String {
-        let digits = n.to_string();
-        let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-        for (i, ch) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
-                out.push(',');
-            }
-            out.push(ch);
-        }
-        out
-    }
-
     /// A share as `54.5%`.
     pub fn percent(share: f64) -> String {
         format!("{:.1}%", share * 100.)
@@ -312,25 +297,6 @@ pub mod fmt {
     pub fn bytes(bytes: u64) -> String {
         let mb = bytes as f64 / (1024. * 1024.);
         if mb >= 1024. { format!("{:.1}GB", mb / 1024.) } else if mb >= 1. { format!("{mb:.0}MB") } else { format!("{}KB", bytes.div_ceil(1024)) }
-    }
-
-    /// How long ago, from a number of seconds.
-    pub fn ago(seconds: u64) -> String {
-        match seconds {
-            0..60 => super::t("time.just_now").to_string(),
-            60..3600 => tr!("time.minutes_ago", n = seconds / 60),
-            3600..86400 => tr!("time.hours_ago", n = seconds / 3600),
-            _ => tr!("time.days_ago", n = seconds / 86400),
-        }
-    }
-
-    /// A day of the year as the screens show it: `11월 19일` or `Nov 19`.
-    pub fn date(month: u32, day: u32) -> String {
-        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-        match lang() {
-            Lang::Ko => format!("{month}월 {day}일"),
-            Lang::En => format!("{} {day}", MONTHS[(month.clamp(1, 12) - 1) as usize]),
-        }
     }
 }
 
@@ -557,8 +523,6 @@ mod tests {
         assert_eq!(matches("작업 {n}개 ({size})", "작업 3개 (2MB)"), Some(vec![("n", "3"), ("size", "2MB")]));
         assert_eq!(matches("작업 {n}개", "작업 3개 남음"), None);
         assert_eq!(matches("{what} 없음", "파일 없음"), Some(vec![("what", "파일")]));
-        assert_eq!(fmt::number(1234567), "1,234,567");
-        assert_eq!(fmt::number(999), "999");
         assert_eq!(fmt::bytes(3 * 1024 * 1024), "3MB");
         assert_eq!(fmt::percent(0.545), "54.5%");
     }
@@ -618,15 +582,10 @@ mod tests {
     fn the_language_switches_without_a_restart() {
         choose(Choice::En);
         assert_eq!(t("common.cancel"), "Cancel");
-        assert_eq!(tf("time.minutes_ago", &[("n", "1")]), "1m ago");
         assert_eq!(tf_plural("common.files", 1, &[]), "1 file");
         assert_eq!(tr!("common.files", n = 2), "2 files");
-        assert_eq!(fmt::ago(7200), "2h ago");
-        assert_eq!(fmt::date(11, 19), "Nov 19");
         choose(Choice::Ko);
         assert_eq!(t("common.cancel"), "취소");
-        assert_eq!(fmt::ago(30), "방금");
-        assert_eq!(fmt::date(11, 19), "11월 19일");
         assert_eq!(Choice::parse("en"), Choice::En);
         assert_eq!(Choice::parse("anything"), Choice::Auto);
     }

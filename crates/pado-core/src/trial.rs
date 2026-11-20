@@ -164,13 +164,17 @@ fn clear(top: &str, dir: &Path, place: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::DirHost;
 
+    // Only the trial below needs a repository; it runs where its POSIX test command does.
+    #[cfg(unix)]
     fn run_git(dir: &Path, args: &[&str]) {
         let out = git(&dir.to_string_lossy(), args, None).unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    #[cfg(unix)]
     fn status(dir: &Path) -> String {
         String::from_utf8_lossy(&git(&dir.to_string_lossy(), &["status", "--porcelain", "--untracked-files=all"], None).unwrap().stdout).into_owned()
     }

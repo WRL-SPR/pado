@@ -7,8 +7,7 @@
 //! list of things for the workspace to do ([`step`]). It starts no process and keeps no state
 //! beyond the turn's own ([`Run`]).
 //!
-//! Written from the protocol's public description and from what the agents send; the old shell's
-//! page speaks the same protocol in TypeScript (src/agents/acp.ts).
+//! Written from the protocol's public description and from what the agents send.
 use crate::i18n;
 use serde_json::{Value, json};
 

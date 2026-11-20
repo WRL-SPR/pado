@@ -1,5 +1,5 @@
-//! GPUI workbench views, using the same backend that the compatibility shell calls. How they
-//! look is `ui.rs`: the old shell's ink and ivory.
+//! GPUI workbench views over pado-core's backend. How they look is `ui.rs`: Pado's ink and
+//! ivory.
 use crate::i18n;
 use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, McpUpdates, SkillStage, View}};
 use gpui::{div, prelude::*, px, *};

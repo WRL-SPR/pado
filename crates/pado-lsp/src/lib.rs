@@ -29,7 +29,7 @@ pub struct Launch {
 
 /// The server for a file, by its name, when one is there to start. `servers` is the folder Pado
 /// installs servers into: each in a folder of its own (`servers/<id>`, pado-core's `lspinstall`),
-/// or all npm ones together in `servers/node_modules` as the Tauri app put them. Pado's own copy
+/// or all npm ones together in `servers/node_modules` as earlier versions put them. Pado's own copy
 /// comes first, then the PATH.
 pub fn launch_for(path: &str, servers: &Path) -> Option<Launch> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
