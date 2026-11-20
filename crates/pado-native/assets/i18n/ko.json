@@ -1603,5 +1603,20 @@
   "settings.terminal.end_all.btn": "모두 종료",
   "settings.look.theme_system.btn": "시스템 따라가기",
   "settings.search.tip": "설정 검색 (Ctrl+F)",
-  "onboarding.theme.system": "Windows 앱 모드에 맞춰 밝음·어두움이 바뀌어요"
+  "onboarding.theme.system": "Windows 앱 모드에 맞춰 밝음·어두움이 바뀌어요",
+  "core.net.blocked": "오프라인 모드라 {host}에 연결하지 않았어요",
+  "core.net.not_private": "사설 주소만 허용할 수 있어요: {text}",
+  "core.net.bad_prefix": "범위 길이가 이상해요: {text}",
+  "core.net.bad_entry": "주소나 이름이 아니에요: {text}",
+  "core.net.too_many": "허용 목록은 {most}개까지예요",
+  "settings.net.section": "네트워크",
+  "settings.net.offline.label": "오프라인 모드 (망분리)",
+  "settings.net.offline.desc": "Pado가 스스로 여는 외부 연결을 모두 막아요: 원격 AI 제공자, Copilot, MCP 레지스트리, GitHub 스킬, 도구 받기. 이 PC와 아래 허용 목록만 연결해요. 에이전트 프로그램 자체의 연결은 막지 못해요",
+  "settings.net.allow.label": "허용할 사내 주소",
+  "settings.net.allow.desc": "오프라인에서도 연결할 사설 대역이나 이름 (10.0.0.0/8, 192.168.1.20, llm.corp, .corp)",
+  "settings.net.allow.none": "없음 (이 PC만)",
+  "settings.net.allow.placeholder": "10.0.0.0/8, llm.corp 처럼 쉼표로 나눠 적기",
+  "editor.status.offline.badge": "오프라인",
+  "editor.status.offline.tip": "오프라인 모드: Pado가 이 PC와 허용 목록 밖으로 연결하지 않아요. 눌러서 설정 열기",
+  "work.tasks.offline_agent": "오프라인 모드예요. {label}는 자기 회사 서버에 직접 연결하는 프로그램이라 Pado가 막을 수 없어요. 망 밖으로 나가면 안 되면 로컬 모델(OpenCode·Ollama)을 쓰세요."
 }

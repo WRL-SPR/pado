@@ -367,6 +367,11 @@ impl Workspace {
             return Err(i18n::t("work.tasks.legacy_review").into());
         }
         append(task, text_item(&prompt, "user"));
+        // Offline, Pado still can't keep an agent's own program from its company's servers: said
+        // once, at the task's first message.
+        if task["state"]["sessionId"].is_null() && pado_core::net::agent_reaches_out(&kind) {
+            append(task, text_item(&i18n::tr!("work.tasks.offline_agent", label = crate::acp::label(&kind)), "notice"));
+        }
         task["state"]["status"] = json!("starting");
         let resume = task["state"]["sessionId"].as_str().map(str::to_string);
         let profile_id = task["state"]["profile"]["id"].as_str().map(str::to_string);

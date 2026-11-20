@@ -45,7 +45,13 @@ fn url(base: &str, parts: &[&str]) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+/// The offline gate (pado_core::net), in the screen's words.
+fn gate(url: &reqwest::Url) -> Result<(), String> {
+    pado_core::net::allow(url.as_str()).map_err(|b| i18n::core(&b.to_string()).into_owned())
+}
+
 fn get(client: &reqwest::blocking::Client, url: reqwest::Url, most: u64) -> Result<Vec<u8>, String> {
+    gate(&url)?;
     let response = client.get(url).header("Accept", "application/vnd.github+json").send().map_err(|_| i18n::t("skills.github.no_connection").to_string())?;
     match response.status().as_u16() {
         403 | 429 => return Err(i18n::t("skills.github.rate_limited").into()),
@@ -97,6 +103,7 @@ pub fn registry(query: &str) -> Result<Vec<pado_core::market::Offer>, String> {
     };
     let mut at = reqwest::Url::parse(&at).map_err(|_| i18n::t("skills.bad_url").to_string())?;
     at.query_pairs_mut().append_pair("search", &query.trim().chars().take(100).collect::<String>()).append_pair("version", "latest").append_pair("limit", "40");
+    gate(&at)?;
     let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| i18n::t("skills.registry.no_connection").to_string())?;
     if !response.status().is_success() {
         return Err(i18n::tr!("skills.registry.status", as_u16 = response.status().as_u16()));
@@ -118,6 +125,7 @@ pub fn latest(p: &pado_core::market::Pinned) -> Result<String, String> {
         _ => real,
     };
     let at = reqwest::Url::parse(&at).map_err(|_| i18n::t("skills.bad_url").to_string())?;
+    gate(&at)?;
     let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| i18n::t("skills.package.no_connection").to_string())?;
     if !response.status().is_success() {
         return Err(i18n::tr!("skills.package.not_found", as_u16 = response.status().as_u16()));
@@ -219,4 +227,111 @@ pub fn review(found: &Found) -> Result<Candidate, String> {
     // The repository's license, for a skill that names none. Not knowing it is not a failure.
     let license = json(&client, url(&api, &["repos", owner, name])?, MAX_JSON).ok().and_then(|r| r["license"]["spdx_id"].as_str().map(String::from));
     skills::candidate(found, taken, license)
+}
+
+/// Offline mode (pado_core::net) at every place Pado connects from: nothing is connected to off
+/// this computer, which a stand-in for a remote server counts.
+#[cfg(test)]
+pub(crate) mod offline_tests {
+    use super::*;
+    use crate::ai::provider::{CompletionProvider, CompletionReq, Failure};
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A server on 127.0.0.2, which the gate doesn't count as this computer, answering every
+    /// request with `reply`: its address, and how many connections reached it.
+    pub(crate) fn remote_server(reply: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.2:0").expect("Windows answers on all of 127.0.0.0/8");
+        let address = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let _ = stream.write_all(reply);
+            }
+        });
+        (format!("http://{address}"), count)
+    }
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    fn offline(allow: &[&str]) {
+        pado_core::net::set(true, &allow.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    }
+
+    fn said_offline(error: &str) -> bool {
+        error.contains("오프라인 모드라")
+    }
+
+    #[test]
+    fn github_the_registry_and_package_checks_are_not_asked() {
+        let _one = pado_core::net::serial();
+        let (remote, count) = remote_server(OK);
+        offline(&[]);
+        let blocked = get(&client().unwrap(), reqwest::Url::parse(&format!("{remote}/repos/o/r")).unwrap(), MAX_JSON).unwrap_err();
+        assert!(said_offline(&blocked), "{blocked}");
+        // Each way out, at its real address: refused before a connection, with the reason.
+        assert!(said_offline(&find("github.com/o/r").unwrap_err()));
+        assert!(said_offline(&search("review").unwrap_err()));
+        assert!(said_offline(&registry("files").unwrap_err()));
+        assert!(said_offline(&marketplace("o/market", true).err().unwrap()));
+        let server = pado_core::registry::McpServer { command: "npx".into(), args: vec!["-y".into(), "@acme/docs-mcp@1.2.3".into()], ..Default::default() };
+        let pinned = pado_core::market::pinned(&server).unwrap();
+        assert!(said_offline(&latest(&pinned).unwrap_err()));
+        let found = Found { repo: "o/r".into(), commit: "abc1234".into(), dir: String::new(), name: "x".into() };
+        assert!(said_offline(&review(&found).err().unwrap()));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        // Off again, the stand-in is reached: it was the gate that held the connection back.
+        pado_core::net::set(false, &[]);
+        assert!(get(&client().unwrap(), reqwest::Url::parse(&format!("{remote}/repos/o/r")).unwrap(), MAX_JSON).is_ok());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remote_providers_and_copilot_are_not_asked() {
+        let _one = pado_core::net::serial();
+        let (remote, count) = remote_server(OK);
+        offline(&[]);
+        let cancel = crate::ai::provider::CancelToken::default();
+        match crate::ai::provider::post(&format!("{remote}/v1/chat/completions"), &serde_json::json!({}), None, Duration::from_secs(2), &cancel) {
+            Err(Failure::Unavailable(why)) => assert!(said_offline(&why), "{why}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        // The chain goes on past a provider the mode holds back, and says why when none is left.
+        let chain: Vec<Box<dyn CompletionProvider>> = vec![Box::new(crate::ai::fim::Infill { url: format!("{remote}/infill") }), Box::new(crate::ai::copilot::Copilot { program: r"C:\nowhere\copilot-language-server.exe".into() })];
+        let why = crate::ai::provider::complete_chain(&chain, &CompletionReq::default(), &cancel).unwrap_err();
+        // Copilot's server would have failed to start; it isn't started at all.
+        assert!(said_offline(&why) && why.contains("api.githubcopilot.com"), "{why}");
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        pado_core::net::set(false, &[]);
+    }
+
+    #[test]
+    fn this_computer_and_the_allowed_list_are_still_reached() {
+        let _one = pado_core::net::serial();
+        let (remote, count) = remote_server(OK);
+        // 127.0.0.2 on the list stands for a server on the company's network.
+        offline(&["127.0.0.2"]);
+        assert!(get(&client().unwrap(), reqwest::Url::parse(&format!("{remote}/x")).unwrap(), MAX_JSON).is_ok());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // This computer itself needs no list.
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = local.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = local.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = s.write_all(OK);
+            }
+        });
+        offline(&[]);
+        let cancel = crate::ai::provider::CancelToken::default();
+        assert!(crate::ai::provider::post(&format!("http://127.0.0.1:{port}/v1"), &serde_json::json!({}), None, Duration::from_secs(5), &cancel).is_ok());
+        pado_core::net::set(false, &[]);
+    }
 }

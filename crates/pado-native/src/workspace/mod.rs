@@ -985,12 +985,13 @@ pub fn desktop_missing() -> &'static str {
 pub fn fetch_release(url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     const HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+    pado_core::net::allow(url).map_err(|b| i18n::core(&b.to_string()).into_owned())?;
     let client = reqwest::blocking::Client::builder()
         .user_agent("Pado")
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let ok = attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| HOSTS.contains(&h));
+            let ok = attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| HOSTS.contains(&h)) && pado_core::net::allow(attempt.url().as_str()).is_ok();
             if ok && attempt.previous().len() <= 4 { attempt.follow() } else { attempt.stop() }
         }))
         .build()
@@ -1027,6 +1028,8 @@ impl Workspace {
         if let Err(error) = crate::theme::migrate(&host.data) {
             eprintln!("[pado-native] settings: {error}");
         }
+        // Offline mode is in force before anything below could connect.
+        pado_core::net::load(&host.data);
         // The last choice of agent, model and effort comes first; without one, the defaults set in
         // the settings or the first-run guide.
         let defaults = settings::AgentDefaults::load(&host.data);

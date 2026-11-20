@@ -2926,6 +2926,7 @@ impl Render for Editor {
                 .when_some(self.ai_longer.as_ref().filter(|a| a.alive()).map(|a| i18n::tr!("editor.status.longer", label = a.label, shown = ai::provider::stats::get(ai::provider::stats::LONGER).shown)), |view, text| view.child(div().flex_none().text_color(c(p.fg4)).child(text)))
                 // What happened while the tasks were not in view: badges, in the window only.
                 .when(done_badge.0 + done_badge.1 > 0, |view| view.child(status_badge("status-badge-done", i18n::tr!("editor.status.badge.done", n = done_badge.0 + done_badge.1), p.ok).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.badge_done = (0, 0); this.focus_agent(&FocusAgent, window, cx); }))))
+                .when(pado_core::net::offline(), |view| view.child(status_badge("status-badge-offline", i18n::t("editor.status.offline.badge").into(), p.warn).tooltip(ui::tip(i18n::t("editor.status.offline.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.show_settings(settings_meta::Category::General.index()); } cx.notify(); }))))
                 .when(gate_badge.1 && gate_badge.0 > 0, |view| view.child(status_badge("status-badge-gate", i18n::tr!("editor.status.badge.gate", n = gate_badge.0), p.warn).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx)))))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))

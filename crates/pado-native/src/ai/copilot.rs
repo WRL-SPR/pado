@@ -180,6 +180,9 @@ pub fn reply_of(result: &Value, before: &str) -> Option<CompletionReply> {
     }
 }
 
+/// Where the server sends what it is asked, for the offline gate.
+const SERVICE: &str = "https://api.githubcopilot.com";
+
 /// The one server kept, with the program it was started from.
 static SESSION: Mutex<Option<(String, Session)>> = Mutex::new(None);
 
@@ -195,6 +198,8 @@ impl CompletionProvider for Copilot {
         true
     }
     fn complete(&self, req: &CompletionReq, cancel: &CancelToken) -> Result<CompletionReply, Failure> {
+        // The server asks GitHub for every suggestion: offline it isn't started at all.
+        pado_core::net::allow(SERVICE).map_err(|b| Failure::Unavailable(i18n::core(&b.to_string()).into_owned()))?;
         let mut kept = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         if kept.as_ref().is_none_or(|(program, _)| *program != self.program) {
             *kept = None;
