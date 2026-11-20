@@ -71,13 +71,13 @@ impl Editor {
             .child(ui::card().gap(px(8.))
                 .child(div().flex().items_center().gap(px(12.))
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                        .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.themes.label")))
+                        .child(super::settings::setting_label(i18n::t("settings.themes.label")))
                         .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.themes.desc"))))
                     .child(search)
                     .child(look))
                 .when_some(busy, |v, doing| v.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(c(p.fg3)).child(ui::wave(16., 11.)).child(doing)))
-                // Open VSX's answer.
-                .children(found.into_iter().take(30).enumerate().map(|(i, listing)| {
+                // Open VSX's answer; not in offline mode, where it could not be taken.
+                .children(found.into_iter().filter(|_| !offline).take(30).enumerate().map(|(i, listing)| {
                     let detail = format!("{} · v{} · {}{}", listing.id, listing.version, i18n::tr!("settings.themes.downloads", n = listing.downloads), if listing.description.is_empty() { String::new() } else { format!(" · {}", listing.description) });
                     item(listing.name.clone(), detail)
                         .when(listing.verified, |v| v.child(ui::pill(i18n::t("settings.themes.verified.badge"), p.ok)))
@@ -148,7 +148,7 @@ impl Editor {
         languages.dedup();
         ui::card().child(div().flex().items_center().gap(px(12.))
             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.themes.snippets.label")))
+                .child(super::settings::setting_label(i18n::t("settings.themes.snippets.label")))
                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(if languages.is_empty() { i18n::t("settings.themes.snippets.desc").to_string() } else { i18n::tr!("settings.themes.snippets_for", v = languages.join(", ")) })))
             .child(ui::secondary("native-vsx-snippets", i18n::t("settings.themes.open.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if let Some(w) = this.workspace.as_mut() {

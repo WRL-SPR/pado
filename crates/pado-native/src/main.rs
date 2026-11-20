@@ -205,6 +205,8 @@ struct Editor {
     /// The conversation follows its newest message.
     chat_scroll: gpui::ScrollHandle,
     chat_seen: (Option<String>, usize),
+    /// The settings, scrolled to a setting a search went to.
+    settings_scroll: gpui::ScrollHandle,
     /// The unsaved tab the user was just warned about closing.
     armed: Option<PathBuf>,
     /// The cursors besides the main one (`anchor`, `head`).
@@ -347,6 +349,7 @@ impl Editor {
             scrolling: false,
             chat_scroll: gpui::ScrollHandle::new(),
             chat_seen: (None, 0),
+            settings_scroll: gpui::ScrollHandle::new(),
             armed: None,
             more: vec![],
             changes: None,

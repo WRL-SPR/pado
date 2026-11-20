@@ -64,12 +64,64 @@ pub(super) fn removal_lines(plan: &[pado_core::storage::Removal]) -> Vec<String>
 /// The field the settings' search box types into.
 pub(crate) const SEARCH_FIELD: &str = "search";
 
+/// The setting a search hit was picked for, by its label as shown. The rows mark it as they are
+/// drawn, and the first time it is drawn the settings scroll to it (`scroll` is then taken).
+struct Sought {
+    label: &'static str,
+    category: u8,
+    scroll: Option<ScrollHandle>,
+}
+
+thread_local! {
+    static SOUGHT: std::cell::RefCell<Option<Sought>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Goes to a setting a search found: its category, scrolled to it, its label marked.
+pub(super) fn seek(w: &mut crate::workspace::Workspace, hit: &crate::settings_meta::SettingMeta, scroll: &ScrollHandle) {
+    w.show_settings(hit.category.index());
+    SOUGHT.with_borrow_mut(|s| *s = Some(Sought { label: i18n::t(hit.label_key), category: hit.category.index(), scroll: Some(scroll.clone()) }));
+}
+
+/// The label of the setting sought, if any.
+fn sought(label: &str) -> bool {
+    SOUGHT.with_borrow(|s| s.as_ref().is_some_and(|s| s.label == label))
+}
+
+/// Draws nothing; once laid out where the sought setting is, scrolls the settings to show it a
+/// little below their top.
+fn scroll_mark(label: &'static str) -> Option<impl IntoElement> {
+    let handle = SOUGHT.with_borrow(|s| s.as_ref().filter(|s| s.label == label).and_then(|s| s.scroll.clone()))?;
+    Some(canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let view = handle.bounds();
+        let offset = handle.offset();
+        let max = handle.max_offset().height;
+        let y = (offset.y - (bounds.top() - view.top() - px(24.))).clamp(-max, px(0.));
+        handle.set_offset(point(offset.x, y));
+        SOUGHT.with_borrow_mut(|s| if let Some(s) = s.as_mut() { s.scroll = None; });
+        window.refresh();
+    }).absolute().size_full())
+}
+
+/// A setting's name as the rows show it; marked when a search went to it.
+pub(crate) fn setting_label(label: &'static str) -> Div {
+    let p = pal();
+    div().relative().font_weight(FontWeight::MEDIUM)
+        .when(sought(label), |v| v.mx(px(-4.)).px(px(4.)).rounded(px(ui::ITEM_RADIUS)).bg(c(p.warn_bg)).text_color(c(p.warn)))
+        .children(scroll_mark(label))
+        .child(label)
+}
+
+/// A section heading that a search can also go to.
+pub(super) fn setting_section(label: &'static str) -> Div {
+    div().relative().child(ui::section(label)).children(scroll_mark(label))
+}
+
 /// A setting's words on the left; the caller adds its control on the right.
 fn row(label: &'static str, desc: &'static str) -> Div {
     let p = pal();
     div().flex().items_center().gap(px(12.))
         .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+            .child(setting_label(label))
             .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(desc)))
 }
 
@@ -170,7 +222,7 @@ impl Editor {
         // code around the cursor, so it is kept only after the system's own dialog.
         if w.ai_field == Some(SEARCH_FIELD) {
             if let Some(first) = crate::settings_meta::search(&input.text).first() {
-                w.show_settings(first.category.index());
+                seek(w, first, &self.settings_scroll);
             }
             cx.notify();
             return true;
@@ -402,6 +454,8 @@ impl Editor {
         let query = input.clone().filter(|_| ai_field == Some(SEARCH_FIELD));
         let searching = query.as_deref().is_some_and(|q| !q.trim().is_empty());
         let tab = if searching { u8::MAX } else { settings_tab };
+        // A setting gone to stays marked only while its category is shown.
+        SOUGHT.with_borrow_mut(|s| if s.as_ref().is_some_and(|s| s.category != tab) { *s = None; });
         if tab == Category::Ai.index() && ai::detect::found().is_none() && !ai::detect::looking() {
             ai::detect::start();
         }
@@ -461,6 +515,8 @@ impl Editor {
                         if let Some(w) = this.workspace.as_mut() {
                             w.show_settings(idx);
                         }
+                        SOUGHT.with_borrow_mut(|s| *s = None);
+                        this.settings_scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     }))
             }))
@@ -508,7 +564,7 @@ impl Editor {
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.editor.font_size.label")))
+                                .child(setting_label(i18n::t("settings.editor.font_size.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.editor.font_size.desc"))))
                             .child(ui::segmented().p(px(2.)).gap(px(2.)).items_center()
                                 .child(ui::stepper_btn("native-font-dec", "−", prefs.font_size > 11.0).when(prefs.font_size > 11.0, |b| b.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -524,7 +580,7 @@ impl Editor {
                                 }))))))
                         .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.editor.line_height.label")))
+                                .child(setting_label(i18n::t("settings.editor.line_height.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.editor.line_height.desc"))))
                             .child(ui::segmented().p(px(2.)).gap(px(2.)).items_center()
                                 .child(ui::stepper_btn("native-lh-dec", "−", prefs.line_height > 16.0).when(prefs.line_height > 16.0, |b| b.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -542,7 +598,7 @@ impl Editor {
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.editor.tab_size.label")))
+                                .child(setting_label(i18n::t("settings.editor.tab_size.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.editor.tab_size.desc"))))
                             .child(ui::segmented()
                                 .child(ui::segment("native-tab-2", i18n::t("settings.editor.tab_2.btn"), prefs.tab_size == 2).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { let mut next = prefs; next.tab_size = 2; update(this, next, cx); })))
@@ -550,7 +606,7 @@ impl Editor {
                                 .child(ui::segment("native-tab-8", i18n::t("settings.editor.tab_8.btn"), prefs.tab_size == 8).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { let mut next = prefs; next.tab_size = 8; update(this, next, cx); })))))
                         .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.editor.spaces.label")))
+                                .child(setting_label(i18n::t("settings.editor.spaces.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.editor.spaces.desc"))))
                             .child(ui::switch("native-insert-spaces", prefs.insert_spaces).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 let mut next = prefs;
@@ -559,7 +615,7 @@ impl Editor {
                             }))))
                         .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.editor.line_numbers.label")))
+                                .child(setting_label(i18n::t("settings.editor.line_numbers.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.editor.line_numbers.desc"))))
                             .child(ui::switch("native-line-numbers", prefs.line_numbers).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 let mut next = prefs;
@@ -568,7 +624,7 @@ impl Editor {
                             }))))
                         .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.editor.blame.label")))
+                                .child(setting_label(i18n::t("settings.editor.blame.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.editor.blame.desc"))))
                             .child(ui::switch("native-line-blame", prefs.line_blame).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 let mut next = prefs;
@@ -617,7 +673,7 @@ impl Editor {
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.look.theme.label")))
+                                .child(setting_label(i18n::t("settings.look.theme.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.look.theme.desc"))))
                             .child(ui::segmented()
                                 .child(ui::segment("native-theme-ink", "Pado Ink", !paper && !theme::follows_system() && theme::imported().is_none()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -647,7 +703,7 @@ impl Editor {
                         // The screens' language: the next frame is drawn in it, with no restart.
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.look.language.label")))
+                                .child(setting_label(i18n::t("settings.look.language.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.look.language.desc"))))
                             .child(ui::segmented().children([
                                 (i18n::Choice::Auto, i18n::t("settings.look.language_auto.btn")),
@@ -683,7 +739,7 @@ impl Editor {
                             }))))
                         .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.net.allow.label")))
+                                .child(setting_label(i18n::t("settings.net.allow.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.net.allow.desc")))
                                 .child(div().text_size(px(12.)).font(font(ui::MONO)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if allow_now.is_empty() { i18n::t("settings.net.allow.none").to_string() } else { allow_now.clone() })))
                             .child(ui::secondary("native-net-allow", if allow_now.is_empty() { i18n::t("settings.set.btn") } else { i18n::t("settings.change.btn") }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
@@ -756,7 +812,7 @@ impl Editor {
                     div().flex().items_center().gap(px(12.))
                         .child(ui::dot(if on { p.ok } else { p.fg4 }))
                         .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(setting_label(title))
                             .child(div().text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(value)))
                         .child(ui::secondary(id, if start.is_empty() { i18n::t("settings.set.btn") } else { i18n::t("settings.change.btn") }).tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                             if let Some(w) = this.workspace.as_mut() {
@@ -867,7 +923,7 @@ impl Editor {
                         .child(div().flex().items_center().gap(px(12.))
                             .child(ui::dot(if longer_agent.is_ok() { p.ok } else { p.fg4 }))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.ai.longer.label")))
+                                .child(setting_label(i18n::t("settings.ai.longer.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(match &longer_agent {
                                     Ok(label) => i18n::tr!("settings.ai.longer.desc", label = label, shown = longer_counts.shown, accepted = longer_counts.accepted),
                                     Err(why) => why.clone(),
@@ -951,7 +1007,7 @@ impl Editor {
                         .child(div().flex().items_center().gap(px(10.))
                             .child(ui::dot(if tests.command.is_some() { p.ok } else if tests.off { p.fg4 } else { p.warn }))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.test.label")))
+                                .child(setting_label(i18n::t("settings.test.label")))
                                 .child(match (&tests.command, tests.off) {
                                     (Some(command), _) => div().font(font(ui::MONO)).text_size(px(12.)).text_color(c(p.fg2)).child(command.clone()),
                                     (None, true) => div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.test.off")),
@@ -992,7 +1048,7 @@ impl Editor {
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.done.commit.label")))
+                                .child(setting_label(i18n::t("settings.done.commit.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.done.commit.desc"))))
                             .child(ui::switch("native-commit-switch", commits).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() {
@@ -1004,19 +1060,19 @@ impl Editor {
                             }))))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.done.next.label")))
+                                .child(setting_label(i18n::t("settings.done.next.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.done.next.desc"))))
                             .child(ui::switch("native-next-switch", auto_next).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_auto_next(!auto_next, window, cx)))))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.done.review.label")))
+                                .child(setting_label(i18n::t("settings.done.review.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.done.review.desc"))))
                             .child(ui::segmented().children([("", i18n::t("common.off.btn")), ("claude", "Claude"), ("codex", "Codex")].into_iter().enumerate().map(|(i, (id, label))| {
                                 ui::segment(("native-reviewer", i), label, reviewer == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_reviewer(id, window, cx)))
                             }))))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("compare.auto.setting.label")))
+                                .child(setting_label(i18n::t("compare.auto.setting.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("compare.auto.setting.desc"))))
                             .child(ui::switch("native-compare-auto-switch", auto_check).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::workspace::compare::AUTO_CHECK_KEY, serde_json::json!(!auto_check)); }
@@ -1026,14 +1082,14 @@ impl Editor {
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.gate.label")))
+                                .child(setting_label(i18n::t("settings.gate.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.gate.desc"))))
                             .child(ui::segmented().children([(pado_core::gate::Level::Info, i18n::t("settings.gate.all.btn")), (pado_core::gate::Level::Warn, i18n::t("settings.gate.warn.btn")), (pado_core::gate::Level::Danger, i18n::t("settings.gate.danger.btn"))].into_iter().enumerate().map(|(i, (level, label))| {
                                 ui::segment(("native-gate-ask", i), label, gate_policy.ask_at == level).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_gate_policy(Some(level), None, window, cx)))
                             }))))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.gate.block.label")))
+                                .child(setting_label(i18n::t("settings.gate.block.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.gate.block.desc"))))
                             .child(ui::switch("native-gate-block-switch", gate_policy.block_at.is_some()).on_mouse_down(MouseButton::Left, cx.listener({
                                 let blocked = gate_policy.block_at.is_some();
@@ -1047,7 +1103,7 @@ impl Editor {
                     .child(ui::card().gap(px(8.))
                         .child(div().flex().items_center().justify_between().gap(px(12.))
                             .child(div().flex().flex_col().gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.terminal.shell.label")))
+                                .child(setting_label(i18n::t("settings.terminal.shell.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.terminal.shell.desc")))))
                         .child(ui::segmented().flex_wrap().gap(px(2.)).children(shells.into_iter().enumerate().map(|(i, s)| {
                             ui::segment(("native-shell", i), s.name, s.id == chosen).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
@@ -1131,7 +1187,7 @@ impl Editor {
                                 cx.notify();
                             }))))
                             .child(if surveying { ui::wave(16., 11.).into_any_element() } else { div().into_any_element() })))
-                    .child(ui::section(i18n::t("settings.privacy.label")))
+                    .child(setting_section(i18n::t("settings.privacy.label")))
                     .child(ui::card().child(ui::muted(i18n::t("settings.privacy.desc")).text_size(px(12.))))
             })
             .when(searching, |col| {
@@ -1139,7 +1195,6 @@ impl Editor {
                 col.child(ui::section(i18n::tr!("settings.search.results", n = hits.len())))
                     .when(hits.is_empty(), |v| v.child(ui::card().child(ui::muted(i18n::t("settings.search.empty")).text_size(px(12.)))))
                     .children(hits.into_iter().enumerate().map(|(i, m)| {
-                        let idx = m.category.index();
                         div().id(("native-settings-hit", i)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover))).rounded(px(ui::CONTROL_RADIUS))
                             .child(ui::card().gap(px(3.))
                                 .child(div().flex().items_center().gap(px(8.))
@@ -1148,7 +1203,7 @@ impl Editor {
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t(m.desc_key)))
                                 .when(!m.json_key.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_size(px(11.)).text_color(c(p.fg4)).child(m.json_key))))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                if let Some(w) = this.workspace.as_mut() { w.show_settings(idx); }
+                                if let Some(w) = this.workspace.as_mut() { seek(w, m, &this.settings_scroll); }
                                 cx.notify();
                             }))
                     }))
@@ -1171,5 +1226,38 @@ impl Editor {
             entity2.update(cx, |editor, _| editor.native_input_bounds = Some(bounds));
             window.handle_input(&focus2, ElementInputHandler::new(bounds, entity2.clone()), cx);
         }).absolute().size_full()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn a_search_hit_goes_to_its_setting_and_marks_it_until_another_category() {
+        let mut w = crate::workspace::Workspace::new(None).unwrap();
+        let hit = crate::settings_meta::search("pado.update.check")[0];
+        seek(&mut w, hit, &ScrollHandle::new());
+        assert_eq!(w.settings_tab, Category::General.index());
+        assert!(sought(i18n::t("settings.update.check.label")) && !sought(i18n::t("settings.net.offline.label")));
+        assert!(scroll_mark(i18n::t("settings.update.check.label")).is_some() && scroll_mark(i18n::t("settings.net.offline.label")).is_none());
+        SOUGHT.with_borrow_mut(|s| *s = None);
+        assert!(!sought(i18n::t("settings.update.check.label")));
+    }
+
+    /// Every setting the search can find is drawn where it can be marked and scrolled to: by its
+    /// label in a row, or by the section it heads.
+    #[core::prelude::v1::test]
+    fn every_setting_shown_is_drawn_where_a_search_can_mark_it() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text: String = ["native_ui/settings.rs", "native_ui/imports.rs", "native_ui/lsp_servers.rs", "snippets.rs"].iter().map(|f| std::fs::read_to_string(dir.join(f)).unwrap().split("#[cfg(test)]").next().unwrap().to_string()).collect();
+        // The side list's own button is always in sight.
+        for m in crate::settings_meta::SETTINGS.iter().filter(|m| m.id != "settings_json") {
+            let shown = format!("i18n::t(\"{}\")", m.label_key);
+            for (at, _) in text.match_indices(&shown) {
+                let before = &text[..at];
+                assert!(["setting_label(", "row(", "setting_section(", "=> ("].iter().any(|p| before.ends_with(p)) || before.trim_end().ends_with(','), "{} is drawn where a search cannot mark it", m.id);
+            }
+        }
     }
 }

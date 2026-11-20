@@ -96,7 +96,7 @@ impl Editor {
         let offline = servers::offline();
         let busy = servers::installing();
         div().flex().flex_col().gap(px(12.))
-            .child(div().flex().items_center().child(div().flex_1().child(ui::section(i18n::t("settings.lsp.section"))))
+            .child(div().flex().items_center().child(div().flex_1().child(super::settings::setting_section(i18n::t("settings.lsp.section"))))
                 .child(ui::ghost("lsp-refresh", i18n::t("settings.lsp.check.btn")).tooltip(ui::tip(i18n::t("settings.lsp.check.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                     servers::refresh();
                     cx.notify();

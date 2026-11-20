@@ -4,7 +4,7 @@
 //! Pado brings none of its own.
 use crate::ui::{self, c, pal};
 use crate::{Editor, i18n, theme};
-use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px};
+use gpui::{Context, Div, MouseButton, div, prelude::*, px};
 use pado_editor::buffer::Done;
 use pado_editor::snippet::{self, Expansion, Layout, Session, Snippet, TabAction, Vars};
 use pado_editor::{Sel, cursors};
@@ -271,7 +271,7 @@ impl Editor {
         let on = enabled(&data);
         div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.snippets.enabled.label")))
+                .child(crate::native_ui::setting_label(i18n::t("settings.snippets.enabled.label")))
                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.snippets.enabled.desc"))))
             .child(ui::secondary("native-snippets-user", i18n::t("settings.snippets.user.btn")).tooltip(ui::tip(i18n::t("settings.snippets.user.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 let Some(data) = this.snippet_data() else { return };

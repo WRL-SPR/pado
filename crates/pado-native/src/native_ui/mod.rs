@@ -19,7 +19,7 @@ mod rail;
 mod review;
 mod settings;
 mod tasks;
-pub(crate) use settings::SEARCH_FIELD;
+pub(crate) use settings::{SEARCH_FIELD, setting_label};
 
 /// A number of bytes as a person reads it.
 pub fn size_text(bytes: u64) -> String {
@@ -213,7 +213,7 @@ impl Editor {
             // (who: the agent, the user, a turn check by its worst level, a folded run of tool uses; the text)
             crate::workspace::talk_rows(t["state"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]))
         });
-        let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
+        let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).when(view == View::Settings, |v| v.track_scroll(&self.settings_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
             .when(loading, |v| v.child(ui::muted(i18n::t("ui.loading"))))
             .when(!error.is_empty(), |v| v.child(div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(c(p.err_bg)).border_1().border_color(c(p.err_line)).text_size(px(12.5)).text_color(c(p.err)).child(error)))
             .when(view == View::Memory, |v| {
