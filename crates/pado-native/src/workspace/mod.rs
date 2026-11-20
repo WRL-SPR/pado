@@ -1328,6 +1328,11 @@ impl Workspace {
             .as_ref()
             .and_then(|id| self.tasks.iter().find(|t| t["id"].as_str() == Some(id)))
     }
+    /// The agent of the selected task, which is the one working on it: each candidate of a
+    /// comparison has its own. Without a task, the one picked for the next request.
+    pub fn selected_agent(&self) -> &str {
+        self.active().and_then(|t| t["agent"]["kind"].as_str()).filter(|kind| !kind.is_empty()).unwrap_or(&self.agent)
+    }
     pub fn selected_busy(&self) -> bool {
         self.selected
             .as_ref()
@@ -1699,6 +1704,20 @@ mod mcp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_compared_candidate_is_told_working_under_its_own_agent() {
+        let mut w = Workspace::new(None).unwrap();
+        w.agent = "codex".into();
+        assert_eq!(w.selected_agent(), "codex");
+        w.tasks = vec![
+            json!({"id": "t1", "agent": {"kind": "codex"}, "compare": {"group": "g"}}),
+            json!({"id": "t2", "agent": {"kind": "claude"}, "compare": {"group": "g"}}),
+        ];
+        w.selected = Some("t2".into());
+        assert_eq!(w.selected_agent(), "claude");
+        w.selected = Some("t1".into());
+        assert_eq!(w.selected_agent(), "codex");
+    }
     #[test]
     fn unsupported_profiles_never_silently_lose_their_place_agent_or_options() {
         let p = pado_core::profiles::Profile { agent: "codex".into(), place: "folder".into(), mode: "plan-only".into(), ..Default::default() };

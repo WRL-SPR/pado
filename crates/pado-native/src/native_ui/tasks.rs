@@ -547,9 +547,9 @@ impl Editor {
         // The selected task's copy: (task, state, what the last bringing-in said, whether that was a problem).
         let copy = w.active().and_then(|t| Some((t["id"].as_str()?.to_string(), t["worktree"]["state"].as_str()?.to_string(), t["worktree"]["result"]["text"].as_str().unwrap_or("").to_string(), t["worktree"]["result"]["tone"] == "error")));
         let profile_label = w.profiles.iter().find(|p| p.id == w.profile).map(|p|p.name.clone()).unwrap_or_else(|| if w.profile.is_empty() { i18n::t("tasks.none").into() } else { i18n::t("tasks.profile.missing").into() });
-        let agent = w.agent.clone();
-        // What it is called on screen: a registered agent's label rather than its id.
-        let agent_name = crate::acp::label(&agent);
+        // Who works on the selected task, as it is called on screen: a registered agent's label
+        // rather than its id.
+        let agent_name = crate::acp::label(w.selected_agent());
         let busy = tasks.iter().any(|t| t.2);
         let working = w.selected_busy();
         let overview = w.overview && view == View::Tasks;
