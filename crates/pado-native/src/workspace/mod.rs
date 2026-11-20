@@ -15,6 +15,7 @@ use std::{
 
 mod agents;
 pub(crate) mod compare;
+mod browser_login;
 // Not `board`: that name is pado-core's board, used all through.
 #[path = "board.rs"]
 mod work_board;
@@ -569,6 +570,8 @@ pub struct Workspace {
     pub browser: bool,
     /// The tasks' browser windows, kept open between an agent's turns.
     pub browsers: pado_core::taskbrowser::Browsers,
+    /// The sites lent to tasks from the personal browser, and the key menu (browser_login.rs).
+    pub login: browser_login::LoginLend,
     /// The memory notes, newest first, each with only the start of its text (the list is for
     /// finding one; the whole note is read when it is opened).
     pub notes: Vec<pado_core::memory::Note>,
@@ -1190,6 +1193,7 @@ impl Workspace {
             gate: Default::default(),
             browser: false,
             browsers: Default::default(),
+            login: Default::default(),
             note_project: String::new(),
             notes: vec![],
             note_query: String::new(),
@@ -1233,6 +1237,7 @@ impl Workspace {
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         this.mcp = registered.mcp;
         this.reload_library();
+        this.login_start();
         // What task browsers and the compatibility screen fetched for themselves is cleared as the
         // app starts: it comes back when wanted and nothing else is touched
         // (`storage::clear_rebuildable`, `storage::clear_compat_caches`).
@@ -1412,6 +1417,7 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.login_end();
         pado_core::taskbrowser::close_all(&self.browsers);
         for c in self.cancelled.values() {
             c.store(true, Ordering::Relaxed);

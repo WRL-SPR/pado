@@ -842,6 +842,8 @@ impl Workspace {
         // Its questions are answered "no" and what it was told not to ask again is forgotten.
         pado_core::gate::close_space(&self.gate, id);
         pado_core::taskbrowser::close(&self.browsers, id);
+        // Its browser profile goes with the space, and the lent cookies in it.
+        self.login.loans.forget(id);
         self.close_space(id);
         pado_core::taskstore::delete(&*self.host, &root, id)?;
         self.tasks.retain(|t| t["id"] != id);
@@ -925,6 +927,7 @@ impl Workspace {
             self.note_limit_hit(&kind);
         }
         let mut changed = self.follow_board();
+        changed |= self.login_poll();
         // A candidate's run ended, or a result was brought in: its count is old.
         if std::mem::take(&mut self.candidates_stale) {
             self.count_candidates();

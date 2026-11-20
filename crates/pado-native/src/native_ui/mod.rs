@@ -8,6 +8,7 @@ pub(crate) mod agent_log;
 mod agents;
 mod board;
 mod compare;
+mod browser_login;
 mod dialogs;
 mod multibuffer;
 mod onboarding;
@@ -484,6 +485,7 @@ impl Editor {
                             }
                             cx.notify();
                         }))))
+                        .when(view == View::Tasks && selected.is_some(), |v| v.child(self.login_key(cx)))
                         .when(view == View::Tasks, |v| v.child(ui::icon_button("chat-options", "settings", 15., chat_options).tooltip(ui::tip(i18n::t("ui.task.options.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.chat_options = !this.chat_options; cx.notify(); }))))
                         .child(ui::icon_button("native-close-panel", "x", 15., false).tooltip(ui::tip(i18n::t("ui.panel.close.tip"))).on_mouse_down(
                             MouseButton::Left,
@@ -497,6 +499,7 @@ impl Editor {
                             }),
                         )),
                 )
+                .when(view == View::Tasks, |v| v.children(self.login_panel(cx)))
                 .child(body)
                 .when(
                     matches!(view, View::Tasks | View::Board | View::Chart | View::Memory) || (view == View::Agents && editing),
