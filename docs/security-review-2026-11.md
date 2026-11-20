@@ -123,7 +123,7 @@
 |---|---|---|---|---|
 | 11 | 중간 | P1 로그인 빌려주기 | `github.io`·`co.nz`처럼 남들이 그 아래에 이름을 등록하는 이름을 한 사이트로 봄. 그래서 `me.github.io`나 `shop.co.nz`를 빌려주면 그 아래 모든 사이트의 쿠키가 작업 브라우저로 복사됨 | 고침 (`9bee589`) |
 | 12 | 중간 | P3 원본 기록·R6a 충돌 보고 | 비밀 가림이 JSON의 `"DB_PASSWORD":"…"`, `"Authorization":"…"` 형태를 가리지 못함. 원본 기록은 JSON 줄 그대로이고, 복사해 버그 보고에 붙여도 된다고 약속함 | 고침 (`5bfe1ec`) |
-| 13 | 중간 | P1 로그인 빌려주기 | 빌려준 쿠키가 든 작업 브라우저의 DevTools 포트(`127.0.0.1`, 인증 없음)에 같은 PC의 다른 Windows 사용자도 접속해 쿠키를 읽을 수 있음 | **고치지 못함** (설계 변경 필요, 아래) |
+| 13 | 중간 | P1 로그인 빌려주기 | 빌려준 쿠키가 든 작업 브라우저의 DevTools 포트(`127.0.0.1`, 인증 없음)에 같은 PC의 다른 Windows 사용자도 접속해 쿠키를 읽을 수 있음 | **미해결 → R5c** (1.0 전 필수, 아래) |
 | 14 | 낮음 | P1 | 파이프를 상속 가능한 핸들로 만듦. 그 사이 다른 스레드가 띄운 프로세스가 파이프 끝을 물려받을 수 있음 | 문서만 |
 | 15 | 낮음 | P2 | 교체 설치 중 마지막 `rename`이 실패하면 기존 서버는 `.old`로 밀려나고 새 것도 없음 | 문서만 |
 | 16 | 낮음 | P2·R3 | `tar`·`msiexec`를 이름으로 찾음(Rust는 실행 파일 폴더를 System32보다 먼저 봄) | 문서만 |
@@ -170,7 +170,7 @@
 - 테스트: `activity::tests::credentials_in_terminal_output_are_masked`에 위 형태들을 더했다. `input_tokens`, `author`, `"token":"$GITHUB_TOKEN"`, `keyboard`처럼 비밀이 아닌 것은 그대로 남는지도 본다.
 - 남은 한계: 이름이 비밀처럼 보이지 않는 키(`"value":"…"`, `"p":"…"`) 아래의 비밀은 여전히 못 가린다. 규칙 기반이다.
 
-### 13. 빌려준 로그인이 든 작업 브라우저의 포트 (중간, 고치지 못함)
+### 13. 빌려준 로그인이 든 작업 브라우저의 포트 (중간, 미해결 → R5c)
 
 - 위치: `crates/pado-core/src/taskbrowser.rs`의 `args`(`--remote-debugging-port`), `browserlogin.rs`의 `lend`·`Socket::connect`.
 - 내용:
@@ -179,11 +179,29 @@
   - P1 전에는 이 브라우저에 작업용 세션만 있었다. 지금은 사용자의 실제 로그인 쿠키가 들어간다.
   - 또 `lend`는 그 포트에서 응답하는 것을 작업 브라우저로 믿는다. 작업 브라우저 창이 닫힌 뒤 다른 사용자가 같은 포트를 먼저 잡으면, 개인 브라우저의 쿠키를 그 프로그램에 보낸다.
 - 개인 브라우저는 파이프로만 읽으므로 이 문제가 없다. 같은 사용자의 프로그램이 읽을 수 있는 것은 P1 문서가 이미 밝힌 한계다.
-- 고치지 못한 이유:
+- R5b에서 고치지 않은 이유:
   - 작업 브라우저를 `--remote-debugging-pipe`로 띄우고, Pado가 추측할 수 없는 경로(`ws://127.0.0.1:<p>/<무작위 토큰>`)의 WebSocket으로 중계해야 한다.
   - 이는 `taskbrowser.rs`, `gate.rs`(Playwright MCP의 `--cdp-endpoint`), `agentcursor.rs`를 함께 바꾸는 기능 규모의 변경이고 이 단위의 파일 범위를 넘는다.
   - 포트 주인 확인(`GetExtendedTcpTable`로 PID를 얻고 그 프로세스의 사용자 SID 비교)은 바꿔치기만 막는다. 정상 포트를 읽는 것은 못 막는다.
-- 권고: 1.0 전에 위 중계를 후속 작업으로 넣는다. 그 전까지는 빌려주기 확인 창에 "이 PC의 다른 Windows 사용자도 읽을 수 있음"을 밝힌다.
+- 결정(2026-11-20, 코디네이터): 1.0 전에 반드시 고칠 후속 단위 R5c로 넘긴다.
+- R5c를 위한 정리 (이 브랜치 `734277f` 기준 줄 번호):
+  - 포트를 여는 곳: `crates/pado-core/src/taskbrowser.rs:45`(`args`의 `--remote-debugging-port`, 창 있는 작업 브라우저)와 `:347`(`light_args`, 가벼운 브라우저). 포트는 `:91`(가벼운 브라우저는 `:365`)에서 `TcpListener::bind("127.0.0.1:0")`로 고른 뒤 놓는다.
+  - 포트로 상태를 판단하는 곳: `taskbrowser.rs:66` `answers`, `:72` `ensure`, `:295` `devtools_get`, `:382` `edge_on`(netstat로 포트의 PID), `:395` `end`, `:421` `port`, `:328` `Light`.
+  - 포트에 붙는 곳:
+    - `crates/pado-native/src/workspace/tasks.rs:488-489`: `gate::playwright`에 `--cdp-endpoint http://127.0.0.1:<포트>`를 넘긴다(에이전트의 Playwright MCP).
+    - `crates/pado-native/src/workspace/agents.rs:264-268`과 `crates/pado-core/src/flows.rs:293`: 흐름 실행기에 `http://127.0.0.1:<포트>`를 넘기고, `runner.mjs:330`이 `chromium.connectOverCDP(cdp)`로 붙는다.
+    - `crates/pado-core/src/agentcursor.rs:82` `watch`(`taskbrowser.rs:107`에서 시작), `:105-110`: `/json/version` → `webSocketDebuggerUrl` → `tungstenite::connect`.
+    - `crates/pado-core/src/browserlogin.rs:243-247` `Socket::connect`, `:724` `task_browser`, `:759` `lend`, `:806` `sweep`.
+    - `crates/pado-native/src/workspace/browser_login.rs:31-32` `page_site`(`/json/list`).
+  - Playwright MCP(`@playwright/mcp@0.0.83`, `gate.rs:435`)의 `--cdp-endpoint` 확인 결과: 로컬 npx 캐시의 `playwright-core/lib/coreBundle.js`에서 `connectOverCDP(config.browser.cdpEndpoint, { headers: config.browser.cdpHeaders, … })` → `urlToWSEndpoint`가 `ws`로 시작하는 주소를 **그대로**(경로 포함) 쓴다. http 주소일 때만 `/json/version/`을 묻는다. 따라서 `ws://127.0.0.1:<p>/devtools/browser/<무작위 토큰>`을 받아들인다. `--cdp-header "Authorization: …"`도 지원하므로 헤더 방식도 가능하다. `runner.mjs`도 같은 `connectOverCDP`라 ws 주소를 그대로 받는다.
+  - 권장 설계:
+    - 작업 브라우저(창 있는 것과 가벼운 것 모두)를 `--remote-debugging-pipe`로 띄운다. `browserlogin.rs`의 `pipe::spawn`(14번의 상속 경쟁도 함께 고칠 것)을 `taskbrowser`로 옮겨 같이 쓴다.
+    - Pado가 `127.0.0.1:0`에 WebSocket 중계를 열고, 작업마다 32바이트 무작위 토큰을 만든다. `GET /devtools/browser/<토큰>` 업그레이드만 받고, 다른 경로나 `/json/*`는 바로 끊는다. 토큰 비교는 `gate::same_token`을 쓰고, 첫 요청 읽기는 1차 3번처럼 크기·시간을 제한한다.
+    - 중계는 WebSocket 텍스트 프레임과 파이프의 NUL 구분 메시지를 그대로 옮긴다. 여러 클라이언트(에이전트 MCP, 흐름 실행기, 에이전트 커서, Pado 자신)가 동시에 붙으므로, 클라이언트마다 `id`를 다시 매겨 응답을 돌려주고 이벤트(`sessionId` 포함)는 그 세션을 연 클라이언트에게 보낸다. 브라우저 수준 이벤트는 모두에게 보낸다.
+    - Pado 내부(`agentcursor`, `browserlogin`, `page_site`)는 중계를 거치지 않고 파이프에 직접 붙어도 된다. `/json/list` 대신 `Target.getTargets`를 쓴다.
+    - "살아 있는지"는 포트 응답 대신 자식 프로세스 핸들로 판단한다. 닫기는 `taskkill`/`edge_on` 대신 그 핸들로 한다. 이러면 `netstat` 파싱과 포트 바꿔치기 문제도 사라진다.
+    - 토큰은 MCP 인자(`--cdp-endpoint ws://…/<토큰>`)로만 넘긴다. 다른 사용자는 남의 프로세스 명령줄을 읽을 수 없다. 같은 사용자는 원래 경계 밖이다.
+    - 회귀 테스트: 토큰 없이 또는 틀린 토큰으로 붙으면 업그레이드가 거부되는지, `/json/version`이 아무것도 주지 않는지, 맞는 토큰으로 `Storage.getCookies`가 되는지, 두 클라이언트의 `id`가 섞이지 않는지 본다.
 
 ### 문서에만 남긴 것 (낮음)
 
