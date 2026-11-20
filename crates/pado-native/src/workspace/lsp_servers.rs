@@ -7,9 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// The setting offline mode is kept under (R4's `pado_core::net::OFFLINE_KEY`).
-const OFFLINE_KEY: &str = "pado.network.offline";
-
 #[derive(Default)]
 struct State {
     /// What each server's status was when last looked (a PATH search is not done every frame).
@@ -35,9 +32,8 @@ pub fn servers_dir() -> PathBuf {
 }
 
 /// Whether offline mode is on: then nothing is fetched and the user is told how to do it by hand.
-// NET: becomes pado_core::net::offline() once R4's gate is in.
 pub fn offline() -> bool {
-    crate::cli::data_dir().and_then(|data| crate::theme::setting(&data, OFFLINE_KEY)).is_some_and(|v| v == serde_json::Value::Bool(true))
+    pado_core::net::offline()
 }
 
 pub fn status(server: &'static Server) -> Status {
@@ -126,19 +122,21 @@ pub fn install_into(servers: &Path, server: &Server, offline: bool) -> Result<Pa
 }
 
 /// The one way out for a server's files: https, to the npm registry or GitHub's release hosts
-/// only (redirects included), and no larger than pado_core::lspinstall::DOWNLOAD_MAX.
-// NET: put behind R4's gate (pado_core::net::allow) at integration.
+/// only (redirects included), and no larger than pado_core::lspinstall::DOWNLOAD_MAX. Offline
+/// mode's gate stands in front of each address, redirects too.
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     if !lspinstall::fetchable(url) {
         return Err(i18n::tr!("lsp.fetch.not_allowed", v = url));
     }
+    pado_core::net::allow(url).map_err(|b| i18n::core(&b.to_string()).into_owned())?;
     let client = reqwest::blocking::Client::builder()
         .user_agent("Pado")
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if lspinstall::fetchable(attempt.url().as_str()) && attempt.previous().len() <= 4 { attempt.follow() } else { attempt.stop() }
+            let ok = lspinstall::fetchable(attempt.url().as_str()) && pado_core::net::allow(attempt.url().as_str()).is_ok();
+            if ok && attempt.previous().len() <= 4 { attempt.follow() } else { attempt.stop() }
         }))
         .build()
         .map_err(|_| i18n::t("work.fetch.no_client").to_string())?;
@@ -164,12 +162,23 @@ mod tests {
 
     #[test]
     fn nothing_is_fetched_from_anywhere_else_or_when_offline() {
+        let _one = pado_core::net::serial();
         assert!(fetch("https://example.com/basedpyright.tgz").is_err());
         assert!(fetch("http://registry.npmjs.org/basedpyright/-/basedpyright-1.40.2.tgz").is_err());
         let servers = std::env::temp_dir().join(format!("pado-lsp-offline-{}", std::process::id()));
         let python = lspinstall::get("python").unwrap();
         assert!(install_into(&servers, python, true).is_err());
         assert!(!servers.exists(), "offline, nothing was to be written");
+        // Offline mode's gate: every download of every server is refused before a connection.
+        pado_core::net::set(true, &[]);
+        assert!(offline());
+        for server in lspinstall::SERVERS.iter().filter(|s| s.installable()) {
+            for (url, _) in server.downloads().iter() {
+                let blocked = fetch(url).unwrap_err();
+                assert!(blocked.contains("오프라인 모드라"), "{url}: {blocked}");
+            }
+        }
+        pado_core::net::set(false, &[]);
     }
 
     /// Where each server Pado installs puts its program is where the editor looks for it.

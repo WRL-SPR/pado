@@ -45,7 +45,7 @@ impl Editor {
         let p = pal();
         let Some(w) = self.workspace.as_ref() else { return div() };
         let data = w.host.data.clone();
-        let offline = crate::vsixfetch::offline(&data);
+        let offline = crate::vsixfetch::offline();
         let kept = pado_core::vsix::list(&data);
         let (found, local, busy, last) = (w.imports.found.clone(), w.imports.local.clone(), w.imports.busy.clone(), w.imports.last.clone());
         let in_use = theme::imported();

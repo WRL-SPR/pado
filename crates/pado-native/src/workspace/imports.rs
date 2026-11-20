@@ -55,18 +55,18 @@ impl Workspace {
     }
     /// Looks in Open VSX; with no words, its most downloaded themes. Not in offline mode.
     pub fn search_open_vsx(&mut self, query: &str) {
-        if crate::vsixfetch::offline(&self.host.data) {
+        if crate::vsixfetch::offline() {
             self.error = i18n::t("settings.themes.offline").into();
             return;
         }
-        let (data, query) = (self.host.data.clone(), query.trim().to_string());
-        self.import_work(i18n::t("settings.themes.searching").into(), move || crate::vsixfetch::search(&data, &query).map(Came::Found));
+        let query = query.trim().to_string();
+        self.import_work(i18n::t("settings.themes.searching").into(), move || crate::vsixfetch::search(&query).map(Came::Found));
     }
     /// Fetches one extension from Open VSX, checks it and keeps its themes and snippets.
     pub fn take_open_vsx(&mut self, item: Listing) {
         let data = self.host.data.clone();
         self.import_work(i18n::tr!("settings.themes.taking", v = item.name), move || {
-            let (taken, sha) = crate::vsixfetch::fetch(&data, &item)?;
+            let (taken, sha) = crate::vsixfetch::fetch(&item)?;
             pado_core::vsix::save(&data, &taken, "openvsx", Some(sha)).map(Came::Kept)
         });
     }
