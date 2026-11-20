@@ -1043,8 +1043,14 @@ impl Workspace {
         if let Err(error) = crate::theme::migrate(&host.data) {
             eprintln!("[pado-native] settings: {error}");
         }
-        // Offline mode is in force before anything below could connect.
-        pado_core::net::load(&host.data);
+        // Offline mode is in force before anything below could connect. A test that opens a
+        // workspace waits for the tests that set the mode (`pado_core::net::serial`) rather than
+        // changing it under one of them.
+        {
+            #[cfg(test)]
+            let _one = pado_core::net::serial();
+            pado_core::net::load(&host.data);
+        }
         // The last choice of agent, model and effort comes first; without one, the defaults set in
         // the settings or the first-run guide.
         let defaults = settings::AgentDefaults::load(&host.data);
