@@ -110,3 +110,154 @@
 - 기존 Tauri·React 화면의 웹뷰 권한(`src-tauri/capabilities`)과 프런트엔드 XSS.
 - `pado-native` UI 코드 전반, LSP 서버 설치(`servers.rs`의 npm 실행), 데스크톱 도구 내려받기(`desktop.rs`의 SHA-256 검사)는 훑어보기만 했다.
 - 자격 증명 관리자 항목 이름과 삭제 흐름은 코드만 읽었다(실행 확인 없음).
+
+## 2차 점검 (2026-11-20)
+
+- 대상: `WRL-SPR/p6-completion-list` 383d0dc(R1·R3·R4·R5·R7·P1~P6 포함)에서 갈라진 `WRL-SPR/r5b-security`. R6a의 충돌 보고(`crates/pado-native/src/crash.rs`)는 아직 이 브랜치에 없어 `WRL-SPR/r6-crash-measure`에서 읽기만 했다.
+- 범위: 1차 이후 새로 생긴 바깥 데이터·권한 경로. P1 로그인 빌려주기, P2 언어 서버 설치, P4 VSIX 가져오기, R3 업데이트, R4 오프라인 관문, P3 원본 기록, P6 자동완성, R6a 충돌 보고.
+- 방식과 위협 모델은 1차와 같다. 다른 Windows 계정으로 띄우는 재현은 하지 않았다. 13번은 소스와 Chromium·Windows의 알려진 동작에 근거한다.
+
+### 요약
+
+| # | 심각도 | 영역 | 내용 | 상태 |
+|---|---|---|---|---|
+| 11 | 중간 | P1 로그인 빌려주기 | `github.io`·`co.nz`처럼 남들이 그 아래에 이름을 등록하는 이름을 한 사이트로 봄. 그래서 `me.github.io`나 `shop.co.nz`를 빌려주면 그 아래 모든 사이트의 쿠키가 작업 브라우저로 복사됨 | 고침 (`9bee589`) |
+| 12 | 중간 | P3 원본 기록·R6a 충돌 보고 | 비밀 가림이 JSON의 `"DB_PASSWORD":"…"`, `"Authorization":"…"` 형태를 가리지 못함. 원본 기록은 JSON 줄 그대로이고, 복사해 버그 보고에 붙여도 된다고 약속함 | 고침 (`5bfe1ec`) |
+| 13 | 중간 | P1 로그인 빌려주기 | 빌려준 쿠키가 든 작업 브라우저의 DevTools 포트(`127.0.0.1`, 인증 없음)에 같은 PC의 다른 Windows 사용자도 접속해 쿠키를 읽을 수 있음 | **고치지 못함** (설계 변경 필요, 아래) |
+| 14 | 낮음 | P1 | 파이프를 상속 가능한 핸들로 만듦. 그 사이 다른 스레드가 띄운 프로세스가 파이프 끝을 물려받을 수 있음 | 문서만 |
+| 15 | 낮음 | P2 | 교체 설치 중 마지막 `rename`이 실패하면 기존 서버는 `.old`로 밀려나고 새 것도 없음 | 문서만 |
+| 16 | 낮음 | P2·R3 | `tar`·`msiexec`를 이름으로 찾음(Rust는 실행 파일 폴더를 System32보다 먼저 봄) | 문서만 |
+| 17 | 낮음 | P4 | 테마·스니펫 항목 수에 상한이 없어 같은 8 MiB JSON을 수만 번 읽게 할 수 있음. 끝이 `.`인 확장 id가 다른 확장 폴더와 겹침 | 문서만 |
+| 18 | 낮음 | R3 `release.yml` | minisign 비밀 키(암호로 잠긴 것)와 SignPath 토큰이 잡(job) 단위 환경 변수라 `cargo test`·빌드 스크립트·외부 액션 모두에 보임 | 문서만 |
+| 19 | 낮음 | R4 | `url::host_of`가 `\`를 경로 구분자로 보지 않음. 그래서 `http://evil.com\@127.0.0.1/`을 로컬로 판정하지만 reqwest는 `evil.com`으로 감. 지금 도달하는 호출부는 없음 | 문서만 |
+| 20 | 낮음 | P3 | 원본 기록이 줄을 4,000자로 자른 뒤 가림. 경계에 걸린 토큰의 앞부분이 남을 수 있음 | 문서만 |
+| 21 | 낮음 | 의존성 | Rust 취약점 0건(유지보수 중단 14건은 1차와 같음), npm 배포 의존성 0건 | 문서만 |
+| — | 정보 | — | 확인했고 문제없는 항목 (아래) | — |
+
+### 11. 빌려주는 범위가 한 사이트를 넘음 (중간)
+
+- 위치: `crates/pado-core/src/browserlogin.rs`의 `site_of`·`site_for`.
+- 원인: 사이트를 "마지막 두 라벨, 짧은 국가 목록(`co.kr`, `co.uk` …) 아래면 세 라벨"로 정했다. 목록에 없는 국가 2단계(`co.nz`, `com.sg`, `co.in` 등)와 사용자마다 하위 이름을 주는 호스팅(`github.io`, `vercel.app`, `pages.dev` …)은 이름 전체가 한 사이트로 잡혔다. 쿠키는 `on_site(domain, site)`로 고르므로 그 아래 모든 도메인의 쿠키가 복사됐다.
+- 영향:
+  - 사용자가 `me.github.io`에 빌려주면 개인 브라우저가 가진 `*.github.io` 쿠키 전부가 작업 브라우저로 들어간다. `shop.co.nz`에 빌려주면 다른 뉴질랜드 사이트(은행 등)의 로그인까지 들어간다. 작업 브라우저는 에이전트가 조종하고 읽을 수 있다.
+  - 열쇠 메뉴는 작업 브라우저가 보고 있는 페이지의 사이트를 먼저 제안한다(`workspace/browser_login.rs`의 `page_site`). 그 페이지는 에이전트가 고를 수 있다. 화면에 `github.io`처럼 그럴듯한 이름이 뜨므로 사용자가 알아채기 어렵다.
+  - 사용자가 직접 빌려주기를 눌러야 하므로 중간으로 매겼다.
+- 수정:
+  - 두 글자 국가 이름 아래의 2단계는 세 라벨을 사이트로 본다. `co`, `com`, `or`, `ac`, `go`, `gov`, `edu`, `ne` 등이고, 한국의 `es`·`ms`·`hs`·`sc`·`kg`도 넣었다.
+  - `SHARED_HOSTS` 목록(`github.io`, `vercel.app`, `netlify.app`, `pages.dev`, `web.app`, `herokuapp.com`, `azurewebsites.net`, `blogspot.com` 등)도 세 라벨을 사이트로 본다.
+  - 그런 이름 자체(`github.io`, `co.nz`)는 `site_for`가 거부한다.
+  - 완전한 공개 접미사 목록(PSL)은 아니다. `Cargo.toml`을 바꿀 수 없어 PSL 크레이트 대신 규칙과 목록을 썼다. 목록에 없는 호스팅은 여전히 넓게 잡힌다. 후속으로 `publicsuffix`나 `psl` 크레이트를 검토할 만하다.
+- 테스트: `browserlogin::tests::a_shared_name_is_never_lent_whole`.
+  - 개인 브라우저가 `me.github.io`와 `you.github.io`, `.bank.co.nz`와 `.shop.co.nz` 쿠키를 가진 상태에서 빌려주면 한 사이트씩만 복사되는지 본다.
+  - `github.io`·`co.nz`·`vercel.app`가 거부되는지, `t.co`·`go.dev`는 그대로인지도 본다.
+  - 수정 전 코드에서는 `site_of("me.github.io")`가 `github.io`라 실패한다.
+
+### 12. JSON 안의 비밀이 가려지지 않음 (중간)
+
+- 위치: `crates/pado-core/src/activity.rs`의 `mask_secrets`(새 `mask_json_secrets`). 쓰는 곳: P3 원본 기록(`native_ui/agent_log.rs`), 최근 작업 문맥, R6a 충돌 보고(`crash.rs`의 `clean`).
+- 원인:
+  - 1차에서 셸 형태(`NAME=value`, `--name value`, `Bearer …`)를 더했지만 JSON의 `"이름": "값"`은 몰랐다.
+  - 코드 검사 규칙(`assigned_secret`)은 `api_key` 앞이 `_`이면(`OPENAI_API_KEY`) 넘어가고, 값이 12자 미만이어도 넘어간다. JSON 문자열 안의 `\"…\"` 형태도 읽지 못한다.
+- 재현(수정 전 결과): `{"env":{"DB_PASSWORD":"hunter2"}}`, `{"headers":{"Authorization":"Basic dXNlcjpwYXNz"}}`, 도구 결과 안의 `{\"api_key\": \"abc123\"}`가 모두 그대로 남았다.
+- 영향:
+  - 원본 기록은 에이전트가 보낸 JSON 줄을 그대로 보여 주고 "복사" 단추가 있다. 화면 설명은 가림 처리가 돼 있으니 버그 보고에 붙여도 된다고 말한다.
+  - 에이전트가 `.env`나 설정 파일을 읽은 결과, MCP 설정, HTTP 헤더가 그대로 클립보드로 가서 공개 이슈에 붙을 수 있다.
+  - 충돌 보고의 메시지(`unwrap()`이 찍은 값 등)도 같다.
+- 수정: `mask_json_secrets`가 먼저 돈다.
+  - 키가 비밀 이름(`registry::looks_secret`과 같은 기준)이거나 `Authorization`·`Proxy-Authorization`·`Cookie`·`Set-Cookie`이고 값이 문자열이면 값을 `***`로 바꾼다.
+  - `\"이름\":\"값\"`(JSON 문자열 안의 JSON)도 같은 방식으로 처리한다. 줄 끝에서 잘린 값은 끝까지 가린다.
+  - `$VAR`·`%VAR%` 참조, 빈 값, 숫자는 그대로 둔다.
+- 테스트: `activity::tests::credentials_in_terminal_output_are_masked`에 위 형태들을 더했다. `input_tokens`, `author`, `"token":"$GITHUB_TOKEN"`, `keyboard`처럼 비밀이 아닌 것은 그대로 남는지도 본다.
+- 남은 한계: 이름이 비밀처럼 보이지 않는 키(`"value":"…"`, `"p":"…"`) 아래의 비밀은 여전히 못 가린다. 규칙 기반이다.
+
+### 13. 빌려준 로그인이 든 작업 브라우저의 포트 (중간, 고치지 못함)
+
+- 위치: `crates/pado-core/src/taskbrowser.rs`의 `args`(`--remote-debugging-port`), `browserlogin.rs`의 `lend`·`Socket::connect`.
+- 내용:
+  - 작업 브라우저는 에이전트의 브라우저 도구가 붙도록 `127.0.0.1:<포트>`에 DevTools를 연다. 이 포트에는 인증이 없고, Windows의 루프백 TCP는 사용자를 가리지 않는다.
+  - 그래서 같은 PC에 로그인해 있는 다른 Windows 사용자나 다른 계정으로 도는 서비스가 `netstat`으로 포트를 찾아 `Storage.getCookies`를 부를 수 있다. 빠른 사용자 전환으로 뒤에 떠 있는 세션도 포함된다.
+  - P1 전에는 이 브라우저에 작업용 세션만 있었다. 지금은 사용자의 실제 로그인 쿠키가 들어간다.
+  - 또 `lend`는 그 포트에서 응답하는 것을 작업 브라우저로 믿는다. 작업 브라우저 창이 닫힌 뒤 다른 사용자가 같은 포트를 먼저 잡으면, 개인 브라우저의 쿠키를 그 프로그램에 보낸다.
+- 개인 브라우저는 파이프로만 읽으므로 이 문제가 없다. 같은 사용자의 프로그램이 읽을 수 있는 것은 P1 문서가 이미 밝힌 한계다.
+- 고치지 못한 이유:
+  - 작업 브라우저를 `--remote-debugging-pipe`로 띄우고, Pado가 추측할 수 없는 경로(`ws://127.0.0.1:<p>/<무작위 토큰>`)의 WebSocket으로 중계해야 한다.
+  - 이는 `taskbrowser.rs`, `gate.rs`(Playwright MCP의 `--cdp-endpoint`), `agentcursor.rs`를 함께 바꾸는 기능 규모의 변경이고 이 단위의 파일 범위를 넘는다.
+  - 포트 주인 확인(`GetExtendedTcpTable`로 PID를 얻고 그 프로세스의 사용자 SID 비교)은 바꿔치기만 막는다. 정상 포트를 읽는 것은 못 막는다.
+- 권고: 1.0 전에 위 중계를 후속 작업으로 넣는다. 그 전까지는 빌려주기 확인 창에 "이 PC의 다른 Windows 사용자도 읽을 수 있음"을 밝힌다.
+
+### 문서에만 남긴 것 (낮음)
+
+14. **파이프 핸들 상속 경쟁** (`browserlogin.rs`의 `pipe::spawn`):
+    - `CreatePipe`가 상속 가능한 핸들을 만들고, `CreateProcessW`로 Edge를 띄운 뒤에 닫는다. Edge에는 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 두 핸들만 넘긴다.
+    - 그러나 그사이 Pado의 다른 스레드가 `std::process::Command`(상속 허용, 목록 없음)로 띄운 프로세스(git, 셸, 언어 서버)는 이 두 끝을 모두 물려받는다.
+    - 그 프로세스가 오래 살면 Edge가 끝나도 Pado의 읽기가 EOF를 받지 못한다. 감시 스레드는 Edge만 끝내므로 빌려주기 스레드가 멈추고, 열쇠 메뉴가 "진행 중"에 머문다.
+    - 물려받은 프로세스가 가짜 응답을 쓸 수도 있지만, 그것은 Pado의 자식이고 같은 사용자다.
+    - 고치려면 핸들을 상속 불가로 만들고, Pado의 다른 프로세스 생성과 같은 잠금 아래에서만 상속으로 바꾸거나 `DuplicateHandle`로 넘겨야 한다.
+15. **P2 교체 설치의 중간 실패**:
+    - `install`은 기존 폴더를 `<id>.old`로 옮긴 뒤 새 폴더를 제자리로 옮긴다. 두 번째 `rename`이 실패하면(백신이 잡고 있는 등) 서버가 없는 상태가 되고 `.old`가 남는다. 다음 설치가 `.old`를 지우므로 쌓이지는 않는다.
+    - 안전 문제는 아니다. 실패하면 `.old`를 되돌리기를 권한다.
+    - 해시는 압축을 풀기 전에 검사한다. 내용이 고정돼 있으므로 zip slip·정션 문제는 고정된 공식 파일에만 해당한다. Windows `tar`는 `..`와 절대 경로를 거부한다.
+16. **이름으로 찾는 실행 파일**:
+    - `lspinstall::unpack`의 `tar`, `updater::install_command`의 `msiexec`는 이름만 준다. Rust는 Windows에서 실행 파일 폴더, System32, Windows 폴더, PATH 순으로 찾고 현재 폴더는 찾지 않는다.
+    - Pado는 사용자별 설치(`%LOCALAPPDATA%\Programs`)라 그 폴더에 `msiexec.exe`를 둘 수 있는 것은 같은 사용자뿐이다. `%SystemRoot%\System32\…` 전체 경로를 쓰면 더 단단하다.
+    - `lspinstall::on_path`는 PATH의 상대 경로 항목도 따른다(같은 사용자의 설정).
+17. **P4 자원과 이름**:
+    - `unzip`은 파일 하나 8 MiB, 합계 32 MiB, 압축 해제 상한(`decompress_to_vec_with_limit`)을 지키므로 압축 폭탄은 막힌다.
+    - 그러나 `contributes.themes`·`snippets`의 항목 수에는 상한이 없다. 8 MiB짜리 `package.json`에 같은 8 MiB 파일을 가리키는 항목 수만 개를 두면, 가져오기 스레드가 그만큼 읽고 파싱한다(CPU 사용, 앱이 멈춘 듯 보임). 항목 수를 200개 정도로 자르기를 권한다.
+    - 확장 id `a.b.`는 Windows가 끝의 `.`를 버려 `a.b` 폴더와 겹친다(다른 확장에서 가져온 것을 덮음). `extension_id`에서 끝 `.`를 거부하면 된다.
+    - 로컬 확장 폴더에서는 마지막 파일의 심볼릭 링크만 거부하고 중간 폴더의 정션은 따라간다. 그 폴더는 같은 사용자의 다른 편집기 것이라 경계를 넘지 않는다.
+18. **`release.yml`의 비밀 범위와 R3**:
+    - `PADO_UPDATE_MINISIGN_KEY`와 `SIGNPATH_API_TOKEN`이 잡의 `env`에 있다. 그래서 `cargo test`·`cargo build`(모든 의존성의 build.rs·proc-macro), `Swatinem/rust-cache`, `upload-artifact`, `action-gh-release`가 모두 읽을 수 있다.
+    - minisign 키는 암호로 잠겨 있고, 암호(`PADO_UPDATE_MINISIGN_PASS`)는 그 단계에만 있다. 바로 서명할 수는 없지만, 키 파일이 밖으로 나가면 암호를 오프라인에서 대입해 볼 수 있다.
+    - 각 비밀을 쓰는 단계의 `env`로 옮기고, 조건은 잡 수준의 불 값(`HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}` 같은 것)으로 바꾸기를 권한다. 출시 흐름을 실제로 돌려 확인해야 하는 변경이라 이번에는 하지 않았다.
+    - 그 밖의 R3는 확인했고 문제없다: 서명 확인 → 파싱 → 주소·크기 확인 순서, 다운그레이드 거부(`newer_than`), 이 저장소 릴리스 주소 고정, 받은 뒤와 `msiexec` 직전의 두 번 해시 확인, 고정된 `msiexec` 인자.
+    - 임시 폴더 `%TEMP%\pado-update`는 사용자별이라 다른 사용자가 바꿔치기할 수 없다. 같은 사용자는 해시 확인과 `msiexec`가 파일을 여는 사이에 바꿀 수 있지만, 경계를 넘지 않는다.
+    - 오래된 매니페스트만 계속 보여 주는 동결 공격은 업데이트 알림을 막을 뿐 설치시키지는 못한다.
+19. **R4 `host_of`와 역슬래시**:
+    - WHATWG URL(reqwest)은 `http(s)` 주소의 `\`를 `/`로 읽지만 `host_of`는 그렇지 않다. 그래서 `http://evil.com\@127.0.0.1/`을 `allow`는 `127.0.0.1`(로컬, 허용)로 보고 reqwest는 `evil.com`에 연결한다.
+    - 지금 `net::allow`를 부르는 곳은 모두 고정 주소(`detect`, `lsp_servers`, 데스크톱 도구, `flows`)이거나 `reqwest::Url`로 정규화한 문자열(`provider`, `skillfetch`, `vsixfetch`, 리다이렉트 정책)이다. 업데이트의 `get`은 오프라인이면 먼저 거부한다. 그래서 도달하는 우회는 없다.
+    - 다만 앞으로 원문 문자열을 넘기는 호출부가 생기면 우회가 된다. `host_of`가 `\`도 구분자로 보거나 `allow`가 `url` 크레이트로 파싱하기를 권한다.
+    - 10진수 IP(`http://2130706433/`), 퍼센트 인코딩, 전각 문자, IPv4 매핑 IPv6(`::ffff:127.0.0.1`)는 `host_of`가 로컬로 보지 않으므로 거부 쪽으로 실패한다. `localhost.`는 로컬로 본다(Windows에서 루프백으로 풀림).
+    - 허용 목록의 이름은 DNS로 푼다. 사용자가 회사 이름을 적는 것이므로, DNS 리바인딩은 그 회사 DNS를 믿는 선택의 문제다. 로컬 판정 자체는 DNS를 쓰지 않는다.
+20. **원본 기록의 자르기 순서**: `RawLog::push`는 4,000자로 자른 뒤 가린다. 경계에서 잘린 `ghp_…` 토큰이 최소 길이에 못 미치면 앞부분이 남는다. 가린 뒤에 자르기를 권한다.
+21. **의존성** (2026-11-20, `cargo-audit` 0.23.0, `npm audit --omit=dev`):
+    - 루트 `Cargo.lock`(771개): 취약점 0건. 유지보수 중단 경고 14건은 1차와 같다.
+    - R7로 기존 화면이 빠져 `src-tauri/Cargo.lock`이 없다. npm 배포 의존성 취약점도 0건이다(1차의 `fflate`·`minimatch`·`katex` 건이 사라짐).
+
+### 확인했고 문제없음 (정보)
+
+- **P1 개인 브라우저**: 포트가 없다. 파이프는 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 두 핸들만 Edge에 넘긴다(14번의 경쟁은 Pado의 다른 자식 쪽 문제). `--headless=new --disable-extensions`로 띄우고 30초 감시 뒤 끝낸다. 응답은 64 MiB까지만 받는다.
+- **P1 쿠키 값**:
+  - `Cookie`의 `Debug`는 값을 찍지 않는다. 오류 문구는 DevTools의 `message`만 쓴다.
+  - `lent.json`에는 사이트 이름만 쓰고, `eprintln!`은 작업·사이트 이름만 찍는다.
+  - 원본 기록·충돌 보고에 쿠키가 들어갈 길은 없다. 쿠키는 Pado 메모리와 두 브라우저 사이만 오간다.
+- **P1 회수**:
+  - 실패하면 메모리와 `lent.json`에 남는다. 종료할 때 `take_back_all`, 다음 시작에 `sweep`이 다시 회수한다. 창이 열린 작업은 다음으로 미룬다.
+  - 회수는 작업 브라우저에서 그 사이트의 쿠키를 모두 지우고, 남았는지 다시 읽어 확인한다.
+  - `__Host-` 쿠키는 호스트 전용 도메인(`github.com`)이라 `on_site`에 잡힌다. `SameSite`·`Secure`·`sourceScheme`·`sourcePort`는 그대로 옮긴다.
+- **P1 동시 빌려주기**: 개인 프로필은 `lockfile`과 Edge의 단일 인스턴스 규칙 때문에 한 번에 하나만 열리고, 두 번째는 오류로 끝난다. 화면은 `busy`로 한 번에 하나만 보낸다.
+- **P2 고정**:
+  - 버전과 내용(npm `sha512` SRI, GitHub SHA-256)이 코드에 박혀 있고, 압축을 풀기 전에 전체 바이트로 확인한다.
+  - 받는 쪽(`workspace/lsp_servers.rs`의 `fetch`)은 https와 네 호스트만 허용하고, 리다이렉트도 같은 조건과 오프라인 관문으로 확인한다. 크기는 64 MiB로 제한한다.
+  - 설치 중에 실행되는 것은 없다.
+- **P4 이름·경로**:
+  - 가져온 파일 이름은 `themes/<번호>-<영숫자>.json`, `snippets/<영숫자>.json`이다. 확장 id는 영숫자·`-`·`_`·`.`만 쓰고 `..`를 막는다.
+  - 압축 안의 경로는 `inside`가 `..`·`\`·`:`를 거부한다. 메모리에서만 다루고, JSON 확장자만 푼다.
+  - Open VSX는 https와 `open-vsx.org`만 쓰고, 공개된 SHA-256과 대조한다.
+  - JSONC 파서는 선형이고 `serde_json`의 재귀 한도(128)를 쓴다.
+- **P6 `additionalTextEdits`**:
+  - LSP의 `TextEdit`에는 URI가 없어 지금 문서에만 적용된다. 나중에 도착한 편집은 그 파일이 아직 열려 있을 때만(`path == self.path`) 넣고, 범위는 문서 길이로 자른다.
+  - 항목 자신의 자리와 겹치는 편집은 버린다. `workspace/applyEdit`이나 `command` 실행은 처리하지 않는다.
+  - 같은 파일 안의 어디든 고칠 수 있는 것은 LSP의 정의이고, 서버는 사용자가 설치한 프로그램이다.
+- **R4 호출부**:
+  - `reqwest`·`tungstenite`·`TcpStream`을 모두 찾았다.
+  - 바깥으로 나가는 HTTP 클라이언트(`ai/provider`·`detect`·`copilot`, `skillfetch`, `vsixfetch`, `lsp_servers`, 데스크톱 도구, 업데이트, `flows`의 npm)는 모두 `net::allow`를 먼저 부른다. 리다이렉트는 다시 확인하거나 따르지 않는다.
+  - 나머지 연결은 `127.0.0.1` 고정이다(관문, PTY 데몬, 작업 브라우저 DevTools, 인덱스 서비스, 팀 MCP).
+  - 에이전트 프로그램, Copilot 언어 서버, 에이전트가 띄우는 `npx` MCP(Playwright 등)는 Pado가 막을 수 없다. 이는 `net.rs` 머리말과 `agent_reaches_out` 안내에 적혀 있다.
+- **R6a 충돌 보고**: 메시지와 스택 전체가 `mask_secrets`(12번 수정 포함)를 거치고, 홈 폴더는 `~`로 바뀌며, 64 KiB로 자른다. 아무 데도 보내지 않는다. `unseen` 표시 파일의 이름에 경로 구분자가 있으면 무시한다.
+
+### 이번에 보지 못한 것
+
+- 13번의 중계 설계와 구현.
+- 다른 Windows 계정으로 하는 실제 재현(13번). 실제 Edge로 하는 P1 끝까지 테스트(`#[ignore]`된 `real_edge_*`)는 이번에 돌리지 않았다.
+- `pado-native` UI 전반과 마크다운 렌더러(`md.rs`)의 링크 처리.
