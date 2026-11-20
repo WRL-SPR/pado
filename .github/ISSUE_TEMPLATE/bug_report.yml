@@ -1,0 +1,68 @@
+name: 버그 제보 · Bug report
+description: Pado가 기대와 다르게 동작하거나 비정상 종료될 때 / Something doesn't work as expected, or Pado crashed
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        알려 주셔서 고마워요. 한국어와 영어 모두 괜찮아요. **보안 문제는 여기에 올리지 말고 [보안 정책](https://github.com/WRL-SPR/pado/blob/main/SECURITY.md)을 따라 비공개로 알려 주세요.**
+        Thanks for the report. Korean or English is fine. **Do not report security issues here; follow [SECURITY.md](https://github.com/WRL-SPR/pado/blob/main/SECURITY.md).**
+  - type: input
+    id: version
+    attributes:
+      label: Pado 버전 · Pado version
+      description: 설정 → 일반 → 업데이트의 "지금 버전", 또는 설치한 MSI 이름 / Settings → General → Updates, or the MSI's file name
+      placeholder: 1.0.0-rc.1
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 버전 · Windows version
+      description: "`winver`로 볼 수 있어요. 화면 배율(DPI)이 100%가 아니면 함께 적어 주세요 / From `winver`; add the display scale if it isn't 100%"
+      placeholder: Windows 11 24H2 (26100), 150%
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: 관련된 에이전트·제공자 · Agent or provider involved
+      description: 에이전트나 탭 자동완성 제공자와 관련 있으면 이름과 버전을 적어 주세요 / If an agent or completion provider is involved, its name and version
+      placeholder: Claude Code 2.x, Codex, OpenCode + Ollama, llama.cpp + Qwen2.5-Coder 1.5B …
+  - type: textarea
+    id: what
+    attributes:
+      label: 무슨 일이 있었나요 · What happened
+      description: 기대한 것과 실제로 일어난 것 / What you expected and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 재현 단계 · Steps to reproduce
+      description: 처음부터 순서대로. 작은 시험 폴더로 재현되면 그 구조도 적어 주세요 / From the start, in order; a small sample folder helps
+      placeholder: |
+        1. 폴더를 열어요 / Open a folder
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: crash
+    attributes:
+      label: 충돌 보고서 · Crash report
+      description: |
+        Pado가 비정상 종료됐다면 다음 실행 때 "지난번에 비정상 종료됐어요" 창의 **보고서 복사**를 누르고 여기에 붙여 주세요. 창을 놓쳤다면 `%LOCALAPPDATA%\dev.pado.app\crashes`에서 가장 최근 파일을 열어 내용을 붙여요. 비밀값과 홈 폴더 경로는 가려져 있지만, 붙이기 전에 한 번 더 확인해 주세요.
+        If Pado crashed, press **Copy report** in the dialog shown at the next start and paste it here, or paste the newest file from `%LOCALAPPDATA%\dev.pado.app\crashes`. Secrets and your home folder are masked, but please check before pasting.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: 로그·스크린샷 · Logs and screenshots
+      description: 에이전트 문제라면 작업의 **원본 기록**에서 관련 줄을, 화면 문제라면 스크린샷을 붙여 주세요. 코드나 비밀값이 들어 있지 않은지 확인해 주세요 / For agent issues, the relevant lines of the task's raw log; for display issues, a screenshot. Check that no code or secrets are included.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 확인 · Checks
+      options:
+        - label: 최신 버전에서도 일어나요 / It still happens on the latest release
+        - label: 같은 문제가 이미 올라와 있지 않은지 찾아봤어요 / I searched for an existing issue

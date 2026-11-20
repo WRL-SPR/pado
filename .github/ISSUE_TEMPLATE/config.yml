@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 보안 문제 · Security vulnerability
+    url: https://github.com/WRL-SPR/pado/security/advisories/new
+    about: 보안 문제는 공개 이슈 대신 비공개로 알려 주세요 / Report security issues privately, not in a public issue
+  - name: 기능 안내 · Feature guide
+    url: https://github.com/WRL-SPR/pado/blob/main/docs/features.md
+    about: 기능별 사용법과 동작 방식 / How each feature works and how to use it
