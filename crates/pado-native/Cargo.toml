@@ -26,3 +26,7 @@ futures-channel = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+# The icon and the version shown in Explorer, built into the .exe by build.rs (MIT).
+winresource = "0.1"
