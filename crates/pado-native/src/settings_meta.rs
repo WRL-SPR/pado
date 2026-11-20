@@ -92,6 +92,7 @@ pub static SETTINGS: &[SettingMeta] = &[
     meta("test_command", Verify, "", "settings.test.label", "settings.test.write.tip", &["test", "command", "\u{D14C}\u{C2A4}\u{D2B8}", "\u{BA85}\u{B839}"]),
     meta("auto_commit", Verify, "", "settings.done.commit.label", "settings.done.commit.desc", &["commit", "git", "\u{CEE4}\u{BC0B}"]),
     meta("auto_next", Verify, "", "settings.done.next.label", "settings.done.next.desc", &["next", "auto", "\u{B2E4}\u{C74C}"]),
+    meta("compare_auto_check", Verify, "pado.compare.autoCheck", "compare.auto.setting.label", "compare.auto.setting.desc", &["compare", "candidate", "scorecard", "auto check", "\u{BE44}\u{AD50}", "\u{D6C4}\u{BCF4}", "\u{C810}\u{C218}\u{D45C}"]),
     meta("cross_review", Verify, "", "settings.done.review.label", "settings.done.review.desc", &["review", "reviewer", "cross", "\u{AD50}\u{CC28} \u{AC80}\u{D1A0}"]),
     meta("gate_ask", Verify, "", "settings.gate.label", "settings.gate.desc", &["gate", "ask", "approval", "\u{AD00}\u{BB38}", "\u{C2B9}\u{C778}"]),
     meta("gate_block", Verify, "", "settings.gate.block.label", "settings.gate.block.desc", &["gate", "block", "danger", "\u{C704}\u{D5D8}", "\u{B9C9}\u{AE30}"]),
@@ -197,6 +198,7 @@ mod tests {
         let mut kept: Vec<&str> = crate::theme::FROM_STATE.iter().map(|(_, here)| *here).filter(|k| *k != "pado.ai.tab.url").collect();
         kept.extend([s::EXCLUDE_KEY, s::DEFAULT_AGENT_KEY, s::AGENT_DEFAULTS_KEY, s::KEYMAP_KEY, s::CHAIN_KEY, s::EDIT_URL_KEY, s::EDIT_MODEL_KEY, s::STATS_KEY, "pado.ui.language", "workbench.colorTheme", "pado.setup.done", "pado.editor.lineBlame"]);
         kept.extend(s::NOTIFY_KEYS.iter().map(|(k, _)| *k));
+        kept.push(crate::workspace::compare::AUTO_CHECK_KEY);
         kept.extend(pado_core::import::EDITOR_KEYS);
         for key in kept {
             assert!(SETTINGS.iter().any(|m| m.json_key == key), "{key} is kept but not listed");

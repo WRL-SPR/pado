@@ -220,11 +220,7 @@ impl Workspace {
             let mark = self.candidate_marks.get(&row.task);
             let findings = mark.and_then(|m| m["found"].as_array()).into_iter().flatten().map(|f| scoring::Finding { level: if f[0] == true { scoring::Level::Danger } else { scoring::Level::Warn }, rule: f[1].as_str().unwrap_or("").into(), text: f[2].as_str().unwrap_or("").into() }).collect();
             // Its turn checks, oldest first: their signals and how the tests went after each.
-            let mut checks: Vec<scoring::Check> = task.and_then(|t| t["state"]["items"].as_array()).into_iter().flatten().filter(|i| i["kind"] == "check").map(|i| scoring::Check {
-                findings: i["findings"].as_array().into_iter().flatten().map(|f| scoring::Finding { level: match f["level"].as_str() { Some("danger") => scoring::Level::Danger, Some("warn") => scoring::Level::Warn, Some("ok") => scoring::Level::Ok, _ => scoring::Level::Info }, rule: f["rule"].as_str().unwrap_or("").into(), text: f["text"].as_str().unwrap_or("").into() }).collect(),
-                tests: (i["test"]["state"] == "done").then(|| scoring::TestRun { success: i["test"]["success"] == true, timed_out: i["test"]["timedOut"] == true }),
-                reviewed: i["review"]["state"] == "done",
-            }).collect();
+            let mut checks = super::compare::turn_checks(task);
             // And what its whole change holds now (the same finding counts once).
             checks.push(scoring::Check { findings, tests: None, reviewed: false });
             let tokens = task.map(|t| &t["state"]["tokens"]).filter(|t| t.is_object());
@@ -932,6 +928,7 @@ impl Workspace {
         // A candidate's run ended, or a result was brought in: its count is old.
         if std::mem::take(&mut self.candidates_stale) {
             self.count_candidates();
+            self.auto_check();
         }
         if let Some(Ok((newer, note))) = self.mcp_updates_rx.as_ref().map(|rx| rx.try_recv()) {
             self.mcp_updates_rx = None;
@@ -1166,6 +1163,10 @@ impl Workspace {
                         }
                     }
                 }
+                continue;
+            }
+            if event == "native-auto-check" {
+                self.auto_checked(&p);
                 continue;
             }
             if event == "native-turn-review" {
@@ -1590,6 +1591,7 @@ impl Workspace {
                 continue;
             };
             if event == "agent-line" {
+                self.agent_log.push(&id, p["line"].as_str().unwrap_or(""));
                 let Ok(message) = serde_json::from_str::<Value>(p["line"].as_str().unwrap_or(""))
                 else {
                     continue;

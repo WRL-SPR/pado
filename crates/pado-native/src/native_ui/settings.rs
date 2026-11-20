@@ -382,6 +382,7 @@ impl Editor {
         let gate_policy = w.gate_policy();
         let tests = w.tests.clone();
         let (commits, reviewer) = (w.board.commit, w.flow.cross_review.clone());
+        let auto_check = crate::workspace::compare::auto_check_on(&w.host.data);
         let (storage, measuring, cleaned) = (w.storage.clone().filter(|_| view == View::Settings), w.measuring, w.cleaned.clone());
         let storage_folders = w.storage_folders.clone();
         let (copy_survey, surveying, copy_note, copies_done) = (w.copy_survey.clone().filter(|_| view == View::Settings), w.surveying, w.copy_note.clone(), w.copies_done().len());
@@ -988,6 +989,14 @@ impl Editor {
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.done.review.desc"))))
                             .child(ui::segmented().children([("", i18n::t("common.off.btn")), ("claude", "Claude"), ("codex", "Codex")].into_iter().enumerate().map(|(i, (id, label))| {
                                 ui::segment(("native-reviewer", i), label, reviewer == id).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_reviewer(id, window, cx)))
+                            }))))
+                        .child(div().flex().items_center().gap(px(12.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("compare.auto.setting.label")))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("compare.auto.setting.desc"))))
+                            .child(ui::switch("native-compare-auto-switch", auto_check).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::workspace::compare::AUTO_CHECK_KEY, serde_json::json!(!auto_check)); }
+                                cx.notify();
                             })))))
                     .child(ui::section(i18n::t("settings.gate.section")))
                     .child(ui::card().gap(px(10.))

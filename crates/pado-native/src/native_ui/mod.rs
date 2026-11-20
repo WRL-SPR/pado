@@ -4,8 +4,10 @@ use crate::i18n;
 use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, McpUpdates, SkillStage, View}};
 use gpui::{div, prelude::*, px, *};
 
+pub(crate) mod agent_log;
 mod agents;
 mod board;
+mod compare;
 mod dialogs;
 mod multibuffer;
 mod onboarding;

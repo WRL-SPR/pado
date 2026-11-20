@@ -14,6 +14,7 @@ use std::{
 };
 
 mod agents;
+pub(crate) mod compare;
 // Not `board`: that name is pado-core's board, used all through.
 #[path = "board.rs"]
 mod work_board;
@@ -442,6 +443,10 @@ pub struct Workspace {
     /// What each candidate changed, as last read: {files, added, removed, found}.
     candidate_marks: HashMap<String, Value>,
     candidates_stale: bool,
+    /// The checks comparisons start by themselves (`compare`).
+    auto_checks: compare::AutoChecks,
+    /// Each task's raw agent lines, masked, for this window only.
+    pub agent_log: crate::native_ui::agent_log::RawLog,
     /// When the board's file was last looked at for another process's writes, and the time it
     /// said it was written then (`follow_board`).
     board_looked: std::time::Instant,
@@ -1116,6 +1121,8 @@ impl Workspace {
             candidate_files: HashMap::new(),
             candidate_marks: HashMap::new(),
             candidates_stale: false,
+            auto_checks: Default::default(),
+            agent_log: Default::default(),
             board_looked: std::time::Instant::now(),
             board_written: None,
             reviewing: None,
