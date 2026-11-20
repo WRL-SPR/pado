@@ -27,6 +27,7 @@ pub mod library;
 pub mod market;
 pub mod memory;
 pub mod migrate;
+pub mod net;
 pub mod places;
 pub mod proc;
 pub mod profiles;

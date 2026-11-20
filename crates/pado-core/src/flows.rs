@@ -45,6 +45,7 @@ pub fn ensure_runner(dir: &Path) -> Result<PathBuf, String> {
     let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     if !installed(dir) {
+        crate::net::allow("https://registry.npmjs.org/")?;
         if !dir.join("package.json").is_file() {
             std::fs::write(dir.join("package.json"), r#"{ "private": true, "type": "module" }"#).map_err(|e| e.to_string())?;
         }
