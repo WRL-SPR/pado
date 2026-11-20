@@ -417,6 +417,11 @@ pub fn close_all(browsers: &Browsers) {
     }
 }
 
+/// The DevTools port of a task's browser when it is open and answering; never starts one.
+pub fn port(browsers: &Browsers, space: &str) -> Option<u16> {
+    browsers.0.lock().unwrap().get(space).copied().filter(|port| answers(*port))
+}
+
 /// Which tasks have a browser open.
 pub fn open(browsers: &Browsers) -> Vec<String> {
     browsers.0.lock().unwrap().keys().cloned().collect()

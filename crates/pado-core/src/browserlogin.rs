@@ -707,10 +707,10 @@ mod pipe {
 /// A task's browser to work on: its window when it is open, otherwise its profile for a moment.
 fn task_browser(host: &dyn Host, browsers: &Browsers, space: &str) -> Result<Box<dyn Devtools>, String> {
     #[cfg(feature = "cdp")]
-    if crate::taskbrowser::open(browsers).iter().any(|s| s == space) {
-        let port = crate::taskbrowser::ensure(host, browsers, space)?;
+    if let Some(port) = crate::taskbrowser::port(browsers, space) {
         return Ok(Box::new(Socket::connect(port)?));
     }
+    #[cfg(not(feature = "cdp"))]
     let _ = browsers;
     let profile = crate::space::browser_dir(host, Some(space))?.join("profile");
     if !profile.exists() {
@@ -789,7 +789,7 @@ pub fn sweep(host: &dyn Host, browsers: &Browsers, loans: &Loans) {
     for dir in dirs.flatten() {
         let space = dir.file_name().to_string_lossy().into_owned();
         let Ok(text) = std::fs::read_to_string(dir.path().join("lent.json")) else { continue };
-        if task_id(&space).is_err() || !loans.sites(&space).is_empty() || crate::taskbrowser::open(browsers).contains(&space) {
+        if task_id(&space).is_err() || !loans.sites(&space).is_empty() || crate::taskbrowser::port(browsers, &space).is_some() {
             continue;
         }
         let sites: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
@@ -1026,6 +1026,48 @@ mod tests {
         }
         std::thread::sleep(Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole loan with real Edge: a login in the personal profile is lent to a task whose
+    /// browser window opens, is there and nowhere else, and is gone when taken back; with the
+    /// personal browser's window open, nothing is read. Opens windows, so not run by default:
+    /// `cargo test --features cdp -- --ignored real_edge_loan`.
+    #[cfg(all(windows, feature = "cdp"))]
+    #[test]
+    #[ignore]
+    fn real_edge_loan_end_to_end() {
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-browserlogin-loan-{}", std::process::id())));
+        let profile = personal_profile(&host).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        {
+            let mut edge = piped(&profile).unwrap();
+            let signed_in = [cookie("sid", "github-secret", ".github.com"), cookie("sid", "bank-secret", ".mybank.co.kr")];
+            put(&mut edge, &signed_in.iter().filter_map(Cookie::from_cdp).collect::<Vec<_>>()).unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let (browsers, loans) = (Browsers::default(), Loans::default());
+        let result = (|| -> Result<(), String> {
+            let (site, n) = lend(&host, &browsers, &loans, "loan-test", "https://github.com/login")?;
+            assert_eq!((site.as_str(), n), ("github.com", 1));
+            assert!(loans.is_lent("loan-test", "github.com") && record_file(&host, "loan-test")?.exists());
+            let mut task = Socket::connect(crate::taskbrowser::port(&browsers, "loan-test").ok_or("no task browser")?)?;
+            assert_eq!(site_cookies(&mut task, "github.com")?.len(), 1);
+            assert!(site_cookies(&mut task, "mybank.co.kr")?.is_empty(), "another site's login was copied");
+            assert_eq!(take_back(&host, &browsers, &loans, "loan-test", "github.com")?, 1);
+            assert!(site_cookies(&mut task, "github.com")?.is_empty() && !loans.is_lent("loan-test", "github.com"));
+            assert!(!record_file(&host, "loan-test")?.exists());
+            // The personal browser's window open: it is not read.
+            open_personal(&host, "")?;
+            std::thread::sleep(Duration::from_secs(3));
+            let refused = lend(&host, &browsers, &loans, "loan-test", "github.com").unwrap_err();
+            assert!(refused.contains("개인 브라우저 창을 닫고"), "{refused}");
+            Ok(())
+        })();
+        crate::taskbrowser::close(&browsers, "loan-test");
+        let _ = crate::proc::hidden_command("powershell").args(["-NoProfile", "-Command", &format!("Get-CimInstance Win32_Process -Filter \"name='msedge.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}", host.0.display())]).output();
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&host.0);
+        result.unwrap();
     }
 
     /// The gate asks on a lent site whatever the policy, every time, and only there.
