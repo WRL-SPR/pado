@@ -155,6 +155,8 @@ fn looks_secret(text: &str) -> bool {
 pub fn mask_secrets(text: &str) -> String {
     text.lines()
         .map(|line| {
+            let line = mask_shell_secrets(line);
+            let line = line.as_str();
             if !looks_secret(line) {
                 return line.to_string();
             }
@@ -174,6 +176,63 @@ pub fn mask_secrets(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Tokens of a known shape the code check doesn't know, as a terminal shows them.
+const TOKEN_PREFIXES: &[(&str, usize)] = &[("npm_", 30), ("hf_", 30), ("glpat-", 20), ("sk_live_", 16), ("sk_test_", 16), ("rk_live_", 16), ("pypi-", 40), ("xoxe-", 10)];
+
+/// Whether a word of a command line is a credential by its shape alone: a token above, or a JWT.
+fn shaped_secret(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ','| ';' | '(' | ')'));
+    let tail_ok = |rest: &str, min: usize| rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count() >= min;
+    TOKEN_PREFIXES.iter().any(|(p, min)| w.match_indices(p).any(|(at, _)| !w[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) && tail_ok(&w[at + p.len()..], *min)))
+        || w.match_indices("eyJ").any(|(at, _)| w[at..].split('.').take(3).filter(|part| part.len() >= 8).count() == 3)
+}
+
+/// What a command line gives away in its own forms, the value replaced and the name kept:
+/// `NAME=value` and `--name=value` / `--name value` for a credential's name, `Bearer value`,
+/// `https://user:password@host`, and tokens of a known shape. The code check knows what is
+/// written into code (quoted values); a shell's are mostly not quoted.
+fn mask_shell_secrets(line: &str) -> String {
+    let named = |name: &str| {
+        let name = name.trim_start_matches(['-', '"', '\'', '$']);
+        let name = name.rsplit(':').next().unwrap_or(name);
+        !name.is_empty() && crate::registry::looks_secret(&name.replace(['-', '.'], "_"))
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut hide_next = false;
+    for word in line.split(' ') {
+        if hide_next && !word.is_empty() {
+            hide_next = false;
+            if !word.starts_with('-') {
+                out.push("***".into());
+                continue;
+            }
+        }
+        let lower = word.trim_matches(['"', '\'']).to_ascii_lowercase();
+        let mut w = word.to_string();
+        if let Some((name, value)) = word.split_once('=').filter(|(_, v)| !v.trim_matches(['"', '\'']).is_empty()) {
+            if named(name) && !value.starts_with(['$', '%']) {
+                w = format!("{name}=***");
+            }
+        } else if lower == "bearer" || (word.starts_with('-') && named(word)) {
+            hide_next = true;
+        }
+        if let Some(at) = w.find("://") {
+            let rest = &w[at + 3..];
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if let Some(user_end) = rest[..end].rfind('@') {
+                if let Some(colon) = rest[..user_end].find(':') {
+                    w = format!("{}{}:***{}", &w[..at + 3], &rest[..colon], &rest[user_end..]);
+                }
+            }
+        }
+        if shaped_secret(&w) {
+            w = "***".into();
+        }
+        out.push(w);
+    }
+    out.join(" ")
 }
 
 fn ranges(lines: &[(u32, u32)]) -> String {
@@ -254,10 +313,30 @@ mod tests {
     #[test]
     fn credentials_in_terminal_output_are_masked() {
         let key = format!("ghp_{}", "a".repeat(36));
-        assert_eq!(mask_secrets(&format!("export TOKEN={key}\nok")), "export ***\nok");
+        assert_eq!(mask_secrets(&format!("export TOKEN={key}\nok")), "export TOKEN=***\nok");
         assert_eq!(mask_secrets(&format!("using {key} now")), "using *** now");
         assert_eq!(mask_secrets("password = \"hunter2hunter2hunter2\""), "***");
         assert_eq!(mask_secrets("task-list risk-based ask-first"), "task-list risk-based ask-first");
+        // A shell's own forms, unquoted.
+        let jwt = format!("eyJ{}.eyJ{}.{}", "a".repeat(20), "b".repeat(20), "c".repeat(20));
+        for (line, want) in [
+            ("export OPENAI_API_KEY=abc123def456", "export OPENAI_API_KEY=***"),
+            ("$env:GITHUB_TOKEN=\"abc123def456\"", "$env:GITHUB_TOKEN=***"),
+            ("set DB_PASSWORD=hunter2", "set DB_PASSWORD=***"),
+            ("mysql --password=hunter2 -u root", "mysql --password=*** -u root"),
+            ("gh auth login --with-token --token abc123", "gh auth login --with-token --token ***"),
+            ("curl -H \"Authorization: Bearer abc.def.ghi\" https://x", "curl -H \"Authorization: Bearer *** https://x"),
+            ("git clone https://kim:s3cret@github.com/o/r.git", "git clone https://kim:***@github.com/o/r.git"),
+            (&format!("npm config set //registry/:_authToken npm_{}", "x".repeat(36)), "npm config set //registry/:_authToken ***"),
+            (&format!("token is {jwt}"), "token is ***"),
+        ] {
+            let got = mask_secrets(line);
+            assert_eq!(got, want, "{line}");
+        }
+        // Names and paths that only look a little like one stay.
+        for line in ["cargo build --release", "invalid token provided", "Basic usage:", "PATH=C:\\bin;%PATH%", "echo $API_KEY", "git log --author=kim", "https://github.com/o/r", "export KEY_PATH=$HOME/k"] {
+            assert_eq!(mask_secrets(line), line);
+        }
         let mut ring = ActivityRing::default();
         ring.record_command(0, &format!("curl -H {key}"), Some(1), &format!("\u{1b}[31m401\u{1b}[0m for {key}"));
         let s = ring.snippets().next().unwrap();

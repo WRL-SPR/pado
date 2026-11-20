@@ -154,14 +154,21 @@ pub fn unlink_dependencies(copy: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn link(from: &Path, to: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(from, to)
 }
 
-/// A junction: unlike a symbolic link it needs no special right on Windows.
+/// A junction: unlike a symbolic link it needs no special right on Windows. cmd reads its own
+/// command line, so the paths go in quotes (where `&`, `|`, `^` are plain text), and a path with
+/// `"` or `%`, which quotes don't keep plain, is refused: a folder named `a&del …` stays a name.
 #[cfg(windows)]
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    let out = crate::proc::hidden_command("cmd").arg("/c").arg("mklink").arg("/J").arg(to).arg(from).output()?;
+pub(crate) fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+    if [&from, &to].iter().any(|p| p.contains(['"', '%', '\r', '\n'])) {
+        return Err(std::io::Error::other("이 경로에는 연결을 만들 수 없어요"));
+    }
+    let out = crate::proc::hidden_command("cmd").raw_arg(format!("/d /v:off /c mklink /J \"{to}\" \"{from}\"")).output()?;
     if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())) }
 }
 
@@ -295,6 +302,31 @@ mod tests {
         unlink_dependencies(&copy).unwrap();
         std::fs::remove_dir_all(&copy).unwrap();
         assert!(root.join("node_modules").join("dep").join("index.js").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_name_is_never_read_as_a_command() {
+        let base = std::env::temp_dir().join(format!("pado-core-space-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // cmd would run `mkdir,injected\node_modules` after `&` if the path went in unquoted.
+        let (root, copy) = (base.join("r&mkdir,injected"), base.join("copy"));
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules").join("dep.js"), "x").unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(link_dependencies(&root, &copy), ["node_modules"]);
+        assert!(copy.join("node_modules").join("dep.js").is_file());
+        assert!(!here.join("injected").exists() && !base.join("injected").exists(), "the name ran as a command");
+        // `%` is expanded by cmd even in quotes: no link, rather than another path.
+        let percent = base.join("p%PATH%");
+        std::fs::create_dir_all(percent.join("node_modules")).unwrap();
+        std::fs::create_dir_all(base.join("copy2")).unwrap();
+        if cfg!(windows) {
+            assert!(link_dependencies(&percent, &base.join("copy2")).is_empty());
+        }
+        unlink_dependencies(&copy).unwrap();
+        assert!(root.join("node_modules").join("dep.js").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

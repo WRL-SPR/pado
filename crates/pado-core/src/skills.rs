@@ -167,7 +167,29 @@ pub fn find(repo: &str, commit: &str, files: &[TreeFile], under: &str) -> Vec<Fo
 /// A path inside a skill that can be written under its folder and nowhere else. Git allows `\` and
 /// `:` in a file name; on Windows those would turn `..\..\x` into a way out.
 pub fn safe_path(rel: &str) -> bool {
-    !rel.is_empty() && !rel.contains(['\\', ':']) && rel.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+    !rel.is_empty() && !rel.contains(['\\', ':']) && rel.split('/').all(safe_part)
+}
+
+/// One part of such a path, written as it is named. Windows drops a final `.` or space
+/// (`SKILL.md.` is `SKILL.md`), and opens a device for `CON`, `NUL`, `COM1`… whatever follows.
+fn safe_part(part: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.chars().count() == 4 && stem.chars().last().is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c));
+    !part.is_empty()
+        && !part.ends_with(['.', ' '])
+        && !part.contains(['<', '>', '"', '|', '?', '*'])
+        && !part.chars().any(char::is_control)
+        && !DEVICES.contains(&stem.as_str())
+        && !numbered
+}
+
+/// The first of `paths` that names the same file as one before it on a folder that doesn't
+/// tell case apart (`skill.md` after `SKILL.md`): written there, the later would replace the
+/// one the user was shown.
+pub fn clashing<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    paths.into_iter().find(|p| !seen.insert(p.to_lowercase()))
 }
 
 /// The files to fetch for a skill (path in the repository, path in the skill), or why it can't be
@@ -181,6 +203,9 @@ pub fn plan(found: &Found, files: &[TreeFile]) -> Result<Vec<(String, String)>, 
     let unsafe_names: Vec<&str> = inside.iter().map(|f| &f.path[prefix.len()..]).filter(|p| !safe_path(p)).collect();
     if !unsafe_names.is_empty() {
         return Err(format!("가져올 수 없는 파일 이름이 있어요: {}", unsafe_names.iter().take(3).copied().collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(twin) = clashing(inside.iter().map(|f| &f.path[prefix.len()..])) {
+        return Err(format!("대소문자만 다른 같은 이름의 파일이 있어요: {twin}"));
     }
     let total: u64 = inside.iter().map(|f| f.size).sum();
     if total > MAX_TOTAL {
@@ -504,5 +529,23 @@ mod tests {
         assert_eq!(c.source, "github.com/o/r/tree/abc1234/skills/a");
         assert!(c.checks.iter().any(|k| k.level == "warn" && k.text.contains("run.sh")));
         assert!(candidate(&found[0], vec![("run.sh".into(), vec![])], None).is_err());
+    }
+
+    /// A file that Windows would write over the SKILL.md the user was shown is refused.
+    #[test]
+    fn a_file_that_would_land_on_another_is_refused() {
+        let file = |path: &str| TreeFile { path: path.into(), size: 1 };
+        let found = Found { repo: "o/r".into(), commit: "c".into(), dir: "s".into(), name: "s".into() };
+        for twin in ["s/skill.md", "s/SKILL.md.", "s/SKILL.md ", "s/Skill.MD"] {
+            assert!(plan(&found, &[file("s/SKILL.md"), file(twin)]).is_err(), "{twin}");
+        }
+        for bad in ["con", "NUL.txt", "a/aux.md", "COM1", "lpt9.log", "a?b", "a*b", "a|b", "a<b", "x\u{1}y", "dir./x"] {
+            assert!(!safe_path(bad), "{bad}");
+        }
+        for good in ["SKILL.md", "scripts/run.sh", ".hidden", "console.md", "com10.md", "a.b.c"] {
+            assert!(safe_path(good), "{good}");
+        }
+        assert_eq!(clashing(["a/X.md", "b.md", "a/x.md"]), Some("a/x.md"));
+        assert_eq!(clashing(["a.md", "b.md"]), None);
     }
 }

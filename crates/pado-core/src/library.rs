@@ -329,15 +329,21 @@ pub fn save(root: &Path, skill_roots: &[PathBuf], name: &str, skill_md: &str, fl
 /// shown the user the check and the content first.** What a procedure of that name held is kept as
 /// a version, so nothing is lost; the agents' folders get it only when it is exported.
 pub fn import(root: &Path, skill_roots: &[PathBuf], c: &crate::skills::Candidate, now_ms: u64) -> Result<usize, String> {
-    use crate::skills::{MAX_FILES, MAX_TOTAL, safe_path};
+    use crate::skills::{MAX_FILES, MAX_TOTAL, clashing, safe_path};
     let dir = proc_dir(root, &c.name)?;
     check_md(&c.skill_md)?;
     if c.files.len() > MAX_FILES || c.files.iter().map(|(_, b)| b.len() as u64).sum::<u64>() > MAX_TOTAL {
         return Err("스킬이 너무 커요".into());
     }
-    // Nothing may land outside the folder, in the version history, or on Pado's own marker.
-    if let Some((bad, _)) = c.files.iter().find(|(p, _)| !safe_path(p) || p.split('/').next() == Some(VERSIONS) || p == MARKER) {
+    // Nothing may land outside the folder, in the version history, or on Pado's own marker, by
+    // any case of their names (Windows doesn't tell `.Versions` from `.versions`), nor on another
+    // of its files: what is written is what the user was shown.
+    let pado_own = |p: &str| p.split('/').next().is_some_and(|top| top.eq_ignore_ascii_case(VERSIONS)) || p.eq_ignore_ascii_case(MARKER);
+    if let Some((bad, _)) = c.files.iter().find(|(p, _)| !safe_path(p) || pado_own(p)) {
         return Err(format!("가져올 수 없는 파일 이름이 있어요: {}", bad.chars().take(80).collect::<String>()));
+    }
+    if let Some(twin) = clashing(c.files.iter().map(|(p, _)| p.as_str())) {
+        return Err(format!("대소문자만 다른 같은 이름의 파일이 있어요: {}", twin.chars().take(80).collect::<String>()));
     }
     if !dir.join("SKILL.md").is_file() && std::fs::read_dir(root).into_iter().flatten().flatten().filter(|e| e.path().join("SKILL.md").is_file()).count() >= MAX_PROCEDURES {
         return Err(format!("라이브러리에는 {MAX_PROCEDURES}개까지 둬요. 쓰지 않는 것을 지워 주세요"));
@@ -623,6 +629,14 @@ mod tests {
         let mut history = first.clone();
         history.files.push((format!("{VERSIONS}/9/SKILL.md"), vec![]));
         assert!(import(&root, &[], &history, 7).is_err());
+        // Pado's own names in another case, and a second SKILL.md in another case that would be
+        // written over the one checked and shown.
+        for name in [".Versions/9/SKILL.md".to_string(), MARKER.to_uppercase(), "skill.md".into(), "SKILL.md.".into()] {
+            let mut twin = first.clone();
+            twin.files.push((name.clone(), b"---\nname: rev\n---\nother".to_vec()));
+            assert!(import(&root, &[], &twin, 7).is_err(), "{name}");
+        }
+        assert!(std::fs::read_to_string(root.join("rev/SKILL.md")).unwrap().contains("본문 2"));
         let mut plain = first.clone();
         plain.skill_md = "머리글 없음".into();
         assert!(import(&root, &[], &plain, 7).is_err());

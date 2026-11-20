@@ -25,6 +25,8 @@ use crate::host::Confirm;
 use crate::pty::PtyState;
 
 pub const MAX_SESSIONS: usize = 6;
+/// The most one message from a window may hold (a paste is one `write`).
+const MAX_LINE: u64 = 64 << 20;
 pub const SCROLLBACK_LINES: usize = 5_000;
 pub const SCROLLBACK_BYTES: usize = 1 << 20;
 /// How long the daemon stays with no shell before it ends itself.
@@ -264,18 +266,27 @@ impl Daemon {
             }
         });
         let mut trusted = false;
-        for line in BufReader::new(stream).lines() {
+        // Until the token is given, the line is bounded in size and time (any process may connect).
+        stream.set_read_timeout(Some(crate::gate::FIRST_LINE_TIME))?;
+        let mut input = BufReader::new(stream);
+        loop {
             // A window whose process ended mid-line (on Windows a reset, not an end) is gone too:
             // the loop ends, and what follows it still runs.
-            let Ok(line) = line else { break };
-            let Ok(req) = serde_json::from_str::<Request>(&line) else { continue };
+            let mut line = String::new();
+            let limit = if trusted { MAX_LINE } else { crate::gate::FIRST_LINE_BYTES };
+            if !matches!(crate::gate::read_line_within(&mut input, &mut line, limit), Ok(1..)) {
+                break;
+            }
+            let req = serde_json::from_str::<Request>(&line);
             // The first line must give the token; anything else and the connection ends.
             if !trusted {
-                if req.token != self.token {
+                if !req.as_ref().is_ok_and(|r| crate::gate::same_token(&r.token, &self.token)) {
                     break;
                 }
                 trusted = true;
+                input.get_ref().set_read_timeout(None)?;
             }
+            let Ok(req) = req else { continue };
             if !req.op.is_empty() {
                 self.handle(conn, req, &tx);
             }
@@ -607,6 +618,23 @@ mod tests {
         let mut line = String::new();
         // Closed without an answer.
         assert_eq!(BufReader::new(stranger).read_line(&mut line).unwrap_or(0), 0, "{line}");
+        // A first line longer than one may be before the token: not read to its end, the
+        // connection is closed (not left waiting while the daemon gathers it).
+        let long = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+        let mut writer = long.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..(2 * crate::gate::FIRST_LINE_BYTES as usize / chunk.len()) {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        long.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        match BufReader::new(long).read_line(&mut line) {
+            Ok(n) => assert_eq!(n, 0, "{line}"),
+            Err(e) => assert!(!matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "the daemon kept reading: {e}"),
+        }
         daemon.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&data);
     }
