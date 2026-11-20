@@ -1631,7 +1631,7 @@
   "update.offline": "Updates aren't checked in offline mode",
   "update.install.failed": "Couldn't start the installer: {e}",
   "update.ask.title": "Download Pado v{version}?",
-  "update.ask.detail": "{notes}\n\nSize {size} · SHA-256 {hash}…\nDownloaded from GitHub and checked against its signature and hash. Pado asks again before installing.",
+  "update.ask.detail": "Size {size} · SHA-256 {hash}…\nDownloaded from GitHub and checked against its signature and hash. Pado asks again before installing.",
   "update.ask.download.btn": "Download",
   "update.install.title": "Install Pado v{version}?",
   "update.install.detail": "Pado closes while it installs. Settings and work history (the data folder) stay as they are.",

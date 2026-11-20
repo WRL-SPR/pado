@@ -389,7 +389,7 @@ mod tests {
         let why = check(&r.source, ON, "1.0.0").unwrap_err();
         assert_eq!(why, i18n::t("update.offline"));
         let found: Manifest = serde_json::from_value(serde_json::json!({"version": "9.0.0", "msi_url": format!("{}/releases/download/v9.0.0/Pado-9.0.0-x64.msi", r.source.base.replace("127.0.0.1", "127.0.0.2")), "sha256": "ab".repeat(32), "size": 10})).unwrap();
-        let source = Source { hosts: vec!["127.0.0.2".into()], ..r.source.clone() };
+        let source = Source { hosts: vec!["127.0.0.2".into()], base: r.source.base.replace("127.0.0.1", "127.0.0.2"), ..r.source.clone() };
         assert!(download(&source, &found, &temp("offline")).unwrap_err().contains("오프라인 모드라"));
         assert_eq!(r.count.load(Ordering::SeqCst), 0);
         pado_core::net::set(false, &[]);

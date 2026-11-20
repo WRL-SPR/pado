@@ -227,9 +227,12 @@ impl Source {
         Ok(manifest)
     }
 
-    /// Whether the MSI a manifest names may be fetched: from a trusted host, within [`MSI_MAX`].
+    /// Whether the MSI a manifest names may be fetched: one of this repository's release files,
+    /// on a trusted host, within [`MSI_MAX`].
     pub fn msi_ok(&self, manifest: &Manifest) -> Result<(), String> {
-        if !self.url_ok(&manifest.msi_url) || manifest.size > MSI_MAX {
+        // This repository's own release downloads, not merely a GitHub address.
+        let own = manifest.msi_url.starts_with(&format!("{}/releases/download/", self.base)) && !manifest.msi_url.contains("/../");
+        if !own || !self.url_ok(&manifest.msi_url) || manifest.size > MSI_MAX {
             return Err("업데이트 파일 주소가 GitHub이 아니에요".into());
         }
         Ok(())
@@ -321,7 +324,7 @@ mod tests {
         // No key in the build: nothing is trusted.
         assert!(source("").verify(&json, &sign(&sk, &json)).unwrap_err().contains("키가 없어요"));
         // Signed, but pointing elsewhere or unsound.
-        for (version, url) in [("1.0.1", "http://github.com/x.msi"), ("1.0.1", "https://evil.com/x.msi"), ("1.0.1", "https://github.com.evil.com/x.msi"), ("one", "https://github.com/x.msi")] {
+        for (version, url) in [("1.0.1", "http://github.com/x.msi"), ("1.0.1", "https://evil.com/x.msi"), ("1.0.1", "https://github.com.evil.com/x.msi"), ("1.0.1", "https://github.com/someone/else/releases/download/v1/x.msi"), ("1.0.1", "https://github.com/WRL-SPR/pado/releases/download/../../../x/y.msi"), ("one", "https://github.com/x.msi")] {
             let json = manifest_json(version, url);
             assert!(src.verify(&json, &sign(&sk, &json)).is_err(), "{version} {url}");
         }
@@ -329,6 +332,18 @@ mod tests {
         assert!(src.verify(&big, &sign(&sk, &big)).is_err());
         let short = serde_json::json!({"version": "1.0.1", "msi_url": "https://github.com/x.msi", "sha256": "abc", "size": 10}).to_string().into_bytes();
         assert!(src.verify(&short, &sign(&sk, &short)).is_err());
+    }
+
+    /// What release.yml publishes: latest.json as its PowerShell writes it, signed by the
+    /// minisign tool itself (0.12) with a key made for this test.
+    #[test]
+    fn a_manifest_signed_by_the_minisign_tool_is_taken() {
+        let src = source("RWR56mj9XB5aHbCot1cSNOqMxagWzDGHt3JMqMGfbsvWyYgw9P3aGyf7");
+        let json = r#"{"version":"9.9.9","pub_date":"2026-11-20T01:27:01Z","notes_ko":"- 고침 하나","notes_en":"- 고침 하나","msi_url":"https://github.com/WRL-SPR/pado/releases/download/v9.9.9/Pado-9.9.9-x64.msi","sha256":"a48742653620d8aeee06f9aef53889980ead41a44aeb11c5b0996dfc4fbc127b","size":200}"#;
+        let signature = "untrusted comment: signature from minisign secret key\nRUR56mj9XB5aHY6bgDtD39Dkx8mx7GAqJj+qBDJ/NeUnS3DyJwSk6/x3k5klbV7VZHuCr/Flzz4HJAMXGp8wWzg97Tqg9weXlgA=\ntrusted comment: pado 9.9.9\nv5STQhSh+2kzc3aJfLW6vl/2RlCbc4gi1st6ODX7SohbJp131JXXDY6Hz8Ag6KN6ALXE+vMNTZ6oeXSYU7OuDA==\n";
+        let m = src.verify(json.as_bytes(), signature).unwrap();
+        assert_eq!((m.version.as_str(), m.size, m.notes_ko.as_str()), ("9.9.9", 200, "- 고침 하나"));
+        assert!(src.verify(json.replace("9.9.9", "9.9.10").as_bytes(), signature).is_err());
     }
 
     #[test]

@@ -1631,7 +1631,7 @@
   "update.offline": "오프라인 모드에서는 업데이트를 확인하지 않아요",
   "update.install.failed": "설치 프로그램을 시작하지 못했어요: {e}",
   "update.ask.title": "Pado v{version}을 받을까요?",
-  "update.ask.detail": "{notes}\n\n크기 {size} · SHA-256 {hash}…\nGitHub에서 받아 서명과 해시를 확인해요. 설치는 한 번 더 물어봐요.",
+  "update.ask.detail": "크기 {size} · SHA-256 {hash}…\nGitHub에서 받아 서명과 해시를 확인해요. 설치는 한 번 더 물어봐요.",
   "update.ask.download.btn": "받기",
   "update.install.title": "Pado v{version}을 설치할까요?",
   "update.install.detail": "설치하는 동안 Pado가 닫혀요. 설정과 작업 기록(데이터 폴더)은 그대로예요.",

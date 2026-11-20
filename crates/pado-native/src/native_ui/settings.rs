@@ -81,7 +81,8 @@ impl Editor {
         let Some(w) = self.workspace.as_ref() else { return };
         match w.update.state.clone() {
             UpdateState::Available(m) => {
-                let detail = i18n::tr!("update.ask.detail", notes = Updater::notes(&m), size = i18n::fmt::bytes(m.size), hash = m.short_hash());
+                let mut detail = i18n::tr!("update.ask.detail", size = i18n::fmt::bytes(m.size), hash = m.short_hash());
+                if !Updater::notes(&m).is_empty() { detail = format!("{}\n\n{detail}", Updater::notes(&m)); }
                 let answer = ui::ask(window, PromptLevel::Info, &i18n::tr!("update.ask.title", version = m.version), Some(&detail), &[i18n::t("update.ask.download.btn"), i18n::t("common.cancel")], cx);
                 cx.spawn(async move |this, cx| {
                     if answer.await == Ok(0) {
