@@ -12,6 +12,7 @@ mod ai;
 mod finder;
 mod search;
 mod skillfetch;
+mod vsixfetch;
 mod git_info;
 mod md;
 mod workspace;

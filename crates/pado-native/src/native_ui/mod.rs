@@ -7,6 +7,7 @@ use gpui::{div, prelude::*, px, *};
 mod agents;
 mod board;
 mod dialogs;
+mod imports;
 mod multibuffer;
 mod onboarding;
 mod rail;
@@ -576,6 +577,7 @@ impl Editor {
                                         View::Settings if ai_field == Some("fim") => i18n::t("ui.placeholder.ai_fim").to_string(),
                                         View::Settings if ai_field == Some("edit") => i18n::t("ui.placeholder.ai_edit").to_string(),
                                         View::Settings if ai_field == Some("model") => i18n::t("ui.placeholder.ai_model").to_string(),
+                                        View::Settings if ai_field == Some(crate::workspace::imports::VSX_FIELD) => i18n::t("ui.placeholder.vsx").to_string(),
                                         View::Settings => i18n::t("ui.placeholder.test_command").to_string(),
                                         View::Agents if adding_agent && draft_parts.is_empty() => i18n::t("ui.placeholder.agent_name").to_string(),
                                         View::Agents if adding_agent => i18n::t("ui.placeholder.agent_command").to_string(),
