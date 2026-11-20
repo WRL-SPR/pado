@@ -206,12 +206,9 @@ impl Index {
                 // The import names a place the index can't follow (`crate::Name`, a re-export): a
                 // name defined in exactly one file of the language is that one.
                 let same: Vec<(u32, u32)> = self
-                    .names
-                    .get(&imp.name)
+                    .named(&imp.name)
                     .into_iter()
-                    .flatten()
                     .filter(|(f, s)| self.files[*f as usize].as_ref().is_some_and(|g| g.path != file.path && Lang::of(&g.path).map(family) == Some(family(lang)) && g.symbols[*s as usize].parent.is_none()))
-                    .copied()
                     .collect();
                 if same.len() == 1 {
                     found = same;
@@ -237,12 +234,9 @@ impl Index {
                     continue;
                 }
                 let defined: Vec<(u32, u32)> = self
-                    .names
-                    .get(id)
+                    .named(id)
                     .into_iter()
-                    .flatten()
                     .filter(|(f, s)| self.files[*f as usize].as_ref().is_some_and(|g| Lang::of(&g.path).map(family) == Some(family(lang)) && g.symbols[*s as usize].parent.is_none() && g.symbols[*s as usize].kind != "const"))
-                    .copied()
                     .collect();
                 // Defined here too: this file means its own.
                 if defined.len() == 1 && self.files[defined[0].0 as usize].as_ref().is_some_and(|g| g.path != file.path) {
