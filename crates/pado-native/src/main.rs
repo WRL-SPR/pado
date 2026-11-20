@@ -1609,6 +1609,36 @@ impl Editor {
                 text => {
                     if let Some(text) = text.strip_prefix("type:") {
                         self.insert(text, cx);
+                    } else if let Some(query) = text.strip_prefix("find-folder:") {
+                        // Searches the whole folder as Ctrl+Shift+F would, and once the results are
+                        // in says how long that took (from the box opening, its wait for typing
+                        // to stop included) on stderr, for measuring.
+                        self.last_find = query.to_string();
+                        self.open_text_search(true, window, cx);
+                        // Asked now, so the box is not taken for done before it has looked.
+                        if let Some(content) = self.finder.as_mut().and_then(|f| f.content.as_mut()) {
+                            content.query(query);
+                        }
+                        let began = std::time::Instant::now();
+                        cx.spawn_in(window, async move |this, cx| {
+                            for _ in 0..2400 {
+                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                let done = this.update(cx, |ed, _| {
+                                    let content = ed.finder.as_ref()?.content.as_ref()?;
+                                    (!content.waiting()).then(|| (content.results.hits.len(), content.results.skipped, content.results.limited))
+                                });
+                                match done {
+                                    Ok(Some((hits, skipped, limited))) => {
+                                        eprintln!("[pado-native] find-folder: {}ms, {hits} hits, {skipped} skipped, limited={limited}", began.elapsed().as_millis());
+                                        return;
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => return,
+                                }
+                            }
+                            eprintln!("[pado-native] find-folder: no results after a minute");
+                        })
+                        .detach();
                     }
                 }
             }

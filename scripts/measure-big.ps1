@@ -1,9 +1,9 @@
 # Measures the native app on a big folder against the roadmap's lightness numbers, and keeps it
 # open for a long while to see whether its memory grows.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\measure-big.ps1 -Exe <pado-native.exe> -Folder <big folder> -Data <data folder> [-Open <file in it>] [-Names a,b,c] [-Minutes 120] [-Out <csv>]
+#   powershell -ExecutionPolicy Bypass -File scripts\measure-big.ps1 -Exe <pado-native.exe> -Folder <big folder> -Data <data folder> [-Open <file in it>] [-Names a,b,c] [-Texts a,b] [-Minutes 120] [-Out <csv>]
 #
-# Three parts, each only when asked by its switch (all three when none is given):
+# Four parts, each only when asked by its switch (all four when none is given):
 #   -Start  the window on the folder: how long until it appears, and the private memory over the
 #           first -Watch seconds (its peak and where it settles).
 #   -Index  the folder's index as the app's own chart server (`--mcp-chart`) builds it: how long the
@@ -13,6 +13,8 @@
 #           in the folder is rewritten every -Every seconds (what an agent at work does: the window
 #           and the index watch it) and the open file is touched each minute; the memory of both is
 #           written to -Out every minute.
+#   -Search the window's search of the whole folder (Ctrl+Shift+F) for each of -Texts: how long
+#           until its results are in, as the window itself says it (the `find-folder:` test step).
 #
 # -Data is used as LOCALAPPDATA for the app, so the measurement does not touch your own Pado data.
 # The soak writes into `<Folder>\pado-soak` and puts back the open file as it was: give it a
@@ -23,6 +25,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Data,
   [string]$Open = '',
   [string]$Names = 'main,init,probe',
+  [string]$Texts = 'kmalloc,probe',
   [int]$Runs = 3,
   [int]$Watch = 30,
   [int]$Minutes = 120,
@@ -30,9 +33,10 @@ param(
   [string]$Out = '',
   [switch]$Start,
   [switch]$Index,
-  [switch]$Soak
+  [switch]$Soak,
+  [switch]$Search
 )
-if (-not ($Start -or $Index -or $Soak)) { $Start = $true; $Index = $true; $Soak = $true }
+if (-not ($Start -or $Index -or $Soak -or $Search)) { $Start = $true; $Index = $true; $Soak = $true; $Search = $true }
 # A list does not survive `-File`: the names come comma-separated.
 $Look = @($Names -split "[, ]" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 Add-Type 'using System;using System.Runtime.InteropServices;public class PadoMeasureBig{[DllImport("user32.dll",EntryPoint="PostMessageW")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}'
@@ -124,6 +128,32 @@ if ($Index) {
   }
   $chart.StandardInput.Close()
   if (-not $chart.WaitForExit(10000)) { $chart.Kill() }
+}
+
+if ($Search) {
+  "-- search --"
+  foreach ($text in @($Texts -split "[, ]" | Where-Object { $_ })) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    $info.Arguments = "`"$Folder`""
+    $info.UseShellExecute = $false
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables["LOCALAPPDATA"] = $Data
+    $info.EnvironmentVariables["PADO_TEST_STEPS"] = "find-folder:$text"
+    $p = [System.Diagnostics.Process]::Start($info)
+    $said = ''
+    $read = $p.StandardError.ReadLineAsync()
+    $until = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $until) {
+      if ($read.Wait(500)) {
+        if ($null -eq $read.Result) { break }
+        if ($read.Result -match 'find-folder: (.*)') { $said = $Matches[1]; break }
+        $read = $p.StandardError.ReadLineAsync()
+      }
+    }
+    "search ${text}: $(if ($said) { $said } else { 'no answer in 90s' }); private $(Private $p)MB"
+    Close-Window $p
+  }
 }
 
 if ($Soak) {
