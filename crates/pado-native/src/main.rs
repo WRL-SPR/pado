@@ -21,6 +21,7 @@ mod chartview;
 mod terminal;
 mod theme;
 mod settings_meta;
+mod snippets;
 mod ui;
 
 use std::io::{BufReader, BufWriter};
@@ -48,7 +49,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack,
     ]
 );
 
@@ -136,6 +137,8 @@ struct Editor {
     history_patch: Option<String>,
     patch_job: Option<(PathBuf, Receiver<Result<String, String>>)>,
     suggestion: Option<ai::Suggestion>,
+    /// The snippet being filled in (`snippets`), with Tab going from place to place.
+    snippet: Option<snippets::Active>,
     ai_job: Option<Receiver<Result<ai::Suggestion, String>>>,
     ai_epoch: u64,
     ai_changed: Instant,
@@ -299,6 +302,7 @@ impl Editor {
             history_patch: None,
             patch_job: None,
             suggestion: None,
+            snippet: None,
             ai_job: None,
             ai_epoch: 0,
             ai_changed: Instant::now(),
@@ -933,6 +937,7 @@ impl Editor {
     /// The text changed: the syntax tree is told where, and a cursor goes to the end of each place.
     fn settle(&mut self, done: Done, main: usize, cx: &mut Context<Self>) {
         self.invalidate_ai();
+        self.snippet_edited(&done);
         if self.text().len_bytes() > ASYNC_SYNTAX_BYTES { self.syntax = None; }
         if let Some(syntax) = &mut self.syntax {
             syntax.edited_many(&done.edits, self.buffer.text());
@@ -1416,10 +1421,11 @@ impl Editor {
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) { self.insert("\n",cx); }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.as_ref().is_some_and(|w| w.typing) { return; }
-        if self.accept_suggestion(cx) { return; }
-        let prefs = theme::editor_prefs();
-        let indent = if prefs.insert_spaces { " ".repeat(prefs.tab_size as usize) } else { "\t".to_string() };
-        self.insert(&indent, cx);
+        // A suggestion, a snippet's next place, a snippet's prefix, else indentation.
+        self.snippet_tab(cx);
+    }
+    fn snippet_back_action(&mut self, _: &SnippetBack, _: &mut Window, cx: &mut Context<Self>) {
+        self.snippet_back(cx);
     }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, false); return cx.notify(); }
@@ -1579,6 +1585,9 @@ impl Editor {
             self.ai_longer_job = None;
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
             self.note = i18n::t("editor.ai.cancelled").into(); return cx.notify();
+        }
+        if self.snippet_end() {
+            return cx.notify();
         }
         if !self.more.is_empty() {
             self.more.clear();
@@ -2866,6 +2875,7 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::rename_file))
                     .on_action(cx.listener(Self::delete_file))
                     .on_action(cx.listener(Self::tab))
+                    .on_action(cx.listener(Self::snippet_back_action))
                     .on_action(cx.listener(Self::left))
                     .on_action(cx.listener(Self::right))
                     .on_action(cx.listener(Self::up))
@@ -3034,6 +3044,7 @@ fn main() {
             KeyBinding::new("enter", Enter, Some("Editor")),
             KeyBinding::new("shift-enter", Newline, Some("Editor")),
             KeyBinding::new("tab", Tab, Some("Editor")),
+            KeyBinding::new("shift-tab", SnippetBack, Some("Editor")),
             KeyBinding::new("left", Left, Some("Editor")),
             KeyBinding::new("right", Right, Some("Editor")),
             KeyBinding::new("up", Up, Some("Editor")),
