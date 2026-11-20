@@ -1,0 +1,130 @@
+# A version tag (v1.0.0, v1.0.0-rc.1): the tests, the MSI, and a draft GitHub Release holding it.
+# Someone publishes the draft by hand. A tag with a pre-release part makes a pre-release.
+#
+# Signing goes through SignPath, and only when its secrets are set: pado.exe before it goes into
+# the MSI, then the MSI. Without them the MSI is built and released unsigned. The SignPath
+# project's default artifact configuration must take a zip holding pado.exe and a zip holding the
+# MSI.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  # A run by hand builds and keeps the MSI as an artifact, without a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}\target
+  WIX_VERSION: 5.0.2
+
+jobs:
+  msi:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      # SignPath reads which run made the artifacts it signs.
+      actions: read
+    env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') { throw 'no version in Cargo.toml' }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "the tag $env:GITHUB_REF_NAME is not v$version, the workspace's version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
+      - name: Toolchain
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --workspace
+      - name: Build
+        run: cargo +stable-x86_64-pc-windows-msvc build --release -p pado-native
+      - name: Stage pado.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item target\release\pado-native.exe stage\pado.exe
+
+      - name: Upload pado.exe for signing
+        id: exe-unsigned
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pado-exe-unsigned
+          path: stage/pado.exe
+      - name: Sign pado.exe
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.exe-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage
+
+      - name: WiX
+        run: dotnet tool install --global wix --version ${{ env.WIX_VERSION }}
+      - name: MSI
+        shell: pwsh
+        run: ./installer/build.ps1 -Exe stage/pado.exe -Out dist
+
+      - name: Upload the MSI for signing
+        id: msi-unsigned
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pado-msi-unsigned
+          path: dist/*.msi
+      - name: Sign the MSI
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.msi-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.msi | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pado-${{ steps.version.outputs.version }}-x64
+          path: |
+            dist/*.msi
+            dist/SHA256SUMS.txt
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          files: |
+            dist/*.msi
+            dist/SHA256SUMS.txt
