@@ -61,6 +61,16 @@
       <Environment Id="UserPathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
     </Component>
 
+    <!-- Kept terminals (pado.terminal.keepAlive) run in a pado.exe started with the pty-daemon flag,
+         with no window, so nothing asks the user to close it and the file stays in use. Before
+         this version's files go, by removal or by a newer version replacing it, the installed
+         program ends that daemon and its shells (the pty-daemon-stop flag, which waits for it).
+         A version from before this step cannot be asked: its upgrade or removal does not run it. -->
+    <CustomAction Id="StopKeptTerminals" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]pado.exe&quot; --pty-daemon-stop" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="StopKeptTerminals" Before="InstallValidate" Condition="Installed AND REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
     <!-- Explorer's right-click menu only: no file type is taken from the editor the user has. -->
     <Component Id="OpenWith" Directory="INSTALLFOLDER">
       <RegistryValue Root="HKCU" Key="Software\Pado\Installer" Name="OpenWith" Type="integer" Value="1" KeyPath="yes" />

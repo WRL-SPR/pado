@@ -9,14 +9,14 @@
 //! and ends itself once it has had no shell for its idle time ([`IDLE`] by default).
 //!
 //! One JSON line per message. A client sends `{"op": …}`: `spawn`, `attach`, `detach`, `write`,
-//! `resize`, `kill`, `kill_all`, `list`; the daemon sends `{"ev": …}`: `output` (on `attach`, first
+//! `resize`, `kill`, `kill_all`, `list`, `quit`; the daemon sends `{"ev": …}`: `output` (on `attach`, first
 //! everything kept, then what comes), `exit`, `list`, `error`.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,8 @@ struct Shared {
     sessions: Mutex<HashMap<String, Held>>,
     /// When the last shell ended (or the daemon started), while there is none.
     empty_since: Mutex<Option<Instant>>,
+    /// Asked to end now (`quit`), as when the program is about to be removed or replaced.
+    quit: AtomicBool,
 }
 
 /// What the shells' reader threads report to: kept in the scrollback and sent to who is attached.
@@ -208,7 +210,7 @@ impl Daemon {
         let error = |msg: String| {
             let _ = out.send(serde_json::json!({ "ev": "error", "id": req.id, "message": msg }).to_string());
         };
-        if req.op != "list" && req.op != "kill_all" && !valid_id(&req.id) {
+        if !matches!(req.op.as_str(), "list" | "kill_all" | "quit") && !valid_id(&req.id) {
             return error("잘못된 터미널 id예요".into());
         }
         let size = |n: u16, d: u16| if n == 0 { d } else { n.min(1000) };
@@ -262,10 +264,13 @@ impl Daemon {
                 }
             }
             "kill" => crate::pty::kill(&self.pty, &req.id),
-            "kill_all" => {
+            "kill_all" | "quit" => {
                 let ids: Vec<String> = shared.sessions.lock().unwrap().keys().cloned().collect();
                 for id in ids {
                     crate::pty::kill(&self.pty, &id);
+                }
+                if req.op == "quit" {
+                    shared.quit.store(true, Ordering::Relaxed);
                 }
             }
             "list" => {
@@ -370,6 +375,9 @@ pub fn run(data: &Path, idle: Duration) -> Result<(), String> {
     });
     loop {
         std::thread::sleep(Duration::from_millis(200).min(idle));
+        if shared.quit.load(Ordering::Relaxed) {
+            break;
+        }
         let since = *shared.empty_since.lock().unwrap();
         if since.is_some_and(|t| t.elapsed() >= idle) && shared.sessions.lock().unwrap().is_empty() {
             break;
@@ -393,6 +401,62 @@ pub fn server_main(data: &Path) -> i32 {
         }
     }
 }
+
+/// `pado --pty-daemon-stop`: ends the daemon for the data folder `data`, if one runs. The
+/// installer runs it before it removes or replaces the program the daemon runs from.
+pub fn stop_main(data: &Path) -> i32 {
+    match stop(data, Duration::from_secs(10)) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("pado pty daemon: {e}");
+            1
+        }
+    }
+}
+
+/// Asks the daemon for data folder `data` to end its shells and itself, and waits up to `wait`
+/// for it to be gone. One from before `quit` only ends its shells, and would stay its idle time:
+/// past `wait` its process is ended. True when one ran.
+pub fn stop(data: &Path, wait: Duration) -> Result<bool, String> {
+    let Ok(text) = std::fs::read_to_string(way_in_file(data)) else { return Ok(false) };
+    let way: WayIn = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    // Only one that answers with the token: the file may be left from one that is gone.
+    let Ok(mut client) = Client::connect(data) else { return Ok(false) };
+    client.quit()?;
+    client.kill_all()?;
+    let end = Instant::now() + wait;
+    let ours = || std::fs::read_to_string(way_in_file(data)).ok().and_then(|t| serde_json::from_str::<WayIn>(&t).ok()).is_some_and(|w| w.port == way.port);
+    while ours() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A daemon run inside this process (the tests) has no process of its own to wait for.
+    if way.pid != std::process::id() {
+        end_process(way.pid, end.saturating_duration_since(Instant::now()));
+    }
+    Ok(true)
+}
+
+/// Waits up to `wait` for process `pid` to end, then ends it.
+#[cfg(windows)]
+fn end_process(pid: u32, wait: Duration) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+    // SAFETY: a handle opened here, used and closed here; a null one (the process is gone) is not used.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+        if process.is_null() {
+            return;
+        }
+        if WaitForSingleObject(process, wait.as_millis().min(u32::MAX as u128) as u32) != WAIT_OBJECT_0 {
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, 5_000);
+        }
+        CloseHandle(process);
+    }
+}
+
+#[cfg(not(windows))]
+fn end_process(_pid: u32, _wait: Duration) {}
 
 /// What the daemon sends a window.
 #[derive(Clone, Debug, PartialEq)]
@@ -470,6 +534,10 @@ impl Client {
     /// Ends every shell the daemon keeps (the settings' "백그라운드 터미널 모두 종료").
     pub fn kill_all(&mut self) -> Result<(), String> {
         self.send(serde_json::json!({ "op": "kill_all" }))
+    }
+    /// Ends every shell and then the daemon itself ([`stop`]).
+    pub fn quit(&mut self) -> Result<(), String> {
+        self.send(serde_json::json!({ "op": "quit" }))
     }
     /// Asks for the shells kept; the answer comes as [`Event::List`].
     pub fn list(&mut self) -> Result<(), String> {
@@ -571,6 +639,36 @@ mod tests {
         daemon.join().unwrap().unwrap();
         assert!(!way_in_file(&data).exists());
         assert!(Client::connect(&data).is_err());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn stop_ends_the_shells_and_the_daemon_at_once() {
+        let data = std::env::temp_dir().join(format!("pado-pty-daemon-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(!stop(&data, Duration::from_secs(1)).unwrap(), "none runs");
+        let d = data.clone();
+        // An idle time far longer than the test: only `quit` can end it.
+        let daemon = std::thread::spawn(move || run(&d, Duration::from_secs(600)));
+        let mut first = None;
+        for _ in 0..100 {
+            if let Ok(c) = Client::connect(&data) {
+                first = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut c = first.expect("the daemon listens");
+        let shell = if cfg!(windows) { Some("cmd") } else { None };
+        c.spawn("stop-1", Some(&data.to_string_lossy()), Some("echo stop-marker"), shell, "t", 80, 24).unwrap();
+        let mut seen = String::new();
+        wait(&mut c, &mut seen, |_, s| s.contains("stop-marker"));
+        let started = Instant::now();
+        assert!(stop(&data, Duration::from_secs(10)).unwrap());
+        assert_eq!(wait(&mut c, &mut seen, |e, _| matches!(e, Event::Exit { .. })), Event::Exit { id: "stop-1".into() });
+        daemon.join().unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited for its idle time");
+        assert!(!way_in_file(&data).exists() && Client::connect(&data).is_err());
         let _ = std::fs::remove_dir_all(&data);
     }
 
