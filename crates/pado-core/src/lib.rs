@@ -49,6 +49,8 @@ pub mod turnfiles;
 #[cfg(feature = "update")]
 pub mod updater;
 pub mod url;
+#[cfg(feature = "vsix")]
+pub mod vsix;
 pub mod worktree;
 
 pub use host::{Confirm, DirHost, Host};

@@ -21,6 +21,9 @@ sha2 = { version = "0.10", optional = true }
 # Pado's own updates: a release's manifest checked against its minisign signature (MIT, no
 # dependencies of its own).
 minisign-verify = { version = "0.3", optional = true }
+# Unpacking the JSON files of a VSIX in memory (vsix.rs). Already in the tree through gpui and
+# flate2 (MIT/Apache-2.0/Zlib).
+miniz_oxide = { version = "0.8", optional = true }
 
 [features]
 default = ["update"]
@@ -28,6 +31,7 @@ cdp = ["dep:tungstenite"]
 desktop-install = ["dep:sha2"]
 lsp-install = ["dep:sha2"]
 update = ["dep:minisign-verify", "dep:sha2"]
+vsix = ["dep:sha2", "dep:miniz_oxide"]
 
 [dev-dependencies]
 # Signs the tests' own manifests with a key made for each test (MIT).

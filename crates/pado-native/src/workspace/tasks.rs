@@ -928,6 +928,7 @@ impl Workspace {
         }
         let mut changed = self.follow_board();
         changed |= self.login_poll();
+        changed |= self.poll_imports();
         // A candidate's run ended, or a result was brought in: its count is old.
         if std::mem::take(&mut self.candidates_stale) {
             self.count_candidates();

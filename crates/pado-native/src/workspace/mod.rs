@@ -24,6 +24,7 @@ pub(crate) mod lsp_servers;
 mod review;
 pub(crate) mod settings;
 pub(crate) mod onboarding;
+pub(crate) mod imports;
 mod tasks;
 pub(crate) mod updater;
 
@@ -604,6 +605,8 @@ pub struct Workspace {
     pub flow: board::Flow,
     pub chart: Value,
     pub error: String,
+    /// Themes and snippets taken from VS Code extensions (settings).
+    pub imports: imports::Imports,
     pub pending: Option<Value>,
     pub review: String,
     /// The changed files of the selected task's last turn, as last read.
@@ -1082,6 +1085,7 @@ impl Workspace {
             flow: board::Flow::default(),
             chart: Value::Null,
             error: String::new(),
+            imports: Default::default(),
             pending: None,
             review: String::new(),
             review_files: vec![],

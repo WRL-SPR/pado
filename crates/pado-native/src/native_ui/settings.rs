@@ -155,6 +155,9 @@ impl Editor {
         if self.workspace.as_ref().is_some_and(|w| w.view == View::Agents) {
             return self.mcp_submit(window, cx);
         }
+        if self.vsx_submit(cx) {
+            return true;
+        }
         let Some(w) = self.workspace.as_mut() else { return false };
         if w.view != View::Settings || !w.typing {
             return false;
@@ -585,6 +588,8 @@ impl Editor {
                                 }
                             })))))
                     .child(self.lsp_servers_section(cx))
+                    .child(ui::section(i18n::t("settings.themes.snippets.section")))
+                    .child(self.snippets_row(cx))
                     .child(div().flex().justify_end()
                         .child(ui::ghost("native-editor-prefs-reset", i18n::t("settings.editor.reset.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             update(this, theme::EditorPrefs::DEFAULT, cx);
@@ -598,7 +603,7 @@ impl Editor {
                                 .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.look.theme.label")))
                                 .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.look.theme.desc"))))
                             .child(ui::segmented()
-                                .child(ui::segment("native-theme-ink", "Pado Ink", !paper && !theme::follows_system()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                .child(ui::segment("native-theme-ink", "Pado Ink", !paper && !theme::follows_system() && theme::imported().is_none()).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                     if let Some(w) = this.workspace.as_mut() {
                                         if let Err(e) = theme::set(&w.host.data, false) {
                                             w.error = e;
@@ -639,6 +644,7 @@ impl Editor {
                                 }
                                 cx.notify();
                             })))))))
+                    .child(self.imports_section(cx))
                     // Badges in the window; Pado shows no system notifications.
                     .child(ui::section(i18n::t("settings.notify.section")))
                     .child(ui::card().gap(px(10.)).children(crate::workspace::settings::NOTIFY_KEYS.into_iter().enumerate().map(|(i, (key, _))| {

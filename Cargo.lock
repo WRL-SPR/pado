@@ -3867,6 +3867,7 @@ dependencies = [
  "keyring",
  "minisign",
  "minisign-verify",
+ "miniz_oxide 0.8.9",
  "pado-board",
  "portable-pty",
  "regex",
