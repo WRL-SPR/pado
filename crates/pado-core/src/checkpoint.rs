@@ -20,6 +20,18 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// Big generated folders that would make every snapshot slow; projects usually ignore them too.
 const EXCLUDE: &str = "node_modules/\ntarget/\ndist/\nbuild/\n.next/\n.venv/\nvenv/\n__pycache__/\n.gradle/\n.idea/\n*.log\n";
 
+/// Whether a path (relative, forward or back slashes) is one [`EXCLUDE`] leaves out of every
+/// snapshot, so other counts of a folder's changes can leave it out the same way.
+pub fn excluded(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    EXCLUDE.lines().any(|rule| match (rule.strip_suffix('/'), rule.strip_prefix('*')) {
+        // A folder: any folder on the way down by that name.
+        (Some(dir), _) => parts.iter().rev().skip(1).any(|p| *p == dir),
+        (None, Some(ending)) => parts.last().is_some_and(|name| name.ends_with(ending)),
+        _ => parts.last() == Some(&rule),
+    })
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 pub struct FileChange {
     /// Relative to the folder, with forward slashes.
@@ -217,6 +229,19 @@ pub fn restore_file(host: &dyn Host, root: &str, tree: &str, rel: &str) -> Resul
 mod tests {
     use super::*;
     use crate::DirHost;
+
+    /// The generated files a snapshot leaves out are told by the same rule elsewhere.
+    #[test]
+    fn generated_files_are_told_by_the_snapshot_rule() {
+        assert!(excluded("src/__pycache__/calc.cpython-312.pyc"));
+        assert!(excluded("node_modules\\a\\index.js"));
+        assert!(excluded("web/build/app.js"));
+        assert!(excluded("run.log"));
+        assert!(!excluded("src/calc.py"));
+        assert!(!excluded("build.rs"));
+        assert!(!excluded("src/build"));
+        assert!(!excluded("logs/today.txt"));
+    }
 
     /// What a turn changed is told from what changed after it, and only the turn's files go back.
     #[test]

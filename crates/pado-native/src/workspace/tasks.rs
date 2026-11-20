@@ -186,7 +186,8 @@ impl Workspace {
         let host = self.host.clone();
         std::thread::spawn(move || {
             let rows: Vec<Value> = copies.into_iter().map(|(task, path, cwd, snapshot)| {
-                let waiting = pado_core::worktree::unapplied(&path).ok().map(|files| files.len());
+                // Counted by the snapshot's rule, as the scorecard counts: not `__pycache__` and the like.
+                let waiting = pado_core::worktree::unapplied(&path).ok().map(|files| files.iter().filter(|f| !pado_core::checkpoint::excluded(f)).count());
                 // What it changed since it began: how much, and what in it deserves a second look.
                 let mark = snapshot.and_then(|tree| {
                     let changed = pado_core::checkpoint::diff(&*host, &cwd, &tree).ok()?;
