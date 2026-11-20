@@ -396,7 +396,7 @@ fn unpack(staging: &Path, bytes: &[u8], name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
     let file = staging.join(name);
     std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-    let out = crate::proc::hidden_command(&tar()).arg("-xf").arg(&file).arg("-C").arg(&into).output().map_err(|e| format!("압축을 풀지 못했어요: {e}"))?;
+    let out = crate::proc::hidden_command(&system_program("tar.exe")).arg("-xf").arg(&file).arg("-C").arg(&into).output().map_err(|e| format!("압축을 풀지 못했어요: {e}"))?;
     let _ = std::fs::remove_file(&file);
     if !out.status.success() {
         return Err(format!("압축을 풀지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -404,12 +404,27 @@ fn unpack(staging: &Path, bytes: &[u8], name: &str) -> Result<PathBuf, String> {
     Ok(into)
 }
 
-/// Windows' own tar, by its full path: by name, the folder Pado runs from is looked in first.
-#[cfg(feature = "lsp-install")]
-fn tar() -> String {
-    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let tar = windows.join("System32").join("tar.exe");
-    if tar.is_file() { tar.to_string_lossy().into_owned() } else { "tar".into() }
+/// Windows' own program `name` (`tar.exe`, `msiexec.exe`) by its full path in System32, which
+/// Windows names, not the environment: by name alone, the folder Pado runs from is looked in first.
+/// Just `name` where Windows doesn't say.
+pub fn system_program(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+        let mut buffer = [0u16; 260];
+        // SAFETY: Windows writes at most `buffer.len()` units into the buffer and returns how many.
+        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if len > 0 && len < buffer.len() {
+            let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len])).join(name);
+            if path.is_file() {
+                return path.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.into()
 }
 
 /// Takes Pado's own copy of a server away. One on the PATH is the user's, and stays.
@@ -517,10 +532,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&servers);
     }
 
-    #[cfg(all(windows, feature = "lsp-install"))]
+    #[cfg(windows)]
     #[test]
-    fn tar_is_the_one_in_system32() {
-        assert!(Path::new(&tar()).is_absolute() && Path::new(&tar()).ends_with("System32/tar.exe"), "{}", tar());
+    fn windows_programs_are_taken_from_system32_whatever_the_environment_says() {
+        let system = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32")).unwrap();
+        for name in ["tar.exe", "msiexec.exe"] {
+            let found = PathBuf::from(system_program(name));
+            assert!(found.is_absolute() && found.to_string_lossy().eq_ignore_ascii_case(&system.join(name).to_string_lossy()), "{}", found.display());
+        }
+        assert_eq!(system_program("pado-no-such-program.exe"), "pado-no-such-program.exe");
     }
 
     #[cfg(feature = "lsp-install")]
