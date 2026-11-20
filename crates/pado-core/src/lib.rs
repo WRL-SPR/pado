@@ -9,6 +9,7 @@ pub mod activity;
 pub mod agent;
 pub mod agentcursor;
 pub mod board;
+pub mod browserlogin;
 pub mod appstate;
 pub mod checkpoint;
 pub mod crossreview;
