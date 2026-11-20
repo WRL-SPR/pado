@@ -18,6 +18,7 @@ mod agents;
 #[path = "board.rs"]
 mod work_board;
 mod layout;
+pub(crate) mod lsp_servers;
 mod review;
 pub(crate) mod settings;
 pub(crate) mod onboarding;

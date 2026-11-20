@@ -7,6 +7,7 @@ use gpui::{div, prelude::*, px, *};
 mod agents;
 mod board;
 mod dialogs;
+mod lsp_servers;
 mod multibuffer;
 mod onboarding;
 mod rail;

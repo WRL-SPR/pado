@@ -519,6 +519,7 @@ impl Editor {
                                     seg.opacity(0.5).tooltip(ui::tip(i18n::t("settings.editor.keymap.soon.tip")))
                                 }
                             })))))
+                    .child(self.lsp_servers_section(cx))
                     .child(div().flex().justify_end()
                         .child(ui::ghost("native-editor-prefs-reset", i18n::t("settings.editor.reset.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             update(this, theme::EditorPrefs::DEFAULT, cx);
