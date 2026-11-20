@@ -27,23 +27,40 @@ pub struct Launch {
 }
 
 /// The server for a file, by its name, when one is there to start. `servers` is the folder Pado
-/// installs servers into (the Tauri app's `servers` folder); a server on the PATH needs none.
+/// installs servers into: each in a folder of its own (`servers/<id>`, pado-core's `lspinstall`),
+/// or all npm ones together in `servers/node_modules` as the Tauri app put them. Pado's own copy
+/// comes first, then the PATH.
 pub fn launch_for(path: &str, servers: &Path) -> Option<Launch> {
-    let ext = path.rsplit('.').next()?;
-    let node = |script: &[&str], args: &[&str], language| {
-        let file = script.iter().fold(servers.join("node_modules"), |p, s| p.join(s));
-        file.is_file().then(|| Launch { program: "node".into(), args: std::iter::once(file.to_string_lossy().into_owned()).chain(args.iter().map(|a| a.to_string())).collect(), language })
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    let node = |id: &str, script: &[&str], args: &[&str], language| {
+        let file = [servers.join(id).join("node_modules"), servers.join("node_modules")].into_iter().map(|d| script.iter().fold(d, |p, s| p.join(s))).find(|f| f.is_file())?;
+        Some(Launch { program: "node".into(), args: std::iter::once(file.to_string_lossy().into_owned()).chain(args.iter().map(|a| a.to_string())).collect(), language })
     };
-    match ext {
-        "py" | "pyi" => node(&["basedpyright", "langserver.index.js"], &["--stdio"], "python"),
-        "ts" | "mts" | "cts" => node(&["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "typescript"),
-        "tsx" => node(&["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "typescriptreact"),
-        "js" | "mjs" | "cjs" => node(&["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "javascript"),
-        "jsx" => node(&["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "javascriptreact"),
-        // rustup's own, from the PATH.
-        "rs" => Some(Launch { program: "rust-analyzer".into(), args: vec![], language: "rust" }),
+    let exe = |id: &str, inside: &[&str], program: &str, args: &[&str], language| {
+        let own = inside.iter().fold(servers.join(id), |p, s| p.join(s));
+        let program = if own.is_file() { own } else { on_path(program)? };
+        Some(Launch { program: program.to_string_lossy().into_owned(), args: args.iter().map(|a| a.to_string()).collect(), language })
+    };
+    let clangd = ["--background-index", "--header-insertion=never"];
+    match ext.as_str() {
+        "py" | "pyi" => node("python", &["basedpyright", "langserver.index.js"], &["--stdio"], "python"),
+        "ts" | "mts" | "cts" => node("typescript", &["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "typescript"),
+        "tsx" => node("typescript", &["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "typescriptreact"),
+        "js" | "mjs" | "cjs" => node("typescript", &["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "javascript"),
+        "jsx" => node("typescript", &["typescript", "bin", "tsc"], &["--lsp", "--stdio"], "javascriptreact"),
+        "rs" => exe("rust", &["rust-analyzer.exe"], "rust-analyzer", &[], "rust"),
+        "c" | "h" => exe("cpp", &["bin", "clangd.exe"], "clangd", &clangd, "c"),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => exe("cpp", &["bin", "clangd.exe"], "clangd", &clangd, "cpp"),
+        "go" => exe("go", &["gopls.exe"], "gopls", &[], "go"),
+        "cs" => exe("csharp", &["csharp-ls.exe"], "csharp-ls", &[], "csharp"),
         _ => None,
     }
+}
+
+/// A program on the PATH, as Windows finds one (`.exe` added).
+fn on_path(program: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) { format!("{program}.exe") } else { program.to_string() };
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&name)).find(|p| p.is_file())
 }
 
 /// One message as it goes over the wire: a length line, a blank line, the JSON.
@@ -521,15 +538,30 @@ mod tests {
     #[test]
     fn a_server_is_picked_by_the_files_name() {
         let none = Path::new("C:/nowhere");
-        assert_eq!(launch_for("a.rs", none).map(|l| l.language), Some("rust"));
         // Not installed: nothing to start.
         assert!(launch_for("a.py", none).is_none() && launch_for("notes.md", none).is_none());
+        // Pado's own copies, each in its folder, come before the PATH.
+        let servers = std::env::temp_dir().join(format!("pado-lsp-servers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&servers);
+        for file in ["rust/rust-analyzer.exe", "cpp/bin/clangd.exe", "python/node_modules/basedpyright/langserver.index.js"] {
+            std::fs::create_dir_all(servers.join(file).parent().unwrap()).unwrap();
+            std::fs::write(servers.join(file), b"").unwrap();
+        }
+        let rust = launch_for("a.rs", &servers).unwrap();
+        // Paths compared as paths: the folder is joined with `\`, the names above with `/`.
+        assert_eq!((rust.language, PathBuf::from(&rust.program)), ("rust", servers.join("rust").join("rust-analyzer.exe")));
+        let cpp = launch_for("a.HPP", &servers).unwrap();
+        assert_eq!((cpp.language, PathBuf::from(&cpp.program)), ("cpp", servers.join("cpp").join("bin").join("clangd.exe")));
+        let python = launch_for("a.py", &servers).unwrap();
+        assert_eq!((python.program.as_str(), PathBuf::from(&python.args[0])), ("node", ["python", "node_modules", "basedpyright", "langserver.index.js"].iter().fold(servers.clone(), |p, s| p.join(s))));
+        let _ = std::fs::remove_dir_all(&servers);
     }
 
-    /// With the Python server the Tauri app installs: a real conversation, start to finish.
+    /// With a Python server Pado installed: a real conversation, start to finish. `PADO_LSP_SERVERS`
+    /// names another servers folder (one a test installed into).
     #[test]
     fn a_real_server_says_where_a_name_is_defined_and_what_is_wrong() {
-        let Some(servers) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("dev.pado.app").join("servers")) else { return };
+        let Some(servers) = std::env::var_os("PADO_LSP_SERVERS").map(PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("dev.pado.app").join("servers"))) else { return };
         let Some(launch) = launch_for("app.py", &servers) else {
             eprintln!("skipped: the Python server isn't installed");
             return;
