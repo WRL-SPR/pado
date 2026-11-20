@@ -42,12 +42,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Second-level names under which sites register (so "shop.co.kr" is the site, not "co.kr").
-const SHARED_SUFFIXES: &[&str] = &[
-    "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr", "re.kr", "pe.kr", "co.uk", "org.uk", "ac.uk", "co.jp", "ne.jp", "or.jp", "com.au", "com.cn", "com.tw", "com.br",
+/// The second level of a country's name under which others register ("shop.co.kr" is the site,
+/// not "co.kr"; "x.com.au", "y.co.nz" the same).
+const COUNTRY_SECOND: &[&str] = &[
+    "co", "com", "net", "org", "or", "ne", "ac", "go", "gov", "edu", "re", "pe", "mil", "nom", "sch", "ltd", "plc", "gen", "biz", "info", "gob", "gouv", "es", "ms", "hs", "sc", "kg",
 ];
 
-/// The site a host belongs to: its last two labels, three under a shared suffix.
+/// Hosts that give each of their users a name of their own under theirs: "me.github.io" and
+/// "you.github.io" are two sites, so each is three labels long.
+const SHARED_HOSTS: &[&str] = &[
+    "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com", "azurewebsites.net", "azurestaticapps.net", "cloudfront.net", "blogspot.com", "appspot.com", "onrender.com", "fly.dev", "glitch.me", "ngrok.io", "ngrok-free.app", "trycloudflare.com", "neocities.org", "wordpress.com", "notion.site", "readthedocs.io",
+];
+
+/// Whether a name is one others register under, not a site (`co.kr`, `github.io`).
+fn shared(name: &str) -> bool {
+    let labels: Vec<&str> = name.split('.').collect();
+    SHARED_HOSTS.contains(&name) || (labels.len() == 2 && labels[1].len() == 2 && COUNTRY_SECOND.contains(&labels[0]))
+}
+
+/// The site a host belongs to: its last two labels, three under a name others register under.
 pub fn site_of(host: &str) -> String {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') || !host.contains('.') {
@@ -55,12 +68,13 @@ pub fn site_of(host: &str) -> String {
     }
     let labels: Vec<&str> = host.split('.').collect();
     let two = labels[labels.len() - 2..].join(".");
-    let keep = if SHARED_SUFFIXES.contains(&two.as_str()) { 3 } else { 2 };
+    let keep = if shared(&two) { 3 } else { 2 };
     labels[labels.len().saturating_sub(keep)..].join(".")
 }
 
 /// The site to lend for an address the user gave ("https://github.com/login" or "github.com").
-/// Only web sites with a name: no files, no addresses of this computer.
+/// Only web sites with a name: no files, no addresses of this computer, and never a name others
+/// register under, which would be every site under it.
 pub fn site_for(address: &str) -> Result<String, String> {
     let address = address.trim();
     let (scheme, host) = match address.split_once("://") {
@@ -69,7 +83,7 @@ pub fn site_for(address: &str) -> Result<String, String> {
     };
     let site = site_of(&host);
     let local = site == "localhost" || site.parse::<std::net::IpAddr>().is_ok() || site.starts_with('[');
-    if !matches!(scheme.as_str(), "http" | "https") || !site.contains('.') || local || !site.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+    if !matches!(scheme.as_str(), "http" | "https") || !site.contains('.') || local || shared(&site) || !site.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         return Err("이 주소의 로그인은 빌려줄 수 없어요".into());
     }
     Ok(site)
@@ -822,6 +836,35 @@ mod tests {
         }
         assert!(on_site(".github.com", "github.com") && on_site("api.github.com", "github.com"));
         assert!(!on_site("notgithub.com", "github.com") && !on_site("github.com.evil.io", "github.com"));
+    }
+
+    /// A name others register under is not one site: lending "me.github.io" or "shop.co.nz" lends
+    /// that one, never every site under "github.io" or "co.nz".
+    #[test]
+    fn a_shared_name_is_never_lent_whole() {
+        assert_eq!(site_of("me.github.io"), "me.github.io");
+        assert_eq!(site_of("www.shop.co.nz"), "shop.co.nz");
+        assert_eq!(site_of("a.b.example.com.sg"), "example.com.sg");
+        assert_eq!(site_of("app.vercel.app"), "app.vercel.app");
+        assert_eq!(site_of("t.co"), "t.co");
+        assert_eq!(site_of("go.dev"), "go.dev");
+        assert_eq!(site_for("https://me.github.io/blog").unwrap(), "me.github.io");
+        for bad in ["github.io", "https://co.nz/", "com.sg", "vercel.app", "http://co.kr"] {
+            assert!(site_for(bad).is_err(), "{bad}");
+        }
+        let personal = Jar(vec![cookie("sid", "mine", "me.github.io"), cookie("sid", "theirs", "you.github.io"), cookie("sid", "bank", ".bank.co.nz"), cookie("sid", "shop", ".shop.co.nz")]);
+        let (mut from, personal_thread) = fake_pipe(personal);
+        let (mut to, task_thread) = fake_pipe(Jar(vec![]));
+        assert_eq!(copy_site(&mut from, &mut to, &site_for("me.github.io").unwrap()).unwrap(), 1);
+        assert_eq!(copy_site(&mut from, &mut to, &site_for("www.shop.co.nz").unwrap()).unwrap(), 1);
+        drop((from, to));
+        personal_thread.join().unwrap();
+        let mut lent: Vec<String> = task_thread.join().unwrap().0.iter().map(|c| c["domain"].as_str().unwrap().to_string()).collect();
+        lent.sort();
+        assert_eq!(lent, [".shop.co.nz", "me.github.io"]);
+        let loans = Loans::default();
+        loans.add("t1", "me.github.io");
+        assert!(loans.is_lent("t1", "me.github.io") && !loans.is_lent("t1", "you.github.io"));
     }
 
     #[test]
