@@ -432,6 +432,10 @@ pub fn stop(data: &Path, wait: Duration) -> Result<bool, String> {
     // A daemon run inside this process (the tests) has no process of its own to wait for.
     if way.pid != std::process::id() {
         end_process(way.pid, end.saturating_duration_since(Instant::now()));
+        // One that was ended could not take its file away.
+        if ours() {
+            let _ = std::fs::remove_file(way_in_file(data));
+        }
     }
     Ok(true)
 }
