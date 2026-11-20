@@ -28,6 +28,15 @@ pub struct Imports {
     rx: Option<std::sync::mpsc::Receiver<Result<Came, String>>>,
 }
 
+impl Imports {
+    /// Forgets what the last look found and took, so a new one is not shown under the old answer.
+    fn clear(&mut self) {
+        self.found.clear();
+        self.local = None;
+        self.last = None;
+    }
+}
+
 /// A line for one part not taken, in the screen's language.
 pub fn skipped_line(s: &pado_core::vsix::Skipped) -> String {
     use pado_core::vsix::Why;
@@ -60,6 +69,7 @@ impl Workspace {
             return;
         }
         let query = query.trim().to_string();
+        self.imports.clear();
         self.import_work(i18n::t("settings.themes.searching").into(), move || crate::vsixfetch::search(&query).map(Came::Found));
     }
     /// Fetches one extension from Open VSX, checks it and keeps its themes and snippets.
@@ -72,6 +82,7 @@ impl Workspace {
     }
     /// Looks through the other editors' extension folders. Allowed offline.
     pub fn look_local(&mut self) {
+        self.imports.clear();
         self.import_work(i18n::t("settings.themes.looking").into(), || Ok(Came::Local(home().map(|h| pado_core::vsix::find_local(&h)).unwrap_or_default())));
     }
     /// Keeps the themes and snippets of an extension another editor has.
@@ -115,5 +126,26 @@ impl Workspace {
             Err(error) => self.error = i18n::core(&error).into_owned(),
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_look_does_not_show_under_the_last_answer() {
+        let mut w = Workspace::new(None).unwrap();
+        w.imports.found = vec![Listing { id: "a.b".into(), name: "B".into(), description: String::new(), version: "1".into(), downloads: 0, verified: false, download: String::new(), sha256: None }];
+        w.imports.local = Some(vec![]);
+        w.look_local();
+        assert!(w.imports.found.is_empty() && w.imports.local.is_none() && w.imports.last.is_none());
+        for _ in 0..500 {
+            if w.poll_imports() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(w.imports.local.is_some() && w.imports.found.is_empty());
     }
 }
