@@ -57,22 +57,19 @@ impl Editor {
             && let Some(s) = h.help.signatures.get(h.help.active)
         {
             let active = s.active.and_then(|a| s.params.get(a)).cloned();
-            let chars: Vec<char> = s.label.chars().collect();
-            let part = |r: std::ops::Range<usize>| chars[r.start.min(chars.len())..r.end.min(chars.len())].iter().collect::<String>();
-            let (before, now, after) = match active {
-                Some(r) => (part(0..r.start), part(r.clone()), part(r.end..chars.len())),
-                None => (s.label.clone(), String::new(), String::new()),
-            };
+            // The label as one text that wraps inside the box (a long one, like `print`'s, ran past
+            // it in pieces), the parameter being typed in bold. Its range counts characters.
+            let byte = |i: usize| s.label.char_indices().nth(i).map_or(s.label.len(), |(b, _)| b);
+            let now = active.map(|r| byte(r.start)..byte(r.end)).filter(|r| r.start < r.end);
+            let label = StyledText::new(s.label.clone()).with_highlights(now.map(|r| (r, HighlightStyle { color: Some(c(p.fg).into()), font_weight: Some(FontWeight::BOLD), ..Default::default() })));
             let count = h.help.signatures.len();
             let doc = s.doc.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).map(md::inline);
             out.push(
                 deferred(anchored().anchor(Corner::BottomLeft).position(point(left - px(8.), top - px(2.))).snap_to_window_with_margin(px(8.)).child(
                     div().id("signature-help").occlude().max_w(px(560.)).px(px(8.)).py(px(5.)).flex().flex_col().gap(px(3.)).rounded(px(ui::CONTROL_RADIUS)).border_1().border_color(c(p.line_strong)).bg(c(p.raised)).shadow_md()
-                        .child(div().flex().flex_wrap().font(font(ui::MONO)).text_size(px(size)).text_color(c(p.fg2))
-                            .when(count > 1, |v| v.child(div().pr(px(8.)).text_color(c(p.fg4)).child(format!("{}/{count}", h.help.active + 1))))
-                            .child(div().child(before))
-                            .child(div().font_weight(FontWeight::BOLD).text_color(c(p.fg)).child(now))
-                            .child(div().child(after)))
+                        .child(div().flex().font(font(ui::MONO)).text_size(px(size)).text_color(c(p.fg2))
+                            .when(count > 1, |v| v.child(div().flex_none().pr(px(8.)).text_color(c(p.fg4)).child(format!("{}/{count}", h.help.active + 1))))
+                            .child(div().flex_1().min_w(px(0.)).child(label)))
                         .when_some(doc, |v, d| v.child(div().text_size(px(12.)).text_color(c(p.fg3)).child(d))),
                 ))
                 .with_priority(1)
