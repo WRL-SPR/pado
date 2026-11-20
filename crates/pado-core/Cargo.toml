@@ -1,6 +1,6 @@
 [package]
 name = "pado-core"
-version = "0.1.0"
+version.workspace = true
 description = "Pado's backend without a window: what every Pado shell (Tauri now, native next) shares"
 authors = ["The Pado authors"]
 license = "GPL-3.0-or-later"

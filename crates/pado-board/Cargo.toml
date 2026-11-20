@@ -1,6 +1,6 @@
 [package]
 name = "pado-board"
-version = "0.1.0"
+version.workspace = true
 description = "Pado's work board, flow and comparison scoring as plain rules: no window, no files, no processes"
 authors = ["The Pado authors"]
 license = "GPL-3.0-or-later"

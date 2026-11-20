@@ -1,4 +1,0 @@
-.servo-pane .browser-tabs { gap: 12px; padding: 6px 10px; }
-.servo-address input { flex: 1; min-width: 0; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 4px; padding: 5px 8px; }
-.servo-note { margin: 0; padding: 6px 10px; font-size: 11px; opacity: .75; }
-.servo-host { min-height: 100px; flex: 1; }
