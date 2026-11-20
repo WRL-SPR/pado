@@ -15,6 +15,7 @@ pub mod crossreview;
 pub mod dispatch;
 pub mod filenotify;
 pub mod limits;
+pub mod lspinstall;
 pub mod chartlayout;
 pub mod decision;
 pub mod desktop;
