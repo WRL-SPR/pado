@@ -2379,6 +2379,42 @@ W10(0.38~0.46초, 90~122MB, 자식 0)과 같은 수준이다. 스레드 97~98개
 - "아래에 더 있어요" 줄이 실제로 뜨는 장면(에이전트가 더 많거나 DPI 150%에서)은 사람 체크리스트의 화면 읽기 검수로.
 - 확인 창의 단추를 실제로 누른 뒤의 동작은 여전히 사람 체크리스트(이번엔 닫기 메시지로 취소만 확인).
 
+## 오프라인 모드 (망분리) (2026-11-20, R4)
+
+인터넷이 끊긴 기업·공공 환경을 위한 모드다. 설정 → 일반 → 네트워크의 "오프라인 모드" 스위치(`settings.json`의 `pado.network.offline`, 기본 꺼짐)로 켠다. 켜면 Pado가 스스로 여는 외부 연결을 하나의 관문 `pado_core::net::allow(url) -> Result<(), Blocked>`이 모두 막는다. 연결 전에 묻기 때문에 소켓이 열리지 않는다.
+
+- **허용되는 곳:** 이 PC(`localhost`, `127.0.0.1`, `::1`)와 사용자가 적은 허용 목록(`pado.network.allow`). 허용 목록에는 사설 대역(`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, 링크 로컬)만 들어가고 공인 주소나 `0.0.0.0/0`은 거절한다. 사내 DNS 이름도 적을 수 있다(`llm.corp`는 그 이름만, `.corp`는 그 아래 모든 이름). 최대 50개.
+- **화면:** 켜져 있으면 상태 줄에 "오프라인" 배지가 뜨고, 누르면 설정 일반 범주로 간다. 막힌 동작은 "오프라인 모드라 api.github.com에 연결하지 않았어요"처럼 어디를 막았는지 말한다(영어 화면은 `core.net.blocked`).
+- **에이전트:** Claude Code·Codex 같은 에이전트 프로그램은 자기 회사 서버에 직접 연결해서 Pado가 막을 수 없다. 오프라인일 때 이런 에이전트로 작업의 첫 메시지를 보내면 작업 안에 그 사실과 로컬 모델(OpenCode·Ollama)을 쓰라는 알림을 남긴다. 시작 자체는 막지 않는다(사내 프록시로 허용된 환경이 있어서).
+
+### 네트워크 호출부 목록과 처리
+
+| 곳 | 무엇 | 처리 |
+|---|---|---|
+| `crates/pado-native/src/ai/provider.rs` `post` | 탭 완성 사슬(Infill·OpenAI 호환·Sweep·Zeta), 지시 편집(`ai/mod.rs` `exchange_edit`) | 관문. 막히면 `Unavailable`로 다음 제공자에게 넘어가고, 남은 게 없으면 이유를 보여 준다 |
+| `crates/pado-native/src/ai/copilot.rs` `Copilot::complete` | Copilot 언어 서버(GitHub에 연결) | 관문(`api.githubcopilot.com`). 오프라인이면 서버를 시작하지 않고, 켜는 순간 떠 있던 서버를 멈춘다 |
+| `crates/pado-native/src/ai/detect.rs` `get` | 로컬 모델 서버 찾기(127.0.0.1의 세 주소) | 관문(언제나 허용되는 주소) |
+| `crates/pado-native/src/skillfetch.rs` `get`·`registry`·`latest` | GitHub API·raw(스킬 찾기·가져오기·업데이트 확인·검색·마켓플레이스), MCP Registry, npm·PyPI 최신 버전 확인 | 관문. 모든 GitHub 요청이 `get` 하나를 지난다 |
+| `crates/pado-native/src/workspace/mod.rs` `fetch_release` | 데스크톱 도구(Cua 드라이버) 받기(`desktop-install`) | 관문. 리다이렉트도 관문을 지나야 따른다 |
+| `crates/pado-core/src/flows.rs` `ensure_runner` | 흐름 실행기 설치(`npm install playwright-core`) | 관문(`registry.npmjs.org`). npm을 시작하지 않는다. 사내 npm 미러는 아직 구분하지 않는다 |
+| `crates/pado-core/src/agentcursor.rs` (cdp) | 작업 브라우저 DevTools(`ws://127.0.0.1`) | 이 PC만. 이미 주소를 확인해서 그대로 둠 |
+| `crates/pado-core/src/taskbrowser.rs`, `gate.rs`, `pty_daemon.rs`, `team_mcp.rs`, `crates/pado-index/src/service.rs` | 127.0.0.1에 고정된 내부 연결 | 이 PC만. 고치지 않음 |
+| `crates/pado-core/src/gate.rs` `playwright`, `market.rs`의 `npx`/`uvx` 등록 줄 | 에이전트가 시작하는 MCP 서버의 패키지 실행 | 에이전트가 시작하므로 Pado가 막지 못한다. npm 캐시에 없으면 오프라인에서 실패한다 |
+| `src-tauri/src/agent.rs` Context7, `src-tauri/src/tools.rs` GitHub MCP·`Invoke-WebRequest`, `src-tauri/src/lsp.rs` 언어 서버 npm 설치 | 옛 Tauri 화면 | 곧 지워질 옛 화면이라 고치지 않음(R7). 네이티브에는 Context7·GitHub MCP 기본 서버가 없다 |
+| 앱 업데이트 확인 | 아직 없음 | 생기면 같은 관문을 거쳐야 한다 |
+
+### 증명
+
+- `pado-core` `net::tests`: 꺼짐이면 모두 통과, 켜짐이면 이 PC와 허용 목록만(사설 대역·이름·하위 이름), `127.0.0.2`·`localhost.evil.com`·공인 주소는 막음. 허용 목록은 사설 대역만 받음. `settings.json`에서 읽음. 흐름 실행기의 npm은 시작되지 않음.
+- `pado-native` `skillfetch::offline_tests`: 127.0.0.2에 연결 수를 세는 가짜 원격 서버를 두고, 오프라인에서 GitHub·레지스트리·npm 확인·마켓플레이스·스킬 가져오기·원격 제공자·Copilot이 모두 이유를 말하며 실패하고 연결이 0건임을 확인한다. 끄면 같은 서버에 연결돼(관문이 막았다는 대조), 허용 목록에 넣거나 127.0.0.1이면 오프라인에서도 연결된다.
+- 데스크톱 도구 받기는 `fetch_release` 맨 앞의 같은 관문을 거친다(테스트는 로컬 서버라 허용 경로만 확인).
+
+### 남은 것
+
+- 사내 npm·PyPI 미러를 허용 목록으로 쓰는 길(지금은 npm 설치를 통째로 막는다).
+- 에이전트별 "로컬 모델로만 도는지" 판단은 에이전트 종류(OpenCode·Ollama)로만 한다. OpenCode가 원격 모델을 쓰는 경우는 구분하지 않는다.
+- 실제 창에서 스위치·배지·알림 모양 확인(W10 같은 실제 창 확인).
+
 ## 구축 순서
 
 | 순서 | 반드시 제공할 기능 | 완료를 판단할 검사 |
