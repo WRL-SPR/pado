@@ -2400,14 +2400,20 @@ W10(0.38~0.46초, 90~122MB, 자식 0)과 같은 수준이다. 스레드 97~98개
 | `crates/pado-core/src/agentcursor.rs` (cdp) | 작업 브라우저 DevTools(`ws://127.0.0.1`) | 이 PC만. 이미 주소를 확인해서 그대로 둠 |
 | `crates/pado-core/src/taskbrowser.rs`, `gate.rs`, `pty_daemon.rs`, `team_mcp.rs`, `crates/pado-index/src/service.rs` | 127.0.0.1에 고정된 내부 연결 | 이 PC만. 고치지 않음 |
 | `crates/pado-core/src/gate.rs` `playwright`, `market.rs`의 `npx`/`uvx` 등록 줄 | 에이전트가 시작하는 MCP 서버의 패키지 실행 | 에이전트가 시작하므로 Pado가 막지 못한다. npm 캐시에 없으면 오프라인에서 실패한다 |
-| `src-tauri/src/agent.rs` Context7, `src-tauri/src/tools.rs` GitHub MCP·`Invoke-WebRequest`, `src-tauri/src/lsp.rs` 언어 서버 npm 설치 | 옛 Tauri 화면 | 곧 지워질 옛 화면이라 고치지 않음(R7). 네이티브에는 Context7·GitHub MCP 기본 서버가 없다 |
-| 앱 업데이트 확인 | 아직 없음 | 생기면 같은 관문을 거쳐야 한다 |
+| `crates/pado-native/src/workspace/updater.rs` `check`·`download` | 앱 업데이트(GitHub 릴리스 목록·서명된 매니페스트·MSI 받기) | 관문(`gate`). 리다이렉트도 관문을 지나야 따른다. 오프라인이면 하루 한 번 확인도 하지 않는다 |
+| `crates/pado-native/src/workspace/lsp_servers.rs` `fetch` | 언어 서버 받기(npm 레지스트리·GitHub 릴리스, `lsp-install`) | 관문. 리다이렉트도 관문을 지나야 따른다. 오프라인이면 받는 방법을 안내만 한다 |
+| `crates/pado-native/src/vsixfetch.rs` `get` | Open VSX 테마·스니펫 검색과 VSIX·SHA-256 받기(`vsix`) | 관문. 모든 Open VSX 요청이 `get` 하나를 지나고, 리다이렉트도 관문을 지나야 따른다. 오프라인이면 이 PC의 폴더에서만 가져온다 |
+| `crates/pado-core/src/browserlogin.rs` | 로그인 빌려주기: 개인 브라우저(Edge)의 쿠키를 DevTools 파이프(`--remote-debugging-pipe`)로 읽고 작업 브라우저(127.0.0.1)에 넣는다 | 이 PC 안의 파이프·127.0.0.1이라 외부 연결이 아니다. 개인 브라우저가 사이트를 여는 건 브라우저 자신의 연결이라 관문 밖이다 |
+| 옛 Tauri 화면(`src-tauri/`) | Context7·GitHub MCP·언어 서버 npm 설치 | R7로 지워졌다. 네이티브에는 Context7·GitHub MCP 기본 서버가 없다 |
 
 ### 증명
 
 - `pado-core` `net::tests`: 꺼짐이면 모두 통과, 켜짐이면 이 PC와 허용 목록만(사설 대역·이름·하위 이름), `127.0.0.2`·`localhost.evil.com`·공인 주소는 막음. 허용 목록은 사설 대역만 받음. `settings.json`에서 읽음. 흐름 실행기의 npm은 시작되지 않음.
 - `pado-native` `skillfetch::offline_tests`: 127.0.0.2에 연결 수를 세는 가짜 원격 서버를 두고, 오프라인에서 GitHub·레지스트리·npm 확인·마켓플레이스·스킬 가져오기·원격 제공자·Copilot이 모두 이유를 말하며 실패하고 연결이 0건임을 확인한다. 끄면 같은 서버에 연결돼(관문이 막았다는 대조), 허용 목록에 넣거나 127.0.0.1이면 오프라인에서도 연결된다.
 - 데스크톱 도구 받기는 `fetch_release` 맨 앞의 같은 관문을 거친다(테스트는 로컬 서버라 허용 경로만 확인).
+- `pado-native` `workspace::lsp_servers::tests::nothing_is_fetched_from_anywhere_else_or_when_offline`: 오프라인에서 Pado가 받는 모든 언어 서버의 모든 파일 주소가 연결 전에 "오프라인 모드라 …" 이유로 거절된다.
+- `pado-native` `vsixfetch::tests::offline_mode_asks_nothing_and_only_open_vsx_is_asked`: 오프라인에서 Open VSX 검색(빈 검색 포함)·VSIX 받기가 연결 전에 같은 이유로 거절된다. 켜고 끄는 값은 `pado_core::net`에서만 읽는다.
+- `pado-native` `workspace::updater::tests::offline_nothing_is_asked`: 오프라인이면 업데이트 확인이 요청을 하나도 보내지 않는다.
 
 ### 가벼움 (`scripts/measure-native.ps1`, 이 저장소, 첫 실행 안내를 마친 새 데이터)
 
