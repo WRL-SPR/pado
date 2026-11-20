@@ -1603,5 +1603,20 @@
   "settings.terminal.end_all.btn": "End all",
   "settings.look.theme_system.btn": "Follow system",
   "settings.search.tip": "Search settings (Ctrl+F)",
-  "onboarding.theme.system": "Switches between light and dark with Windows's app mode"
+  "onboarding.theme.system": "Switches between light and dark with Windows's app mode",
+  "core.net.blocked": "Offline mode: Pado didn't connect to {host}",
+  "core.net.not_private": "Only private addresses can be allowed: {text}",
+  "core.net.bad_prefix": "That range length isn't valid: {text}",
+  "core.net.bad_entry": "Not an address or a name: {text}",
+  "core.net.too_many": "The allowed list holds up to {most} entries",
+  "settings.net.section": "Network",
+  "settings.net.offline.label": "Offline mode (air-gapped)",
+  "settings.net.offline.desc": "Blocks every outside connection Pado opens itself: remote AI providers, Copilot, the MCP Registry, GitHub skills, tool downloads. Only this PC and the list below are reached. An agent program's own connections aren't blocked",
+  "settings.net.allow.label": "Company addresses to allow",
+  "settings.net.allow.desc": "Private ranges or names still reached offline (10.0.0.0/8, 192.168.1.20, llm.corp, .corp)",
+  "settings.net.allow.none": "None (this PC only)",
+  "settings.net.allow.placeholder": "Comma-separated, like 10.0.0.0/8, llm.corp",
+  "editor.status.offline.badge": "Offline",
+  "editor.status.offline.tip": "Offline mode: Pado connects only to this PC and the allowed list. Click for settings",
+  "work.tasks.offline_agent": "Offline mode is on. {label} connects to its company's servers itself, which Pado can't block. If nothing may leave the network, use a local model (OpenCode, Ollama)."
 }

@@ -29,6 +29,7 @@ pub const STARTS: [(&str, &str); 4] = [
 ];
 
 fn get(url: &str) -> Option<Value> {
+    pado_core::net::allow(url).ok()?;
     let response = super::provider::client().get(url).timeout(Duration::from_millis(600)).send().ok()?;
     response.status().is_success().then_some(())?;
     response.json().ok()

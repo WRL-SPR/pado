@@ -270,6 +270,8 @@ fn take_off(cancel: &CancelToken) -> Option<Flight> {
 /// answer. The provider's own error text is not passed on (it may hold what it was sent).
 pub fn post(url: &str, body: &Value, key: Option<&str>, timeout: Duration, cancel: &CancelToken) -> Result<Value, Failure> {
     let parsed = reqwest::Url::parse(url).map_err(|_| Failure::Other(i18n::t("ai.bad_url").into()))?;
+    // Offline, nothing off this computer and the allowed list is asked (pado_core::net).
+    pado_core::net::allow(parsed.as_str()).map_err(|b| Failure::Unavailable(i18n::core(&b.to_string()).into_owned()))?;
     // Explicit remote configuration must still protect code and credentials in transit.
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && super::local(&parsed)) {
         return Err(Failure::Other(i18n::t("ai.http_local_only").into()));

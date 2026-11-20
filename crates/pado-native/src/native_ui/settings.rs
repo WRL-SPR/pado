@@ -347,6 +347,7 @@ impl Editor {
         let defaults = crate::workspace::settings::AgentDefaults::load(&data);
         let recent_on = w.recent_context;
         let keep_on = self.terminal_keep();
+        let (offline_on, allow_now) = (pado_core::net::offline(), pado_core::net::allowed().join(", "));
         let search_val = query.clone().unwrap_or_default();
         let search_on = ai_field == Some(SEARCH_FIELD) && editing;
         let (entity, focus) = (cx.entity(), self.native_input_focus.clone());
@@ -583,6 +584,41 @@ impl Editor {
                             cx.notify();
                         })))
                     })))
+                    // Offline mode (pado_core::net): what Pado itself connects to, and the
+                    // company addresses it still reaches.
+                    .child(ui::section(i18n::t("settings.net.section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.net.offline.label"), i18n::t("settings.net.offline.desc"))
+                            .child(ui::switch("native-offline", offline_on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.set_offline(!offline_on); }
+                                cx.notify();
+                            }))))
+                        .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.net.allow.label")))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.net.allow.desc")))
+                                .child(div().text_size(px(12.)).font(font(ui::MONO)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if allow_now.is_empty() { i18n::t("settings.net.allow.none").to_string() } else { allow_now.clone() })))
+                            .child(ui::secondary("native-net-allow", if allow_now.is_empty() { i18n::t("settings.set.btn") } else { i18n::t("settings.change.btn") }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                if let Some(w) = this.workspace.as_mut() {
+                                    let mut prompt = ai::Prompt::default();
+                                    prompt.replace(None, &pado_core::net::allowed().join(", "), None, false);
+                                    w.input = Some(prompt);
+                                    w.typing = true; w.adding_agent = false;
+                                    w.ai_field = Some("net_allow");
+                                    w.error.clear();
+                                }
+                                window.focus(&this.native_input_focus);
+                                cx.notify();
+                            }))))
+                        .when(editing && ai_field == Some("net_allow"), |v| {
+                            let val = input.clone().unwrap_or_default();
+                            v.child(
+                                div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(7.)).rounded(px(8.)).bg(c(p.sunken)).border_1().border_color(c(p.fg4))
+                                    .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(12.)).text_color(c(if val.is_empty() { p.fg4 } else { p.fg })).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if val.is_empty() { i18n::t("settings.net.allow.placeholder").to_string() } else { format!("{val}\u{258f}") }))
+                                    .child(ui::primary("native-inline-save-net-allow", i18n::t("editor.empty.save")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.settings_submit(window, cx); })))
+                                    .child(ui::ghost("native-inline-cancel-net-allow", i18n::t("common.cancel")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.input = None; w.typing = false; w.ai_field = None; w.error.clear(); } cx.notify(); })))
+                            )
+                        }))
                     .child(ui::section(i18n::t("settings.onboarding.section")))
                     .child(ui::card()
                         .child(row(i18n::t("settings.onboarding.label"), i18n::t("settings.onboarding.desc"))

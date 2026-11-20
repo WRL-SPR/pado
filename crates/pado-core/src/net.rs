@@ -34,7 +34,7 @@ pub struct Blocked {
 
 impl std::fmt::Display for Blocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "오프라인 모드라 {}에 연결하지 않았어요", if self.host.is_empty() { "주소" } else { &self.host })
+        write!(f, "오프라인 모드라 {}에 연결하지 않았어요", self.host)
     }
 }
 
@@ -178,7 +178,11 @@ pub fn allow(url: &str) -> Result<(), Blocked> {
         return Ok(());
     }
     let host = crate::url::host_of(url);
-    if !host.is_empty() && reachable(&host) { Ok(()) } else { Err(Blocked { host }) }
+    match host.is_empty() {
+        false if reachable(&host) => Ok(()),
+        true => Err(Blocked { host: "?".into() }),
+        false => Err(Blocked { host }),
+    }
 }
 
 /// Whether starting an agent reaches out on its own (its company's API) while offline: every
