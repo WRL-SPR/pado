@@ -578,7 +578,7 @@ impl Editor {
             self.starting = None;
             return;
         }
-        let servers = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("dev.pado.app").join("servers");
+        let servers = workspace::lsp_servers::servers_dir();
         let launch = pado_lsp::launch_for(&path.to_string_lossy(), &servers);
         if let (Some((_, client)), Some(old)) = (&mut self.server, &self.path) {
             client.close(old);
@@ -754,6 +754,11 @@ impl Editor {
                 });
                 self.changes = Some(receive);
             }
+        }
+        // A language server just put in place starts for the open file; one that couldn't be says why.
+        if let Some((_, done)) = workspace::lsp_servers::take_done() {
+            match done { Ok(()) => if let Some(path) = self.path.clone() { self.serve(&path) }, Err(why) => self.note = why.into() }
+            cx.notify();
         }
         if let Some((launch, receive)) = &self.starting {
             match receive.try_recv() {
@@ -2829,6 +2834,7 @@ impl Render for Editor {
                     .when_some(history_patch, |view, patch| view.child(patch))
                     .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c2)| div().id(("history-commit",i)).px(px(6.)).py(px(3.)).rounded(px(5.)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).child(format!("{}  {} · {}",c2.sha.chars().take(8).collect::<String>(),c2.author,c2.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c2.sha.clone(),cx)))))))))
             .when_some(ai_prompt, |view, text| view.child(div().px(px(16.)).py(px(10.)).flex_none().bg(c(p.raised)).border_b_1().border_color(c(p.line)).child(div().flex().items_center().gap(px(8.)).child(ui::icon("sparkles", 14., p.fg3)).child(format!("{}▏", text))).child(div().mt(px(6.)).text_size(px(11.5)).text_color(c(p.fg3)).child(i18n::t("editor.ai.edit_prompt")))))
+            .children(self.lsp_install_card(cx))
             .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px(px(16.)).py(px(8.)).bg(c(p.sunken)).border_b_1().border_color(c(p.line)).text_size(px(12.))
                 .child(div().text_color(c(p.fg3)).child(if editing { i18n::t("editor.ai.edit_preview") } else { i18n::t("editor.ai.completion_preview") }))
                 .when(editing && !before.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_color(c(p.err)).child(before)))

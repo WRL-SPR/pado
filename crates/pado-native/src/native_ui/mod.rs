@@ -10,6 +10,7 @@ mod board;
 mod compare;
 mod browser_login;
 mod dialogs;
+mod lsp_servers;
 mod multibuffer;
 mod onboarding;
 mod rail;
