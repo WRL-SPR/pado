@@ -17,6 +17,10 @@ pub const FOLLOW_SYSTEM_KEY: &str = "pado.theme.followSystem";
 static EDITOR_PREFS: RwLock<EditorPrefs> = RwLock::new(EditorPrefs::DEFAULT);
 static INK: OnceLock<Value> = OnceLock::new();
 static LIGHT: OnceLock<Value> = OnceLock::new();
+/// A theme taken from a VS Code extension (`pado_core::vsix`), when one is chosen: its label,
+/// the theme and its palette. Each one read is kept for the run, so switching back is free.
+static IMPORTED: RwLock<Option<(&'static str, &'static Value, Palette)>> = RwLock::new(None);
+static READ: std::sync::Mutex<Vec<(&'static str, &'static Value)>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorPrefs {
@@ -68,6 +72,47 @@ fn source(paper: bool) -> &'static Value {
             .expect("Pado Ink")
         })
     }
+}
+/// The theme in use: the imported one, or Ink or Paper.
+fn current() -> &'static Value {
+    match *IMPORTED.read().unwrap() {
+        Some((_, theme, _)) => theme,
+        None => source(PAPER.load(Ordering::Relaxed)),
+    }
+}
+/// Uses the imported theme `label` from the data folder; false (and Ink or Paper) when it is not
+/// there or its file is broken.
+fn use_imported(data: &Path, label: &str) -> bool {
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let found = match read.iter().find(|(l, _)| *l == label) {
+        Some(&(l, theme)) => Some((l, theme)),
+        None => pado_core::vsix::theme(data, label).map(|theme| {
+            let kept: (&'static str, &'static Value) = (Box::leak(label.to_string().into_boxed_str()), Box::leak(Box::new(theme)));
+            read.push(kept);
+            kept
+        }),
+    };
+    *IMPORTED.write().unwrap() = found.map(|(l, theme)| (l, theme, build(theme)));
+    if let Some((_, theme)) = found {
+        PAPER.store(theme["type"] == "light", Ordering::Relaxed);
+    }
+    found.is_some()
+}
+fn drop_imported() {
+    *IMPORTED.write().unwrap() = None;
+}
+/// The imported theme's label, when one is in use.
+pub fn imported() -> Option<&'static str> {
+    IMPORTED.read().unwrap().map(|(label, _, _)| label)
+}
+/// Chooses a theme taken from a VS Code extension; like choosing Ink or Paper, it stops
+/// following the system.
+pub fn set_imported(data: &Path, label: &str) -> Result<(), String> {
+    if !use_imported(data, label) {
+        return Err(i18n::t("settings.themes.missing").to_string());
+    }
+    SYSTEM.store(false, Ordering::Relaxed);
+    put_settings(data, &[("workbench.colorTheme", Value::String(label.into())), (FOLLOW_SYSTEM_KEY, Value::Null)])
 }
 fn hex(text: &str) -> Option<u32> {
     let text = text.trim_start_matches('#');
@@ -179,6 +224,13 @@ pub fn load(data: &Path) {
         .is_some_and(|v| v["workbench.colorTheme"] == "Pado Paper");
     PAPER.store(paper, Ordering::Relaxed);
     SYSTEM.store(val.as_ref().is_some_and(|v| v[FOLLOW_SYSTEM_KEY] == true), Ordering::Relaxed);
+    // Another name is a theme taken from an extension; gone or broken, it is Ink.
+    match val.as_ref().and_then(|v| v["workbench.colorTheme"].as_str()).filter(|n| !matches!(*n, "Pado Ink" | "Pado Paper")) {
+        Some(label) if !SYSTEM.load(Ordering::Relaxed) => {
+            use_imported(data, label);
+        }
+        _ => drop_imported(),
+    }
     refresh_system();
     crate::i18n::choose(crate::i18n::Choice::parse(
         val.as_ref().and_then(|v| v["pado.ui.language"].as_str()).unwrap_or("auto"),
@@ -240,7 +292,9 @@ pub fn is_paper() -> bool {
     PAPER.load(Ordering::Relaxed)
 }
 pub fn name() -> &'static str {
-    if is_paper() {
+    if let Some(label) = imported() {
+        label
+    } else if is_paper() {
         "Pado Paper"
     } else {
         "Pado Ink"
@@ -253,6 +307,7 @@ pub fn toggle(data: &Path) -> Result<(), String> {
         .as_object_mut()
         .ok_or(i18n::t("settings.file.bad_format"))?;
     let paper = !PAPER.load(Ordering::Relaxed);
+    drop_imported();
     object.insert(
         "workbench.colorTheme".into(),
         Value::String(if paper { "Pado Paper" } else { "Pado Ink" }.into()),
@@ -280,6 +335,11 @@ pub fn set(data: &Path, paper: bool) -> Result<(), String> {
         put_setting(data, FOLLOW_SYSTEM_KEY, Value::Null)?;
         SYSTEM.store(false, Ordering::Relaxed);
     }
+    if imported().is_some() {
+        // Toggling from the imported theme's own lightness would land on the other one.
+        PAPER.store(!paper, Ordering::Relaxed);
+        return toggle(data);
+    }
     if PAPER.load(Ordering::Relaxed) == paper { Ok(()) } else { toggle(data) }
 }
 /// Whether the theme follows Windows's app mode.
@@ -290,6 +350,7 @@ pub fn follows_system() -> bool {
 pub fn follow_system(data: &Path) -> Result<(), String> {
     put_setting(data, FOLLOW_SYSTEM_KEY, Value::Bool(true))?;
     SYSTEM.store(true, Ordering::Relaxed);
+    drop_imported();
     refresh_system();
     Ok(())
 }
@@ -439,11 +500,14 @@ pub fn deepen(color: u32) -> u32 {
 }
 /// The palette of the theme in use.
 pub fn palette() -> Palette {
+    if let Some((_, _, palette)) = *IMPORTED.read().unwrap() {
+        return palette;
+    }
     static BOTH: OnceLock<[Palette; 2]> = OnceLock::new();
     BOTH.get_or_init(|| [build(source(false)), build(source(true))])[PAPER.load(Ordering::Relaxed) as usize]
 }
 pub fn remap(value: u32) -> u32 {
-    let theme = source(PAPER.load(Ordering::Relaxed));
+    let theme = current();
     let key = match value {
         0x16181d => "editor.background",
         0x191c22 | 0x191e27 => "sideBar.background",
@@ -463,7 +527,24 @@ pub fn remap(value: u32) -> u32 {
     color_from(theme, key, value)
 }
 pub fn syntax(kind: Kind) -> u32 {
-    let theme = source(PAPER.load(Ordering::Relaxed));
+    let theme = current();
+    // A theme taken from an extension has each tree-sitter capture's colour.
+    let capture = match kind {
+        Kind::Keyword => "keyword",
+        Kind::String => "string",
+        Kind::Comment => "comment",
+        Kind::Number => "number",
+        Kind::Constant => "constant",
+        Kind::Function => "function",
+        Kind::Type => "type",
+        Kind::Property => "property",
+        Kind::Operator => "operator",
+        Kind::Punctuation => "punctuation",
+        Kind::Attribute => "attribute",
+    };
+    if let Some(color) = theme["pado"]["captures"][capture].as_str().and_then(hex) {
+        return color;
+    }
     let scope = match kind {
         Kind::Keyword => "keyword",
         Kind::String => "string",
@@ -533,6 +614,33 @@ mod tests {
         assert!(!settings_path(&fresh).exists() && !setup_done(&fresh));
         put_setting(&fresh, "pado.setup.done", Value::Bool(true)).unwrap();
         assert!(setup_done(&fresh));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+    #[test]
+    fn an_imported_theme_colours_the_window_and_a_broken_one_falls_back_to_ink() {
+        let data = std::env::temp_dir().join(format!("pado-native-imported-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let theme = serde_json::json!({"name": "Test Owl", "type": "dark", "colors": {"editor.background": "#102030"}, "tokenColors": [], "pado": {"captures": {"keyword": "#aabbcc"}}});
+        let taken = pado_core::vsix::Extracted { id: "test.owl".into(), name: "Owl".into(), version: "1".into(), themes: vec![("Test Owl".into(), theme)], snippets: vec![], skipped: vec![] };
+        let kept = pado_core::vsix::save(&data, &taken, "vscode", None).unwrap();
+        assert!(set_imported(&data, "Nobody").is_err());
+        // Choosing it stops following the system, as choosing Ink or Paper does.
+        follow_system(&data).unwrap();
+        set_imported(&data, "Test Owl").unwrap();
+        assert!(!follows_system() && setting(&data, FOLLOW_SYSTEM_KEY).is_none());
+        assert_eq!(setting(&data, "workbench.colorTheme"), Some(serde_json::json!("Test Owl")));
+        assert_eq!((name(), palette().panel, syntax(Kind::Keyword)), ("Test Owl", 0x102030, 0xaabbcc));
+        // A capture the theme has no colour for is the text's colour.
+        assert_eq!(syntax(Kind::Comment), 0xd4d4d4);
+        // Read again at start-up; once its file is broken, the window is Ink.
+        load(&data);
+        assert_eq!(imported(), Some("Test Owl"));
+        std::fs::write(data.join("imports").join("test.owl").join(&kept.themes[0].file), "{oops").unwrap();
+        drop_imported();
+        READ.lock().unwrap().clear();
+        load(&data);
+        assert!(imported().is_none());
+        assert_eq!((name(), palette().panel), ("Pado Ink", 0x161616));
         let _ = std::fs::remove_dir_all(&data);
     }
     #[test]
