@@ -6,6 +6,7 @@
 //! not read.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod i18n;
+mod crash;
 mod acp;
 mod cli;
 mod ai;
@@ -3076,7 +3077,7 @@ impl Focusable for Editor {
 fn main() {
     if cli::dispatch() { return; }
     // The language first, so even a workspace that fails to open says why in it.
-    if let Some(data) = cli::data_dir() { theme::load(&data); }
+    if let Some(data) = cli::data_dir() { theme::load(&data); crash::install(data); }
     START.set(Instant::now()).ok();
     let file = std::env::args_os().nth(1).map(PathBuf::from);
     Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {
@@ -3225,6 +3226,7 @@ fn main() {
                 // front or the system's look changes.
                 cx.observe_window_activation(window, |_, _, cx| if theme::refresh_system() { cx.notify() }).detach();
                 cx.observe_window_appearance(window, |_, _, cx| if theme::refresh_system() { cx.notify() }).detach();
+                if let Some(data) = cli::data_dir() { crash::tell(&data, window, cx); }
                 window.focus(&editor.focus);
                 cx.activate(true);
                 if let Ok(steps) = std::env::var("PADO_TEST_STEPS") {
