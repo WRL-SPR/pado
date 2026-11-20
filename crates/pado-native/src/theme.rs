@@ -1,4 +1,5 @@
 //! Pado's existing Ink/Paper assets, shared with the legacy UI rather than a new visual language.
+use crate::i18n;
 use pado_editor::Kind;
 use serde_json::Value;
 use std::{
@@ -9,6 +10,10 @@ use std::{
     },
 };
 static PAPER: AtomicBool = AtomicBool::new(false);
+/// The theme follows Windows's light or dark app mode (`pado.theme.followSystem`).
+static SYSTEM: AtomicBool = AtomicBool::new(false);
+/// Where following the system is kept.
+pub const FOLLOW_SYSTEM_KEY: &str = "pado.theme.followSystem";
 static EDITOR_PREFS: RwLock<EditorPrefs> = RwLock::new(EditorPrefs::DEFAULT);
 static INK: OnceLock<Value> = OnceLock::new();
 static LIGHT: OnceLock<Value> = OnceLock::new();
@@ -79,7 +84,7 @@ fn color_from(theme: &Value, key: &str, fallback: u32) -> u32 {
 fn read_settings(file: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(file) {
         Ok(s) => serde_json::from_str::<Value>(&s)
-            .map_err(|_| "기존 설정을 읽지 못해 덮어쓰지 않았어요".to_string()),
+            .map_err(|_| i18n::t("settings.file.unreadable").to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
         Err(e) => Err(e.to_string()),
     }
@@ -93,7 +98,79 @@ fn write_settings(data: &Path, file: &Path, settings: &Value) -> Result<(), Stri
     std::fs::rename(tmp, file).map_err(|e| e.to_string())
 }
 
+/// One setting as `settings.json` has it; `None` when it is not set or the file can't be read.
+pub fn setting(data: &Path, key: &str) -> Option<Value> {
+    read_settings(&settings_path(data)).ok()?.get(key).cloned().filter(|v| !v.is_null())
+}
+
+/// Keeps settings in `settings.json`, the one file the settings view and the user both edit; a
+/// null value removes the key.
+pub fn put_settings(data: &Path, values: &[(&str, Value)]) -> Result<(), String> {
+    let file = settings_path(data);
+    let mut settings = read_settings(&file)?;
+    let object = settings
+        .as_object_mut()
+        .ok_or_else(|| i18n::t("settings.file.bad_format").to_string())?;
+    for (key, value) in values {
+        if value.is_null() {
+            object.remove(*key);
+        } else {
+            object.insert(key.to_string(), value.clone());
+        }
+    }
+    write_settings(data, &file, &settings)
+}
+pub fn put_setting(data: &Path, key: &str, value: Value) -> Result<(), String> {
+    put_settings(data, &[(key, value)])
+}
+
+/// Whether the first-run guide was gone through or skipped.
+pub fn setup_done(data: &Path) -> bool {
+    setting(data, "pado.setup.done").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Settings older versions kept in `state.json` (key there, key here). Copied once; the old keys
+/// stay for the old shell.
+pub const FROM_STATE: [(&str, &str); 7] = [
+    ("pado.native.shell", "pado.terminal.shell"),
+    ("pado.ai.fim_url", "pado.ai.tab.url"),
+    ("pado.ai.edit_url", "pado.ai.edit.url"),
+    ("pado.ai.edit_model", "pado.ai.edit.model"),
+    ("pado.ai.chain", "pado.ai.chain"),
+    ("pado.terminal.keepAlive", "pado.terminal.keepAlive"),
+    ("pado.agent.recentContext", "pado.agent.recentContext"),
+];
+/// Set once the copy is made, so a setting the user later removes does not come back.
+const COPIED_KEY: &str = "pado.settings.fromState";
+
+/// Copies the settings `state.json` held into `settings.json`, once, where `settings.json` has
+/// none of its own. How many were copied.
+pub fn migrate(data: &Path) -> Result<usize, String> {
+    let file = settings_path(data);
+    let settings = read_settings(&file)?;
+    if settings.get(COPIED_KEY).is_some() {
+        return Ok(0);
+    }
+    let state: serde_json::Map<String, Value> = std::fs::read_to_string(data.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut values: Vec<(&str, Value)> = FROM_STATE
+        .iter()
+        .filter(|(_, here)| settings.get(*here).is_none())
+        .filter_map(|(there, here)| Some((*here, state.get(*there).filter(|v| !v.is_null())?.clone())))
+        .collect();
+    let copied = values.len();
+    if copied == 0 && state.is_empty() && !file.exists() {
+        // Nothing kept anywhere yet: no file is made just to say so.
+        return Ok(0);
+    }
+    values.push((COPIED_KEY, Value::Bool(true)));
+    put_settings(data, &values)?;
+    Ok(copied)
+}
+
 pub fn load(data: &Path) {
+    if let Err(e) = migrate(data) {
+        eprintln!("[pado-native] settings: {e}");
+    }
     let val = std::fs::read_to_string(data.join("settings.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -101,6 +178,11 @@ pub fn load(data: &Path) {
         .as_ref()
         .is_some_and(|v| v["workbench.colorTheme"] == "Pado Paper");
     PAPER.store(paper, Ordering::Relaxed);
+    SYSTEM.store(val.as_ref().is_some_and(|v| v[FOLLOW_SYSTEM_KEY] == true), Ordering::Relaxed);
+    refresh_system();
+    crate::i18n::choose(crate::i18n::Choice::parse(
+        val.as_ref().and_then(|v| v["pado.ui.language"].as_str()).unwrap_or("auto"),
+    ));
     if let Some(v) = val {
         let mut prefs = EditorPrefs::DEFAULT;
         if let Some(n) = v["editor.fontSize"].as_f64() {
@@ -139,7 +221,7 @@ pub fn set_editor_prefs(data: &Path, mut prefs: EditorPrefs) -> Result<(), Strin
     let mut settings = read_settings(&file)?;
     let object = settings
         .as_object_mut()
-        .ok_or("설정 형식이 올바르지 않아요")?;
+        .ok_or(i18n::t("settings.file.bad_format"))?;
     object.insert("editor.fontSize".into(), serde_json::json!(prefs.font_size));
     object.insert("editor.lineHeight".into(), serde_json::json!(prefs.line_height));
     object.insert("editor.tabSize".into(), serde_json::json!(prefs.tab_size));
@@ -169,7 +251,7 @@ pub fn toggle(data: &Path) -> Result<(), String> {
     let mut settings = read_settings(&file)?;
     let object = settings
         .as_object_mut()
-        .ok_or("설정 형식이 올바르지 않아요")?;
+        .ok_or(i18n::t("settings.file.bad_format"))?;
     let paper = !PAPER.load(Ordering::Relaxed);
     object.insert(
         "workbench.colorTheme".into(),
@@ -179,9 +261,66 @@ pub fn toggle(data: &Path) -> Result<(), String> {
     PAPER.store(paper, Ordering::Relaxed);
     Ok(())
 }
-/// Sets the theme by name; the same file the old shell keeps it in.
+/// Keeps the screens' language (`pado.ui.language`) and switches to it; the caller redraws.
+pub fn set_language(data: &Path, choice: crate::i18n::Choice) -> Result<(), String> {
+    let file = settings_path(data);
+    let mut settings = read_settings(&file)?;
+    let object = settings
+        .as_object_mut()
+        .ok_or_else(|| crate::i18n::t("settings.file.bad_format").to_string())?;
+    object.insert("pado.ui.language".into(), Value::String(choice.name().into()));
+    write_settings(data, &file, &settings)?;
+    crate::i18n::choose(choice);
+    Ok(())
+}
+/// Sets the theme by name; the same file the old shell keeps it in. Choosing one stops following
+/// the system.
 pub fn set(data: &Path, paper: bool) -> Result<(), String> {
+    if SYSTEM.load(Ordering::Relaxed) {
+        put_setting(data, FOLLOW_SYSTEM_KEY, Value::Null)?;
+        SYSTEM.store(false, Ordering::Relaxed);
+    }
     if PAPER.load(Ordering::Relaxed) == paper { Ok(()) } else { toggle(data) }
+}
+/// Whether the theme follows Windows's app mode.
+pub fn follows_system() -> bool {
+    SYSTEM.load(Ordering::Relaxed)
+}
+/// Follows Windows's app mode from now on, and takes it at once.
+pub fn follow_system(data: &Path) -> Result<(), String> {
+    put_setting(data, FOLLOW_SYSTEM_KEY, Value::Bool(true))?;
+    SYSTEM.store(true, Ordering::Relaxed);
+    refresh_system();
+    Ok(())
+}
+/// Reads Windows's app mode again when the theme follows it (the window asks when it comes to
+/// the front or the system's look changes). True when the theme changed.
+pub fn refresh_system() -> bool {
+    if !SYSTEM.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(light) = system_light() else { return false };
+    PAPER.swap(light, Ordering::Relaxed) != light
+}
+/// Whether Windows shows apps light (`AppsUseLightTheme`); None when it doesn't say.
+#[cfg(windows)]
+fn system_light() -> Option<bool> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut std::ffi::c_void, len: *mut u32) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (sub, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("AppsUseLightTheme"));
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: the strings end in 0 and the buffer holds the DWORD asked for.
+    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, sub.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut len) };
+    (status == 0).then_some(value != 0)
+}
+#[cfg(not(windows))]
+fn system_light() -> Option<bool> {
+    None
 }
 /// The seal: Pado's cursor and the square of its mark, the same in every theme.
 pub const SEAL: u32 = 0xe04a2f;
@@ -358,6 +497,43 @@ mod tests {
         assert_eq!(color_from(source(true), "editor.background", 0), 0xfbf9f4);
         assert!(source(false)["tokenColors"].as_array().unwrap().len() > 10);
         assert!(hex("#00000000").is_none());
+    }
+    #[test]
+    fn the_system_app_mode_can_be_read() {
+        // Every Windows that has app modes says one; elsewhere there is nothing to follow.
+        if cfg!(windows) {
+            let _ = system_light();
+        }
+        assert!(!refresh_system() || follows_system());
+    }
+    #[test]
+    fn state_settings_are_copied_once_and_the_old_keys_stay() {
+        let data = std::env::temp_dir().join(format!("pado-native-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = serde_json::json!({"pado.native.shell": "pwsh", "pado.ai.edit_url": "http://127.0.0.1:1/v1", "pado.ai.chain": [{"kind": "infill", "url": "http://127.0.0.1:8080/infill"}], "pado.terminal.keepAlive": true, "pado.agent.recentContext": false, "pado.ai.stats": {"x": 1}});
+        std::fs::write(data.join("state.json"), state.to_string()).unwrap();
+        std::fs::write(settings_path(&data), "{\"pado.terminal.shell\": \"cmd\"}").unwrap();
+        assert_eq!(migrate(&data).unwrap(), 4);
+        // What settings.json already had wins; the counts stay where they were.
+        assert_eq!(setting(&data, "pado.terminal.shell"), Some(serde_json::json!("cmd")));
+        assert_eq!(setting(&data, "pado.ai.edit.url"), Some(serde_json::json!("http://127.0.0.1:1/v1")));
+        assert_eq!(setting(&data, "pado.agent.recentContext"), Some(serde_json::json!(false)));
+        assert_eq!(setting(&data, "pado.terminal.keepAlive"), Some(serde_json::json!(true)));
+        assert!(setting(&data, "pado.ai.chain").is_some_and(|v| v.is_array()) && setting(&data, "pado.ai.stats").is_none());
+        // Once: a removed setting does not come back, and state.json keeps its keys.
+        put_setting(&data, "pado.ai.edit.url", Value::Null).unwrap();
+        assert_eq!(migrate(&data).unwrap(), 0);
+        assert!(setting(&data, "pado.ai.edit.url").is_none());
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(data.join("state.json")).unwrap()).unwrap();
+        assert_eq!(kept, state);
+        // A fresh data folder gets no file from it.
+        let fresh = data.join("fresh");
+        assert_eq!(migrate(&fresh).unwrap(), 0);
+        assert!(!settings_path(&fresh).exists() && !setup_done(&fresh));
+        put_setting(&fresh, "pado.setup.done", Value::Bool(true)).unwrap();
+        assert!(setup_done(&fresh));
+        let _ = std::fs::remove_dir_all(&data);
     }
     #[test]
     fn the_palette_is_the_old_shells_ink_and_ivory() {

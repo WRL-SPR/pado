@@ -1,6 +1,7 @@
 //! The chart screen: the call graph as nodes you can move and zoom, or the folder's files as a
 //! city you can turn and look at from any side. Where things go and how they are seen is
 //! `pado_core::chartlayout`; this paints it and takes the pointer.
+use crate::i18n;
 use crate::{Editor, ui::{self, c, pal}};
 use gpui::{div, prelude::*, px, *};
 use pado_core::chartlayout as lay;
@@ -8,6 +9,11 @@ use serde_json::Value;
 use std::hash::{Hash, Hasher};
 
 /// `a` toward `b` by `t` (0 is `a`, 1 is `b`), channel by channel.
+/// About how wide a name is in the graph's monospace at 10.5px (a wide character two columns).
+fn label_width(label: &str) -> f32 {
+    label.chars().map(|ch| if ch.is_ascii() { 6.4 } else { 12.8 }).sum()
+}
+
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let at = |v: u32, shift: u32| ((v >> shift) & 255) as f32;
     let one = |shift: u32| (at(a, shift) + (at(b, shift) - at(a, shift)) * t.clamp(0.0, 1.0)).round() as u32;
@@ -101,11 +107,11 @@ impl Editor {
         let (picture, about, note, folder) = if city_view {
             let city = if focus.is_some() { lay::city_limited(&files, lay::MAX_DISTRICTS, 60) } else { lay::city(&files) };
             let (pic, picked_file, folder) = self.city_picture(&city, &files, &steps, cam, view, &picked, links_mode, &focus, &dir_picked, cx);
-            let note = if let Some(error) = city_error { error } else if !city_asked { "파일 지도를 읽는 중이에요…".to_string() } else if files.is_empty() { "보여 줄 파일이 없어요.".to_string() } else { format!("파일 {}개{}{} · 높이는 줄 수예요 · 끌면 돌아가고, 휠로 확대해요 · 건물을 누르면 쓰는 파일(밝은 선)과 쓰이는 파일(회색 선)이 이어지고, 폴더 단위로 보면 숫자가 폴더 사이에 기대는 파일 수예요", city.buildings.len(), if focus.is_none() && city_total > city.buildings.len() { format!(" (전체 {city_total}개 가운데)") } else { String::new() }, if focus.is_some() && files.len() > city.buildings.len() { format!(" (이 범위에 {}개 있어서 일부만 그려요)", files.len()) } else { String::new() }) };
-            (pic, picked_file.map(|(path, lines, uses, used)| (path.clone(), format!("{lines}줄 · 쓰는 파일 {uses}개 · 쓰이는 파일 {used}개"), path, 1usize)), note, folder)
+            let note = if let Some(error) = city_error { error } else if !city_asked { i18n::t("chart.city.reading").to_string() } else if files.is_empty() { i18n::t("chart.city.empty").to_string() } else { i18n::tr!("chart.city.note", n = city.buildings.len(), v = if focus.is_none() && city_total > city.buildings.len() { i18n::tr!("chart.city.of_total", city_total = city_total) } else { String::new() }, v2 = if focus.is_some() && files.len() > city.buildings.len() { i18n::tr!("chart.city.partial", n = files.len()) } else { String::new() }) };
+            (pic, picked_file.map(|(path, lines, uses, used)| (path.clone(), i18n::tr!("chart.city.picked", lines = lines, uses = uses, used = used), path, 1usize)), note, folder)
         } else {
             let (pic, picked_node) = self.node_picture(&nodes, &pairs, &positions, zoom, pan, view, &picked, cx);
-            let note = if nodes.is_empty() { "보여 줄 이름이 없어요. 아래에 함수나 타입 이름을 적어 찾아보세요.".to_string() } else { format!("이름 {}개 · 호출 {}개 · 화살표는 부르는 쪽에서 불리는 쪽으로예요 · 끌면 옮기고, 휠로 확대해요", nodes.len(), pairs.len()) };
+            let note = if nodes.is_empty() { i18n::t("chart.nodes.empty").to_string() } else { i18n::tr!("chart.nodes.note", n = nodes.len(), n2 = pairs.len()) };
             (pic, picked_node, note, None)
         };
 
@@ -124,39 +130,39 @@ impl Editor {
         div().flex().flex_col().gap(px(8.))
             .child(div().flex().items_center().gap(px(6.))
                 .child(ui::segmented()
-                    .child(mode_button(0, "waypoints", !city_view, "노드 · 호출 관계를 점과 화살표로", false, cx))
-                    .child(mode_button(1, "box", city_view, "3D · 폴더는 구역, 파일은 건물", true, cx)))
-                .when(city_view, |v| v.child(ui::secondary("chart-links", match links_mode { 0 => "의존 선 · 고른 것만", 1 => "의존 선 · 폴더 단위", 2 => "의존 선 · 모두", _ => "의존 선 · 끔" }).tooltip(ui::tip("의존 관계를 호 모양 선으로 이어요. 누르면 고른 것만 → 폴더 단위(폴더 사이에 몇 개가 기대는지) → 모두 → 끔 순서로 바뀌어요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    .child(mode_button(0, "waypoints", !city_view, i18n::t("chart.mode.nodes.tip"), false, cx))
+                    .child(mode_button(1, "box", city_view, i18n::t("chart.mode.city.tip"), true, cx)))
+                .when(city_view, |v| v.child(ui::secondary("chart-links", match links_mode { 0 => i18n::t("chart.links.picked.btn"), 1 => i18n::t("chart.links.folders.btn"), 2 => i18n::t("chart.links.all.btn"), _ => i18n::t("chart.links.off.btn") }).tooltip(ui::tip(i18n::t("chart.links.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.chart_links = (w.chart_links + 1) % 4;
                     }
                     cx.notify();
                 }))))
                 .child(div().flex_1())
-                .child(ui::icon_button("chart-zoom-out", "minus", 15., false).tooltip(ui::tip("작게")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_zoom_by(0.8); } cx.notify(); })))
-                .child(ui::icon_button("chart-zoom-in", "plus", 15., false).tooltip(ui::tip("크게")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_zoom_by(1.25); } cx.notify(); })))
-                .child(ui::icon_button("chart-reset", "refresh-cw", 14., false).tooltip(ui::tip("처음 시점으로")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_reset(); } cx.notify(); }))))
+                .child(ui::icon_button("chart-zoom-out", "minus", 15., false).tooltip(ui::tip(i18n::t("chart.zoom_out.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_zoom_by(0.8); } cx.notify(); })))
+                .child(ui::icon_button("chart-zoom-in", "plus", 15., false).tooltip(ui::tip(i18n::t("chart.zoom_in.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_zoom_by(1.25); } cx.notify(); })))
+                .child(ui::icon_button("chart-reset", "refresh-cw", 14., false).tooltip(ui::tip(i18n::t("chart.reset.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_reset(); } cx.notify(); }))))
             .when_some(focus.clone().filter(|_| city_view), |v, dir| v.child(div().flex().items_center().gap(px(8.))
-                .child(ui::secondary("chart-unfocus", "‹ 전체 보기").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                .child(ui::secondary("chart-unfocus", i18n::t("chart.unfocus.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     if let Some(w) = this.workspace.as_mut() {
                         w.chart_focus = None;
                         w.chart_picked.clear();
                     }
                     cx.notify();
                 })))
-                .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if dir.is_empty() { "(루트)".to_string() } else { dir.clone() }))
+                .child(div().flex_1().min_w(px(0.)).font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg2)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if dir.is_empty() { i18n::t("chart.root").to_string() } else { dir.clone() }))
                 .child(ui::segmented()
-                    .child(ui::segment("chart-depth-1", "1단계", depth <= 1).tooltip(ui::tip("이 폴더가 직접 쓰거나 직접 쓰이는 파일")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_depth = 1; w.chart_picked.clear(); } cx.notify(); })))
-                    .child(ui::segment("chart-depth-2", "2단계", depth == 2).tooltip(ui::tip("거기서 한 번 더 이어진 파일까지. 멀수록 어둡게 보여요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_depth = 2; w.chart_picked.clear(); } cx.notify(); })))
-                    .child(ui::segment("chart-depth-3", "3단계", depth >= 3).tooltip(ui::tip("한 번 더. 파일이 많아지면 폴더당 60개까지만 그려요")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_depth = 3; w.chart_picked.clear(); } cx.notify(); }))))))
+                    .child(ui::segment("chart-depth-1", i18n::t("chart.depth_1.btn"), depth <= 1).tooltip(ui::tip(i18n::t("chart.depth_1.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_depth = 1; w.chart_picked.clear(); } cx.notify(); })))
+                    .child(ui::segment("chart-depth-2", i18n::t("chart.depth_2.btn"), depth == 2).tooltip(ui::tip(i18n::t("chart.depth_2.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_depth = 2; w.chart_picked.clear(); } cx.notify(); })))
+                    .child(ui::segment("chart-depth-3", i18n::t("chart.depth_3.btn"), depth >= 3).tooltip(ui::tip(i18n::t("chart.depth_3.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.chart_depth = 3; w.chart_picked.clear(); } cx.notify(); }))))))
             .child(ui::muted(note).text_size(px(11.5)))
             .child(picture)
             .when_some(folder, |v, (dir, name, files_n, leans, leaned, focused)| {
                 v.child(ui::card().flex_row().items_center().gap(px(8.))
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                        .child(div().font(font(ui::MONO)).text_size(px(12.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("폴더 {name}")))
-                        .child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(format!("파일 {files_n}개 · 기대는 폴더 {leans}개 · 기대어지는 폴더 {leaned}개"))))
-                    .when(!focused, |v| v.child(ui::secondary("chart-focus", "이 폴더만 보기").tooltip(ui::tip("이 폴더의 파일과, 의존으로 이어진 다른 폴더의 파일만 남겨서 크게 보여요")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        .child(div().font(font(ui::MONO)).text_size(px(12.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(i18n::tr!("chart.folder", name = name)))
+                        .child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(i18n::tr!("chart.folder.stats", files_n = files_n, leans = leans, leaned = leaned))))
+                    .when(!focused, |v| v.child(ui::secondary("chart-focus", i18n::t("chart.focus.btn")).tooltip(ui::tip(i18n::t("chart.focus.tip"))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut() {
                             w.chart_focus = Some(dir.clone());
                             w.chart_picked.clear();
@@ -170,7 +176,7 @@ impl Editor {
                     .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
                         .child(div().font(font(ui::MONO)).text_size(px(12.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
                         .child(div().text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(if detail.is_empty() { path.clone() } else { format!("{path} · {detail}") })))
-                    .child(ui::secondary("chart-open", "코드 열기").on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    .child(ui::secondary("chart-open", i18n::t("chart.open.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         let root = this.workspace.as_ref().and_then(|w| w.root.clone());
                         if let Some(root) = root {
                             let target = root.join(&path);
@@ -229,7 +235,7 @@ impl Editor {
         let (calm, hot) = (p.fg4, p.fg2);
         let about = picked_at.map(|k| {
             let n = &nodes[k];
-            (n["label"].as_str().unwrap_or("이름").to_string(), format!("호출 {}개", degree[k]), n["path"].as_str().unwrap_or("").to_string(), n["line"].as_u64().unwrap_or(1) as usize)
+            (n["label"].as_str().unwrap_or(i18n::t("chart.name")).to_string(), i18n::tr!("chart.calls", v = degree[k]), n["path"].as_str().unwrap_or("").to_string(), n["line"].as_u64().unwrap_or(1) as usize)
         });
         let frame = self.chart_frame(view, cx)
             .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -239,7 +245,7 @@ impl Editor {
             }).absolute().size_full())
             .children(nodes.iter().enumerate().map(|(i, n)| {
                 let (x, y) = at(i);
-                let (id, label) = (n["id"].as_str().unwrap_or("").to_string(), n["label"].as_str().unwrap_or("이름").to_string());
+                let (id, label) = (n["id"].as_str().unwrap_or("").to_string(), n["label"].as_str().unwrap_or(i18n::t("chart.name")).to_string());
                 let on = picked_at == Some(i);
                 let r = if on { 7.0 } else { 5.0 + (degree[i] as f32).sqrt().min(3.0) };
                 let tip = label.clone();
@@ -255,7 +261,12 @@ impl Editor {
                             cx.notify();
                         })),
                 )
-                .when(named.contains(&i) || on, |v| v.child(div().absolute().left(px(r * 2. + 4.)).top(px(r - 7.)).font(font(ui::MONO)).text_size(px(10.5)).text_color(c(if on { p.fg } else { p.fg2 })).whitespace_nowrap().child(label)))
+                // A name that would run past the right edge is written to the dot's left instead.
+                .when(named.contains(&i) || on, |v| {
+                    let wide = label_width(&label);
+                    let left = if x + r + 4. + wide > view.0 - 6. { -(wide + 4.) } else { r * 2. + 4. };
+                    v.child(div().absolute().left(px(left)).top(px(r - 7.)).font(font(ui::MONO)).text_size(px(10.5)).text_color(c(if on { p.fg } else { p.fg2 })).whitespace_nowrap().child(label))
+                })
             }));
         (frame, about)
     }
@@ -362,7 +373,7 @@ impl Editor {
                 let (dir, name) = (city.districts[d].dir.clone(), city.districts[d].name.clone());
                 div().id(("chart-ground", d)).absolute().left(px(x0)).top(px(y0)).w(px((x1 - x0).max(4.))).h(px((y1 - y0).max(4.)))
                     .cursor(CursorStyle::PointingHand)
-                    .tooltip(ui::tip_owned(format!("폴더 {name}")))
+                    .tooltip(ui::tip_owned(i18n::tr!("chart.folder", name = name)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(w) = this.workspace.as_mut().filter(|w| w.chart_moved <= 4.0) {
                             w.chart_dir = Some(dir.clone());
@@ -373,7 +384,7 @@ impl Editor {
             }))
             .children(boxes.into_iter().map(|(b, (x0, y0, x1, y1))| {
                 let (path, lines) = files.get(city.buildings[b].file).map(|f| (f.path.clone(), f.lines)).unwrap_or_default();
-                let tip = format!("{path} · {lines}줄");
+                let tip = i18n::tr!("chart.building.tip", path = path, lines = lines);
                 let own_dir = city.districts[city.buildings[b].district].dir.clone();
                 div().id(("chart-building", b)).absolute().left(px(x0)).top(px(y0)).w(px((x1 - x0).max(4.))).h(px((y1 - y0).max(4.)))
                     .cursor(CursorStyle::PointingHand)

@@ -9,8 +9,7 @@ use crate::Host;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 
 use crate::folders::folder_dir;
 use crate::places::{Workspaces, check_place};
@@ -227,7 +226,65 @@ fn cycle(b: &Board) -> Option<String> {
         .map(|i| i.title.clone())
 }
 
-static LOCK: Mutex<()> = Mutex::new(());
+/// The file in a folder's board directory that [`lock_file`] holds.
+const LOCK_NAME: &str = "board.lock";
+/// How long a write waits for another (the app, or a team MCP server in its own process) to
+/// finish with the same files before it gives up.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A lock on a file that other processes respect: held while a folder's board files, or the
+/// app's state, are read and written again, so a change made in between can't be lost. The OS
+/// lets go when the holder exits, so a crash can't leave it stuck.
+pub struct FileLock(#[allow(dead_code)] std::fs::File);
+
+/// Takes the lock kept in `path` (an empty file beside what it guards), waiting for whoever has
+/// it. `shared` for reading: readers don't wait for each other.
+pub fn lock_file(path: &Path, shared: bool) -> Result<FileLock, String> {
+    use std::fs::TryLockError;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        // Opening can fail for a moment too on Windows, while something else has the file open.
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path);
+        if let Ok(file) = file {
+            match if shared { file.try_lock_shared() } else { file.try_lock() } {
+                Ok(()) => return Ok(FileLock(file)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
+        if start.elapsed() > LOCK_WAIT {
+            return Err("다른 곳에서 같은 파일을 쓰고 있어요. 잠시 뒤 다시 해 주세요".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Writes `text` beside `path` and moves it into place, so a reader sees the old file or the new
+/// one and never half of either. Moving over a file another program has open (a virus scanner, an
+/// editor) can fail for a moment on Windows, so it is tried again a few times.
+pub fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    }
+}
 
 fn dir(app: &dyn Host, root: &str) -> Result<PathBuf, String> {
     let base = app.data_dir()?;
@@ -351,15 +408,11 @@ pub fn board_flow_set(
             return Ok(None);
         }
     }
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let (path, tmp) = (dir.join("flow.json"), dir.join("flow.json.tmp"));
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(&flow).unwrap_or_default(),
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    let _guard = lock_file(&dir.join(LOCK_NAME), false)?;
+    replace_file(
+        &dir.join("flow.json"),
+        &serde_json::to_string_pretty(&flow).unwrap_or_default(),
+    )?;
     Ok(Some(flow))
 }
 
@@ -374,17 +427,28 @@ pub struct Loaded {
 pub fn board_load(app: &dyn Host, state: &Workspaces, root: String) -> Result<Loaded, String> {
     check_place(app, state, &root)?;
     let dir = dir(app, &root)?;
-    let board = match std::fs::read_to_string(dir.join("board.json")) {
-        Ok(text) => {
-            serde_json::from_str(&text).map_err(|e| format!("작업판 파일을 읽지 못했어요: {e}"))?
-        }
-        Err(_) => Board::default(),
+    let board = if dir.exists() {
+        let _guard = lock_file(&dir.join(LOCK_NAME), true)?;
+        let board = read_board(&dir)?;
+        seen(&dir, &board);
+        board
+    } else {
+        Board::default()
     };
     Ok(Loaded {
         board,
         flow: read_flow(&dir),
         progress: tail(&dir.join("progress.log"), 30),
     })
+}
+
+fn read_board(dir: &Path) -> Result<Board, String> {
+    match std::fs::read_to_string(dir.join("board.json")) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("작업판 파일을 읽지 못했어요: {e}"))
+        }
+        Err(_) => Ok(Board::default()),
+    }
 }
 
 /// Written whole and then moved into place, so a crash mid-write can't leave half a board.
@@ -396,16 +460,108 @@ pub fn board_save(
 ) -> Result<(), String> {
     check_place(app, state, &root)?;
     check(&board)?;
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = dir(app, &root)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let (path, tmp) = (dir.join("board.json"), dir.join("board.json.tmp"));
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(&board).unwrap_or_default(),
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let _guard = lock_file(&dir.join(LOCK_NAME), false)?;
+    replace_file(
+        &dir.join("board.json"),
+        &serde_json::to_string_pretty(&board).unwrap_or_default(),
+    )?;
+    seen(&dir, &board);
+    Ok(())
+}
+
+/// The board as this process last read or wrote it, per folder: what [`board_save_merging`]
+/// tells another process's changes by.
+static SEEN: std::sync::Mutex<Option<HashMap<PathBuf, Board>>> = std::sync::Mutex::new(None);
+
+fn seen(dir: &Path, board: &Board) {
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    all.get_or_insert_with(HashMap::new).insert(dir.to_path_buf(), board.clone());
+}
+
+/// `ours` with what someone else changed since `base` put back in: items they added, and each
+/// field of an item that they changed and we left as it was. Where both changed a field, ours
+/// stands; an item we removed stays removed.
+fn merged(base: &Board, ours: Board, theirs: &Board) -> Board {
+    let value = |i: &Item| serde_json::to_value(i).unwrap_or_default();
+    let mut out = ours;
+    for t in &theirs.items {
+        let b = base.items.iter().find(|i| i.id == t.id);
+        let Some(o) = out.items.iter_mut().find(|i| i.id == t.id) else {
+            if b.is_none() {
+                out.items.push(t.clone());
+            }
+            continue;
+        };
+        let Some(b) = b else { continue };
+        if b == t {
+            continue;
+        }
+        let (bv, tv, mut ov) = (value(b), value(t), value(o));
+        if let (Some(bm), Some(tm), Some(om)) = (bv.as_object(), tv.as_object(), ov.as_object_mut()) {
+            for (k, tval) in tm {
+                if bm.get(k) != Some(tval) && om.get(k) == bm.get(k) {
+                    om.insert(k.clone(), tval.clone());
+                }
+            }
+        }
+        if let Ok(item) = serde_json::from_value(ov) {
+            *o = item;
+        }
+    }
+    out
+}
+
+/// [`board_save`] for a shell that keeps the board in memory while a team MCP server writes the
+/// same file: what the server changed since this process last read or wrote it (a worker's
+/// result, an item blocked, one the lead added) is kept, not written over. Returns the board as
+/// written.
+pub fn board_save_merging(
+    app: &dyn Host,
+    state: &Workspaces,
+    root: String,
+    board: Board,
+) -> Result<Board, String> {
+    check_place(app, state, &root)?;
+    check(&board)?;
+    let dir = dir(app, &root)?;
+    let _guard = lock_file(&dir.join(LOCK_NAME), false)?;
+    let theirs = read_board(&dir)?;
+    let base = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|all| all.get(&dir).cloned());
+    let board = match base {
+        Some(base) => merged(&base, board, &theirs),
+        None => board,
+    };
+    check(&board)?;
+    replace_file(
+        &dir.join("board.json"),
+        &serde_json::to_string_pretty(&board).unwrap_or_default(),
+    )?;
+    seen(&dir, &board);
+    Ok(board)
+}
+
+/// Reads the board, lets `change` edit it, and writes it back, holding the folder's lock the
+/// whole time: what the app and a team MCP server change at once both stay. Nothing is written
+/// when `change` fails or leaves a board [`board_save`] would refuse.
+pub fn board_update<T>(
+    app: &dyn Host,
+    state: &Workspaces,
+    root: String,
+    change: impl FnOnce(&mut Board) -> Result<T, String>,
+) -> Result<T, String> {
+    check_place(app, state, &root)?;
+    let dir = dir(app, &root)?;
+    let _guard = lock_file(&dir.join(LOCK_NAME), false)?;
+    let mut board = read_board(&dir)?;
+    let out = change(&mut board)?;
+    check(&board)?;
+    replace_file(
+        &dir.join("board.json"),
+        &serde_json::to_string_pretty(&board).unwrap_or_default(),
+    )?;
+    seen(&dir, &board);
+    Ok(out)
 }
 
 /// One line of the log: no line breaks, a sensible length.
@@ -465,9 +621,8 @@ pub fn board_progress(
     line: String,
 ) -> Result<Vec<String>, String> {
     check_place(app, state, &root)?;
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = dir(app, &root)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _guard = lock_file(&dir.join(LOCK_NAME), false)?;
     let path = dir.join("progress.log");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -485,10 +640,7 @@ pub fn board_progress(
         .ok()
         .and_then(|t| trimmed(&t, LOG_MAX, LOG_KEEP))
     {
-        let tmp = dir.join("progress.log.tmp");
-        if std::fs::write(&tmp, short).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = replace_file(&path, &short);
     }
     Ok(tail(&path, 30))
 }
@@ -780,6 +932,120 @@ mod tests {
             assert!(commit_paths(&[bad.to_string()]).is_err(), "{bad}");
         }
         assert!(commit_paths(&[]).is_err());
+    }
+
+    /// A data folder with one opened project in it, as a team MCP server sees it.
+    fn opened(data: &Path) -> (crate::DirHost, Workspaces, String) {
+        let root = data.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let (host, places) = (crate::DirHost(data.to_path_buf()), Workspaces::default());
+        let root = root.to_string_lossy().into_owned();
+        crate::places::open(&host, &places, root.clone()).unwrap();
+        (host, places, root)
+    }
+
+    /// Adds `n` items named `<who>-<k>`, each in its own read and write of the board.
+    fn add_items(data: &Path, who: &str, n: usize) {
+        let (host, places, root) = opened(data);
+        for k in 0..n {
+            board_update(&host, &places, root.clone(), |b| {
+                b.items.push(Item { id: format!("{who}-{k}"), title: format!("{who} {k}"), status: "todo".into(), ..Default::default() });
+                Ok(())
+            })
+            .unwrap();
+            board_progress(&host, &places, root.clone(), format!("{who} {k}")).unwrap();
+        }
+    }
+
+    fn ids(data: &Path) -> HashSet<String> {
+        let (host, places, root) = opened(data);
+        board_load(&host, &places, root).unwrap().board.items.into_iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn writers_in_turn_lose_nothing() {
+        let data = std::env::temp_dir().join(format!("pado-board-threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        opened(&data);
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let data = data.clone();
+                std::thread::spawn(move || add_items(&data, &format!("t{w}"), 25))
+            })
+            .collect();
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(ids(&data).len(), 100);
+        // A change that fails, or leaves a board that doesn't check, writes nothing.
+        let (host, places, root) = opened(&data);
+        assert!(board_update(&host, &places, root.clone(), |b| { b.items.clear(); Err::<(), _>("no".into()) }).is_err());
+        assert!(board_update(&host, &places, root, |b| { b.items[0].status = "?".into(); Ok(()) }).is_err());
+        assert_eq!(ids(&data).len(), 100);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn saving_from_memory_keeps_what_another_process_wrote() {
+        let data = std::env::temp_dir().join(format!("pado-board-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let (host, places, root) = opened(&data);
+        board_save(&host, &places, root.clone(), board(vec![item("a", &[]), item("b", &[]), item("c", &[])])).unwrap();
+        // The app reads it and keeps it in memory.
+        let mut ours = board_load(&host, &places, root.clone()).unwrap().board;
+        // Meanwhile, in another process, a worker leaves a result on "a" and blocks "b"; the lead adds "d".
+        let mut theirs = ours.clone();
+        theirs.items[0].result = "끝".into();
+        theirs.items[1].status = "blocked".into();
+        theirs.items[1].reason = "막힘".into();
+        theirs.items.push(item("d", &[]));
+        let file = folder_dir(&data.join("boards"), &root).join("board.json");
+        replace_file(&file, &serde_json::to_string(&theirs).unwrap()).unwrap();
+        // The app changes "b" too, removes "c", and saves what it has.
+        ours.items[1].status = "doing".into();
+        ours.items.retain(|i| i.id != "c");
+        let saved = board_save_merging(&host, &places, root.clone(), ours).unwrap();
+        let on_disk = board_load(&host, &places, root).unwrap().board;
+        assert_eq!(saved, on_disk);
+        let get = |id: &str| on_disk.items.iter().find(|i| i.id == id).cloned();
+        assert_eq!(get("a").unwrap().result, "끝");
+        assert_eq!((get("b").unwrap().status.as_str(), get("b").unwrap().reason.as_str()), ("doing", "막힘"));
+        assert!(get("c").is_none() && get("d").is_some());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The app and a team MCP server are two processes: this runs the test binary twice more as
+    /// writers (each sees `PADO_BOARD_WRITER` and only adds its items), alongside this one.
+    #[test]
+    fn writers_in_other_processes_lose_nothing() {
+        if let Ok(spec) = std::env::var("PADO_BOARD_WRITER") {
+            let (data, who) = spec.split_once('|').unwrap();
+            return add_items(Path::new(data), who, 40);
+        }
+        let data = std::env::temp_dir().join(format!("pado-board-processes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        opened(&data);
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = ["p1", "p2"]
+            .iter()
+            .map(|who| {
+                std::process::Command::new(&exe)
+                    .args(["board::tests::writers_in_other_processes_lose_nothing", "--exact", "--test-threads=1"])
+                    .env("PADO_BOARD_WRITER", format!("{}|{who}", data.display()))
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        add_items(&data, "p0", 40);
+        for mut c in children {
+            assert!(c.wait().unwrap().success());
+        }
+        let got = ids(&data);
+        assert_eq!(got.len(), 120, "every process's items are on the board");
+        assert!(["p0", "p1", "p2"].iter().all(|w| (0..40).all(|k| got.contains(&format!("{w}-{k}")))));
+        let dir = folder_dir(&data.join("boards"), &data.join("project").to_string_lossy());
+        assert_eq!(tail(&dir.join("progress.log"), 1000).len(), 120);
+        assert!(!dir.join("board.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
 

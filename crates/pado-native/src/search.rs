@@ -1,4 +1,5 @@
 //! Background text search. Closing the box cancels work; results are never saved.
+use crate::i18n;
 use std::{io::Read, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver}}, time::{Duration, Instant}};
 use pado_editor::search::Match;
 use ropey::Rope;
@@ -74,7 +75,7 @@ impl Search {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
-                    self.results.error = "검색을 끝내지 못했어요".into();
+                    self.results.error = i18n::t("search.unfinished").into();
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -107,7 +108,7 @@ fn run(source: &Source, query: &str, how: pado_editor::search::How, cancel: &Ato
     }
     match source {
         Source::Buffer { path, text, .. } => {
-            if text.len_bytes() > BUFFER_BYTES { out.error = "파일 안 검색은 16MiB까지예요".into(); return out; }
+            if text.len_bytes() > BUFFER_BYTES { out.error = i18n::t("search.too_big").into(); return out; }
             out.hits = pado_editor::search::find_how(text, query, how, HITS+1, cancel).unwrap_or_default().into_iter().map(|found| Hit { path: path.clone(), found }).collect();
         }
         Source::Folder(root) => {
@@ -163,7 +164,7 @@ pub struct FolderReplace {
 
 /// Writes whole, then moves into place, so a file is never left half written.
 fn write_whole(path: &std::path::Path, text: &str) -> Result<(), String> {
-    let mut name = path.file_name().ok_or("파일 이름이 없어요")?.to_os_string();
+    let mut name = path.file_name().ok_or(i18n::t("search.no_file_name"))?.to_os_string();
     name.push(".pado-tmp");
     let tmp = path.with_file_name(name);
     std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
@@ -179,7 +180,7 @@ fn write_whole(path: &std::path::Path, text: &str) -> Result<(), String> {
 /// [`REPLACE_BYTES`].
 pub fn replace_in_folder(root: &std::path::Path, hits: &[Hit], query: &str, with: &str, how: pado_editor::search::How, open: &[PathBuf]) -> Result<FolderReplace, String> {
     if with.contains(['\r', '\n']) {
-        return Err("바꿀 글에 줄바꿈은 넣을 수 없어요".into());
+        return Err(i18n::t("search.no_newline").into());
     }
     let mut files: Vec<(&PathBuf, Vec<std::ops::Range<usize>>)> = Vec::new();
     for hit in hits {
@@ -193,23 +194,23 @@ pub fn replace_in_folder(root: &std::path::Path, hits: &[Hit], query: &str, with
     for (path, mut ranges) in files {
         let mut skip = |why: &str| out.skipped.push((path.clone(), why.to_string()));
         if open.contains(path) {
-            skip("탭에 열려 있어요 (파일 안 찾아 바꾸기를 써 주세요)");
+            skip(i18n::t("search.skip.open_in_tab"));
             continue;
         }
         let fine = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= FILE_BYTES);
         if !fine || !pado_core::places::inside(root, path) {
-            skip("읽을 수 없는 파일이에요");
+            skip(i18n::t("search.skip.unreadable"));
             continue;
         }
         let Ok(before) = std::fs::read(path).map_err(|_| ()).and_then(|bytes| String::from_utf8(bytes).map_err(|_| ())) else {
-            skip("읽을 수 없는 파일이에요");
+            skip(i18n::t("search.skip.unreadable"));
             continue;
         };
         let text = Rope::from_str(&before);
         ranges.sort_by_key(|r| r.start);
         let still = ranges.windows(2).all(|w| w[0].end <= w[1].start) && ranges.iter().all(|r| r.end <= text.len_chars() && pado_editor::search::same_how(&text.slice(r.clone()).to_string(), query, how));
         if !still {
-            skip("찾은 뒤 내용이 달라졌어요");
+            skip(i18n::t("search.skip.changed"));
             continue;
         }
         let mut after = String::with_capacity(before.len());
@@ -226,7 +227,7 @@ pub fn replace_in_folder(root: &std::path::Path, hits: &[Hit], query: &str, with
         }
         held += before.len() + after.len();
         if held > REPLACE_BYTES {
-            return Err("한 번에 바꾸기에는 파일이 너무 많아요. 찾는 말을 좁혀 주세요. 아무것도 바꾸지 않았어요".into());
+            return Err(i18n::t("search.too_many_files").into());
         }
         out.done.push(Rewritten { path: path.clone(), before, after, places: ranges.len() });
     }
@@ -235,7 +236,7 @@ pub fn replace_in_folder(root: &std::path::Path, hits: &[Hit], query: &str, with
     for file in out.done {
         match write_whole(&file.path, &file.after) {
             Ok(()) => written.push(file),
-            Err(error) => out.skipped.push((file.path.clone(), format!("쓰지 못했어요: {error}"))),
+            Err(error) => out.skipped.push((file.path.clone(), i18n::tr!("search.skip.write_failed", error = error))),
         }
     }
     out.done = written;

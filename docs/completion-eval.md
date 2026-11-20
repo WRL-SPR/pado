@@ -123,6 +123,101 @@ GPU 줄은 색인 문맥으로 102문제, CPU 줄은 처음 잰 60문제의 시�
 5. **더 큰 모델은 재 보고 정해요.** Qwen2.5-Coder 3B는 라이선스가 다르고(Qwen Research License, 나머지 크기는 Apache-2.0) 속도와 메모리가 두 배쯤 들 것으로 보여요. 재지 않았어요.
 6. **품질이 필요한 사람은 Copilot.** 공식 언어 서버를 같은 자리에 꽂아요.
 
+## 제공자 사슬과 3단계 (2026-11-19)
+
+탭 완성은 키를 칠 때마다 묻기 때문에 한도가 있는 제공자는 금방 닿아요. 그래서 설정의 **탭 자동완성**에서 제공자를 순서대로 둬요(최대 6개). 앞의 제공자가 답하지 않거나 한도에 닿으면(HTTP 429, Copilot의 한도 응답) 다음으로 넘어가고, 한도에 닿은 제공자는 알려 준 시간(없으면 60초)만큼 건너뛰어요. 제공자가 하나도 없으면 네트워크도 프로세스도 쓰지 않아요.
+
+| 종류 | 붙는 곳 | 형식 |
+|---|---|---|
+| llama.cpp | `/infill` | 채워 넣기, 색인 문맥은 `input_extra`로 |
+| OpenAI 호환 | Ollama·LM Studio·vLLM의 `/v1/completions` | `prompt`+`suffix` (주소 뒤에 모델 이름) |
+| Sweep | llama.cpp `/completion` 또는 `/v1/completions` | 위 측정의 `--mode edit`와 같은 형식, 커서 위아래 12줄을 다시 씀 |
+| Zeta 2.1 | vLLM·SGLang `/v1/completions`, llama.cpp `/completion` | 모델 카드의 공개 형식(아래), 커서 위아래 3줄을 다시 씀 |
+| Copilot | 사용자가 설치한 `copilot-language-server` | `textDocument/inlineCompletion` (번들·내려받기 없음) |
+
+- **요청 아끼기:** 350ms 멈추면 묻고, 빠르게 치는 중(키 간격 120ms 미만이 네 번)이면 700ms를 기다려요. 주석·문자열 안, 선택 영역이 있을 때는 묻지 않아요. 새 키를 치면 진행 중인 요청은 바로 버려요(세대 번호 + 취소 토큰). 버린 요청이 둘 넘게 아직 서버에 걸려 있으면 새로 보내지 않아요. 제안을 그대로 치고 있으면 다시 묻지 않고 남은 부분을 계속 보여 줘요.
+- **부분 수락:** Tab 전체, Ctrl+→ 한 단어, Ctrl+↓ 한 줄, Esc 거절. 다음 편집 모델이 커서 밖의 줄을 고치면 변경 미리보기로 보여 주고 Tab으로 적용해요.
+- **민감 파일:** `.env`, 키 파일(`.pem`, `id_rsa` 등), `.npmrc`처럼 `pado_board::check`가 경고하는 파일과 비밀값이 든 파일은 이 컴퓨터 밖의 제공자(원격 API, Copilot, 에이전트)에 보내지 않아요. 다른 파일의 문맥 조각도 같은 규칙으로 걸러요.
+- **실행 중인 로컬 서버 찾기:** 설정의 AI 탭을 열면 127.0.0.1의 Ollama(11434)·LM Studio(1234)·llama.cpp(8080)에만 물어서, 있으면 모델 이름으로 종류를 골라 "추가"를 보여 줘요. 설치하거나 띄우지 않고, 띄우는 명령을 복사할 수 있게만 보여 줘요.
+- **수락률:** 제공자마다 제안·수락·거절·한도 닿음 횟수를 이 컴퓨터의 앱 상태에만 두고 설정에 보여 줘요(최대 16개 제공자). 밖으로 보내지 않아요.
+
+### Zeta 2.1 형식
+
+`zed-industries/zeta-2.1`(Apache-2.0, Seed-Coder-8B-Base 미세조정)의 모델 카드와 그 예시 프롬프트에 공개된 형식을 보고 직접 썼어요(Zed의 코드는 가져오지 않음).
+
+```
+<[fim-suffix]>
+<[fim-prefix]><filename>관련/파일.rs
+관련 파일 내용
+<filename>edit_history
+--- a/대상.rs
++++ b/대상.rs
+-이전 줄
++바뀐 줄
+<filename>대상.rs
+편집 구역 위의 코드
+<|marker_1|>다시 쓸 줄들, 커서는<|user_cursor|>여기
+<|marker_2|>구역 아래 코드 몇 줄<|marker_3|>
+<[fim-middle]>
+```
+
+모델은 `<|marker_1|>`부터 구역을 다시 써요. `<|marker_2|>`에서 멈추게 하고, 답에 섞인 `<|user_cursor|>`는 지워요. 다시 쓴 구역이 커서 자리에 글자만 더한 것이면 보통 제안처럼 보여 주고, 다른 줄을 고쳤으면 변경 미리보기로 보여 줘요.
+
+- **측정:** `node scripts/completion-eval.mjs run cases.json --mode zeta --api openai --server http://127.0.0.1:8000`(vLLM) 또는 `--api llama`(GGUF를 llama.cpp로). 형식은 `node scripts/completion-eval.mjs selftest`로 대역 서버에 맞춰 확인해요.
+- **2026-11-19에는 재지 못했고, 2026-11-20에 쟀어요.** 결과는 아래 "세 모델 비교" 절에 있어요. 4비트(Q4_K_M) GGUF를 llama.cpp `/completion`으로 띄웠어요.
+
+### 2단계: 더 길게 제안 (Alt+\)
+
+누를 때만, 작업에 고른 ACP 에이전트(Antigravity, OpenCode, 직접 등록한 에이전트)에게 커서 앞뒤 코드를 주고 이어 쓸 코드만 달라고 해요. 처음 누를 때 그 에이전트의 프로그램을 하나 띄워 읽기 전용(plan 모드) 대화를 열고, 다음부터는 같은 대화에 물어요. 에이전트가 파일 쓰기·실행 등 권한을 물으면 묻지 않고 모두 거절해요. 5분 쓰지 않으면 끝내요. 답의 코드 블록 표시(```` ``` ````)는 벗겨요. 프로그램이 살아 있는 동안 상태 표시줄에 "<에이전트> 세션 · 더 길게 n회"를 보여 줘요. 고른 에이전트가 Claude Code·Codex처럼 ACP가 아니면 이 기능은 꺼져 있고 안내만 보여요.
+
+| 2026-11-19, Antigravity(`agy acp`), 한 줄짜리 함수 본문 | 걸린 시간 |
+|---|---|
+| 첫 번째(프로그램 시작 + 대화 열기 포함) | 28.2초 |
+| 두 번째(같은 대화) | 6.3초 |
+| 세 번째(같은 대화) | 5.3초 |
+
+세 번 모두 `  return a + b;`를 답했어요. 대화를 다시 쓰면 두 번째부터 4~5배 빨라지지만, 여전히 매 입력 자동 완성에는 쓸 수 없는 시간이라 단축키로만 둬요. 측정: `PADO_TEST_ACP=<agy 경로> cargo test --release --manifest-path crates/pado-native/Cargo.toml ai::agent -- --ignored --nocapture`.
+
+## 세 모델 비교: Zeta 2.1·Sweep 1.5B·Qwen 1.5B (2026-11-20)
+
+같은 문제집, 같은 PC에서 세 모델을 재서 추천 순서를 정했어요.
+
+- **문제집:** 위 일곱 저장소를 2026-11-20의 HEAD에서 다시 받아(`cases ... --max 200`) 만든 1,400문제 가운데, 사용자가 다음 줄을 치기 시작한 상태(`--task typed`)에서 "이미 있던 이름만 쓰는 줄"(`--kind known`) 188문제예요. 저장소들이 그새 커밋을 더해서 11-13의 301문제와는 다른 묶음이라, 위 표와 숫자를 직접 견주면 안 돼요(axum 37, ripgrep 44, zod 18, pado 24, flask 21, zustand 27, httpx 17).
+- **환경:** RTX 3080(10GB), llama.cpp b12541(Windows, Vulkan), 문맥 8192, `-ngl 99`. 측정 중에 다른 GPU 일은 없었어요(바탕 화면이 쓰는 약 1.7GB는 VRAM에서 뺐어요).
+- **방식:** 각 모델의 기본 형식으로 물었어요. Qwen은 채워 넣기(`--mode fim`), Sweep은 다음 편집(`--mode edit`, 같은 파일의 최근 편집 포함), Zeta는 모델 카드의 형식(`--mode zeta`, 편집 기록 포함). "색인 문맥"은 셋 다 같은 `pado-index`가 고른 문맥(평균 2,679자)이에요.
+
+| 모델 (양자화) | 방식 | 첫 줄 정답: 기본 → 색인 문맥 | 구역 전체 일치 | "바꿀 것 없음" | 첫 글자까지 (중앙값) | 끝까지 (중앙값 / p90) | VRAM (불러온 뒤 → 문맥이 찬 뒤) |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5-Coder 1.5B (Q8_0) | 채워 넣기 | 43.6% (82) → 48.4% (91) | 9.0% → 12.8% | 0% | 83ms → 163ms | 0.57초 / 0.64초 → 0.65초 / 0.74초 | 1.9GB → 3.2GB |
+| Qwen2.5-Coder 1.5B, 한 줄만 (`--lines 1`) | 채워 넣기 | 41.5% (78) | (해당 없음) | 0% | 81ms | **0.11초** / 0.17초 | 같음 |
+| Sweep Next-Edit 1.5B (Q8_0 v2) | 다음 편집 | 46.3% (87) → 48.9% (92) | 26.1% → 30.9% | 22.9% → 19.7% | 61ms → 138ms | 1.00초 / 1.53초 → 1.10초 / 1.61초 | 1.7GB → 3.1GB |
+| Zeta 2.1 8B (Q4_K_M) | 다음 편집(Zeta 형식) | 48.9% (92) → **54.8% (103)** | 33.0% → **37.8%** | 5.3% → 4.8% | 190ms → 472ms | 1.00초 / 1.48초 → 1.32초 / 1.79초 | 5.6GB → 6.9GB |
+
+"구역 전체 일치"는 채워 넣기에서는 더할 줄 전부를, 다음 편집에서는 다시 쓴 구역 전부를 글자까지 맞힌 비율이에요(둘의 기준이 달라 채워 넣기와 다음 편집 사이에서는 견주지 않아요). "바꿀 것 없음"은 구역을 그대로 돌려준 비율이에요.
+
+- **Zeta 2.1이 가장 잘 맞혀요.** 색인 문맥을 주면 첫 줄 54.8%, 구역 전체 37.8%로 셋 중 가장 높고, "바꿀 것 없음"이 5%뿐이에요(Sweep은 20% 안팎). 8B를 4비트로 줄였는데도 1.5B 둘보다 6%p 남짓 앞서요.
+- **대신 무겁고 느려요.** VRAM이 문맥이 찬 뒤 약 6.9GB라서 GPU 8GB에서 빠듯하고, 끝까지 1.0~1.3초예요. 이 llama.cpp 판의 Vulkan에서는 Flash Attention이 CPU로 넘어간다고 서버가 알렸어요. CUDA 판이나 vLLM에서는 더 빠를 수 있는데 재지 않았어요.
+- **치는 동안의 한 줄은 Qwen 1.5B뿐이에요.** 한 줄만 받으면 0.11초로, 셋 중 치는 속도를 따라가는 것은 이것 하나예요. 다음 편집 둘은 1초 안팎이라 멈췄을 때 쓰는 자리예요.
+- **색인 문맥은 셋 다 올렸어요.** Qwen +4.8%p, Sweep +2.6%p, Zeta +5.9%p. 대신 첫 글자까지의 시간이 두 배쯤 늘어요(문맥을 읽는 시간).
+- **이 숫자가 말하지 못하는 것:** 문제 188개라 두세 문제(1~2%p)의 차이는 의미가 없어요. 4비트 Zeta와 8비트 1.5B를 견준 것이라 양자화의 차이가 섞여 있어요. 커밋을 타이핑 기록으로 본 근사는 위와 같아요.
+
+### 추천 순서 (확정)
+
+1. **치는 동안(한 줄):** Qwen2.5-Coder 1.5B, 채워 넣기, 색인 문맥. 0.1~0.2초, VRAM 2~3GB.
+2. **멈췄을 때(다음 편집), GPU 8GB 이상:** Zeta 2.1 4비트, 색인 문맥. 가장 잘 맞히지만 VRAM 약 7GB라 다른 모델과 함께 올리기 어려워요. 둘 중 하나를 고르게 해요.
+3. **멈췄을 때, 그보다 작은 GPU:** Sweep Next-Edit 1.5B. 여러 줄을 통째로 맞히는 비율이 Qwen의 두 배 넘어요(30.9% 대 12.8%, 기준은 다름).
+4. **GPU가 없으면:** 0.5B 모델이나 보조 제공자(위 11-13 측정의 CPU 시간 참고).
+
+설정 화면의 "고르는 법" 문구가 이 순서와 같고, Zeta와 1.5B 모델의 VRAM을 이번 실측에 맞춰 "약 6~7GB", "약 2~3GB"로 고쳤어요.
+
+다시 재는 명령(모델과 런타임은 저장소 밖 `%LOCALAPPDATA%\pado-eval\`에 두고 커밋하지 않아요):
+
+```bash
+llama-server -m <model.gguf> -ngl 99 -c 8192 --port 8089
+node scripts/completion-eval.mjs cases <axum> <ripgrep> <zod> <pado> <flask> <zustand> <httpx> --max 200 --out cases.json
+node scripts/completion-eval.mjs run cases.json --server http://127.0.0.1:8089 --mode fim|edit|zeta --context bare|diffs|index --kind known --limit 1000 [--repo <repos> --index <pado-index>]
+```
+
 ## 문제집
 
 | 저장소 | 언어 | 라이선스 | 맞힐 수 있는 문제 |
@@ -144,3 +239,14 @@ GPU 줄은 색인 문맥으로 102문제, CPU 줄은 처음 잰 60문제의 시�
 | llama.cpp b12340 (Windows, Vulkan) | github.com/ggml-org/llama.cpp | 확인 필요 |
 | qwen2.5-coder-0.5b-q8_0.gguf, qwen2.5-coder-1.5b-q8_0.gguf | huggingface.co/ggml-org | Apache-2.0 |
 | sweep-next-edit-0.5b.q8_0.gguf, sweep-next-edit-1.5b.q8_0.v2.gguf | huggingface.co/sweepai | Apache-2.0 |
+
+2026-11-20 측정에 받은 것(모두 `%LOCALAPPDATA%\pado-eval\`, 저장소에 넣지 않음). SHA-256은 받은 뒤 직접 계산했고, GitHub 릴리스와 Hugging Face가 밝힌 값과 같았어요.
+
+| 파일 | 출처 URL | 크기(바이트) | SHA-256 | 라이선스 |
+|---|---|---|---|---|
+| llama-b12541-bin-win-vulkan-x64.zip | https://github.com/ggml-org/llama.cpp/releases/download/b12541/llama-b12541-bin-win-vulkan-x64.zip | 38,630,236 | `bdb6fa660f7bd6c0eafa559cf005bef4c7ff2cb46acfb8059b2b724be822a501` | MIT |
+| qwen2.5-coder-1.5b-q8_0.gguf | https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-Q8_0-GGUF | 1,646,573,056 | `29871c94d15727a6e243f79a37113d4ae625a6215b5e800bf41a23af2da32832` | Apache-2.0 |
+| sweep-next-edit-1.5b.q8_0.v2.gguf | https://huggingface.co/sweepai/sweep-next-edit-1.5B | 1,537,269,856 | `1321ea5e5d7529e60f9770c6a0b3a965f89542d16cf4ae51bab267f6a88150da` | Apache-2.0 |
+| zeta-2.1.Q4_K_M.gguf (zed-industries/zeta-2.1의 GGUF 변환본) | https://huggingface.co/mradermacher/zeta-2.1-GGUF | 5,071,410,080 | `f031e71d3a467f23457964f7168b9158189a91231efc28cc8b91e6ea473dd71b` | Apache-2.0 (원 모델) |
+
+Zeta는 Zed가 GGUF를 내지 않아서 제3자(mradermacher)의 변환본을 썼어요. 원 가중치와 같은 것인지는 해시로 확인할 방법이 없어요.

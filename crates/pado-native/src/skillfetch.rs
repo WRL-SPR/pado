@@ -1,6 +1,7 @@
 //! Fetching a skill from a public GitHub repository into memory, pinned to one commit, to be
 //! checked and shown before anything is kept. What to take, the limits and the check itself are
 //! `pado_core::skills`; this file only asks GitHub. Nothing here writes a file.
+use crate::i18n;
 use pado_core::skills::{self, Candidate, Found, TreeFile};
 use serde_json::Value;
 use std::io::Read;
@@ -34,49 +35,49 @@ fn client() -> Result<reqwest::blocking::Client, String> {
             if same && attempt.previous().len() <= 3 { attempt.follow() } else { attempt.stop() }
         }))
         .build()
-        .map_err(|_| "연결을 만들지 못했어요".to_string())
+        .map_err(|_| i18n::t("work.fetch.no_client").to_string())
 }
 
 /// An address under `base` with each part as one path segment (so a name can't add segments).
 fn url(base: &str, parts: &[&str]) -> Result<reqwest::Url, String> {
-    let mut url = reqwest::Url::parse(base).map_err(|_| "주소가 올바르지 않아요".to_string())?;
-    url.path_segments_mut().map_err(|_| "주소가 올바르지 않아요".to_string())?.pop_if_empty().extend(parts);
+    let mut url = reqwest::Url::parse(base).map_err(|_| i18n::t("skills.bad_url").to_string())?;
+    url.path_segments_mut().map_err(|_| i18n::t("skills.bad_url").to_string())?.pop_if_empty().extend(parts);
     Ok(url)
 }
 
 fn get(client: &reqwest::blocking::Client, url: reqwest::Url, most: u64) -> Result<Vec<u8>, String> {
-    let response = client.get(url).header("Accept", "application/vnd.github+json").send().map_err(|_| "GitHub에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.".to_string())?;
+    let response = client.get(url).header("Accept", "application/vnd.github+json").send().map_err(|_| i18n::t("skills.github.no_connection").to_string())?;
     match response.status().as_u16() {
-        403 | 429 => return Err("GitHub 요청 한도에 걸렸어요. 잠시 뒤 다시 해 주세요.".into()),
-        404 => return Err("저장소나 경로를 찾지 못했어요. 공개 저장소인지 확인해 주세요.".into()),
-        code if !response.status().is_success() => return Err(format!("GitHub 응답 오류 ({code})")),
+        403 | 429 => return Err(i18n::t("skills.github.rate_limited").into()),
+        404 => return Err(i18n::t("skills.github.not_found").into()),
+        code if !response.status().is_success() => return Err(i18n::tr!("skills.github.status", code = code)),
         _ => {}
     }
     let mut bytes = Vec::new();
-    response.take(most + 1).read_to_end(&mut bytes).map_err(|_| "GitHub 응답을 읽지 못했어요".to_string())?;
+    response.take(most + 1).read_to_end(&mut bytes).map_err(|_| i18n::t("skills.github.unreadable").to_string())?;
     if bytes.len() as u64 > most {
-        return Err("GitHub 응답이 너무 커요".into());
+        return Err(i18n::t("skills.github.too_big").into());
     }
     Ok(bytes)
 }
 
 fn json(client: &reqwest::blocking::Client, url: reqwest::Url, most: u64) -> Result<Value, String> {
-    serde_json::from_slice(&get(client, url, most)?).map_err(|_| "GitHub 응답을 읽지 못했어요".to_string())
+    serde_json::from_slice(&get(client, url, most)?).map_err(|_| i18n::t("skills.github.unreadable").to_string())
 }
 
 /// The files of a repository at one commit: the one a branch points at now, or the one named.
 fn tree(client: &reqwest::blocking::Client, repo: &str, reference: Option<&str>) -> Result<(String, Vec<TreeFile>), String> {
     let (api, _) = hosts();
-    let (owner, name) = repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
+    let (owner, name) = repo.split_once('/').ok_or(i18n::t("skills.github.bad_repo"))?;
     let branch = match reference {
         Some(reference) => reference.to_string(),
-        None => json(client, url(&api, &["repos", owner, name])?, MAX_JSON)?["default_branch"].as_str().ok_or("저장소의 기본 브랜치를 알 수 없어요")?.to_string(),
+        None => json(client, url(&api, &["repos", owner, name])?, MAX_JSON)?["default_branch"].as_str().ok_or(i18n::t("skills.github.no_branch"))?.to_string(),
     };
-    let commit = json(client, url(&api, &["repos", owner, name, "commits", &branch])?, MAX_JSON)?["sha"].as_str().filter(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).ok_or("커밋을 찾지 못했어요")?.to_string();
+    let commit = json(client, url(&api, &["repos", owner, name, "commits", &branch])?, MAX_JSON)?["sha"].as_str().filter(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).ok_or(i18n::t("skills.github.no_commit"))?.to_string();
     let mut at = url(&api, &["repos", owner, name, "git", "trees", &commit])?;
     at.set_query(Some("recursive=1"));
     let listed = json(client, at, MAX_TREE)?;
-    let files = listed["tree"].as_array().ok_or("저장소의 파일 목록을 읽지 못했어요")?.iter().filter(|i| i["type"] == "blob").filter_map(|i| Some(TreeFile { path: i["path"].as_str()?.to_string(), size: i["size"].as_u64().unwrap_or(0) })).collect();
+    let files = listed["tree"].as_array().ok_or(i18n::t("skills.github.no_tree"))?.iter().filter(|i| i["type"] == "blob").filter_map(|i| Some(TreeFile { path: i["path"].as_str()?.to_string(), size: i["size"].as_u64().unwrap_or(0) })).collect();
     Ok((commit, files))
 }
 
@@ -94,18 +95,18 @@ pub fn registry(query: &str) -> Result<Vec<pado_core::market::Offer>, String> {
         Ok(_) if hosts().0.starts_with("http://") => format!("{}/registry", hosts().0.trim_end_matches("/api")),
         _ => pado_core::market::REGISTRY.to_string(),
     };
-    let mut at = reqwest::Url::parse(&at).map_err(|_| "주소가 올바르지 않아요".to_string())?;
+    let mut at = reqwest::Url::parse(&at).map_err(|_| i18n::t("skills.bad_url").to_string())?;
     at.query_pairs_mut().append_pair("search", &query.trim().chars().take(100).collect::<String>()).append_pair("version", "latest").append_pair("limit", "40");
-    let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| "MCP 레지스트리에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.".to_string())?;
+    let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| i18n::t("skills.registry.no_connection").to_string())?;
     if !response.status().is_success() {
-        return Err(format!("MCP 레지스트리 응답 오류 ({})", response.status().as_u16()));
+        return Err(i18n::tr!("skills.registry.status", as_u16 = response.status().as_u16()));
     }
     let mut bytes = Vec::new();
-    response.take(MAX_JSON + 1).read_to_end(&mut bytes).map_err(|_| "MCP 레지스트리 응답을 읽지 못했어요".to_string())?;
+    response.take(MAX_JSON + 1).read_to_end(&mut bytes).map_err(|_| i18n::t("skills.registry.unreadable").to_string())?;
     if bytes.len() as u64 > MAX_JSON {
-        return Err("MCP 레지스트리 응답이 너무 커요".into());
+        return Err(i18n::t("skills.registry.too_big").into());
     }
-    Ok(pado_core::market::offers(&serde_json::from_slice(&bytes).map_err(|_| "MCP 레지스트리 응답을 읽지 못했어요".to_string())?))
+    Ok(pado_core::market::offers(&serde_json::from_slice(&bytes).map_err(|_| i18n::t("skills.registry.unreadable").to_string())?))
 }
 
 /// The newest released version of the package a registered server runs (npm or PyPI). Under
@@ -116,18 +117,18 @@ pub fn latest(p: &pado_core::market::Pinned) -> Result<String, String> {
         Ok(_) if hosts().0.starts_with("http://") => real.replace("https://registry.npmjs.org", &format!("{}/npm", hosts().0.trim_end_matches("/api"))).replace("https://pypi.org/pypi", &format!("{}/pypi", hosts().0.trim_end_matches("/api"))),
         _ => real,
     };
-    let at = reqwest::Url::parse(&at).map_err(|_| "주소가 올바르지 않아요".to_string())?;
-    let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| "패키지 저장소에 연결하지 못했어요".to_string())?;
+    let at = reqwest::Url::parse(&at).map_err(|_| i18n::t("skills.bad_url").to_string())?;
+    let response = client()?.get(at).header("Accept", "application/json").send().map_err(|_| i18n::t("skills.package.no_connection").to_string())?;
     if !response.status().is_success() {
-        return Err(format!("패키지를 찾지 못했어요 ({})", response.status().as_u16()));
+        return Err(i18n::tr!("skills.package.not_found", as_u16 = response.status().as_u16()));
     }
     let mut bytes = Vec::new();
-    response.take(MAX_JSON + 1).read_to_end(&mut bytes).map_err(|_| "응답을 읽지 못했어요".to_string())?;
+    response.take(MAX_JSON + 1).read_to_end(&mut bytes).map_err(|_| i18n::t("skills.package.unreadable").to_string())?;
     if bytes.len() as u64 > MAX_JSON {
-        return Err("응답이 너무 커요".into());
+        return Err(i18n::t("skills.package.too_big").into());
     }
-    let answer = serde_json::from_slice(&bytes).map_err(|_| "응답을 읽지 못했어요".to_string())?;
-    pado_core::market::latest_in(p, &answer).ok_or_else(|| "최신 버전을 알 수 없어요".to_string())
+    let answer = serde_json::from_slice(&bytes).map_err(|_| i18n::t("skills.package.unreadable").to_string())?;
+    pado_core::market::latest_in(p, &answer).ok_or_else(|| i18n::t("skills.package.no_latest").to_string())
 }
 
 /// Repositories tagged as agent skills that match the words, most starred first.
@@ -160,15 +161,15 @@ pub fn marketplace(repo: &str, fresh: bool) -> Result<Listing, String> {
     }
     let client = client()?;
     let (_, raw) = hosts();
-    let (owner, name) = repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
+    let (owner, name) = repo.split_once('/').ok_or(i18n::t("skills.github.bad_repo"))?;
     let (commit, files) = tree(&client, repo, None)?;
     if !files.iter().any(|f| f.path == skills::MARKET_FILE) {
-        return Err(format!("{repo}에 {}이 없어요.", skills::MARKET_FILE));
+        return Err(i18n::tr!("skills.repo.missing", repo = repo, v = skills::MARKET_FILE));
     }
     let file = |path: &str, most: u64| -> Result<Value, String> {
         let mut parts = vec![owner, name, commit.as_str()];
         parts.extend(path.split('/'));
-        serde_json::from_slice(&get(&client, url(&raw, &parts)?, most)?).map_err(|_| format!("{repo}의 {path}을 읽지 못했어요"))
+        serde_json::from_slice(&get(&client, url(&raw, &parts)?, most)?).map_err(|_| i18n::tr!("skills.repo.unreadable", repo = repo, path = path))
     };
     let manifest = file(skills::MARKET_FILE, 1024 * 1024)?;
     let mut servers = Vec::new();
@@ -198,10 +199,10 @@ pub fn marketplace(repo: &str, fresh: bool) -> Result<Listing, String> {
 pub fn review(found: &Found) -> Result<Candidate, String> {
     let client = client()?;
     let (api, raw) = hosts();
-    let (owner, name) = found.repo.split_once('/').ok_or("GitHub 주소 모양이 아니에요")?;
+    let (owner, name) = found.repo.split_once('/').ok_or(i18n::t("skills.github.bad_repo"))?;
     let (commit, files) = tree(&client, &found.repo, Some(&found.commit))?;
     if commit != found.commit {
-        return Err("저장소가 그 사이에 바뀌었어요. 다시 찾아 주세요.".into());
+        return Err(i18n::t("skills.repo.changed").into());
     }
     let mut taken = Vec::new();
     let mut total = 0u64;
@@ -211,7 +212,7 @@ pub fn review(found: &Found) -> Result<Candidate, String> {
         let bytes = get(&client, url(&raw, &parts)?, skills::MAX_TOTAL).map_err(|e| format!("{inside}: {e}"))?;
         total += bytes.len() as u64;
         if total > skills::MAX_TOTAL {
-            return Err("스킬이 너무 커요.".into());
+            return Err(i18n::t("skills.skill.too_big").into());
         }
         taken.push((inside, bytes));
     }

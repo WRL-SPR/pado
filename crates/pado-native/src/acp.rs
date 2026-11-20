@@ -9,6 +9,7 @@
 //!
 //! Written from the protocol's public description and from what the agents send; the old shell's
 //! page speaks the same protocol in TypeScript (src/agents/acp.ts).
+use crate::i18n;
 use serde_json::{Value, json};
 
 /// The agents reached this way, by their id in Pado, with the program that speaks ACP.
@@ -99,6 +100,11 @@ pub enum Step {
     Text(String),
     /// Something it did, in a line.
     Tool(String),
+    /// Files it read, as it named them: a task told later when another changes one (`filenotify`).
+    Read(Vec<String>),
+    /// Files it changes, as it named them: what its turn's check is about when another task
+    /// shares the folder (`turnfiles`).
+    Wrote(Vec<String>),
     /// A question for the user: {request_id, tool, input, acp: the options it offers}.
     Ask(Value),
     /// The conversation's id, to reopen it next turn.
@@ -108,6 +114,15 @@ pub enum Step {
     /// The turn is over: why it stopped, and what it used.
     Done { stop: String, usage: Value },
     Failed(String),
+}
+
+/// The files an edit, delete or move call names.
+fn wrote(update: &Value) -> Option<Step> {
+    if !matches!(update["kind"].as_str(), Some("edit" | "delete" | "move")) {
+        return None;
+    }
+    let paths: Vec<String> = update["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).take(20).map(String::from).collect();
+    (!paths.is_empty()).then_some(Step::Wrote(paths))
 }
 
 /// The first line: who we are. Files are the agent's own to read and write (in its folder).
@@ -218,7 +233,7 @@ fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
         run.model_option = option_in(&msg["result"], "model").map(|(id, _)| id);
     }
     if let Some(model) = run.model.as_deref().filter(|model| !listed.is_empty() && !listed.contains(model)) {
-        return vec![Step::Session(session), Step::Failed(format!("이 에이전트에 {} 모델이 없어서 시작하지 않았어요. 쓸 수 있는 모델: {}", model.chars().take(80).collect::<String>(), listed.iter().take(30).copied().collect::<Vec<_>>().join(", ")))];
+        return vec![Step::Session(session), Step::Failed(i18n::tr!("acp.no_model", v = model.chars().take(80).collect::<String>(), v2 = listed.iter().take(30).copied().collect::<Vec<_>>().join(", ")))];
     }
     // An agent decides by its own settings what it asks about, so a read-only task is not
     // kept read-only by refusing questions alone: the agent is put in its planning mode,
@@ -240,7 +255,7 @@ fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
         }
     }
     if run.read_only {
-        return vec![Step::Session(session), Step::Failed("이 에이전트에는 읽기만 하는 모드가 없어서 읽기 전용으로는 시작하지 않았어요. 수정 허용으로 바꿔서 보내 주세요.".into())];
+        return vec![Step::Session(session), Step::Failed(i18n::t("acp.no_read_only").into())];
     }
     vec![Step::Session(session), model_or_prompt(run)]
 }
@@ -251,15 +266,15 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
     // The agent asks something of us.
     if let (Some(method), false) = (method, msg["id"].is_null()) {
         if method != "session/request_permission" {
-            return vec![Step::Send(json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": format!("지원하지 않는 요청: {method}")}}).to_string())];
+            return vec![Step::Send(json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": i18n::tr!("acp.unsupported", method = method)}}).to_string())];
         }
         let call = &msg["params"]["toolCall"];
-        let title: String = call["title"].as_str().or(call["kind"].as_str()).unwrap_or("도구 사용").chars().take(200).collect();
+        let title: String = call["title"].as_str().or(call["kind"].as_str()).unwrap_or(i18n::t("acp.tool_use")).chars().take(200).collect();
         let options = &msg["params"]["options"];
         run.streaming = false;
         // A task that may only read does not get to change things by asking.
         if run.read_only && matches!(call["kind"].as_str(), Some("edit" | "delete" | "move" | "execute")) {
-            return vec![Step::Send(answer(&msg["id"], options, false)), Step::Tool(format!("읽기 전용이라 거절했어요: {title}"))];
+            return vec![Step::Send(answer(&msg["id"], options, false)), Step::Tool(i18n::tr!("acp.refused_read_only", title = title))];
         }
         let input = if call["rawInput"].is_null() { json!(title) } else { call["rawInput"].clone() };
         return vec![Step::Ask(json!({"request_id": msg["id"], "tool": title, "input": input, "acp": options}))];
@@ -274,9 +289,17 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
         return match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => update["content"]["text"].as_str().filter(|t| !t.is_empty()).map(|t| vec![Step::Text(t.to_string())]).unwrap_or_default(),
             Some("tool_call") => {
-                let title: String = update["title"].as_str().or(update["kind"].as_str()).unwrap_or("도구 사용").chars().take(200).collect();
-                vec![Step::Tool(title)]
+                let title: String = update["title"].as_str().or(update["kind"].as_str()).unwrap_or(i18n::t("acp.tool_use")).chars().take(200).collect();
+                let read: Vec<String> = if update["kind"] == "read" { update["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str()).take(20).map(String::from).collect() } else { vec![] };
+                let mut steps = vec![Step::Tool(title)];
+                if !read.is_empty() {
+                    steps.push(Step::Read(read));
+                }
+                steps.extend(wrote(update));
+                steps
             }
+            // Where an edit lands may be said only once it is under way.
+            Some("tool_call_update") => wrote(update).into_iter().collect(),
             _ => vec![],
         };
     }
@@ -287,23 +310,23 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
     match (msg["id"].as_i64(), &run.stage) {
         (Some(1), Stage::Init) => {
             if let Some(error) = error_of(msg) {
-                return vec![Step::Failed(format!("에이전트와 연결하지 못했어요: {error}"))];
+                return vec![Step::Failed(i18n::tr!("acp.connect_failed", error = error))];
             }
             let can_load = msg["result"]["agentCapabilities"]["loadSession"] == true;
             run.stage = Stage::Session;
             let mut steps = vec![Step::Send(open(run.resume.as_deref(), can_load))];
             if run.resume.is_some() && !can_load {
                 run.resume = None;
-                steps.push(Step::Tool("이 에이전트는 이전 대화를 이어받지 못해서 새 대화로 시작했어요.".into()));
+                steps.push(Step::Tool(i18n::t("acp.no_resume").into()));
             }
             steps
         }
         (Some(2), Stage::Session) => {
             if let Some(error) = error_of(msg) {
                 let login = msg["error"]["code"] == -32000;
-                return vec![Step::Failed(if login { format!("로그인이 필요해요. 터미널에서 이 에이전트에 먼저 로그인한 뒤 다시 보내 주세요 (Antigravity는 agy를 한 번 실행, OpenCode는 opencode auth login). ({error})") } else { format!("대화를 열지 못했어요: {error}") })];
+                return vec![Step::Failed(if login { i18n::tr!("acp.login", error = error) } else { i18n::tr!("acp.open_failed", error = error) })];
             }
-            let Some(session) = msg["result"]["sessionId"].as_str().map(String::from).or(run.resume.clone()) else { return vec![Step::Failed("에이전트가 대화 id를 주지 않았어요".into())] };
+            let Some(session) = msg["result"]["sessionId"].as_str().map(String::from).or(run.resume.clone()) else { return vec![Step::Failed(i18n::t("acp.no_session_id").into())] };
             run.session = Some(session.clone());
             let mut steps = Vec::new();
             let offered = models_in(&msg["result"]);
@@ -315,12 +338,12 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
         }
         (Some(4), Stage::Mode) => match error_of(msg) {
             // Without the mode a read-only task would not be read-only, so it does not start.
-            Some(error) if run.read_only => vec![Step::Failed(format!("에이전트를 읽기 전용으로 두지 못해서 시작하지 않았어요: {error}"))],
+            Some(error) if run.read_only => vec![Step::Failed(i18n::tr!("acp.read_only_failed", error = error))],
             _ => vec![model_or_prompt(run)],
         },
         (Some(5), Stage::Model) => match error_of(msg) {
             // The profile names a model; running on another one would not be what was asked.
-            Some(error) => vec![Step::Failed(format!("모델을 바꾸지 못해서 시작하지 않았어요: {error}"))],
+            Some(error) => vec![Step::Failed(i18n::tr!("acp.model_failed", error = error))],
             None => vec![prompt(run)],
         },
         (Some(3), Stage::Prompt) => match error_of(msg) {
@@ -360,6 +383,15 @@ mod tests {
         let chunk = |text: &str| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}});
         assert_eq!(step(&mut run, &chunk("안녕")), [Step::Text("안녕".into())]);
         assert_eq!(step(&mut run, &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "src/a.ts 읽기", "kind": "read"}}})), [Step::Tool("src/a.ts 읽기".into())]);
+        // A read that names its file says which, for the notice when another task changes it.
+        let read = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "b 읽기", "kind": "read", "locations": [{"path": "C:/p/src/b.ts", "line": 3}]}}});
+        assert_eq!(step(&mut run, &read), [Step::Tool("b 읽기".into()), Step::Read(vec!["C:/p/src/b.ts".into()])]);
+        // An edit names what it changes, at once or once it is under way.
+        let edit = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "a 고치기", "kind": "edit", "locations": [{"path": "C:/p/src/a.ts"}]}}});
+        assert_eq!(step(&mut run, &edit), [Step::Tool("a 고치기".into()), Step::Wrote(vec!["C:/p/src/a.ts".into()])]);
+        let later = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "kind": "delete", "locations": [{"path": "C:/p/old.ts"}]}}});
+        assert_eq!(step(&mut run, &later), [Step::Wrote(vec!["C:/p/old.ts".into()])]);
+        assert!(step(&mut run, &json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "status": "completed"}}})).is_empty());
         // The turn ends.
         let steps = step(&mut run, &json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 5}}}));
         assert!(run.done && matches!(&steps[0], Step::Done { stop, .. } if stop == "end_turn"));

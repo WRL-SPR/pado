@@ -19,7 +19,10 @@ pado-index = { path = "../pado-index" }
 pado-board = { path = "../pado-board" }
 # The terminal panel's screen: what a shell prints, as a grid (Apache-2.0).
 alacritty_terminal = "0.26"
+# Windows' own confirm dialog with a title in the window's language (ui::ask): the window's handle,
+# and the answer handed back as gpui hands its own (all already in the tree through gpui; MIT/Apache-2.0).
+raw-window-handle = "0.6"
+futures-channel = "0.3"
 
-[profile.release]
-opt-level = 3
-strip = true
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }

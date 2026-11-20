@@ -5,6 +5,7 @@
 //!
 //! Moving in module by module (ROADMAP.md, "가벼움 목표와 네이티브 전환"); what is still in
 //! `src-tauri/src` has not moved yet.
+pub mod activity;
 pub mod agent;
 pub mod agentcursor;
 pub mod board;
@@ -12,6 +13,7 @@ pub mod appstate;
 pub mod checkpoint;
 pub mod crossreview;
 pub mod dispatch;
+pub mod filenotify;
 pub mod limits;
 pub mod chartlayout;
 pub mod decision;
@@ -20,6 +22,7 @@ pub mod flows;
 pub mod folders;
 pub mod gate;
 pub mod host;
+pub mod import;
 pub mod library;
 pub mod market;
 pub mod memory;
@@ -28,6 +31,7 @@ pub mod places;
 pub mod proc;
 pub mod profiles;
 pub mod pty;
+pub mod pty_daemon;
 pub mod registry;
 pub mod servers;
 pub mod skills;
@@ -35,8 +39,10 @@ pub mod space;
 pub mod storage;
 pub mod taskbrowser;
 pub mod taskstore;
+pub mod team_mcp;
 pub mod testrun;
 pub mod trial;
+pub mod turnfiles;
 pub mod url;
 pub mod worktree;
 

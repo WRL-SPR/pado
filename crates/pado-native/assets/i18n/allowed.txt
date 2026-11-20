@@ -1,0 +1,20 @@
+# Korean string literals in crates/pado-native/src that do not go through i18n, with why.
+# One per line: file<TAB>text (a newline as \n). PADO_I18N_ALLOW=1 rewrites the list (and this
+# header) from the source; put the reasons back.
+#
+# - provider.rs: a provider's label and the "longer" label are the keys its suggestion counts are
+#   kept under, so they stay the same whatever the screen's language.
+# - i18n.rs, workspace/mod.rs (만): the Korean branch of a date and a count; English has its own.
+# - native_ui/mod.rs (흐름:): the prefix pado-core's gate puts on a flow's subject, matched as written.
+# - native_ui/settings.rs (한국어): the language's own name in the language choice.
+# - workspace/mod.rs, tasks.rs (확인한 테스트 명령이 없어요): pado-core's error, matched as written.
+ai/provider.rs	OpenAI 호환
+ai/provider.rs	언어 서버
+ai/provider.rs	에이전트 · 더 길게
+i18n.rs	{month}월 {day}일
+native_ui/mod.rs	흐름:
+native_ui/settings.rs	한국어
+workspace/mod.rs	{:.1}만
+workspace/mod.rs	{}만
+workspace/mod.rs	확인한 테스트 명령이 없어요
+workspace/tasks.rs	확인한 테스트 명령이 없어요

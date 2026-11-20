@@ -64,12 +64,46 @@ pub enum Look {
     Untouched,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Where a line of the report points: a file as the item's changes name it, and a line in it (1
+/// when only the file is known).
+pub type Anchor = (String, u32);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     /// Where a person should look, most pressing first.
     pub look: Vec<(Look, String)>,
     /// What was checked and held; nothing here asks for attention.
     pub rest: Vec<String>,
+    /// For each line of `look`, by position, the place it is about, if it is about one. Kept
+    /// beside `look` so what reads only that still works; a report kept before had none.
+    #[serde(default)]
+    pub anchors: Vec<Option<Anchor>>,
+}
+
+impl Report {
+    /// Where line `i` of `look` points, for jumping there.
+    pub fn anchor(&self, i: usize) -> Option<&Anchor> {
+        self.anchors.get(i).and_then(Option::as_ref)
+    }
+}
+
+/// The first `file:line` a line of text names (the check writes its findings so), as one of the
+/// item's changed files. A bare file name counts when one changed file has it.
+fn anchor_in(item: &Item, text: &str) -> Option<Anchor> {
+    let file_name = |p: &str| norm(p).rsplit('/').next().unwrap_or("").to_string();
+    text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')')).find_map(|word| {
+        let (file, line) = word.trim_end_matches(['.', ':']).rsplit_once(':')?;
+        let line: u32 = line.parse().ok().filter(|n| *n > 0)?;
+        if file.is_empty() || !file.contains(['.', '/', '\\']) {
+            return None;
+        }
+        let same = |p: &&String| norm(p) == norm(file) || (!file.contains(['/', '\\']) && file_name(p) == norm(file));
+        let found: Vec<&String> = item.changed.iter().filter(same).collect();
+        match found.as_slice() {
+            [one] => Some(((*one).clone(), line)),
+            _ => None,
+        }
+    })
 }
 
 fn some(list: &[&str], n: usize) -> String {
@@ -101,6 +135,14 @@ pub fn report(item: &Item, flow: &Flow, commit: bool) -> Report {
     if item.changed.is_empty() {
         look.push((Look::Untouched, "바뀐 파일이 없어요".into()));
     }
+    let anchors = look
+        .iter()
+        .map(|(kind, text)| match kind {
+            Look::Signal | Look::Why => anchor_in(item, text),
+            Look::Outside => out.first().map(|f| (f.to_string(), 1)),
+            _ => None,
+        })
+        .collect();
     let passed = labels(true);
     let mut rest = vec![];
     if !item.checked.is_empty() {
@@ -115,7 +157,7 @@ pub fn report(item: &Item, flow: &Flow, commit: bool) -> Report {
     if !item.commit.is_empty() {
         rest.push(format!("커밋 {}", item.commit));
     }
-    Report { look, rest }
+    Report { look, rest, anchors }
 }
 
 /// What the report flags about an item, besides why it waits: kept with the user's decision.
@@ -345,6 +387,38 @@ mod tests {
         let kept = signals_of(&many);
         assert_eq!(kept.len(), 10);
         assert!(kept.iter().all(|t| t.chars().count() <= 200));
+    }
+
+    #[test]
+    fn lines_of_the_report_point_at_the_file_and_line_they_are_about() {
+        let it = Item {
+            status: Status::Review,
+            reason: "검사에서 위험 신호가 나왔어요".into(),
+            signals: s(&["위험: 비밀값처럼 보이는 글이 코드에 들어갔어요: config.ts:2 (API 키), main.ts:9 (GitHub 토큰)", "주의: lib/a.ts:14, 3곳에서 불러요", "주의: 12:30에 멈춤"]),
+            files: s(&["src"]),
+            changed: s(&["src/config.ts", "src/main.ts", "lib/a.ts", "a/main.ts"]),
+            ran: vec![Stage::Tests, Stage::Danger],
+            ..item("a")
+        };
+        let r = report(&it, &Flow::default(), false);
+        assert_eq!(r.look.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [Look::Why, Look::Signal, Look::Signal, Look::Signal, Look::Outside]);
+        assert_eq!(r.anchors.len(), r.look.len());
+        // The first place a line names; a bare name two changed files share points nowhere.
+        assert_eq!(r.anchor(1), Some(&("src/config.ts".to_string(), 2)));
+        assert_eq!(r.anchor(2), Some(&("lib/a.ts".to_string(), 14)));
+        assert_eq!((r.anchor(0), r.anchor(3)), (None, None));
+        assert_eq!(r.anchor(4), Some(&("lib/a.ts".to_string(), 1)));
+        assert_eq!(r.anchor(99), None);
+        let shared = Item { signals: s(&["위험: main.ts:3 (API 키)"]), ..it };
+        assert_eq!(report(&shared, &Flow::default(), false).anchor(1), None);
+    }
+
+    #[test]
+    fn a_report_kept_before_anchors_still_reads() {
+        let old: Report = serde_json::from_str(r#"{"look":[["signal","위험: 키"],["outside","범위 밖"]],"rest":["돈 검사: 테스트"]}"#).unwrap();
+        assert_eq!((old.look.len(), old.anchors.len(), old.anchor(0)), (2, 0, None));
+        let r = Report { look: vec![(Look::Signal, "x".into())], rest: vec![], anchors: vec![Some(("a.ts".into(), 3))] };
+        assert_eq!(serde_json::from_str::<Report>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
     }
 
     #[test]

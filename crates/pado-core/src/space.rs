@@ -4,9 +4,13 @@
 //! never leaves one of them behind.
 //!
 //! This keeps the record and clears what a space left on disk. Stopping the processes and closing
-//! the browser is the shell's part: it takes the space's members with [`take`] and ends each.
+//! the browser is the shell's part: it takes the space's members with [`take`] (or [`close`]) and
+//! ends each.
+//!
+//! Each space also gets local ports of its own, so two tasks' development servers don't fight over
+//! one, and a task's copy can have the folder's dependency folders linked in instead of copied.
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::Host;
@@ -21,7 +25,13 @@ pub struct Space {
     pub copy: Option<String>,
     pub agents: HashSet<String>,
     pub terminals: HashSet<String>,
+    /// The first of the space's [`PORT_BLOCK`] local ports, when one was free.
+    pub port: Option<u16>,
 }
+
+/// Where the ports for spaces come from, and how many each gets: one for its server, one spare.
+const PORTS: std::ops::Range<u16> = 41_000..41_800;
+pub const PORT_BLOCK: u16 = 2;
 
 #[derive(Default)]
 pub struct Spaces {
@@ -47,12 +57,30 @@ pub fn open(host: &dyn Host, workspaces: &Workspaces, spaces: &Spaces, id: Strin
         }
     }
     let mut all = spaces.spaces.lock().unwrap();
+    let taken: HashSet<u16> = all.iter().filter(|(k, _)| **k != id).filter_map(|(_, s)| s.port).collect();
     let s = all.entry(id).or_default();
     s.cwd = cwd;
     if copy.is_some() {
         s.copy = copy;
     }
+    if s.port.is_none() {
+        s.port = allocate_port(&taken);
+    }
     Ok(())
+}
+
+/// The first port of a block no other space has (`taken` holds their first ports) and nothing on
+/// this machine listens on now. None when there is none; the task then runs without ports of its own.
+pub fn allocate_port(taken: &HashSet<u16>) -> Option<u16> {
+    let free = |p: u16| std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)).is_ok();
+    PORTS.step_by(PORT_BLOCK as usize).find(|p| !taken.contains(p) && (0..PORT_BLOCK).all(|i| free(p + i)))
+}
+
+/// What the processes of space `id` are told about their ports: `PORT` and `PADO_PORT` for the
+/// first, `PADO_PORT_ALT` for the spare. Empty for an unknown space or one without ports.
+pub fn env(spaces: &Spaces, id: &str) -> Vec<(String, String)> {
+    let Some(port) = spaces.spaces.lock().unwrap().get(id).and_then(|s| s.port) else { return vec![] };
+    vec![("PORT".into(), port.to_string()), ("PADO_PORT".into(), port.to_string()), ("PADO_PORT_ALT".into(), (port + 1).to_string())]
 }
 
 /// Whether Pado opened space `id` (so something may be made for it).
@@ -81,6 +109,62 @@ pub fn take(spaces: &Spaces, id: &str) -> Option<Space> {
     spaces.spaces.lock().unwrap().remove(id)
 }
 
+/// [`take`], then `stop` for each of its terminals (`true`) and agents (`false`): nothing the task
+/// started outlives it. Its ports are free again for the next space.
+pub fn close(spaces: &Spaces, id: &str, stop: &mut dyn FnMut(&str, bool)) -> Option<Space> {
+    let space = take(spaces, id)?;
+    for t in &space.terminals {
+        stop(t, true);
+    }
+    for a in &space.agents {
+        stop(a, false);
+    }
+    Some(space)
+}
+
+/// Folders a task needs that git doesn't keep, linked from the open folder into its copy.
+pub const LINKED: [&str; 3] = ["node_modules", ".venv", "venv"];
+
+/// Links the dependency folders of `root` that `copy` doesn't have into `copy`, without copying
+/// them. Returns the names linked.
+pub fn link_dependencies(root: &Path, copy: &Path) -> Vec<String> {
+    LINKED
+        .iter()
+        .filter(|name| root.join(name).is_dir() && std::fs::symlink_metadata(copy.join(name)).is_err() && link(&root.join(name), &copy.join(name)).is_ok())
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// Takes away the dependency links in `copy`, and only the links: what they point to is never
+/// reached. A real folder of that name is left alone. Done before the copy is deleted.
+pub fn unlink_dependencies(copy: &Path) -> Result<(), String> {
+    for name in LINKED {
+        let spot = copy.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&spot) else { continue };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        // On Windows a junction goes with RemoveDirectoryW (`remove_dir`), which takes the link
+        // itself; never `remove_dir_all`. A Unix link goes with `remove_file`.
+        if std::fs::remove_dir(&spot).is_err() && std::fs::remove_file(&spot).is_err() {
+            return Err(format!("의존성 폴더 연결을 지우지 못했어요: {}", spot.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(from, to)
+}
+
+/// A junction: unlike a symbolic link it needs no special right on Windows.
+#[cfg(windows)]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    let out = crate::proc::hidden_command("cmd").arg("/c").arg("mklink").arg("/J").arg(to).arg(from).output()?;
+    if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())) }
+}
+
 /// Where a task space keeps its browser: a profile of its own, never the user's, deleted with the
 /// space.
 pub fn browser_dir(host: &dyn Host, space: Option<&str>) -> Result<PathBuf, String> {
@@ -107,6 +191,8 @@ pub fn clear(host: &dyn Host, root: &str, id: &str, space: &Space) -> Result<(),
         false => Ok(()),
     });
     if let Some(copy) = &space.copy {
+        // The links first, on their own, so deleting the copy can never reach the folder's dependencies.
+        unlink_dependencies(Path::new(copy))?;
         retry(&|| crate::worktree::remove_copy(host, root, copy, Some(&space.cwd)))?;
     }
     gone.map_err(|e| format!("브라우저 기록을 지우지 못했어요: {e}"))
@@ -144,11 +230,71 @@ mod tests {
         std::fs::create_dir_all(base.join("data").join("mcp")).unwrap();
         let mcp = base.join("data").join("mcp").join("claude-mcp-task-1.json");
         std::fs::write(&mcp, "{}").unwrap();
-        let held = take(&spaces, "task-1").unwrap();
+        let mut stopped = vec![];
+        let held = close(&spaces, "task-1", &mut |p, terminal| stopped.push((p.to_string(), terminal))).unwrap();
+        assert_eq!(stopped, [("term-1".to_string(), true), ("agent-a".to_string(), false)]);
         assert!(held.agents.contains("agent-a") && held.terminals.contains("term-1") && held.copy.is_none());
         assert!(check_open(&spaces, "task-1").is_err() && take(&spaces, "task-1").is_none());
         clear(&host, &cwd, "task-1", &held).unwrap();
         assert!(!profile.exists() && !mcp.exists() && folder.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_spaces_get_ports_no_other_has() {
+        let base = std::env::temp_dir().join(format!("pado-core-space-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = DirHost(base.join("data"));
+        std::fs::create_dir_all(base.join("project")).unwrap();
+        let cwd = base.join("project").to_string_lossy().into_owned();
+        let (workspaces, spaces) = (Workspaces::default(), Spaces::default());
+        crate::places::open(&host, &workspaces, cwd.clone()).unwrap();
+        let mut ports = HashSet::new();
+        for n in 0..4 {
+            open(&host, &workspaces, &spaces, format!("t-{n}"), cwd.clone(), None).unwrap();
+            let p = spaces.spaces.lock().unwrap()[&format!("t-{n}")].port.expect("a free port");
+            assert!(PORTS.contains(&p) && (p - PORTS.start) % PORT_BLOCK == 0);
+            assert!(ports.insert(p) && ports.insert(p + 1), "blocks overlap: {ports:?}");
+        }
+        // Something on this machine already listens on a block's spare port: that block is skipped.
+        let first = allocate_port(&HashSet::new()).unwrap();
+        let busy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, first + 1)).unwrap();
+        assert_ne!(allocate_port(&HashSet::new()), Some(first));
+        drop(busy);
+        // Opening again keeps the port; the environment says it.
+        let p0 = spaces.spaces.lock().unwrap()["t-0"].port.unwrap();
+        open(&host, &workspaces, &spaces, "t-0".into(), cwd.clone(), None).unwrap();
+        assert_eq!(env(&spaces, "t-0"), [("PORT".to_string(), p0.to_string()), ("PADO_PORT".to_string(), p0.to_string()), ("PADO_PORT_ALT".to_string(), (p0 + 1).to_string())]);
+        assert!(env(&spaces, "nope").is_empty());
+        // A closed space's port goes to the next one.
+        take(&spaces, "t-0").unwrap();
+        open(&host, &workspaces, &spaces, "t-9".into(), cwd, None).unwrap();
+        assert_eq!(spaces.spaces.lock().unwrap()["t-9"].port, Some(p0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dependency_links_go_without_touching_what_they_point_to() {
+        let base = std::env::temp_dir().join(format!("pado-core-space-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, copy) = (base.join("root"), base.join("copy"));
+        std::fs::create_dir_all(root.join("node_modules").join("dep")).unwrap();
+        std::fs::write(root.join("node_modules").join("dep").join("index.js"), "x").unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        // The copy has a folder of its own by one of the names: it stays as it is.
+        std::fs::create_dir_all(copy.join(".venv")).unwrap();
+        std::fs::write(copy.join(".venv").join("own"), "y").unwrap();
+        assert_eq!(link_dependencies(&root, &copy), ["node_modules"]);
+        assert_eq!(std::fs::read_to_string(copy.join("node_modules").join("dep").join("index.js")).unwrap(), "x");
+        unlink_dependencies(&copy).unwrap();
+        assert!(std::fs::symlink_metadata(copy.join("node_modules")).is_err());
+        assert!(root.join("node_modules").join("dep").join("index.js").is_file(), "the folder's own dependencies stay");
+        assert!(copy.join(".venv").join("own").is_file());
+        // Deleting the whole copy after: still nothing of the folder's goes.
+        link_dependencies(&root, &copy);
+        unlink_dependencies(&copy).unwrap();
+        std::fs::remove_dir_all(&copy).unwrap();
+        assert!(root.join("node_modules").join("dep").join("index.js").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
