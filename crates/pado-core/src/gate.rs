@@ -141,14 +141,40 @@ pub fn date(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Appends a decided report to gate-log/<date>.jsonl. What was typed is never in a report.
+/// The addresses in a line as the log keeps them: without their query or fragment, where a site
+/// may carry a secret (`?token=…`, `#access_token=…`); "?…" or "#…" says one was there. The rest
+/// of the line is kept.
+fn without_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let end = rest[at..].find(char::is_whitespace).map_or(rest.len(), |e| at + e);
+        let address = &rest[..end];
+        match address[at..].find(['?', '#']) {
+            Some(cut) => {
+                out.push_str(&address[..at + cut + 1]);
+                out.push('…');
+            }
+            None => out.push_str(address),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Appends a decided report to gate-log/<date>.jsonl. What was typed is never in a report, and
+/// no address's query or fragment ([`without_queries`]).
 fn log(host: &dyn Host, report: &Report) {
     let Ok(dir) = host.data_dir().map(|d| d.join("gate-log")) else { return };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    let mut kept = report.clone();
+    kept.place = without_queries(&kept.place);
+    kept.subject = without_queries(&kept.subject);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{}.jsonl", date(report.at)))) {
-        let _ = writeln!(f, "{}", serde_json::to_string(report).unwrap_or_default());
+        let _ = writeln!(f, "{}", serde_json::to_string(&kept).unwrap_or_default());
     }
 }
 
@@ -1190,5 +1216,24 @@ rl.on("line", (l) => { const m = JSON.parse(l);
         // Closing the task forgets it.
         close_space(&gate, "task");
         assert!(gate.0.remembered.lock().unwrap().is_empty());
+    }
+
+    /// A site that puts a secret in its address (`?token=…`) doesn't leave it in the log: the
+    /// query and fragment of every address in the report are cut before it is written.
+    #[test]
+    fn the_log_keeps_no_query_of_an_address() {
+        assert_eq!(without_queries("https://x.test/cb?token=SECRET#f"), "https://x.test/cb?…");
+        assert_eq!(without_queries("https://x.test/a#access_token=SECRET 열기"), "https://x.test/a#… 열기");
+        assert_eq!(without_queries("흐름: https://a.test/?q=1 → http://b.test/p"), "흐름: https://a.test/?… → http://b.test/p");
+        assert_eq!(without_queries("C:/work/skill?.md and plain text"), "C:/work/skill?.md and plain text");
+        assert_eq!(without_queries(""), "");
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-gate-log-{}", std::process::id())));
+        let r = report(&host, "browser".into(), "https://x.test/cb?token=SECRET 열기".into(), "https://x.test/cb?token=SECRET#also=SECRET".into(), Some("t1".into()), vec![]);
+        // What is shown stays whole; only what is written is cut.
+        assert!(r.place.contains("SECRET"));
+        let written = std::fs::read_to_string(host.0.join("gate-log").join(format!("{}.jsonl", date(r.at)))).unwrap();
+        let _ = std::fs::remove_dir_all(&host.0);
+        assert!(!written.contains("SECRET") && !written.contains("token="), "{written}");
+        assert!(written.contains(r#""place":"https://x.test/cb?…""#) && written.contains("https://x.test/cb?… 열기"), "{written}");
     }
 }
