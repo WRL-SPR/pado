@@ -155,6 +155,6 @@ impl Editor {
                     w.show_settings(crate::settings_meta::Category::General.index());
                 }
                 cx.notify();
-            }))))
+            })))).child(self.snippet_settings_rows(cx))
     }
 }

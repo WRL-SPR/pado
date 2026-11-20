@@ -2,8 +2,9 @@
 //! them. They are the ones taken from VS Code extensions (`pado_core::vsix`, under `imports/`)
 //! and the user's own, `snippets/<language>.json` in Pado's data folder in VS Code's format.
 //! Pado brings none of its own.
+use crate::ui::{self, c, pal};
 use crate::{Editor, i18n, theme};
-use gpui::Context;
+use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px};
 use pado_editor::buffer::Done;
 use pado_editor::snippet::{self, Expansion, Layout, Session, Snippet, TabAction, Vars};
 use pado_editor::{Sel, cursors};
@@ -62,6 +63,9 @@ pub fn language(path: &Path) -> &'static str {
 pub fn user_file(data: &Path, language: &str) -> PathBuf {
     data.join(DIR).join(format!("{language}.json"))
 }
+
+/// A new user snippets file: VS Code's format, with one example left as a comment.
+const USER_TEMPLATE: &str = "{\n\t// \"Print to console\": {\n\t// \t\"prefix\": \"log\",\n\t// \t\"body\": [\"console.log('$1');\", \"$0\"],\n\t// \t\"description\": \"Log output to console\"\n\t// }\n}\n";
 
 /// JSON with comments and trailing commas, as VS Code's snippet files may be, made plain JSON.
 fn plain_json(text: &str) -> String {
@@ -133,6 +137,12 @@ pub fn load(data: &Path, language: &str) -> Vec<Snippet> {
     from_set(&set, language)
 }
 
+/// What Tab does with snippets on or off: off, a prefix before the cursor is not looked at, and
+/// the rest of the order stays.
+pub fn tab_choice(suggestion: bool, live: bool, enabled: bool, prefix_before: bool) -> TabAction {
+    snippet::tab_action(suggestion, live, enabled && prefix_before)
+}
+
 /// What the line the cursor is on says about laying a snippet out there.
 pub struct Place<'a> {
     pub text: &'a Rope,
@@ -186,9 +196,6 @@ impl Editor {
             return None;
         }
         let data = self.snippet_data()?;
-        if !enabled(&data) {
-            return None;
-        }
         let snippets = load(&data, self.path.as_deref().map_or("plaintext", language));
         let unit = Self::indent_unit();
         prepare(&snippets, &Place { text: self.buffer.text(), at: self.head, path: self.path.as_deref(), unit: &unit, crlf: self.crlf })
@@ -198,8 +205,9 @@ impl Editor {
     pub(crate) fn snippet_tab(&mut self, cx: &mut Context<Self>) {
         let suggestion = self.suggestion.as_ref().is_some_and(|s| self.ai_stamp().as_ref() == Some(&s.stamp));
         let live = self.snippet_live();
-        let here = if suggestion || live { None } else { self.snippet_here() };
-        match snippet::tab_action(suggestion, live, here.is_some()) {
+        let on = self.snippet_data().is_some_and(|d| enabled(&d));
+        let here = if suggestion || live || !on { None } else { self.snippet_here() };
+        match tab_choice(suggestion, live, on, here.is_some()) {
             TabAction::Accept => {
                 self.accept_suggestion(cx);
             }
@@ -248,6 +256,40 @@ impl Editor {
         self.goal_col = None;
         self.reveal();
         cx.notify();
+    }
+
+    /// The settings' snippet rows, under the imported ones: Tab on or off, and the user's file.
+    pub(crate) fn snippet_settings_rows(&self, cx: &mut Context<Self>) -> Div {
+        let p = pal();
+        let Some(data) = self.snippet_data() else { return div() };
+        let on = enabled(&data);
+        div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().items_center().gap(px(12.))
+            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(i18n::t("settings.snippets.enabled.label")))
+                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.snippets.enabled.desc"))))
+            .child(ui::secondary("native-snippets-user", i18n::t("settings.snippets.user.btn")).tooltip(ui::tip(i18n::t("settings.snippets.user.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                let Some(data) = this.snippet_data() else { return };
+                let path = user_file(&data, this.path.as_deref().map_or("plaintext", language));
+                if !path.exists() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&path, USER_TEMPLATE);
+                }
+                if let Some(w) = this.workspace.as_mut() {
+                    w.open = false;
+                }
+                this.load(path, cx);
+                window.focus(&this.focus);
+                cx.notify();
+            })))
+            .child(ui::switch("native-snippets-enabled", on).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                if let Some(w) = this.workspace.as_mut() {
+                    w.put_setting(KEY, serde_json::json!(!on));
+                }
+                this.snippet = None;
+                cx.notify();
+            })))
     }
 
     /// Esc: the snippet is left as it is. True when there was one.
@@ -318,6 +360,26 @@ mod tests {
         assert!(session.done());
         assert_eq!(end[0].head, "mod t {\r\n    #[test]\r\n    fn works() {\r\n        ".chars().count());
         let _ = (done, std::fs::remove_dir_all(&data));
+    }
+
+    #[test]
+    fn snippets_off_leave_only_the_prefix_out_of_tab() {
+        use TabAction::*;
+        // On: the whole order.
+        assert_eq!(tab_choice(true, true, true, true), Accept);
+        assert_eq!(tab_choice(false, true, true, true), NextStop);
+        assert_eq!(tab_choice(false, false, true, true), Expand);
+        assert_eq!(tab_choice(false, false, true, false), Indent);
+        // Off: a prefix indents; a suggestion and a snippet already being filled in are as before.
+        assert_eq!(tab_choice(false, false, false, true), Indent);
+        assert_eq!(tab_choice(true, false, false, true), Accept);
+        assert_eq!(tab_choice(false, true, false, true), NextStop);
+    }
+
+    #[test]
+    fn the_user_template_is_an_empty_set() {
+        let value: Value = serde_json::from_str(&plain_json(USER_TEMPLATE)).unwrap();
+        assert!(value.as_object().unwrap().is_empty());
     }
 
     #[test]
