@@ -44,6 +44,8 @@ pub mod team_mcp;
 pub mod testrun;
 pub mod trial;
 pub mod turnfiles;
+#[cfg(feature = "update")]
+pub mod updater;
 pub mod url;
 pub mod worktree;
 
