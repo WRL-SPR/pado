@@ -155,7 +155,7 @@ fn looks_secret(text: &str) -> bool {
 pub fn mask_secrets(text: &str) -> String {
     text.lines()
         .map(|line| {
-            let line = mask_shell_secrets(line);
+            let line = mask_shell_secrets(&mask_json_secrets(line));
             let line = line.as_str();
             if !looks_secret(line) {
                 return line.to_string();
@@ -187,6 +187,61 @@ fn shaped_secret(word: &str) -> bool {
     let tail_ok = |rest: &str, min: usize| rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count() >= min;
     TOKEN_PREFIXES.iter().any(|(p, min)| w.match_indices(p).any(|(at, _)| !w[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) && tail_ok(&w[at + p.len()..], *min)))
         || w.match_indices("eyJ").any(|(at, _)| w[at..].split('.').take(3).filter(|part| part.len() >= 8).count() == 3)
+}
+
+/// Whether a JSON key names a credential: the names a shell's would (`registry::looks_secret`),
+/// and the HTTP headers that carry one.
+fn secret_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie") || crate::registry::looks_secret(&name.replace(['-', '.'], "_"))
+}
+
+/// What JSON gives away: `"name": "value"` for a credential's name, and the same inside a JSON
+/// string (`\"name\":\"value\"`), the value replaced and the name kept. An agent's raw lines and
+/// the settings it reads are JSON, where a value is never `NAME=value`. A value cut off by the end
+/// of the line is replaced to its end.
+fn mask_json_secrets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut from = 0;
+    for (colon, _) in line.match_indices(':') {
+        if colon < from {
+            continue;
+        }
+        let before = line[..colon].trim_end();
+        let quote = if before.ends_with("\\\"") { "\\\"" } else if before.ends_with('"') { "\"" } else { continue };
+        let Some((_, name)) = before[..before.len() - quote.len()].rsplit_once(quote) else { continue };
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) || !secret_key(name) {
+            continue;
+        }
+        let after = &line[colon + 1..];
+        let at = colon + 1 + (after.len() - after.trim_start().len());
+        if !line[at..].starts_with(quote) {
+            continue;
+        }
+        let start = at + quote.len();
+        let value = &line[start..];
+        // The closing quote: the next one not escaped (in a JSON string, the next `\"`).
+        let len = if quote == "\"" {
+            let mut escaped = false;
+            value.char_indices().find(|(_, c)| {
+                let end = *c == '"' && !escaped;
+                escaped = *c == '\\' && !escaped;
+                end
+            }).map(|(i, _)| i)
+        } else {
+            value.find(quote)
+        }
+        .unwrap_or(value.len());
+        let kept = &value[..len];
+        if kept.is_empty() || kept.starts_with(['$', '%']) || kept == "***" {
+            continue;
+        }
+        out.push_str(&line[from..start]);
+        out.push_str("***");
+        from = start + len;
+    }
+    out.push_str(&line[from..]);
+    out
 }
 
 /// What a command line gives away in its own forms, the value replaced and the name kept:
@@ -335,6 +390,20 @@ mod tests {
         }
         // Names and paths that only look a little like one stay.
         for line in ["cargo build --release", "invalid token provided", "Basic usage:", "PATH=C:\\bin;%PATH%", "echo $API_KEY", "git log --author=kim", "https://github.com/o/r", "export KEY_PATH=$HOME/k"] {
+            assert_eq!(mask_secrets(line), line);
+        }
+        // JSON, as an agent's raw lines and a crash report's values come: the value goes, the name
+        // and the rest of the line stay.
+        for (line, want) in [
+            (r#"{"env":{"DB_PASSWORD":"hunter2","PATH":"C:\\bin"}}"#, r#"{"env":{"DB_PASSWORD":"***","PATH":"C:\\bin"}}"#),
+            (r#"{"headers":{"Authorization": "Basic dXNlcjpwYXNz", "Cookie":"sid=abc; theme=dark"}}"#, r#"{"headers":{"Authorization": "***", "Cookie":"***"}}"#),
+            (r#"{"type":"tool_result","content":"{\"api_key\": \"abc123\", \"model\": \"x\"}"}"#, r#"{"type":"tool_result","content":"{\"api_key\": \"***\", \"model\": \"x\"}"}"#),
+            (r#"{"x-api-key":"ab\"cd","n":1}"#, r#"{"x-api-key":"***","n":1}"#),
+            (r#"{"secret":"cut off by the end"#, r#"{"secret":"***"#),
+        ] {
+            assert_eq!(mask_secrets(line), want, "{line}");
+        }
+        for line in [r#"{"input_tokens":12,"output_tokens":3,"author":"kim"}"#, r#"{"token":"$GITHUB_TOKEN","keyboard":"us"}"#, r#"{"password":""}"#, "time: 10:30:00 \"a\":"] {
             assert_eq!(mask_secrets(line), line);
         }
         let mut ring = ActivityRing::default();
