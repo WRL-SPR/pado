@@ -2623,13 +2623,13 @@ R6b 결과가 설치본에서도 그대로다. 켜 두기(`-Soak`)는 R6b의 15�
 
 1. **인자 도움말이 긴 서명을 상자 밖으로 그렸다: 고침(`34b3a3c`).** `print(`의 서명처럼 긴 글은 세 조각(앞·지금 인자·뒤)으로 나뉘어 줄바꿈 행에 놓였는데, 한 조각이 상자(최대 560px)보다 길면 줄바꿈되지 않고 오른쪽 작업 패널 위까지 그려졌다(`ko-10`). 서명을 한 `StyledText`로 그리고 지금 인자만 굵게 강조해 상자 안에서 줄바꿈된다(`ko-70`).
 2. **영어 검토 패널의 "1 uncommitted changes in the folder": 고침(`e90cd1c`).** W11에서 다른 복수형을 고칠 때 빠진 하나(`review.folder.all`)를 "change(s)"로.
-3. **비교의 claude 후보 대화에 "codex가 일하는 중이에요"가 보였다: 미해결.** 후보 2(claude)를 열었을 때 권한 카드 위 진행 줄이 codex라고 했다(`ko-44`, `ko-46`). 작업의 기본 에이전트 이름을 쓰는 것으로 보인다. 원인은 확인하지 않았다.
-4. **비교 후보 칩과 점수표의 파일 수가 다르다: 미해결(작음).** claude 후보가 확인하려고 Python을 돌려 복사본에 `src/__pycache__/calc.cpython-312.pyc`가 생겼다. 후보 칩은 추적 안 되는 이 파일까지 세어 "파일 2개", 점수표는 "파일 1개 · +6 −0"(`ko-48`). 둘 중 하나로 맞추거나 `__pycache__` 같은 생성물을 빼는 것이 좋겠다.
-5. **테마 가져오기의 지난 결과가 남는다: 미해결(작음).** "이 컴퓨터의 편집기"의 "찾지 못했어요"가 그 뒤 Open VSX 결과 아래에 그대로 있고(`ko-20b`), 오프라인으로 바꾼 뒤에도 앞서 받은 Open VSX 결과 목록과 "가져오기" 단추가 남아 있다(`ko-68`. 누르면 관문이 막을 것으로 보지만 누르지 않았다).
-6. **설정 검색 결과를 누르면 그 범주로만 간다: 미해결(작음).** "업데이트 자동 확인"을 누르면 일반 범주 맨 위가 열리고 그 항목까지 스크롤하지 않는다(`ko-63`).
+3. **비교의 claude 후보 대화에 "codex가 일하는 중이에요"가 보였다: 해결(`1014e68`, F2).** 진행 줄이 고른 작업의 에이전트가 아니라 `w.agent`(다음 요청에 쓸 에이전트)를 썼다. `Workspace::selected_agent`가 고른 작업 자신의 에이전트를 준다. 회귀 테스트 `workspace::tests::a_compared_candidate_is_told_working_under_its_own_agent`. 아래 "F2" 절.
+4. **비교 후보 칩과 점수표의 파일 수가 다르다: 해결(`43a6ac5`, F2).** 칩도 스냅숏의 무시 규칙(`checkpoint::excluded`)으로 센다. 아래 "F2" 절. 원래 관찰: claude 후보가 확인하려고 Python을 돌려 복사본에 `src/__pycache__/calc.cpython-312.pyc`가 생겼다. 후보 칩은 추적 안 되는 이 파일까지 세어 "파일 2개", 점수표는 "파일 1개 · +6 −0"(`ko-48`). 둘 중 하나로 맞추거나 `__pycache__` 같은 생성물을 빼는 것이 좋겠다.
+5. **테마 가져오기의 지난 결과가 남는다: 해결(`e387cf3`·`fe377a1`, F2).** 새로 찾으면 지난 답과 방금 가져온 확장을 잊고, 오프라인에서는 Open VSX 목록을 그리지 않는다. 원래 관찰: "이 컴퓨터의 편집기"의 "찾지 못했어요"가 그 뒤 Open VSX 결과 아래에 그대로 있고(`ko-20b`), 오프라인으로 바꾼 뒤에도 앞서 받은 Open VSX 결과 목록과 "가져오기" 단추가 남아 있다(`ko-68`. 누르면 관문이 막을 것으로 보지만 누르지 않았다).
+6. **설정 검색 결과를 누르면 그 범주로만 간다: 해결(`fe377a1`, F2).** 그 항목까지 스크롤하고 이름을 강조한다(Enter도 같다). 원래 관찰: "업데이트 자동 확인"을 누르면 일반 범주 맨 위가 열리고 그 항목까지 스크롤하지 않는다(`ko-63`).
 7. **재시작하면 하단 터미널 패널이 닫힌 채다: 관찰.** 셸은 살아 있고 패널을 열면 다시 붙는다(`ko-59`, `ko-60`). 세션 복구가 패널 열림까지 되살릴지는 정하지 않았다.
 8. **업데이트 배지는 설치본으로 볼 수 없다: 관찰(위 표).** 서명 키를 넣은 빌드에서 사람이 확인한다.
-9. **살아남는 터미널 데몬이 돌 때의 제거: 확인 안 함.** `installer/pado.wxs`에는 실행 중인 `pado.exe`를 닫는 단계(Restart Manager·`util:CloseApplication`)가 없다. 창은 사용자가 닫겠지만 `pado.terminal.keepAlive`의 데몬은 창 없이 남는다. 그 상태의 제거·업데이트 설치가 재부팅 요청으로 끝나는지 사람 체크리스트로 넘긴다.
+9. **살아남는 터미널 데몬이 돌 때의 제거: 해결(`1096423`·`b18c4fe`, F2).** MSI가 제거(업그레이드로 바뀔 때 포함) 전에 설치된 `pado.exe --pty-daemon-stop`을 돌린다. rc.1에서 새 버전으로 올릴 때만은 해당하지 않는다(아래 "F2" 절). 원래 기록: `installer/pado.wxs`에는 실행 중인 `pado.exe`를 닫는 단계(Restart Manager·`util:CloseApplication`)가 없다. 창은 사용자가 닫겠지만 `pado.terminal.keepAlive`의 데몬은 창 없이 남는다. 그 상태의 제거·업데이트 설치가 재부팅 요청으로 끝나는지 사람 체크리스트로 넘긴다.
 10. 자동 조작에서 알게 된 것: 작업 패널의 입력줄에 첫 클릭으로 초점이 가지 않아 첫 요청 하나가 입력되지 않았다(다시 보내 해결, 사람이 누를 때는 재현하지 않았다). 설정의 닫기(×)와 작업 패널 닫기가 같은 자리라 설정을 닫은 뒤 작업 패널도 닫혀 있곤 했다(같은 클릭이 두 번 먹는지는 확인하지 않음).
 
 ### 사람이 해야 하는 확인 (체크리스트, 2026-11-20 최신)
@@ -2642,8 +2642,42 @@ R6b 결과가 설치본에서도 그대로다. 켜 두기(`-Soak`)는 R6b의 15�
 - [ ] **강제 종료 뒤 터미널:** 창을 닫는 대신 작업 관리자로 `pado.exe`를 끝내거나 PC를 잠자기에서 깨운 뒤에도 같은 셸(스크롤 기록 포함)이 다시 붙는지. 이번에는 창 닫기로만 확인했다.
 - [ ] **업데이트 배지:** `PUBLIC_KEY`를 넣은 빌드와 서명된 `latest.json`이 있는 릴리스(rc.1 → rc.2)로 배지·내려받기·설치 승인까지.
 - [ ] **작업 브라우저의 에이전트 커서:** 에이전트가 페이지를 누르는 동안 파란 커서가 그려지는지, 실제 마우스를 움직일 때는 그려지지 않는지.
-- [ ] **데몬이 살아 있을 때 제거·업데이트:** `pado.terminal.keepAlive`를 켜고 터미널을 연 뒤 창을 닫고(데몬만 남음) MSI 제거나 새 버전 설치를 하면 파일 사용 중·재부팅 요청이 뜨는지.
+- [x] **데몬이 살아 있을 때 제거·업데이트:** F2가 데몬과 셸을 띄운 채 `/qn`으로 확인했다(아래 "F2" 절). 남은 사람 확인: 화면이 있는 설치(`/passive`, 앱의 업데이트 설치)에서 "사용 중인 파일" 창이 뜨지 않는지.
 - [ ] **SmartScreen:** 서명 없는 MSI를 내려받아 설치할 때 경고 문구와 "추가 정보 → 실행" 흐름(README의 안내와 같은지).
+
+## 1.0.0-rc.1 이슈 정리 (2026-11-20, F2)
+
+F1 설치본 확인의 미해결 이슈 3·4·5·6·9를 고쳤다(`WRL-SPR/f2-rc-issues`). 고친 뒤의 MSI를 이 PC에 설치해 설치된 `pado.exe`로 다시 찍었다(F1과 같은 방식, 임시 `LOCALAPPDATA`). 스크린샷 25장은 `%TEMP%\pado-f2-shots\`(커밋하지 않음), 대표 2장만 `docs/images/`에 넣었다.
+
+![비교의 claude 후보: 자기 이름으로 "일하는 중"](images/f2-compare-claude-working-ko.png)
+![설정 검색에서 Enter: 편집기 범주의 그 항목까지 스크롤하고 강조](images/f2-settings-search-hit-ko.png)
+
+| 이슈 | 원인과 고침 | 테스트 | 설치본 화면 |
+|---|---|---|---|
+| 3. claude 후보에 "codex가 일하는 중" | 작업 패널의 진행 줄이 `w.agent`(다음 요청에 쓸 에이전트, 비교에서는 첫 후보 codex)를 썼다. 고른 작업의 `agent.kind`를 주는 `Workspace::selected_agent`로 바꿈(`1014e68`) | `workspace::tests::a_compared_candidate_is_told_working_under_its_own_agent` | "2개로 비교"(codex·claude)로 `div` 요청. 후보 1은 "codex가 일하는 중", 후보 2를 열면 Edit·PowerShell 권한 카드 위에 "claude가 일하는 중이에요"(`f2-17`, `f2-18`, `f2-19`, `f2-20`). 상태 줄의 "codex · 수정 허용 · 일하는 중"은 다음 요청에 쓸 에이전트와 무언가 일하는 중이라는 표시라 그대로 둠 |
+| 4. 칩과 점수표의 파일 수 | 칩은 `worktree::unapplied`(`git status`, 추적 안 되는 파일 전부), 점수표는 체크포인트 스냅숏의 차이(`EXCLUDE`: `__pycache__/`, `node_modules/`, `target/`, `*.log` …를 뺌)를 셌다. `checkpoint::excluded`가 그 규칙을 알려 주고, 칩이 그것으로 거른다(`43a6ac5`). 가져오기(`worktree::apply`)와 복사본 지우기 경고는 그대로 모든 파일을 본다 | `checkpoint::tests::generated_files_are_told_by_the_snapshot_rule` | 같은 비교에서 claude가 Python을 돌려 복사본에 `src/__pycache__/calc.cpython-*.pyc`가 생김. 칩 "후보 2 · claude 파일 1개", 점수표 "파일 1개 · +4 −0"(`f2-24`) |
+| 5. 테마 가져오기의 지난 결과 | 새 찾기가 지난 답(`found`, `local`)과 방금 가져온 확장(`last`)을 지우지 않았다. 찾기를 시작할 때 셋을 지우고(`e387cf3`), 오프라인에서는 Open VSX 목록을 그리지 않는다(`fe377a1`에 섞여 들어감) | `workspace::imports::tests::a_new_look_does_not_show_under_the_last_answer` | "이 컴퓨터의 편집기" → "찾지 못했어요"(`f2-02`) → Open VSX `dracula` → 목록 끝 아래에 "찾지 못했어요"가 없음(`f2-03`, `f2-05`) → 오프라인 켬 → 목록과 "가져오기" 단추가 사라지고 검색 단추가 꺼짐(`f2-06`) |
+| 6. 설정 검색 결과 | 결과를 누르면 `show_settings(범주)`만 했다. 이제 설정에 자기 `ScrollHandle`이 있고, 찾은 항목의 이름(`setting_label`·`setting_section`)이 그려질 때 한 번 그 자리로 스크롤하고(위에서 24px), 다른 범주를 볼 때까지 강조한다(`fe377a1`) | `native_ui::settings::tests::a_search_hit_goes_to_its_setting_and_marks_it_until_another_category`, `every_setting_shown_is_drawn_where_a_search_can_mark_it`(검색이 찾는 설정이 모두 표시·스크롤 가능한 자리에서 그려지는지 소스로 확인) | "업데이트" → "업데이트 자동 확인"을 누르면 일반 범주가 내려가 그 이름이 강조됨(범주 끝이라 더 못 내려가 가운데쯤, `f2-08`). `completion.delay` + Enter → 편집기 범주의 "띄우기 전 기다림"이 위쪽에 강조(`f2-09`) |
+| 9. 데몬이 돌 때 MSI 제거·업그레이드 | 데몬(`pado.exe --pty-daemon`)은 창이 없어 Restart Manager가 닫지 못한다. 데몬에 `quit` 요청(셸을 모두 끝내고 바로 나감), `pado.exe --pty-daemon-stop`(보내고 최대 10초 기다림, `quit`을 모르는 옛 데몬이면 셸을 끝내게 한 뒤 프로세스를 끝내고 그 `pty-daemon.json`을 지움), MSI의 즉시 실행 사용자 지정 작업 `StopKeptTerminals`(`Installed AND REMOVE~="ALL"`일 때 `InstallValidate` 앞, 설치된 `pado.exe`로)(`1096423`, `b18c4fe`). WiX Util 확장(`CloseApplication`)은 빌드 환경에 확장을 더해야 하고 창 없는 프로세스는 강제 종료뿐이라 쓰지 않음 | `pty_daemon::tests::stop_ends_the_shells_and_the_daemon_at_once`(유휴 시간 600초인 데몬이 셸과 함께 5초 안에 끝남) | 아래 표 |
+
+**데몬을 띄운 채 MSI** (`msiexec /qn /l*v`, 데몬은 설치된 `pado.exe --pty-daemon`, 실제 `%LOCALAPPDATA%\dev.pado.app`에서, 토큰으로 붙어 `cmd` 셸 하나를 띄움. 로그는 `%TEMP%\pado-f2-msi\`)
+
+| 경우 | 결과 |
+|---|---|
+| 대조: rc.1 설치 → 데몬 → rc.1 제거 | 종료 코드 0이지만 **데몬·`cmd`·`conhost`가 그대로 돌고** `pty-daemon.json`도 남음. 잠긴 `pado.exe`는 `C:\Config.Msi\3fb4ead.rbf`로 옮겨져 재부팅 때 지우도록 예약됨(`PendingFileRenameOperations`) |
+| 새 MSI 설치 → 데몬 → 제거 | 종료 코드 0(2.0초). 로그에 `StopKeptTerminals` 반환 1, 데몬·셸·`pty-daemon.json` 모두 사라짐, 설치 폴더 없음, 재부팅 예약 없음. 마지막 빌드로 한 번 더: 같음 |
+| 새 MSI → 데몬 → 다시 만든 새 MSI로 업그레이드 | 종료 코드 0(3.8~3.9초). 새 제품의 `StopKeptTerminals`는 조건이 거짓으로 건너뛰고, `RemoveExistingProducts` 안의 이전 제품 제거가 그것을 돌려 데몬이 끝남. 설치 폴더에 새 파일 3개, 등록된 Pado 제품 1개, 재부팅 예약 없음. 마지막 빌드로 한 번 더: 같음 |
+| rc.1 → 데몬 → 새 MSI로 업그레이드 | 종료 코드 0이지만 데몬은 남음(rc.1에는 이 단계가 없어 그 제거가 데몬을 부르지 않는다. 옮겨진 rc.1 파일에서 계속 돎). 새로 설치된 `pado.exe --pty-daemon-stop`을 돌리면 10.5초 만에(옛 데몬은 `quit`을 몰라 기다린 뒤 끝냄) 데몬과 셸이 사라짐. **rc.1에서 올리는 사람은 업그레이드 전에 설정의 "백그라운드 터미널 모두 종료"를 누르거나 30초 기다리면 된다**(셸이 없으면 데몬이 스스로 끝남). 이 경우는 릴리스 노트에 적을 것 |
+
+실제 데이터 폴더에는 데몬이 쓰고 지우는 `pty-daemon.json`만 생겼다가 사라졌다(위 실험은 MSI의 사용자 지정 작업이 실제 `LOCALAPPDATA`를 보므로 그 폴더에서 해야 했다). 실험 뒤 설치본은 화면 확인에 쓰고 제거했다.
+
+### 검증
+
+| 명령 | 결과 |
+|---|---|
+| `cargo +stable-x86_64-pc-windows-msvc test --release --workspace --no-fail-fast` | 통과, 실패 0: 45 / 218(+9 무시) / 51 / 51 / 9 / 160(+4 무시, native) |
+| `npm run test:native` | 통과(native 160) |
+| `npm run build`, `installer\build.ps1` | 통과, `Pado-1.0.0-rc.1-x64.msi` 13,385,728바이트 |
 
 ## 구축 순서
 
