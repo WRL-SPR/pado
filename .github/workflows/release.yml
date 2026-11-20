@@ -1,0 +1,195 @@
+# A version tag (v1.0.0, v1.0.0-rc.1): the tests, the MSI, and a draft GitHub Release holding it.
+# Someone publishes the draft by hand. A tag with a pre-release part makes a pre-release.
+#
+# Signing goes through SignPath, and only when its secrets are set: pado.exe before it goes into
+# the MSI, then the MSI. Without them the MSI is built and released unsigned. The SignPath
+# project's default artifact configuration must take a zip holding pado.exe and a zip holding the
+# MSI.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  # A run by hand builds and keeps the MSI as an artifact, without a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}\target
+  WIX_VERSION: 5.0.2
+
+jobs:
+  msi:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      # SignPath reads which run made the artifacts it signs.
+      actions: read
+    # Whether the secrets are set, and not the secrets: each is in the env of the one step that uses
+    # it, so the tests, the build scripts and the other actions never see it.
+    env:
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+      HAS_MINISIGN_KEY: ${{ secrets.PADO_UPDATE_MINISIGN_KEY != '' }}
+      # minisign 0.12's Windows build, as jedisct1/minisign published it.
+      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip
+      MINISIGN_SHA256: 37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') { throw 'no version in Cargo.toml' }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "the tag $env:GITHUB_REF_NAME is not v$version, the workspace's version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
+      - name: Toolchain
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --workspace
+      - name: Build
+        run: cargo +stable-x86_64-pc-windows-msvc build --release -p pado-native
+      - name: Stage pado.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item target\release\pado-native.exe stage\pado.exe
+
+      - name: Upload pado.exe for signing
+        id: exe-unsigned
+        if: env.HAS_SIGNPATH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pado-exe-unsigned
+          path: stage/pado.exe
+      - name: Sign pado.exe
+        if: env.HAS_SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.exe-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage
+
+      - name: WiX
+        run: dotnet tool install --global wix --version ${{ env.WIX_VERSION }}
+      - name: MSI
+        shell: pwsh
+        run: ./installer/build.ps1 -Exe stage/pado.exe -Out dist
+
+      - name: Upload the MSI for signing
+        id: msi-unsigned
+        if: env.HAS_SIGNPATH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pado-msi-unsigned
+          path: dist/*.msi
+      - name: Sign the MSI
+        if: env.HAS_SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.msi-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.msi | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      # The update manifest (docs/updates.md): latest.json names this release's MSI, its size and
+      # its SHA-256, and minisign signs it with the key whose public half is PUBLIC_KEY in
+      # crates/pado-core/src/updater.rs. The signature is checked against that key before anything
+      # is uploaded, so a key that doesn't match the code fails the release. Without the key's
+      # secrets there is no manifest, and Pado offers this release to no one.
+      - name: Update manifest
+        if: env.HAS_MINISIGN_KEY == 'true'
+        shell: pwsh
+        env:
+          PADO_UPDATE_MINISIGN_KEY: ${{ secrets.PADO_UPDATE_MINISIGN_KEY }}
+          PADO_UPDATE_MINISIGN_PASS: ${{ secrets.PADO_UPDATE_MINISIGN_PASS }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP minisign
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          Invoke-WebRequest $env:MINISIGN_URL -OutFile "$tools/minisign.zip"
+          if ((Get-FileHash "$tools/minisign.zip" -Algorithm SHA256).Hash.ToLower() -ne $env:MINISIGN_SHA256) { throw 'minisign is not the release it should be' }
+          Expand-Archive "$tools/minisign.zip" $tools -Force
+          $minisign = "$tools/minisign-win64/x86_64/minisign.exe"
+
+          $updater = Get-Content crates/pado-core/src/updater.rs -Raw
+          if ($updater -notmatch 'pub const PUBLIC_KEY: &str = "([^"]+)";') { throw 'PUBLIC_KEY in crates/pado-core/src/updater.rs is empty: put the public key there first (docs/updates.md)' }
+          $public = $Matches[1]
+
+          $msi = Get-Item "dist/Pado-$env:VERSION-x64.msi"
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$env:VERSION" }
+          # The release's notes, when CHANGELOG.md has a part for this version.
+          $notes = ''
+          if ((Test-Path CHANGELOG.md) -and ((Get-Content CHANGELOG.md -Raw) -match "(?ms)^## \[$([regex]::Escape($env:VERSION))\][^\n]*\n(.*?)(?=^## |\z)")) {
+            $notes = $Matches[1].Trim()
+            if ($notes.Length -gt 1500) { $notes = $notes.Substring(0, 1500) + '…' }
+          }
+          $manifest = [ordered]@{
+            version  = $env:VERSION
+            pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            notes_ko = $notes
+            notes_en = $notes
+            msi_url  = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$($msi.Name)"
+            sha256   = (Get-FileHash $msi.FullName -Algorithm SHA256).Hash.ToLower()
+            size     = $msi.Length
+          }
+          [IO.File]::WriteAllText((Join-Path $PWD dist/latest.json), ($manifest | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+
+          $key = Join-Path $env:RUNNER_TEMP pado-update.key
+          [IO.File]::WriteAllText($key, $env:PADO_UPDATE_MINISIGN_KEY.Trim() + "`n")
+          try {
+            $env:PADO_UPDATE_MINISIGN_PASS | & $minisign -S -s $key -m dist/latest.json -t "pado $env:VERSION"
+            if ($LASTEXITCODE -ne 0) { throw "minisign could not sign ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item -Force $key
+          }
+          & $minisign -V -P $public -m dist/latest.json
+          if ($LASTEXITCODE -ne 0) { throw 'latest.json is not signed by the key in crates/pado-core/src/updater.rs' }
+          Get-Content dist/latest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pado-${{ steps.version.outputs.version }}-x64
+          path: |
+            dist/*.msi
+            dist/SHA256SUMS.txt
+            dist/latest.json
+            dist/latest.json.minisig
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          files: |
+            dist/*.msi
+            dist/SHA256SUMS.txt
+            dist/latest.json
+            dist/latest.json.minisig

@@ -10,6 +10,7 @@ pub mod files;
 pub mod hunk;
 pub mod multibuffer;
 pub mod search;
+pub mod snippet;
 pub mod cursors;
 pub mod syntax;
 pub mod workspace;

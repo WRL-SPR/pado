@@ -3,10 +3,6 @@
 //! as done, where an item stands in the flow, and how the candidates of a comparison score. Every
 //! Pado shell judges the same way by calling this crate; nothing here reads a file, starts a
 //! process or names a UI toolkit.
-//!
-//! The same rules as src/agents/boardLogic.ts and src/agents/scoring.ts, which the Tauri app's
-//! page still runs, with the same tests. Until the page calls into this crate, a change to one is
-//! a change to both.
 use serde::{Deserialize, Serialize};
 
 pub mod check;
@@ -315,7 +311,7 @@ mod tests {
         assert!(b.item("doing").is_some());
     }
     #[test]
-    fn reads_the_files_the_tauri_app_writes() {
+    fn reads_the_files_earlier_versions_wrote() {
         let board: Board = serde_json::from_str(
             r#"{"v":1,"commit":true,"items":[{"id":"a","title":"t","status":"review","stopped":"tests","ran":["danger"],"after":[],"bounces":1},{"id":"b","title":"u","status":"todo","stopped":""}]}"#,
         )

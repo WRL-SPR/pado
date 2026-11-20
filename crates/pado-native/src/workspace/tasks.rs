@@ -186,7 +186,8 @@ impl Workspace {
         let host = self.host.clone();
         std::thread::spawn(move || {
             let rows: Vec<Value> = copies.into_iter().map(|(task, path, cwd, snapshot)| {
-                let waiting = pado_core::worktree::unapplied(&path).ok().map(|files| files.len());
+                // Counted by the snapshot's rule, as the scorecard counts: not `__pycache__` and the like.
+                let waiting = pado_core::worktree::unapplied(&path).ok().map(|files| files.iter().filter(|f| !pado_core::checkpoint::excluded(f)).count());
                 // What it changed since it began: how much, and what in it deserves a second look.
                 let mark = snapshot.and_then(|tree| {
                     let changed = pado_core::checkpoint::diff(&*host, &cwd, &tree).ok()?;
@@ -220,11 +221,7 @@ impl Workspace {
             let mark = self.candidate_marks.get(&row.task);
             let findings = mark.and_then(|m| m["found"].as_array()).into_iter().flatten().map(|f| scoring::Finding { level: if f[0] == true { scoring::Level::Danger } else { scoring::Level::Warn }, rule: f[1].as_str().unwrap_or("").into(), text: f[2].as_str().unwrap_or("").into() }).collect();
             // Its turn checks, oldest first: their signals and how the tests went after each.
-            let mut checks: Vec<scoring::Check> = task.and_then(|t| t["state"]["items"].as_array()).into_iter().flatten().filter(|i| i["kind"] == "check").map(|i| scoring::Check {
-                findings: i["findings"].as_array().into_iter().flatten().map(|f| scoring::Finding { level: match f["level"].as_str() { Some("danger") => scoring::Level::Danger, Some("warn") => scoring::Level::Warn, Some("ok") => scoring::Level::Ok, _ => scoring::Level::Info }, rule: f["rule"].as_str().unwrap_or("").into(), text: f["text"].as_str().unwrap_or("").into() }).collect(),
-                tests: (i["test"]["state"] == "done").then(|| scoring::TestRun { success: i["test"]["success"] == true, timed_out: i["test"]["timedOut"] == true }),
-                reviewed: i["review"]["state"] == "done",
-            }).collect();
+            let mut checks = super::compare::turn_checks(task);
             // And what its whole change holds now (the same finding counts once).
             checks.push(scoring::Check { findings, tests: None, reviewed: false });
             let tokens = task.map(|t| &t["state"]["tokens"]).filter(|t| t.is_object());
@@ -367,6 +364,11 @@ impl Workspace {
             return Err(i18n::t("work.tasks.legacy_review").into());
         }
         append(task, text_item(&prompt, "user"));
+        // Offline, Pado still can't keep an agent's own program from its company's servers: said
+        // once, at the task's first message.
+        if task["state"]["sessionId"].is_null() && pado_core::net::agent_reaches_out(&kind) {
+            append(task, text_item(&i18n::tr!("work.tasks.offline_agent", label = crate::acp::label(&kind)), "notice"));
+        }
         task["state"]["status"] = json!("starting");
         let resume = task["state"]["sessionId"].as_str().map(str::to_string);
         let profile_id = task["state"]["profile"]["id"].as_str().map(str::to_string);
@@ -478,18 +480,25 @@ impl Workspace {
                 // action until the user answers in the task. Its own browser and profile, per task.
                 let browser = if browser {
                     let dir = pado_core::space::browser_dir(&*host, Some(&id))?;
+                    let mut endpoint = None;
                     let command = match std::env::var("PADO_BROWSER_MCP").ok().map(|line| pado_core::registry::split_command(&line)).filter(|parts| !parts.is_empty()) {
                         // A browser tool of the user's own choosing (installed locally, say).
                         Some(parts) => parts,
                         // Attached to the task's own browser window, which stays open between
                         // turns: the pages it has open are still there on the next one.
                         None => {
-                            let port = pado_core::taskbrowser::ensure(&*host, &browsers, &id)?;
-                            pado_core::gate::playwright(vec!["--cdp-endpoint".into(), format!("http://127.0.0.1:{port}"), "--output-dir".into(), dir.join("output").to_string_lossy().into_owned()])
+                            endpoint = Some(pado_core::taskbrowser::ensure(&*host, &browsers, &id)?);
+                            pado_core::gate::playwright(vec!["--output-dir".into(), dir.join("output").to_string_lossy().into_owned()])
                         }
                     };
                     let way_in = pado_core::gate::ensure(host.clone(), &gate)?;
-                    Some(pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default()))
+                    let mut server = pado_core::gate::relayed(std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string(), &id, way_in, command, Default::default());
+                    // The browser's address holds its token: handed over as a secret, never on a
+                    // command line or in a file.
+                    if let Some(endpoint) = endpoint {
+                        server.given.push((pado_core::gate::PLAYWRIGHT_CDP_ENDPOINT.into(), endpoint));
+                    }
+                    Some(server)
                 } else {
                     None
                 };
@@ -841,6 +850,8 @@ impl Workspace {
         // Its questions are answered "no" and what it was told not to ask again is forgotten.
         pado_core::gate::close_space(&self.gate, id);
         pado_core::taskbrowser::close(&self.browsers, id);
+        // Its browser profile goes with the space, and the lent cookies in it.
+        self.login.loans.forget(id);
         self.close_space(id);
         pado_core::taskstore::delete(&*self.host, &root, id)?;
         self.tasks.retain(|t| t["id"] != id);
@@ -924,9 +935,12 @@ impl Workspace {
             self.note_limit_hit(&kind);
         }
         let mut changed = self.follow_board();
+        changed |= self.login_poll();
+        changed |= self.poll_imports();
         // A candidate's run ended, or a result was brought in: its count is old.
         if std::mem::take(&mut self.candidates_stale) {
             self.count_candidates();
+            self.auto_check();
         }
         if let Some(Ok((newer, note))) = self.mcp_updates_rx.as_ref().map(|rx| rx.try_recv()) {
             self.mcp_updates_rx = None;
@@ -984,10 +998,7 @@ impl Workspace {
                 changed = true;
             }
         }
-        if !self.loading && !self.plan_pending && self.root.is_some() {
-            let stamp = format!("{}:{}", self.root.as_ref().unwrap().display(), serde_json::to_string(&self.board).unwrap());
-            if stamp != self.plan_stamp { let _ = self.check_plan(None); }
-        }
+        self.follow_plan();
         for _ in 0..128 {
             let Ok((event, p)) = self.rx.try_recv() else {
                 break;
@@ -1161,6 +1172,10 @@ impl Workspace {
                         }
                     }
                 }
+                continue;
+            }
+            if event == "native-auto-check" {
+                self.auto_checked(&p);
                 continue;
             }
             if event == "native-turn-review" {
@@ -1585,6 +1600,7 @@ impl Workspace {
                 continue;
             };
             if event == "agent-line" {
+                self.agent_log.push(&id, p["line"].as_str().unwrap_or(""));
                 let Ok(message) = serde_json::from_str::<Value>(p["line"].as_str().unwrap_or(""))
                 else {
                     continue;

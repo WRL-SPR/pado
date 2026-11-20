@@ -11,7 +11,7 @@
 | `pado-mark-dark.svg` | 어두운 바탕용 (아이보리 마크). 앱 기본 |
 | `pado-mark-light.svg` | 밝은 바탕용 (먹색 마크) |
 | `pado-mark-small.svg` | 20px 이하용. 낙관을 키워서 작아도 보이게 했어요 |
-| `pado-icon.svg` | 앱 아이콘 원본 (1024px). `npx tauri icon brand/pado-icon.svg`로 아이콘 세트를 만들어요 |
+| `pado-icon.svg` | 앱 아이콘 원본 (1024px). 앱이 쓰는 아이콘은 이걸로 만든 `crates/pado-native/assets/pado.ico`예요 |
 
 ## 색
 

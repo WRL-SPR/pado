@@ -1,4 +1,4 @@
-// Native is the default developer entry. The old web shell remains explicit compatibility mode.
+// The developer entry: build, run or test the native app with the workspace's pinned toolchain.
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { homedir } from "node:os";

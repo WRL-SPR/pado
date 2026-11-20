@@ -115,7 +115,7 @@ fn link_dependencies(top: &Path, dir: &Path, prefix: &str) -> Vec<String> {
         for name in LINKED {
             let rel = format!("{at}{name}");
             let (from, to) = (top.join(&rel), dir.join(&rel));
-            if from.is_dir() && std::fs::symlink_metadata(&to).is_err() && link(&from, &to).is_ok() {
+            if from.is_dir() && std::fs::symlink_metadata(&to).is_err() && crate::space::link(&from, &to).is_ok() {
                 linked.push(rel);
             }
         }
@@ -133,17 +133,6 @@ fn build_output(top: &Path, root: &Path) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-#[cfg(unix)]
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(from, to)
-}
-
-/// A junction: unlike a symbolic link it needs no special right on Windows.
-#[cfg(windows)]
-fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    let out = hidden_command("cmd").arg("/c").arg("mklink").arg("/J").arg(to).arg(from).output()?;
-    if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned())) }
-}
 
 /// Takes the trial checkout away. The dependency links go first, on their own, so removing the
 /// checkout can never reach into the folder's dependencies; if one can't be taken away, the
@@ -175,13 +164,17 @@ fn clear(top: &str, dir: &Path, place: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::DirHost;
 
+    // Only the trial below needs a repository; it runs where its POSIX test command does.
+    #[cfg(unix)]
     fn run_git(dir: &Path, args: &[&str]) {
         let out = git(&dir.to_string_lossy(), args, None).unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    #[cfg(unix)]
     fn status(dir: &Path) -> String {
         String::from_utf8_lossy(&git(&dir.to_string_lossy(), &["status", "--porcelain", "--untracked-files=all"], None).unwrap().stdout).into_owned()
     }
@@ -253,6 +246,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("other.txt")).unwrap(), "one\nTWO (folder)\nthree\n");
 
         crate::worktree::remove_copy(&host, &root, &copy.path, Some(&copy.cwd)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A repository whose folder name holds `&` gets its dependencies linked, and nothing of the
+    /// name runs as a command (cmd would run `mkdir,injected\…` after it, unquoted).
+    #[test]
+    fn a_repository_name_is_never_read_as_a_command() {
+        let base = std::env::temp_dir().join(format!("pado-core-trial-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (top, dir) = (base.join("r&mkdir,injected"), base.join("merge"));
+        std::fs::create_dir_all(top.join("app").join("node_modules")).unwrap();
+        std::fs::create_dir_all(top.join("node_modules")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(link_dependencies(&top, &dir, "app"), ["node_modules", "app/node_modules"]);
+        assert!(!here.join("injected").exists() && !base.join("injected").exists(), "the name ran as a command");
+        clear(&top.to_string_lossy(), &dir, &dir.join("app")).unwrap();
+        assert!(top.join("node_modules").is_dir() && top.join("app").join("node_modules").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

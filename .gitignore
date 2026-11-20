@@ -12,11 +12,7 @@ dist
 dist-ssr
 *.local
 /target
-src-tauri/target
 crates/*/target
-src-tauri/gen/schemas
-# Machine-specific: a short cargo target path for Windows' path length limit.
-src-tauri/.cargo/config.toml
 .env
 .env.*
 !.env.example

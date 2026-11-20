@@ -1,0 +1,94 @@
+<!--
+  Pado's Windows installer, for WiX v5 (MS-RL; v6 is not used because of its maintenance-fee EULA).
+  One user, no administrator: the app goes to %LOCALAPPDATA%\Programs\Pado, with a Start menu
+  entry, the folder on the user's PATH and "Open with Pado" on files and folders in Explorer.
+  Removing it takes away only those; Pado's data folder (%LOCALAPPDATA%\dev.pado.app) stays.
+
+  Built by installer/build.ps1, which passes:
+    Version  the MSI version: the workspace's version without a pre-release part
+    ExePath  the release pado-native.exe, installed as pado.exe
+    RepoDir  the repository, for the icon, LICENSE and THIRD_PARTY_NOTICES.md
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- The UpgradeCode never changes: it is how a new version finds the old one to replace. -->
+  <Package Name="Pado" Manufacturer="Pado" Version="$(Version)" Scope="perUser"
+           UpgradeCode="D6821568-EBCE-47D2-A32E-A198591CBE68">
+    <!-- Any other version is replaced, an older one too: installing the previous MSI is the way back. -->
+    <MajorUpgrade AllowDowngrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="pado.ico" SourceFile="$(RepoDir)\crates\pado-native\assets\pado.ico" />
+    <Property Id="ARPPRODUCTICON" Value="pado.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/WRL-SPR/pado" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Pado" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- A folder chosen at install (msiexec ... INSTALLFOLDER=<folder>) is kept under HKCU and read
+         back, so removing or upgrading finds the files there and not in the default folder. -->
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="RememberedInstallFolder" Root="HKCU" Key="Software\Pado\Installer" Name="InstallFolder" Type="raw" />
+    </Property>
+
+    <!-- A per-user component's key is a value under HKCU, not a file: Windows Installer's rule
+         for what goes in the user's profile (ICE38). Files beside a registry key need a fixed
+         component id: WiX cannot derive one. -->
+    <Component Id="App" Directory="INSTALLFOLDER" Guid="2D293513-B644-49F3-8CFA-53B3A916ED24">
+      <RegistryValue Root="HKCU" Key="Software\Pado\Installer" Name="App" Type="integer" Value="1" KeyPath="yes" />
+      <RegistryValue Root="HKCU" Key="Software\Pado\Installer" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" />
+      <File Id="PadoExe" Source="$(ExePath)" Name="pado.exe" />
+      <File Id="License" Source="$(RepoDir)\LICENSE" Name="LICENSE" />
+      <File Id="Notices" Source="$(RepoDir)\THIRD_PARTY_NOTICES.md" Name="THIRD_PARTY_NOTICES.md" />
+      <!-- Only empty folders go: Programs is shared with other per-user apps. -->
+      <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+    </Component>
+
+    <Component Id="StartMenu" Directory="ProgramMenuFolder">
+      <RegistryValue Root="HKCU" Key="Software\Pado\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      <Shortcut Id="StartMenuShortcut" Name="Pado" Description="Pado"
+                Target="[INSTALLFOLDER]pado.exe" WorkingDirectory="INSTALLFOLDER" Icon="pado.ico" />
+    </Component>
+
+    <!-- `pado .` or `pado <file>` from a new terminal. -->
+    <Component Id="UserPath" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKCU" Key="Software\Pado\Installer" Name="Path" Type="integer" Value="1" KeyPath="yes" />
+      <Environment Id="UserPathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
+    </Component>
+
+    <!-- Kept terminals (pado.terminal.keepAlive) run in a pado.exe started with the pty-daemon flag,
+         with no window, so nothing asks the user to close it and the file stays in use. Before
+         this version's files go, by removal or by a newer version replacing it, the installed
+         program ends that daemon and its shells (the pty-daemon-stop flag, which waits for it).
+         A version from before this step cannot be asked: its upgrade or removal does not run it. -->
+    <CustomAction Id="StopKeptTerminals" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]pado.exe&quot; --pty-daemon-stop" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="StopKeptTerminals" Before="InstallValidate" Condition="Installed AND REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <!-- Explorer's right-click menu only: no file type is taken from the editor the user has. -->
+    <Component Id="OpenWith" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKCU" Key="Software\Pado\Installer" Name="OpenWith" Type="integer" Value="1" KeyPath="yes" />
+      <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\Pado">
+        <RegistryValue Type="string" Value="Open with Pado" />
+        <RegistryValue Name="Icon" Type="string" Value="&quot;[INSTALLFOLDER]pado.exe&quot;" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[INSTALLFOLDER]pado.exe&quot; &quot;%1&quot;" />
+      </RegistryKey>
+      <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\Pado">
+        <RegistryValue Type="string" Value="Open with Pado" />
+        <RegistryValue Name="Icon" Type="string" Value="&quot;[INSTALLFOLDER]pado.exe&quot;" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[INSTALLFOLDER]pado.exe&quot; &quot;%V&quot;" />
+      </RegistryKey>
+      <RegistryKey Root="HKCU" Key="Software\Classes\*\shell\Pado">
+        <RegistryValue Type="string" Value="Open with Pado" />
+        <RegistryValue Name="Icon" Type="string" Value="&quot;[INSTALLFOLDER]pado.exe&quot;" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[INSTALLFOLDER]pado.exe&quot; &quot;%1&quot;" />
+      </RegistryKey>
+    </Component>
+  </Package>
+</Wix>

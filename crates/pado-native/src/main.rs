@@ -6,12 +6,14 @@
 //! not read.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod i18n;
+mod crash;
 mod acp;
 mod cli;
 mod ai;
 mod finder;
 mod search;
 mod skillfetch;
+mod vsixfetch;
 mod git_info;
 mod md;
 mod workspace;
@@ -20,6 +22,8 @@ mod chartview;
 mod terminal;
 mod theme;
 mod settings_meta;
+mod snippets;
+mod completion;
 mod ui;
 
 use std::io::{BufReader, BufWriter};
@@ -47,7 +51,7 @@ actions!(
     editor,
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
-        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile,
+        SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
     ]
 );
 
@@ -135,6 +139,10 @@ struct Editor {
     history_patch: Option<String>,
     patch_job: Option<(PathBuf, Receiver<Result<String, String>>)>,
     suggestion: Option<ai::Suggestion>,
+    /// The snippet being filled in (`snippets`), with Tab going from place to place.
+    snippet: Option<snippets::Active>,
+    /// The list of what could go at the cursor, and the help with a call's arguments (`completion`).
+    completion: completion::State,
     ai_job: Option<Receiver<Result<ai::Suggestion, String>>>,
     ai_epoch: u64,
     ai_changed: Instant,
@@ -197,6 +205,8 @@ struct Editor {
     /// The conversation follows its newest message.
     chat_scroll: gpui::ScrollHandle,
     chat_seen: (Option<String>, usize),
+    /// The settings, scrolled to a setting a search went to.
+    settings_scroll: gpui::ScrollHandle,
     /// The unsaved tab the user was just warned about closing.
     armed: Option<PathBuf>,
     /// The cursors besides the main one (`anchor`, `head`).
@@ -298,6 +308,8 @@ impl Editor {
             history_patch: None,
             patch_job: None,
             suggestion: None,
+            snippet: None,
+            completion: completion::State::default(),
             ai_job: None,
             ai_epoch: 0,
             ai_changed: Instant::now(),
@@ -337,6 +349,7 @@ impl Editor {
             scrolling: false,
             chat_scroll: gpui::ScrollHandle::new(),
             chat_seen: (None, 0),
+            settings_scroll: gpui::ScrollHandle::new(),
             armed: None,
             more: vec![],
             changes: None,
@@ -578,7 +591,7 @@ impl Editor {
             self.starting = None;
             return;
         }
-        let servers = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("dev.pado.app").join("servers");
+        let servers = workspace::lsp_servers::servers_dir();
         let launch = pado_lsp::launch_for(&path.to_string_lossy(), &servers);
         if let (Some((_, client)), Some(old)) = (&mut self.server, &self.path) {
             client.close(old);
@@ -615,6 +628,7 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
+        if self.workspace.as_mut().is_some_and(|w| w.update.poll()) { cx.notify(); }
         // How far the guide's list reaches past its box is known only once it is drawn.
         let more = self.workspace.as_ref().is_some_and(|w| w.onboarding.is_some()) && self.onboarding_scroll.max_offset().height + self.onboarding_scroll.offset().y > px(4.);
         if more != self.onboarding_more {
@@ -754,6 +768,11 @@ impl Editor {
                 self.changes = Some(receive);
             }
         }
+        // A language server just put in place starts for the open file; one that couldn't be says why.
+        if let Some((_, done)) = workspace::lsp_servers::take_done() {
+            match done { Ok(()) => if let Some(path) = self.path.clone() { self.serve(&path) }, Err(why) => self.note = why.into() }
+            cx.notify();
+        }
         if let Some((launch, receive)) = &self.starting {
             match receive.try_recv() {
                 Ok(Ok(mut client)) => {
@@ -775,6 +794,11 @@ impl Editor {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_server(cx);
+    }
+
+    /// What the server has said since it was last looked at; it is told of the text first.
+    fn poll_server(&mut self, cx: &mut Context<Self>) {
         let Some((_, client)) = &mut self.server else { return };
         if self.unsent {
             if let Some(path) = &self.path {
@@ -802,6 +826,10 @@ impl Editor {
                     self.asked.2 = None;
                     let line = text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).unwrap_or(i18n::t("editor.lsp.no_docs"));
                     self.note = line.chars().take(160).collect::<String>().into();
+                }
+                event @ (Event::Completion { .. } | Event::Resolved { .. } | Event::Signature { .. }) => {
+                    self.completion_event(event, cx);
+                    continue;
                 }
                 Event::Failed { message, .. } => self.note = i18n::tr!("editor.lsp.failed", message = message).into(),
                 Event::Exited => self.note = i18n::t("editor.lsp.exited").into(),
@@ -926,6 +954,7 @@ impl Editor {
     /// The text changed: the syntax tree is told where, and a cursor goes to the end of each place.
     fn settle(&mut self, done: Done, main: usize, cx: &mut Context<Self>) {
         self.invalidate_ai();
+        self.snippet_edited(&done);
         if self.text().len_bytes() > ASYNC_SYNTAX_BYTES { self.syntax = None; }
         if let Some(syntax) = &mut self.syntax {
             syntax.edited_many(&done.edits, self.buffer.text());
@@ -1015,6 +1044,8 @@ impl Editor {
             self.ai_requested = Some(stamp.clone());
             self.suggestion = Some(ai::Suggestion { stamp, replacement, editing: false, target: None, provider });
         }
+        // The list narrows, opens or closes with what was typed.
+        self.completion_typed(new, cx);
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -1231,6 +1262,10 @@ impl Editor {
         }
         cx.notify();
     }
+    fn show_completions(&mut self, _: &ShowCompletions, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_input().is_some() { return; }
+        self.completion_invoke(cx);
+    }
     fn request_completion(&mut self, _: &RequestCompletion, _: &mut Window, cx: &mut Context<Self>) {
         if self.ai_prompt.is_none() && self.selection().is_empty() { self.start_ai(None, cx); }
     }
@@ -1353,10 +1388,12 @@ impl Editor {
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.backspace(); return cx.notify(); }
         self.edit_all(|ed, s| (if s.is_empty() { ed.before(s.head)..s.head } else { s.range() }, String::new()), cx);
+        self.completion_deleted(cx);
     }
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.delete(); return cx.notify(); }
         self.edit_all(|ed, s| (if s.is_empty() { s.head..ed.after(s.head) } else { s.range() }, String::new()), cx);
+        self.completion_deleted(cx);
     }
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_submit(cx) { return; }
@@ -1366,6 +1403,10 @@ impl Editor {
         }
         if self.workspace_input_mut().is_some() || self.ai_prompt.is_some() {
             return self.insert(if self.crlf { "\r\n" } else { "\n" }, cx);
+        }
+        // The list's choice, while it is up (`completion::enter_takes_list`).
+        if completion::enter_takes_list(self.completion_shown()) && self.completion_accept(cx) {
+            return;
         }
         // Each new line keeps its line's indentation, one step in after an opening bracket
         // (`pado_editor::edit::enter`).
@@ -1409,10 +1450,15 @@ impl Editor {
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) { self.insert("\n",cx); }
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.as_ref().is_some_and(|w| w.typing) { return; }
-        if self.accept_suggestion(cx) { return; }
-        let prefs = theme::editor_prefs();
-        let indent = if prefs.insert_spaces { " ".repeat(prefs.tab_size as usize) } else { "\t".to_string() };
-        self.insert(&indent, cx);
+        // The list's choice, then a suggestion, a snippet's next place, a snippet's prefix, else
+        // indentation (`completion::tab_key`; the rest of the order is `snippet_tab`'s).
+        if completion::tab_key(self.completion_shown(), false, false, false) == completion::TabKey::List && self.completion_accept(cx) {
+            return;
+        }
+        self.snippet_tab(cx);
+    }
+    fn snippet_back_action(&mut self, _: &SnippetBack, _: &mut Window, cx: &mut Context<Self>) {
+        self.snippet_back(cx);
     }
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, false); return cx.notify(); }
@@ -1431,9 +1477,11 @@ impl Editor {
         self.move_all(true, |ed, s| ed.after(s.head), cx);
     }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(-1, cx) { return; }
         self.vertical(-1, false, cx);
     }
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(1, cx) { return; }
         self.vertical(1, false, cx);
     }
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -1443,9 +1491,11 @@ impl Editor {
         self.vertical(1, true, cx);
     }
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(-(completion::ROWS as isize - 1), cx) { return; }
         self.vertical(-(self.rows.max(2) as isize - 1), false, cx);
     }
     fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completion_step(completion::ROWS as isize - 1, cx) { return; }
         self.vertical(self.rows.max(2) as isize - 1, false, cx);
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -1516,8 +1566,24 @@ impl Editor {
     /// For checking the window without a person at it: runs the steps named in PADO_TEST_STEPS
     /// (comma-separated; `type:text` types) through the same handlers the keys call.
     fn run_steps(&mut self, steps: &str, window: &mut Window, cx: &mut Context<Self>) {
-        for step in steps.split(',').map(str::trim) {
+        for (at, step) in steps.split(',').map(str::trim).enumerate() {
             match step {
+                // The rest of the steps wait (up to a minute) for the file's language server.
+                "wait-server" => {
+                    let rest = steps.split(',').skip(at + 1).collect::<Vec<_>>().join(",");
+                    cx.spawn_in(window, async move |this, cx| {
+                        for _ in 0..600 {
+                            cx.background_executor().timer(Duration::from_millis(100)).await;
+                            if this.update(cx, |ed, _| ed.server.is_some()).unwrap_or(true) {
+                                break;
+                            }
+                        }
+                        let _ = this.update_in(cx, |ed, window, cx| ed.run_steps(&rest, window, cx));
+                    })
+                    .detach();
+                    return;
+                }
+                "complete" => self.completion_invoke(cx),
                 "below" => self.cursor_below(&CursorBelow, window, cx),
                 "above" => self.cursor_above(&CursorAbove, window, cx),
                 "next" => self.select_next(&SelectNext, window, cx),
@@ -1546,6 +1612,36 @@ impl Editor {
                 text => {
                     if let Some(text) = text.strip_prefix("type:") {
                         self.insert(text, cx);
+                    } else if let Some(query) = text.strip_prefix("find-folder:") {
+                        // Searches the whole folder as Ctrl+Shift+F would, and once the results are
+                        // in says how long that took (from the box opening, its wait for typing
+                        // to stop included) on stderr, for measuring.
+                        self.last_find = query.to_string();
+                        self.open_text_search(true, window, cx);
+                        // Asked now, so the box is not taken for done before it has looked.
+                        if let Some(content) = self.finder.as_mut().and_then(|f| f.content.as_mut()) {
+                            content.query(query);
+                        }
+                        let began = std::time::Instant::now();
+                        cx.spawn_in(window, async move |this, cx| {
+                            for _ in 0..2400 {
+                                cx.background_executor().timer(Duration::from_millis(25)).await;
+                                let done = this.update(cx, |ed, _| {
+                                    let content = ed.finder.as_ref()?.content.as_ref()?;
+                                    (!content.waiting()).then(|| (content.results.hits.len(), content.results.skipped, content.results.limited))
+                                });
+                                match done {
+                                    Ok(Some((hits, skipped, limited))) => {
+                                        eprintln!("[pado-native] find-folder: {}ms, {hits} hits, {skipped} skipped, limited={limited}", began.elapsed().as_millis());
+                                        return;
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => return,
+                                }
+                            }
+                            eprintln!("[pado-native] find-folder: no results after a minute");
+                        })
+                        .detach();
                     }
                 }
             }
@@ -1565,6 +1661,10 @@ impl Editor {
         }) {
             return cx.notify();
         }
+        // The list, then the help with the arguments, before the suggestion (`completion::esc_key`).
+        if self.completion_escape() {
+            return cx.notify();
+        }
         if self.ai_prompt.take().is_some() || self.suggestion.is_some() || self.ai_job.is_some() || self.ai_longer_job.is_some() {
             if let Some(s) = self.suggestion.as_ref().filter(|s| !s.editing) {
                 ai::provider::stats::rejected(&s.provider);
@@ -1572,6 +1672,9 @@ impl Editor {
             self.ai_longer_job = None;
             self.invalidate_ai(); self.ai_requested = self.ai_stamp();
             self.note = i18n::t("editor.ai.cancelled").into(); return cx.notify();
+        }
+        if self.snippet_end() {
+            return cx.notify();
         }
         if !self.more.is_empty() {
             self.more.clear();
@@ -2392,7 +2495,8 @@ impl Element for Lines {
         let mut problems = ed.problems.clone();
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
-        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none()).map(|s| (s.stamp.range.start, s.replacement.clone()));
+        // Not under the completion list: the two would sit on each other.
+        let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none() && completion::ghost_shown(ed.completion_shown())).map(|s| (s.stamp.range.start, s.replacement.clone()));
         // A suggestion for a cursor inside a line, drawn once the lines are: on a plate under it.
         let mut floating = None;
         let palette = ui::pal();
@@ -2540,6 +2644,8 @@ impl Element for Lines {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The list and the help go once the cursor has left where they were for.
+        self.completion_check();
         let wide = window.viewport_size().width;
         let board_space = self.workspace.as_ref().is_some_and(|w| w.open && matches!(w.view, workspace::View::Board | workspace::View::Settings | workspace::View::Agents));
         let chat_width = self.panel_width;
@@ -2556,6 +2662,13 @@ impl Render for Editor {
         let (done_badge, gate_badge) = (self.badge_done, self.badge_gates);
         let wide = window.viewport_size().width;
         let tall = window.viewport_size().height;
+        // A newer Pado, signed (workspace::updater), for the status bar.
+        let update_badge = self.workspace.as_ref().and_then(|w| match &w.update.state {
+            workspace::updater::State::Available(m) => Some(i18n::tr!("editor.status.update.badge", version = m.version)),
+            workspace::updater::State::Downloading(m) => Some(i18n::tr!("editor.status.update.downloading.badge", version = m.version)),
+            workspace::updater::State::Ready(m, _) => Some(i18n::tr!("editor.status.update.ready.badge", version = m.version)),
+            _ => None,
+        });
         // What the agent is and may do, for the status bar.
         let agent = self.workspace.as_ref().map(|w| (w.agent.clone(), w.writable, !w.busy.is_empty()));
         let (line, col) = self.position(self.head);
@@ -2821,6 +2934,7 @@ impl Render for Editor {
                     .when_some(history_patch, |view, patch| view.child(patch))
                     .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c2)| div().id(("history-commit",i)).px(px(6.)).py(px(3.)).rounded(px(5.)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).child(format!("{}  {} · {}",c2.sha.chars().take(8).collect::<String>(),c2.author,c2.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c2.sha.clone(),cx)))))))))
             .when_some(ai_prompt, |view, text| view.child(div().px(px(16.)).py(px(10.)).flex_none().bg(c(p.raised)).border_b_1().border_color(c(p.line)).child(div().flex().items_center().gap(px(8.)).child(ui::icon("sparkles", 14., p.fg3)).child(format!("{}▏", text))).child(div().mt(px(6.)).text_size(px(11.5)).text_color(c(p.fg3)).child(i18n::t("editor.ai.edit_prompt")))))
+            .children(self.lsp_install_card(cx))
             .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px(px(16.)).py(px(8.)).bg(c(p.sunken)).border_b_1().border_color(c(p.line)).text_size(px(12.))
                 .child(div().text_color(c(p.fg3)).child(if editing { i18n::t("editor.ai.edit_preview") } else { i18n::t("editor.ai.completion_preview") }))
                 .when(editing && !before.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_color(c(p.err)).child(before)))
@@ -2839,6 +2953,7 @@ impl Render for Editor {
                     .line_height(px(prefs.line_height))
                     .on_action(cx.listener(Self::backspace))
                     .on_action(cx.listener(Self::request_completion))
+                    .on_action(cx.listener(Self::show_completions))
                     .on_action(cx.listener(Self::accept_word))
                     .on_action(cx.listener(Self::accept_line))
                     .on_action(cx.listener(Self::suggest_longer))
@@ -2851,6 +2966,7 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::rename_file))
                     .on_action(cx.listener(Self::delete_file))
                     .on_action(cx.listener(Self::tab))
+                    .on_action(cx.listener(Self::snippet_back_action))
                     .on_action(cx.listener(Self::left))
                     .on_action(cx.listener(Self::right))
                     .on_action(cx.listener(Self::up))
@@ -2901,6 +3017,7 @@ impl Render for Editor {
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_scroll_wheel(cx.listener(Self::wheel))
                     .when(self.path.is_some(), |view| view.child(Lines { editor: cx.entity() }))
+                    .children(self.completion_overlay(window, cx))
                     .when(self.path.is_none(), |view| view.font(font(ui::UI)).cursor(CursorStyle::Arrow).items_center().justify_center().gap(px(18.))
                         // The mark, faint: the seal too.
                         .child(ui::mark(72., p.line_strong, theme::blend(theme::SEAL, p.panel, 0.35)))
@@ -2926,6 +3043,9 @@ impl Render for Editor {
                 .when_some(self.ai_longer.as_ref().filter(|a| a.alive()).map(|a| i18n::tr!("editor.status.longer", label = a.label, shown = ai::provider::stats::get(ai::provider::stats::LONGER).shown)), |view, text| view.child(div().flex_none().text_color(c(p.fg4)).child(text)))
                 // What happened while the tasks were not in view: badges, in the window only.
                 .when(done_badge.0 + done_badge.1 > 0, |view| view.child(status_badge("status-badge-done", i18n::tr!("editor.status.badge.done", n = done_badge.0 + done_badge.1), p.ok).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.badge_done = (0, 0); this.focus_agent(&FocusAgent, window, cx); }))))
+                .when(pado_core::net::offline(), |view| view.child(status_badge("status-badge-offline", i18n::t("editor.status.offline.badge").into(), p.warn).tooltip(ui::tip(i18n::t("editor.status.offline.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.show_settings(settings_meta::Category::General.index()); } cx.notify(); }))))
+                // A press asks before downloading, and again before installing.
+                .when_some(update_badge, |view, text| view.child(status_badge("status-badge-update", text, p.ok).tooltip(ui::tip(i18n::t("editor.status.update.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.update_pressed(window, cx)))))
                 .when(gate_badge.1 && gate_badge.0 > 0, |view| view.child(status_badge("status-badge-gate", i18n::tr!("editor.status.badge.gate", n = gate_badge.0), p.warn).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_agent(&FocusAgent, window, cx)))))
                 .child(div().flex_none().child(position))
                 .child(div().flex_none().child(if self.crlf { "CRLF" } else { "LF" }))
@@ -2990,7 +3110,7 @@ impl Focusable for Editor {
 fn main() {
     if cli::dispatch() { return; }
     // The language first, so even a workspace that fails to open says why in it.
-    if let Some(data) = cli::data_dir() { theme::load(&data); }
+    if let Some(data) = cli::data_dir() { theme::load(&data); crash::install(data); }
     START.set(Instant::now()).ok();
     let file = std::env::args_os().nth(1).map(PathBuf::from);
     Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {
@@ -3016,6 +3136,7 @@ fn main() {
             KeyBinding::new("enter", Enter, Some("Editor")),
             KeyBinding::new("shift-enter", Newline, Some("Editor")),
             KeyBinding::new("tab", Tab, Some("Editor")),
+            KeyBinding::new("shift-tab", SnippetBack, Some("Editor")),
             KeyBinding::new("left", Left, Some("Editor")),
             KeyBinding::new("right", Right, Some("Editor")),
             KeyBinding::new("up", Up, Some("Editor")),
@@ -3066,6 +3187,7 @@ fn main() {
             KeyBinding::new("f2", RenameFile, Some("Editor")),
             KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
             KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
+            KeyBinding::new("ctrl-space", ShowCompletions, Some("Editor")),
             KeyBinding::new("ctrl-right", AcceptWord, Some("Editor")),
             KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
             KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
@@ -3137,6 +3259,7 @@ fn main() {
                 // front or the system's look changes.
                 cx.observe_window_activation(window, |_, _, cx| if theme::refresh_system() { cx.notify() }).detach();
                 cx.observe_window_appearance(window, |_, _, cx| if theme::refresh_system() { cx.notify() }).detach();
+                if let Some(data) = cli::data_dir() { crash::tell(&data, window, cx); }
                 window.focus(&editor.focus);
                 cx.activate(true);
                 if let Ok(steps) = std::env::var("PADO_TEST_STEPS") {

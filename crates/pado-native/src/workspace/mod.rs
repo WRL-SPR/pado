@@ -14,14 +14,19 @@ use std::{
 };
 
 mod agents;
+pub(crate) mod compare;
+mod browser_login;
 // Not `board`: that name is pado-core's board, used all through.
 #[path = "board.rs"]
 mod work_board;
 mod layout;
+pub(crate) mod lsp_servers;
 mod review;
 pub(crate) mod settings;
 pub(crate) mod onboarding;
+pub(crate) mod imports;
 mod tasks;
+pub(crate) mod updater;
 
 pub struct NativeHost {
     pub data: PathBuf,
@@ -441,6 +446,10 @@ pub struct Workspace {
     /// What each candidate changed, as last read: {files, added, removed, found}.
     candidate_marks: HashMap<String, Value>,
     candidates_stale: bool,
+    /// The checks comparisons start by themselves (`compare`).
+    auto_checks: compare::AutoChecks,
+    /// Each task's raw agent lines, masked, for this window only.
+    pub agent_log: crate::native_ui::agent_log::RawLog,
     /// When the board's file was last looked at for another process's writes, and the time it
     /// said it was written then (`follow_board`).
     board_looked: std::time::Instant,
@@ -563,6 +572,8 @@ pub struct Workspace {
     pub browser: bool,
     /// The tasks' browser windows, kept open between an agent's turns.
     pub browsers: pado_core::taskbrowser::Browsers,
+    /// The sites lent to tasks from the personal browser, and the key menu (browser_login.rs).
+    pub login: browser_login::LoginLend,
     /// The memory notes, newest first, each with only the start of its text (the list is for
     /// finding one; the whole note is read when it is opened).
     pub notes: Vec<pado_core::memory::Note>,
@@ -594,6 +605,8 @@ pub struct Workspace {
     pub flow: board::Flow,
     pub chart: Value,
     pub error: String,
+    /// Themes and snippets taken from VS Code extensions (settings).
+    pub imports: imports::Imports,
     pub pending: Option<Value>,
     pub review: String,
     /// The changed files of the selected task's last turn, as last read.
@@ -657,6 +670,8 @@ pub struct Workspace {
     pub spaces: pado_core::space::Spaces,
     /// Terminals of a task that was closed, for the window to end (`space::close`).
     pub terminals_closing: Vec<String>,
+    /// Pado's own updates: what the last check found, and a download under way.
+    pub update: updater::Updater,
 }
 /// The host as it is, but answering yes: for the one question the user has just been asked, and
 /// answered, in a dialog of the system's own (`Editor::loosen_review`). Never used otherwise.
@@ -985,12 +1000,13 @@ pub fn desktop_missing() -> &'static str {
 pub fn fetch_release(url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     const HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+    pado_core::net::allow(url).map_err(|b| i18n::core(&b.to_string()).into_owned())?;
     let client = reqwest::blocking::Client::builder()
         .user_agent("Pado")
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let ok = attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| HOSTS.contains(&h));
+            let ok = attempt.url().scheme() == "https" && attempt.url().host_str().is_some_and(|h| HOSTS.contains(&h)) && pado_core::net::allow(attempt.url().as_str()).is_ok();
             if ok && attempt.previous().len() <= 4 { attempt.follow() } else { attempt.stop() }
         }))
         .build()
@@ -1014,10 +1030,7 @@ pub fn fetch_release(url: &str) -> Result<Vec<u8>, String> {
 impl Workspace {
     pub fn new(root: Option<PathBuf>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(256);
-        let data = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or(i18n::t("work.no_app_data"))?
-            .join("dev.pado.app");
+        let data = crate::cli::data_dir().ok_or(i18n::t("work.no_app_data"))?;
         let host = Arc::new(NativeHost { data, tx });
         // The agent chosen last time, when it is still one Pado knows.
         // The agents the user registered are known before the kept choice is read: one of them
@@ -1026,6 +1039,14 @@ impl Workspace {
         // Settings older versions kept in state.json move to settings.json before any is read.
         if let Err(error) = crate::theme::migrate(&host.data) {
             eprintln!("[pado-native] settings: {error}");
+        }
+        // Offline mode is in force before anything below could connect. A test that opens a
+        // workspace waits for the tests that set the mode (`pado_core::net::serial`) rather than
+        // changing it under one of them.
+        {
+            #[cfg(test)]
+            let _one = pado_core::net::serial();
+            pado_core::net::load(&host.data);
         }
         // The last choice of agent, model and effort comes first; without one, the defaults set in
         // the settings or the first-run guide.
@@ -1067,6 +1088,7 @@ impl Workspace {
             flow: board::Flow::default(),
             chart: Value::Null,
             error: String::new(),
+            imports: Default::default(),
             pending: None,
             review: String::new(),
             review_files: vec![],
@@ -1110,6 +1132,8 @@ impl Workspace {
             candidate_files: HashMap::new(),
             candidate_marks: HashMap::new(),
             candidates_stale: false,
+            auto_checks: Default::default(),
+            agent_log: Default::default(),
             board_looked: std::time::Instant::now(),
             board_written: None,
             reviewing: None,
@@ -1177,6 +1201,7 @@ impl Workspace {
             gate: Default::default(),
             browser: false,
             browsers: Default::default(),
+            login: Default::default(),
             note_project: String::new(),
             notes: vec![],
             note_query: String::new(),
@@ -1210,6 +1235,7 @@ impl Workspace {
             terminals_kept: vec![],
             spaces: Default::default(),
             terminals_closing: vec![],
+            update: updater::Updater::default(),
         };
         this.recent_context = crate::theme::setting(&this.host.data, tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
         if !crate::theme::setup_done(&this.host.data) {
@@ -1219,7 +1245,8 @@ impl Workspace {
         crate::acp::set_custom(registered.custom.into_iter().map(|a| (a.id, a.label, a.command)).collect());
         this.mcp = registered.mcp;
         this.reload_library();
-        // What task browsers and the compatibility screen fetched for themselves is cleared as the
+        this.login_start();
+        // What task browsers and an earlier version's webview fetched for themselves is cleared as the
         // app starts: it comes back when wanted and nothing else is touched
         // (`storage::clear_rebuildable`, `storage::clear_compat_caches`).
         let host = this.host.clone();
@@ -1232,6 +1259,10 @@ impl Workspace {
                 }
             }
         });
+        // A look for a newer Pado, on a thread of its own once the window is up; tests make none.
+        if !cfg!(test) {
+            this.update.start(&this.host.data);
+        }
         if let Some(root) = root {
             this.set_root(root)?;
         }
@@ -1296,6 +1327,11 @@ impl Workspace {
         self.selected
             .as_ref()
             .and_then(|id| self.tasks.iter().find(|t| t["id"].as_str() == Some(id)))
+    }
+    /// The agent of the selected task, which is the one working on it: each candidate of a
+    /// comparison has its own. Without a task, the one picked for the next request.
+    pub fn selected_agent(&self) -> &str {
+        self.active().and_then(|t| t["agent"]["kind"].as_str()).filter(|kind| !kind.is_empty()).unwrap_or(&self.agent)
     }
     pub fn selected_busy(&self) -> bool {
         self.selected
@@ -1394,6 +1430,7 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.login_end();
         pado_core::taskbrowser::close_all(&self.browsers);
         for c in self.cancelled.values() {
             c.store(true, Ordering::Relaxed);
@@ -1667,6 +1704,20 @@ mod mcp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_compared_candidate_is_told_working_under_its_own_agent() {
+        let mut w = Workspace::new(None).unwrap();
+        w.agent = "codex".into();
+        assert_eq!(w.selected_agent(), "codex");
+        w.tasks = vec![
+            json!({"id": "t1", "agent": {"kind": "codex"}, "compare": {"group": "g"}}),
+            json!({"id": "t2", "agent": {"kind": "claude"}, "compare": {"group": "g"}}),
+        ];
+        w.selected = Some("t2".into());
+        assert_eq!(w.selected_agent(), "claude");
+        w.selected = Some("t1".into());
+        assert_eq!(w.selected_agent(), "codex");
+    }
     #[test]
     fn unsupported_profiles_never_silently_lose_their_place_agent_or_options() {
         let p = pado_core::profiles::Profile { agent: "codex".into(), place: "folder".into(), mode: "plan-only".into(), ..Default::default() };

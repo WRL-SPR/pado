@@ -74,6 +74,13 @@ impl Workspace {
             return if value.is_empty() { Ok(()) } else { self.add_completion(Link::parse(kind, value)?) };
         }
         // The files left out: patterns split at commas or spaces. Empty brings the default back.
+        // The private addresses offline mode still reaches. Empty leaves only this computer.
+        if field == "net_allow" {
+            let entries = pado_core::net::parse_allow(value).map_err(|e| i18n::core(&e).into_owned())?;
+            crate::theme::put_setting(&self.host.data, pado_core::net::ALLOW_KEY, if entries.is_empty() { Value::Null } else { json!(entries) })?;
+            pado_core::net::set(pado_core::net::offline(), &entries);
+            return Ok(());
+        }
         if field == "exclude" {
             let globs: Vec<String> = value.split([',', ' ']).map(str::trim).filter(|g| !g.is_empty()).take(50).map(|g| g.chars().take(200).collect()).collect();
             crate::theme::put_setting(&self.host.data, EXCLUDE_KEY, if globs.is_empty() { Value::Null } else { json!(globs) })?;
@@ -210,6 +217,18 @@ impl Workspace {
             return;
         }
         if field == "model" { self.choose_model(kind, value) } else { self.choose_effort(kind, value) }
+    }
+    /// Turns offline mode on or off, and keeps it. On, nothing Pado itself opens goes off this
+    /// computer and the allowed list (pado_core::net); Copilot's server is stopped with it.
+    pub fn set_offline(&mut self, on: bool) {
+        if let Err(error) = crate::theme::put_setting(&self.host.data, pado_core::net::OFFLINE_KEY, if on { json!(true) } else { Value::Null }) {
+            self.error = error;
+            return;
+        }
+        pado_core::net::set(on, &pado_core::net::allowed());
+        if on {
+            crate::ai::copilot::stop();
+        }
     }
     /// Keeps one plain setting the settings view switches (a badge, the key preset).
     pub fn put_setting(&mut self, key: &str, value: Value) {

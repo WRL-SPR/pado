@@ -141,14 +141,40 @@ pub fn date(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Appends a decided report to gate-log/<date>.jsonl. What was typed is never in a report.
+/// The addresses in a line as the log keeps them: without their query or fragment, where a site
+/// may carry a secret (`?token=…`, `#access_token=…`); "?…" or "#…" says one was there. The rest
+/// of the line is kept.
+fn without_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let end = rest[at..].find(char::is_whitespace).map_or(rest.len(), |e| at + e);
+        let address = &rest[..end];
+        match address[at..].find(['?', '#']) {
+            Some(cut) => {
+                out.push_str(&address[..at + cut + 1]);
+                out.push('…');
+            }
+            None => out.push_str(address),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Appends a decided report to gate-log/<date>.jsonl. What was typed is never in a report, and
+/// no address's query or fragment ([`without_queries`]).
 fn log(host: &dyn Host, report: &Report) {
     let Ok(dir) = host.data_dir().map(|d| d.join("gate-log")) else { return };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    let mut kept = report.clone();
+    kept.place = without_queries(&kept.place);
+    kept.subject = without_queries(&kept.subject);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{}.jsonl", date(report.at)))) {
-        let _ = writeln!(f, "{}", serde_json::to_string(report).unwrap_or_default());
+        let _ = writeln!(f, "{}", serde_json::to_string(&kept).unwrap_or_default());
     }
 }
 
@@ -253,8 +279,29 @@ pub fn ensure(host: Arc<dyn Host>, gate: &Gate) -> Result<(u16, String), String>
     Ok((port, token))
 }
 
+/// The most a line on a local connection may hold before the token is known, and how long the
+/// line may take: any process on the machine can connect, so what it sends unasked is bounded.
+pub(crate) const FIRST_LINE_BYTES: u64 = 1 << 20;
+pub(crate) const FIRST_LINE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One line of at most `limit` bytes; a longer one is an error, not read further.
+pub(crate) fn read_line_within(input: &mut impl BufRead, line: &mut String, limit: u64) -> std::io::Result<usize> {
+    use std::io::Read;
+    let n = input.take(limit).read_line(line)?;
+    if n as u64 >= limit && !line.ends_with('\n') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(n)
+}
+
+/// Whether `given` is the token, in time that doesn't tell how much of it was right.
+pub(crate) fn same_token(given: &str, token: &str) -> bool {
+    let (a, b) = (given.as_bytes(), token.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Randomness for the token without another crate: the OS-seeded hasher keys.
-fn rand_u128() -> u128 {
+pub(crate) fn rand_u128() -> u128 {
     use std::hash::{BuildHasher, Hasher};
     let a = std::collections::hash_map::RandomState::new().build_hasher().finish() as u128;
     let b = std::collections::hash_map::RandomState::new().build_hasher().finish() as u128;
@@ -263,9 +310,10 @@ fn rand_u128() -> u128 {
 
 fn serve(host: &dyn Host, gate: &Gate, token: &str, stream: TcpStream) -> std::io::Result<()> {
     let mut line = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+    stream.set_read_timeout(Some(FIRST_LINE_TIME))?;
+    read_line_within(&mut BufReader::new(stream.try_clone()?), &mut line, FIRST_LINE_BYTES)?;
     let Ok(mut ask) = serde_json::from_str::<Ask>(&line) else { return Ok(()) };
-    if ask.token != token {
+    if !same_token(&ask.token, token) {
         return Ok(());
     }
     if ask.classify {
@@ -438,6 +486,10 @@ pub fn relayed_desktop(exe: String, space: &str, way_in: (u16, String), command:
     server.args.insert(1, "--desktop".into());
     server
 }
+
+/// The variable that tells the browser tool which browser to attach to (a task browser's relay,
+/// taskbrowser.rs). Its value holds the browser's token, so it goes as a secret, not an argument.
+pub const PLAYWRIGHT_CDP_ENDPOINT: &str = "PLAYWRIGHT_MCP_CDP_ENDPOINT";
 
 /// How the browser tool is started through the package runner. Agents start MCP servers without
 /// a shell, and npx is a .cmd file on Windows.
@@ -1119,6 +1171,30 @@ rl.on("line", (l) => { const m = JSON.parse(l);
     }
 
     #[test]
+    fn a_stranger_cannot_make_the_gate_read_without_end() {
+        assert!(same_token("abc", "abc") && !same_token("abd", "abc") && !same_token("ab", "abc") && !same_token("", "abc"));
+        let host: Arc<dyn Host> = Arc::new(crate::DirHost(std::env::temp_dir().join(format!("pado-gate-long-{}", std::process::id()))));
+        let (port, _) = ensure(host, &Gate::default()).unwrap();
+        let stranger = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut writer = stranger.try_clone().unwrap();
+        // More than a line may hold, and no line break: the gate stops reading and hangs up.
+        std::thread::spawn(move || {
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..(2 * FIRST_LINE_BYTES as usize / chunk.len()) {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        stranger.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+        let mut line = String::new();
+        match BufReader::new(stranger).read_line(&mut line) {
+            Ok(n) => assert_eq!(n, 0, "{line}"),
+            Err(e) => assert!(!matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "the gate kept reading: {e}"),
+        }
+    }
+
+    #[test]
     fn dont_ask_again_is_for_a_site_that_is_known() {
         let host = crate::DirHost(std::env::temp_dir().join(format!("pado-gate-remember-{}", std::process::id())));
         let gate = Gate::default();
@@ -1140,5 +1216,24 @@ rl.on("line", (l) => { const m = JSON.parse(l);
         // Closing the task forgets it.
         close_space(&gate, "task");
         assert!(gate.0.remembered.lock().unwrap().is_empty());
+    }
+
+    /// A site that puts a secret in its address (`?token=…`) doesn't leave it in the log: the
+    /// query and fragment of every address in the report are cut before it is written.
+    #[test]
+    fn the_log_keeps_no_query_of_an_address() {
+        assert_eq!(without_queries("https://x.test/cb?token=SECRET#f"), "https://x.test/cb?…");
+        assert_eq!(without_queries("https://x.test/a#access_token=SECRET 열기"), "https://x.test/a#… 열기");
+        assert_eq!(without_queries("흐름: https://a.test/?q=1 → http://b.test/p"), "흐름: https://a.test/?… → http://b.test/p");
+        assert_eq!(without_queries("C:/work/skill?.md and plain text"), "C:/work/skill?.md and plain text");
+        assert_eq!(without_queries(""), "");
+        let host = crate::DirHost(std::env::temp_dir().join(format!("pado-gate-log-{}", std::process::id())));
+        let r = report(&host, "browser".into(), "https://x.test/cb?token=SECRET 열기".into(), "https://x.test/cb?token=SECRET#also=SECRET".into(), Some("t1".into()), vec![]);
+        // What is shown stays whole; only what is written is cut.
+        assert!(r.place.contains("SECRET"));
+        let written = std::fs::read_to_string(host.0.join("gate-log").join(format!("{}.jsonl", date(r.at)))).unwrap();
+        let _ = std::fs::remove_dir_all(&host.0);
+        assert!(!written.contains("SECRET") && !written.contains("token="), "{written}");
+        assert!(written.contains(r#""place":"https://x.test/cb?…""#) && written.contains("https://x.test/cb?… 열기"), "{written}");
     }
 }

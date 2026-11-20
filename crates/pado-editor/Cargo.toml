@@ -1,6 +1,6 @@
 [package]
 name = "pado-editor"
-version = "0.1.0"
+version.workspace = true
 description = "Pado's editor without a window: the text, its edits and undo, and how its code is coloured"
 authors = ["The Pado authors"]
 license = "GPL-3.0-or-later"

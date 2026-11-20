@@ -1,7 +1,7 @@
 [package]
 name = "pado-core"
-version = "0.1.0"
-description = "Pado's backend without a window: what every Pado shell (Tauri now, native next) shares"
+version.workspace = true
+description = "Pado's backend without a window: what the native app and its command-line tools share"
 authors = ["The Pado authors"]
 license = "GPL-3.0-or-later"
 edition = "2024"
@@ -16,14 +16,28 @@ portable-pty = "0.9"
 # The agent's cursor in a task browser that is a window of its own: a DevTools connection to
 # 127.0.0.1, so no TLS (MIT/Apache-2.0). Only the native shell needs it.
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
-# Checking the desktop tool Pado fetches against its published SHA-256 (MIT/Apache-2.0).
+# Checking the desktop tool and the language servers Pado fetches against their published hashes (MIT/Apache-2.0).
 sha2 = { version = "0.10", optional = true }
+# Pado's own updates: a release's manifest checked against its minisign signature (MIT, no
+# dependencies of its own).
+minisign-verify = { version = "0.3", optional = true }
+# Unpacking the JSON files of a VSIX in memory (vsix.rs). Already in the tree through gpui and
+# flate2 (MIT/Apache-2.0/Zlib).
+miniz_oxide = { version = "0.8", optional = true }
 
 [features]
+default = ["update"]
 cdp = ["dep:tungstenite"]
 desktop-install = ["dep:sha2"]
+lsp-install = ["dep:sha2"]
+update = ["dep:minisign-verify", "dep:sha2"]
+vsix = ["dep:sha2", "dep:miniz_oxide"]
+
+[dev-dependencies]
+# Signs the tests' own manifests with a key made for each test (MIT).
+minisign = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # PATH read from the registry without starting reg.exe, and the checks' processes ended with them
-# (proc.rs). Already in the tree through gpui and the legacy shell (MIT/Apache-2.0).
+# (proc.rs). Already in the tree through gpui (MIT/Apache-2.0).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading"] }

@@ -418,9 +418,8 @@ pub fn clear_rebuildable(host: &dyn Host) -> Result<Cleaned, String> {
     Ok(done)
 }
 
-/// Clears the compatibility screen's own WebView2 caches while that screen isn't open (its
-/// cookies and storage stay). Only the native app calls this: the compatibility app's own
-/// window would be starting on that folder as it runs.
+/// Clears the WebView2 caches an earlier version's window left in the data folder, unless a
+/// webview has that folder open (its cookies and storage stay).
 pub fn clear_compat_caches(host: &dyn Host) -> Result<Cleaned, String> {
     let base = host.data_dir()?;
     let mut done = Cleaned::default();
@@ -647,7 +646,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The compatibility screen's caches clear themselves while it is closed; an old tool version
+    /// An earlier version's webview caches clear themselves while nothing has them open; an old tool version
     /// and a server nobody started for a month are offered, and go when the user says yes.
     #[test]
     fn webview_caches_old_tools_and_unused_servers() {

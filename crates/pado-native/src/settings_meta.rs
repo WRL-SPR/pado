@@ -67,6 +67,11 @@ pub static SETTINGS: &[SettingMeta] = &[
     meta("notify_task_done", General, "pado.notifications.taskDone", "settings.notify.task_done.label", "settings.notify.task_done.desc", &["notification", "badge", "\u{c54c}\u{b9bc}", "\u{bc30}\u{c9c0}"]),
     meta("notify_gate", General, "pado.notifications.gateAsk", "settings.notify.gate.label", "settings.notify.gate.desc", &["notification", "badge", "gate", "\u{c54c}\u{b9bc}", "\u{bc30}\u{c9c0}"]),
     meta("notify_workers", General, "pado.notifications.backgroundWorkers", "settings.notify.workers.label", "settings.notify.workers.desc", &["notification", "worker", "background", "\u{c54c}\u{b9bc}", "\u{c6cc}\u{CEE4}"]),
+    meta("offline", General, "pado.network.offline", "settings.net.offline.label", "settings.net.offline.desc", &["offline", "air gap", "network", "internet", "proxy", "\u{C624}\u{D504}\u{B77C}\u{C778}", "\u{B9DD}\u{BD84}\u{B9AC}", "\u{B124}\u{D2B8}\u{C6CC}\u{D06C}", "\u{C778}\u{D130}\u{B137}"]),
+    meta("network_allow", General, "pado.network.allow", "settings.net.allow.label", "settings.net.allow.desc", &["allow", "allowlist", "intranet", "private", "network", "\u{D5C8}\u{C6A9}", "\u{C0AC}\u{B0B4}\u{B9DD}", "\u{C0AC}\u{C124}"]),
+    meta("update_check", General, "pado.update.check", "settings.update.check.label", "settings.update.check.desc", &["update", "upgrade", "version", "release", "msi", "\u{C5C5}\u{B370}\u{C774}\u{D2B8}", "\u{BC84}\u{C804}"]),
+    meta("update_channel", General, "pado.update.channel", "settings.update.prerelease.label", "settings.update.prerelease.desc", &["update", "prerelease", "rc", "beta", "channel", "\u{C5C5}\u{B370}\u{C774}\u{D2B8}", "\u{D6C4}\u{BCF4}"]),
+    meta("imports", General, "", "settings.themes.label", "settings.themes.desc", &["vscode", "vsix", "open vsx", "extension", "snippet", "import", "cursor", "\u{D655}\u{C7A5}", "\u{C2A4}\u{B2C8}\u{D3AB}", "\u{AC00}\u{C838}\u{C624}\u{AE30}"]),
     meta("onboarding", General, "pado.setup.done", "settings.onboarding.label", "settings.onboarding.desc", &["onboarding", "welcome", "first run", "setup", "\u{CC98}\u{C74C}", "\u{C548}\u{B0B4}", "\u{D658}\u{C601}"]),
     meta("font_size", Editor, "editor.fontSize", "settings.editor.font_size.label", "settings.editor.font_size.desc", &["font", "size", "\u{D3F0}\u{D2B8}", "\u{AE00}\u{AF34}"]),
     meta("line_height", Editor, "editor.lineHeight", "settings.editor.line_height.label", "settings.editor.line_height.desc", &["line height", "spacing", "\u{C904} \u{AC04}\u{ACA9}"]),
@@ -74,7 +79,12 @@ pub static SETTINGS: &[SettingMeta] = &[
     meta("insert_spaces", Editor, "editor.insertSpaces", "settings.editor.spaces.label", "settings.editor.spaces.desc", &["spaces", "indent", "\u{C2A4}\u{D398}\u{C774}\u{C2A4}", "\u{B4E4}\u{C5EC}\u{C4F0}\u{AE30}"]),
     meta("line_numbers", Editor, "editor.lineNumbers", "settings.editor.line_numbers.label", "settings.editor.line_numbers.desc", &["line numbers", "gutter", "\u{C904} \u{BC88}\u{D638}"]),
     meta("line_blame", Editor, "pado.editor.lineBlame", "settings.editor.blame.label", "settings.editor.blame.desc", &["blame", "git", "author", "\u{C791}\u{C131}\u{C790}"]),
+    meta("snippets", Editor, "", "settings.themes.snippets.label", "settings.themes.snippets.desc", &["snippet", "snippets", "vscode", "\u{C2A4}\u{B2C8}\u{D3AB}"]),
+    meta("snippets_enabled", Editor, "pado.editor.snippets", "settings.snippets.enabled.label", "settings.snippets.enabled.desc", &["snippet", "tab", "prefix", "expand", "\u{C2A4}\u{B2C8}\u{D3AB}", "\u{D3BC}\u{CE58}\u{AE30}"]),
+    meta("completion_auto", Editor, "pado.editor.completion.auto", "settings.completion.auto.label", "settings.completion.auto.desc", &["completion", "autocomplete", "intellisense", "suggest", "ctrl+space", "\u{C790}\u{B3D9}\u{C644}\u{C131}", "\u{D6C4}\u{BCF4}"]),
+    meta("completion_delay", Editor, "pado.editor.completion.delayMs", "settings.completion.delay.label", "settings.completion.delay.desc", &["completion", "delay", "debounce", "\u{C790}\u{B3D9}\u{C644}\u{C131}", "\u{C9C0}\u{C5F0}"]),
     meta("keymap", Editor, "pado.editor.keymap", "settings.editor.keymap.label", "settings.editor.keymap.desc", &["keymap", "keybindings", "shortcut", "vscode", "jetbrains", "vim", "\u{B2E8}\u{CD95}\u{D0A4}", "\u{D0A4}\u{B9F5}"]),
+    meta("lsp_servers", Editor, "", "settings.lsp.section", "settings.lsp.desc", &["language server", "lsp", "basedpyright", "rust-analyzer", "clangd", "gopls", "typescript", "\u{C5B8}\u{C5B4} \u{C11C}\u{BC84}", "\u{C124}\u{CE58}"]),
     meta("completion_chain", Ai, "pado.ai.chain", "settings.ai.chain.label", "settings.ai.chain.desc", &["tab", "completion", "autocomplete", "copilot", "ollama", "llama", "lm studio", "zeta", "sweep", "provider", "local server", "\u{C790}\u{B3D9}\u{C644}\u{C131}", "\u{CF54}\u{D30C}\u{C77C}\u{B7FF}", "\u{C81C}\u{ACF5}\u{C790}", "\u{B85C}\u{CEEC}"]),
     meta("completion_exclude", Ai, "pado.ai.tab.excludeGlobs", "settings.ai.exclude.label", "settings.ai.exclude.tip", &["exclude", "ignore", "glob", ".env", "\u{C81C}\u{C678}"]),
     meta("completion_stats", Ai, "pado.ai.stats", "settings.ai.stats.label", "settings.ai.stats.desc", &["stats", "acceptance", "accept rate", "\u{C218}\u{B77D}\u{B960}", "\u{D1B5}\u{ACC4}"]),
@@ -88,6 +98,7 @@ pub static SETTINGS: &[SettingMeta] = &[
     meta("test_command", Verify, "", "settings.test.label", "settings.test.write.tip", &["test", "command", "\u{D14C}\u{C2A4}\u{D2B8}", "\u{BA85}\u{B839}"]),
     meta("auto_commit", Verify, "", "settings.done.commit.label", "settings.done.commit.desc", &["commit", "git", "\u{CEE4}\u{BC0B}"]),
     meta("auto_next", Verify, "", "settings.done.next.label", "settings.done.next.desc", &["next", "auto", "\u{B2E4}\u{C74C}"]),
+    meta("compare_auto_check", Verify, "pado.compare.autoCheck", "compare.auto.setting.label", "compare.auto.setting.desc", &["compare", "candidate", "scorecard", "auto check", "\u{BE44}\u{AD50}", "\u{D6C4}\u{BCF4}", "\u{C810}\u{C218}\u{D45C}"]),
     meta("cross_review", Verify, "", "settings.done.review.label", "settings.done.review.desc", &["review", "reviewer", "cross", "\u{AD50}\u{CC28} \u{AC80}\u{D1A0}"]),
     meta("gate_ask", Verify, "", "settings.gate.label", "settings.gate.desc", &["gate", "ask", "approval", "\u{AD00}\u{BB38}", "\u{C2B9}\u{C778}"]),
     meta("gate_block", Verify, "", "settings.gate.block.label", "settings.gate.block.desc", &["gate", "block", "danger", "\u{C704}\u{D5D8}", "\u{B9C9}\u{AE30}"]),
@@ -193,6 +204,7 @@ mod tests {
         let mut kept: Vec<&str> = crate::theme::FROM_STATE.iter().map(|(_, here)| *here).filter(|k| *k != "pado.ai.tab.url").collect();
         kept.extend([s::EXCLUDE_KEY, s::DEFAULT_AGENT_KEY, s::AGENT_DEFAULTS_KEY, s::KEYMAP_KEY, s::CHAIN_KEY, s::EDIT_URL_KEY, s::EDIT_MODEL_KEY, s::STATS_KEY, "pado.ui.language", "workbench.colorTheme", "pado.setup.done", "pado.editor.lineBlame"]);
         kept.extend(s::NOTIFY_KEYS.iter().map(|(k, _)| *k));
+        kept.push(crate::workspace::compare::AUTO_CHECK_KEY);
         kept.extend(pado_core::import::EDITOR_KEYS);
         for key in kept {
             assert!(SETTINGS.iter().any(|m| m.json_key == key), "{key} is kept but not listed");

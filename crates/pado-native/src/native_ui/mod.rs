@@ -1,19 +1,25 @@
-//! GPUI workbench views, using the same backend that the compatibility shell calls. How they
-//! look is `ui.rs`: the old shell's ink and ivory.
+//! GPUI workbench views over pado-core's backend. How they look is `ui.rs`: Pado's ink and
+//! ivory.
 use crate::i18n;
 use crate::{Editor, ai, theme, ui::{self, c, pal}, workspace::{McpSearch, McpUpdates, SkillStage, View}};
 use gpui::{div, prelude::*, px, *};
 
+pub(crate) mod agent_log;
 mod agents;
 mod board;
+mod compare;
+mod completion;
+mod browser_login;
 mod dialogs;
+mod lsp_servers;
+mod imports;
 mod multibuffer;
 mod onboarding;
 mod rail;
 mod review;
 mod settings;
 mod tasks;
-pub(crate) use settings::SEARCH_FIELD;
+pub(crate) use settings::{SEARCH_FIELD, setting_label};
 
 /// A number of bytes as a person reads it.
 pub fn size_text(bytes: u64) -> String {
@@ -207,7 +213,7 @@ impl Editor {
             // (who: the agent, the user, a turn check by its worst level, a folded run of tool uses; the text)
             crate::workspace::talk_rows(t["state"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]))
         });
-        let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
+        let body = div().id("native-workbench-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().when(view == View::Tasks, |v| v.track_scroll(&chat_scroll)).when(view == View::Settings, |v| v.track_scroll(&self.settings_scroll)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(10.)).line_height(px(20.))
             .when(loading, |v| v.child(ui::muted(i18n::t("ui.loading"))))
             .when(!error.is_empty(), |v| v.child(div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(c(p.err_bg)).border_1().border_color(c(p.err_line)).text_size(px(12.5)).text_color(c(p.err)).child(error)))
             .when(view == View::Memory, |v| {
@@ -482,6 +488,7 @@ impl Editor {
                             }
                             cx.notify();
                         }))))
+                        .when(view == View::Tasks && selected.is_some(), |v| v.child(self.login_key(cx)))
                         .when(view == View::Tasks, |v| v.child(ui::icon_button("chat-options", "settings", 15., chat_options).tooltip(ui::tip(i18n::t("ui.task.options.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.chat_options = !this.chat_options; cx.notify(); }))))
                         .child(ui::icon_button("native-close-panel", "x", 15., false).tooltip(ui::tip(i18n::t("ui.panel.close.tip"))).on_mouse_down(
                             MouseButton::Left,
@@ -495,6 +502,7 @@ impl Editor {
                             }),
                         )),
                 )
+                .when(view == View::Tasks, |v| v.children(self.login_panel(cx)))
                 .child(body)
                 .when(
                     matches!(view, View::Tasks | View::Board | View::Chart | View::Memory) || (view == View::Agents && editing),
@@ -576,6 +584,8 @@ impl Editor {
                                         View::Settings if ai_field == Some("fim") => i18n::t("ui.placeholder.ai_fim").to_string(),
                                         View::Settings if ai_field == Some("edit") => i18n::t("ui.placeholder.ai_edit").to_string(),
                                         View::Settings if ai_field == Some("model") => i18n::t("ui.placeholder.ai_model").to_string(),
+                                        View::Settings if ai_field == Some("net_allow") => i18n::t("settings.net.allow.placeholder").to_string(),
+                                        View::Settings if ai_field == Some(crate::workspace::imports::VSX_FIELD) => i18n::t("ui.placeholder.vsx").to_string(),
                                         View::Settings => i18n::t("ui.placeholder.test_command").to_string(),
                                         View::Agents if adding_agent && draft_parts.is_empty() => i18n::t("ui.placeholder.agent_name").to_string(),
                                         View::Agents if adding_agent => i18n::t("ui.placeholder.agent_command").to_string(),

@@ -1,6 +1,6 @@
 //! The terminal panel under the editor: a shell of the user's own, in the open folder.
 //!
-//! The shell runs in a pseudo terminal (`pado_core::pty`, shared with the old shell). What it
+//! The shell runs in a pseudo terminal (`pado_core::pty`, shared with the terminal daemon). What it
 //! prints is turned into a grid by `alacritty_terminal` (Apache-2.0), a terminal's screen that
 //! many programs have already been run against; this file paints that grid and sends keys back.
 //! Memory is bounded by the lines the screen keeps ([`HISTORY`]) and by a channel that makes the

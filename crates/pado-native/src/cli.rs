@@ -18,6 +18,11 @@ pub fn dispatch() -> bool {
         let Some(data) = data_dir() else { std::process::exit(2) };
         std::process::exit(pado_core::pty_daemon::server_main(&data));
     }
+    // The installer, before it removes or replaces this program: that daemon ends, its shells too.
+    if std::env::args().nth(1).as_deref() == Some("--pty-daemon-stop") {
+        let Some(data) = data_dir() else { std::process::exit(0) };
+        std::process::exit(pado_core::pty_daemon::stop_main(&data));
+    }
     if matches!(std::env::args().nth(1).as_deref(),Some("--verify-native"|"--verify-agent")) {
         let with_agent=std::env::args().nth(1).as_deref()==Some("--verify-agent");
         let root=std::env::args_os().nth(2).map(PathBuf::from).expect("검증할 폴더를 지정해 주세요");
@@ -31,6 +36,14 @@ pub fn dispatch() -> bool {
 }
 
 /// Pado's data folder, as the window's workspace finds it.
+#[cfg(not(test))]
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("dev.pado.app"))
+}
+
+/// Tests keep to a data folder of their own: the user's settings (offline mode, the agent last
+/// chosen, the theme) never steer a test, and no test writes among the user's data.
+#[cfg(test)]
+pub fn data_dir() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("pado-native-test-data-{}", std::process::id())))
 }

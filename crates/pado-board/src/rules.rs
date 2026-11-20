@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(overlaps(&s(&["src/a.ts"]), &s(&["SRC\\a.ts"])), ["src/a.ts"]);
         assert_eq!(overlaps(&s(&["src/"]), &s(&["src/agents/x.ts"])), ["src/"]);
         assert_eq!(overlaps(&s(&["src/agents/x.ts"]), &s(&["./src"])), ["src/agents/x.ts"]);
-        assert!(overlaps(&s(&["src/a.ts"]), &s(&["src/a.tsx", "src-tauri"])).is_empty());
+        assert!(overlaps(&s(&["src/a.ts"]), &s(&["src/a.tsx", "src-gen"])).is_empty());
         assert!(overlaps(&[], &s(&["src"])).is_empty());
         let b = board(vec![
             Item { status: Status::Doing, files: s(&["src"]), ..item("a") },
