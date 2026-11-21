@@ -786,7 +786,9 @@ impl Editor {
             i18n::tr!("ui.finder.summary", count = count, v = if s.results.limited { i18n::t("ui.finder.limited") } else { "" }, v2 = if s.regex { i18n::t("ui.finder.regex") } else { i18n::t("ui.finder.literal") }, v3 = if s.word { i18n::t("ui.finder.word") } else { "" }, v4 = if s.ignore_case { i18n::t("ui.finder.case_ignored") } else { i18n::t("ui.finder.case_matched") }, v5 = if folder_search { i18n::t("ui.finder.on_disk") } else { i18n::t("ui.finder.unsaved") }, v6 = if s.results.skipped > 0 { i18n::tr!("ui.finder.skipped", skipped = s.results.skipped) } else { String::new() })
         });
         let full = !content && finder.truncated;
-        let rows: Vec<(usize, String, bool)> = finder.hits.iter().enumerate().skip(if content { finder.at / crate::finder::SHOWN * crate::finder::SHOWN } else { 0 }).take(crate::finder::SHOWN).map(|(i, hit)| (i, finder.files[*hit].clone(), i == finder.at)).collect();
+        // The command palette's rows are names with their keys, a page at a time as results are.
+        let palette = finder.commands.is_some();
+        let rows: Vec<(usize, String, bool, String)> = finder.hits.iter().enumerate().skip(if content || palette { finder.at / crate::finder::SHOWN * crate::finder::SHOWN } else { 0 }).take(crate::finder::SHOWN).map(|(i, hit)| (i, finder.files[*hit].clone(), i == finder.at, finder.commands.as_ref().map(|k| k[*hit].clone()).unwrap_or_default())).collect();
         let entity = cx.entity();
         let focus = self.finder_focus.clone();
         Some(
@@ -854,7 +856,7 @@ impl Editor {
                                     .size_full(),
                                 )
                                 .child(ui::icon("search", 16., p.fg3))
-                                .child(div().id("finder-query").flex_1().min_w(px(0.)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(f) = this.finder.as_mut() { f.replacing = false; } cx.notify(); })).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if typed.is_empty() { p.fg4 } else { p.fg })).child(if typed.is_empty() && content && replacing { if folder_search { i18n::t("ui.finder.query_folder").to_string() } else { i18n::t("ui.finder.query_file").to_string() } } else if typed.is_empty() { if content { if folder_search { i18n::t("ui.finder.query_folder_cursor").to_string() } else { i18n::t("ui.finder.query_file_cursor").to_string() } } else { i18n::t("ui.finder.query_name_cursor").to_string() } } else { format!("{typed}▏") }))
+                                .child(div().id("finder-query").flex_1().min_w(px(0.)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(f) = this.finder.as_mut() { f.replacing = false; } cx.notify(); })).text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_color(c(if typed.is_empty() { p.fg4 } else { p.fg })).child(if typed.is_empty() && content && replacing { if folder_search { i18n::t("ui.finder.query_folder").to_string() } else { i18n::t("ui.finder.query_file").to_string() } } else if typed.is_empty() { if content { if folder_search { i18n::t("ui.finder.query_folder_cursor").to_string() } else { i18n::t("ui.finder.query_file_cursor").to_string() } } else if palette { i18n::t("palette.query").to_string() } else { i18n::t("ui.finder.query_name_cursor").to_string() } } else { format!("{typed}▏") }))
                                 .when(content, |v| v.child(ui::segment("finder-case", "Aa", !ignore_case).tooltip(ui::tip(i18n::t("ui.finder.case.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_case(&crate::ToggleCase, window, cx); }))))
                                 .when(content, |v| v.child(ui::segment("finder-word", i18n::t("ui.finder.word.btn"), whole_word).tooltip(ui::tip(i18n::t("ui.finder.word.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_word(&crate::ToggleWord, window, cx); }))))
                                 .when(content, |v| v.child(ui::segment("finder-regex", ".*", as_regex).tooltip(ui::tip(i18n::t("ui.finder.regex.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.toggle_regex(&crate::ToggleRegex, window, cx); }))))
@@ -879,9 +881,9 @@ impl Editor {
                         ))
                         .child(
                             div().p(px(6.)).flex().flex_col()
-                                .when(rows.is_empty(), |v| v.child(div().p(px(8.)).text_color(c(p.fg3)).child(if reading { i18n::t("ui.finder.searching") } else if content { i18n::t("ui.finder.no_content") } else { i18n::t("ui.finder.no_files") })))
-                                .children(rows.into_iter().map(|(i, path, on)| {
-                                    let (folder, name) = match path.rsplit_once('/').filter(|_| !content) {
+                                .when(rows.is_empty(), |v| v.child(div().p(px(8.)).text_color(c(p.fg3)).child(if reading { i18n::t("ui.finder.searching") } else if content { i18n::t("ui.finder.no_content") } else if palette { i18n::t("palette.none") } else { i18n::t("ui.finder.no_files") })))
+                                .children(rows.into_iter().map(|(i, path, on, keys)| {
+                                    let (folder, name) = match path.rsplit_once('/').filter(|_| !content && !palette) {
                                         Some((folder, name)) => (folder.to_string(), name.to_string()),
                                         None => (String::new(), path.clone()),
                                     };
@@ -897,9 +899,10 @@ impl Editor {
                                         .when(on, |v| v.bg(c(p.hover)))
                                         .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
                                         .cursor(CursorStyle::PointingHand)
-                                        .child(ui::file_icon(&name))
-                                        .child(div().min_w(px(0.)).when(content, |v| v.flex_1().overflow_hidden().text_ellipsis()).when(!content, |v| v.flex_none()).whitespace_nowrap().child(name))
-                                        .when(!content, |v| v.child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder)))
+                                        .when(!palette, |v| v.child(ui::file_icon(&name)))
+                                        .child(div().min_w(px(0.)).when(content || palette, |v| v.flex_1().overflow_hidden().text_ellipsis()).when(!content, |v| v.flex_none()).whitespace_nowrap().child(name))
+                                        .when(!content && !palette, |v| v.child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder)))
+                                        .when(palette && !keys.is_empty(), |v| v.child(ui::kbd(keys)))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                             if let Some(f) = this.finder.as_mut() {
                                                 f.at = i;
@@ -909,6 +912,7 @@ impl Editor {
                                         }))
                                 }))
                                 .when_some(detail, |v, detail| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(detail).child(if with_replace { i18n::t("ui.finder.keys_replace") } else { i18n::t("ui.finder.keys") })))
+                                .when(palette, |v| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(i18n::t("palette.keys"))))
                                 .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(i18n::tr!("ui.finder.truncated", v = crate::finder::LIMIT)))),
                         ),
                 ),
