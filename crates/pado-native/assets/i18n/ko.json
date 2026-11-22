@@ -1842,5 +1842,10 @@
   "palette.query": "▏명령 이름 몇 글자",
   "palette.none": "맞는 명령이 없어요.",
   "palette.keys": "↑↓ 고르기 · Enter 실행 · Esc 닫기",
-  "editor.comment.none": "이 파일 종류에는 줄 주석이 없어요"
+  "editor.comment.none": "이 파일 종류에는 줄 주석이 없어요",
+  "palette.fold": "접기",
+  "palette.unfold": "펴기",
+  "palette.fold_all": "모두 접기",
+  "palette.unfold_all": "모두 펴기",
+  "editor.fold.none": "여기에는 접을 블록이 없어요"
 }
