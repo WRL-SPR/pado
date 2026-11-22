@@ -85,6 +85,65 @@ pub fn word_at(text: &Rope, at: usize) -> Range<usize> {
     start..end
 }
 
+/// What kind of char a word move stops between: a line break is a stop of its own, spaces and
+/// tabs are skipped, and a word and a run of punctuation are each one step.
+#[derive(PartialEq)]
+enum Class {
+    Break,
+    Space,
+    Word,
+    Mark,
+}
+
+fn class(c: char) -> Class {
+    match c {
+        '\n' | '\r' => Class::Break,
+        ' ' | '\t' => Class::Space,
+        c if is_word(c) => Class::Word,
+        _ => Class::Mark,
+    }
+}
+
+/// Where Ctrl+→ lands from `at`: past the spaces after it and then the end of the word (or run of
+/// punctuation) that follows. At the end of a line it goes over the line break only.
+pub fn word_right(text: &Rope, at: usize) -> usize {
+    let len = text.len_chars();
+    let mut i = at.min(len);
+    if i < len && class(text.char(i)) == Class::Break {
+        return if text.char(i) == '\r' && i + 1 < len && text.char(i + 1) == '\n' { i + 2 } else { i + 1 };
+    }
+    while i < len && class(text.char(i)) == Class::Space {
+        i += 1;
+    }
+    if i < len && class(text.char(i)) != Class::Break {
+        let kind = class(text.char(i));
+        while i < len && class(text.char(i)) == kind {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Where Ctrl+← lands from `at`: back over the spaces before it and then to the start of the
+/// word (or run of punctuation) before them. At the start of a line it goes over the line break
+/// only.
+pub fn word_left(text: &Rope, at: usize) -> usize {
+    let mut i = at.min(text.len_chars());
+    if i > 0 && class(text.char(i - 1)) == Class::Break {
+        return if text.char(i - 1) == '\n' && i > 1 && text.char(i - 2) == '\r' { i - 2 } else { i - 1 };
+    }
+    while i > 0 && class(text.char(i - 1)) == Class::Space {
+        i -= 1;
+    }
+    if i > 0 && class(text.char(i - 1)) != Class::Break {
+        let kind = class(text.char(i - 1));
+        while i > 0 && class(text.char(i - 1)) == kind {
+            i -= 1;
+        }
+    }
+    i
+}
+
 /// One more cursor on the line below the lowest one (or above the highest), in the same column
 /// as far as that line reaches. None when there is no such line.
 pub fn add_on_next_line(text: &Rope, sels: &[Sel], down: bool) -> Option<Vec<Sel>> {
@@ -127,7 +186,7 @@ pub fn add_next_occurrence(text: &Rope, sels: &[Sel]) -> Option<Vec<Sel>> {
 
 /// The runs of lines the selections touch, first to last line of each, with the ones that are
 /// next to each other joined.
-fn blocks(text: &Rope, sels: &[Sel]) -> Vec<(usize, usize)> {
+pub(crate) fn blocks(text: &Rope, sels: &[Sel]) -> Vec<(usize, usize)> {
     let mut lines: Vec<(usize, usize)> = sels
         .iter()
         .map(|s| {
@@ -351,5 +410,27 @@ mod tests {
         assert_eq!(run("a\nb|", del).as_deref(), Some("|a"));
         assert_eq!(run("on|ly", del).as_deref(), Some("|"));
         assert_eq!(run("|a\nb\n|c\nd\n", del).as_deref(), Some("|b\n|d\n"));
+    }
+
+    #[test]
+    fn word_moves_stop_at_words_punctuation_and_line_ends() {
+        let right = |marked: &str| sels_only(marked, |t, s| Some(vec![Sel::caret(word_right(t, s[0].head))]));
+        let left = |marked: &str| sels_only(marked, |t, s| Some(vec![Sel::caret(word_left(t, s[0].head))]));
+        assert_eq!(right("|let foo = bar.baz();").as_deref(), Some("let| foo = bar.baz();"));
+        assert_eq!(right("let| foo = bar.baz();").as_deref(), Some("let foo| = bar.baz();"));
+        assert_eq!(right("let foo = bar|.baz();").as_deref(), Some("let foo = bar.|baz();"));
+        assert_eq!(right("let foo = bar.baz|();").as_deref(), Some("let foo = bar.baz();|"));
+        // A line's end goes over the break only, a Windows one whole.
+        assert_eq!(right("ab|\n  cd").as_deref(), Some("ab\n|  cd"));
+        assert_eq!(right("ab|\r\ncd").as_deref(), Some("ab\r\n|cd"));
+        assert_eq!(right("ab  |").as_deref(), Some("ab  |"));
+        assert_eq!(left("let foo = bar.baz();|").as_deref(), Some("let foo = bar.baz|();"));
+        assert_eq!(left("let foo| = bar").as_deref(), Some("let |foo = bar"));
+        assert_eq!(left("let foo |= bar").as_deref(), Some("let |foo = bar"));
+        assert_eq!(left("ab\r\n|cd").as_deref(), Some("ab|\r\ncd"));
+        assert_eq!(left("ab\n  |cd").as_deref(), Some("ab\n|  cd"));
+        assert_eq!(left("|ab").as_deref(), Some("|ab"));
+        // Hangul and `_` are word chars.
+        assert_eq!(right("|한글_이름 x").as_deref(), Some("한글_이름| x"));
     }
 }

@@ -11,6 +11,7 @@ mod acp;
 mod cli;
 mod ai;
 mod finder;
+mod commands;
 mod search;
 mod skillfetch;
 mod vsixfetch;
@@ -52,6 +53,7 @@ actions!(
     [
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
+        WordLeft, WordRight, SelectWordLeft, SelectWordRight, DeleteWordLeft, DeleteWordRight, ToggleComment, CommandPalette,
     ]
 );
 
@@ -1312,8 +1314,9 @@ impl Editor {
         true
     }
     fn accept_word(&mut self, _: &AcceptWord, window: &mut Window, cx: &mut Context<Self>) {
+        // With no suggestion on screen Ctrl+→ is the usual move by a word.
         if !self.accept_part(ai::inline::next_word, cx) {
-            self.right(&Right, window, cx);
+            self.word_right(&WordRight, window, cx);
         }
     }
     fn accept_line(&mut self, _: &AcceptLine, _: &mut Window, cx: &mut Context<Self>) {
@@ -1476,6 +1479,48 @@ impl Editor {
         if let Some(p) = self.workspace_input_mut() { p.move_cursor(true, true); return cx.notify(); }
         self.move_all(true, |ed, s| ed.after(s.head), cx);
     }
+    /// Ctrl+← and Ctrl+→ (with Shift, selecting): by words, as `cursors::word_left` says. In a
+    /// box the keys are going to, a char at a time.
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, false); return cx.notify(); }
+        self.move_all(false, |ed, s| cursors::word_left(ed.text(), s.head), cx);
+    }
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(true, false); return cx.notify(); }
+        self.move_all(false, |ed, s| cursors::word_right(ed.text(), s.head), cx);
+    }
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(false, true); return cx.notify(); }
+        self.move_all(true, |ed, s| cursors::word_left(ed.text(), s.head), cx);
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.workspace_input_mut() { p.move_cursor(true, true); return cx.notify(); }
+        self.move_all(true, |ed, s| cursors::word_right(ed.text(), s.head), cx);
+    }
+    /// Ctrl+Backspace and Ctrl+Delete: the word before or after each cursor goes, or what it has
+    /// selected.
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.workspace_input_mut() { p.backspace(); return cx.notify(); }
+        self.edit_all(|ed, s| (if s.is_empty() { cursors::word_left(ed.text(), s.head)..s.head } else { s.range() }, String::new()), cx);
+        self.completion_deleted(cx);
+    }
+    fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.workspace_input_mut() { p.delete(); return cx.notify(); }
+        self.edit_all(|ed, s| (if s.is_empty() { s.head..cursors::word_right(ed.text(), s.head) } else { s.range() }, String::new()), cx);
+        self.completion_deleted(cx);
+    }
+    /// Ctrl+/ in the code: the lines the cursors are on become line comments, or stop being ones,
+    /// with the mark the file's kind uses (`pado_editor::comment`).
+    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_input_mut().is_some() { return; }
+        let name = self.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(mark) = pado_editor::comment::line_comment_for(&name) else {
+            self.note = i18n::t("editor.comment.none").into();
+            return cx.notify();
+        };
+        let outcome = pado_editor::comment::toggle(self.text(), &self.sels(), mark);
+        if !outcome.0.is_empty() { self.lines(Some(outcome), cx); }
+    }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
         if self.completion_step(-1, cx) { return; }
         self.vertical(-1, false, cx);
@@ -1592,6 +1637,11 @@ impl Editor {
                 "line-down" => self.move_line_down(&MoveLineDown, window, cx),
                 "line-copy" => self.copy_line_down(&CopyLineDown, window, cx),
                 "line-delete" => self.delete_line(&DeleteLine, window, cx),
+                "comment" => self.toggle_comment(&ToggleComment, window, cx),
+                "word-left" => self.word_left(&WordLeft, window, cx),
+                "word-right" => self.word_right(&WordRight, window, cx),
+                "word-delete" => self.delete_word_left(&DeleteWordLeft, window, cx),
+                "palette" => self.command_palette(&CommandPalette, window, cx),
                 "down" => self.down(&Down, window, cx),
                 "end" => self.end(&End, window, cx),
                 "backspace" => self.backspace(&Backspace, window, cx),
@@ -2067,6 +2117,15 @@ impl Editor {
         window.focus(&self.finder_focus);
         cx.notify();
     }
+    /// Ctrl+Shift+P: every command by its name, with the keys that do it in the code.
+    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w) = self.workspace.as_mut() { w.typing = false; }
+        self.search_next = None;
+        let keys = commands::ALL.iter().map(|c| window.highest_precedence_binding_for_action_in((c.action)().as_ref(), &self.focus).map_or(String::new(), |b| commands::shown_keys(b.keystrokes()))).collect();
+        self.finder = Some(finder::Finder::commands(commands::labels(), keys));
+        window.focus(&self.finder_focus);
+        cx.notify();
+    }
     fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_next = None;
         self.finder = None;
@@ -2077,6 +2136,12 @@ impl Editor {
     /// Opens the file the box's keys are on.
     fn finder_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.finder.as_ref().is_some_and(|f| f.prompt.marked.is_some() || f.replace.marked.is_some()) { return; }
+        // A command is sent once the box is gone, to the code, as its keys there would.
+        if let Some(chosen) = self.finder.as_ref().filter(|f| f.commands.is_some()).map(|f| f.chosen_index()) {
+            self.close_finder(window, cx);
+            if let Some(i) = chosen { window.dispatch_action((commands::ALL[i].action)(), cx); }
+            return;
+        }
         // Enter in the replacement's row replaces the match the keys are on and stays.
         if self.finder.as_ref().is_some_and(|f| f.replacing && f.content.is_some()) {
             return self.replace_hits(false, cx);
@@ -2859,8 +2924,10 @@ impl Render for Editor {
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { this.resizing = which; cx.stop_propagation(); cx.notify(); }))
         };
         let (left_gap, right_gap) = (has_side.then(|| splitter(1)), (has_panel && !board_space).then(|| splitter(2)));
-        let shortcut = |what: &'static str, keys: &[&'static str]| div().flex().items_center().gap(px(18.)).child(div().w(px(120.)).flex().justify_end().child(what)).child(div().w(px(120.)).flex().gap(px(4.)).children(keys.iter().map(|k| ui::kbd(k))));
-        div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open))
+        let shortcut = |what: &'static str, keys: &[&'static str]| div().flex().items_center().gap(px(18.)).child(div().w(px(120.)).flex().justify_end().child(what)).child(div().w(px(120.)).flex().gap(px(4.)).children(keys.iter().map(|k| ui::kbd(*k))));
+        div().size_full().relative().on_action(cx.listener(Self::quit)).on_action(cx.listener(Self::quick_open)).on_action(cx.listener(Self::command_palette))
+        // Here rather than on the code, so Ctrl+/ also closes the sheet from the box under it.
+        .on_action(cx.listener(Self::toggle_model_picker))
         .on_action(cx.listener(Self::find_text))
         .on_action(cx.listener(Self::find_folder))
         .on_action(cx.listener(Self::replace_text))
@@ -2973,6 +3040,13 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::down))
                     .on_action(cx.listener(Self::select_left))
                     .on_action(cx.listener(Self::select_right))
+                    .on_action(cx.listener(Self::word_left))
+                    .on_action(cx.listener(Self::word_right))
+                    .on_action(cx.listener(Self::select_word_left))
+                    .on_action(cx.listener(Self::select_word_right))
+                    .on_action(cx.listener(Self::delete_word_left))
+                    .on_action(cx.listener(Self::delete_word_right))
+                    .on_action(cx.listener(Self::toggle_comment))
                     .on_action(cx.listener(Self::select_up))
                     .on_action(cx.listener(Self::select_down))
                     .on_action(cx.listener(Self::page_up))
@@ -3001,7 +3075,6 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::cursor_below))
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::one_cursor))
-                    .on_action(cx.listener(Self::toggle_model_picker))
                     .on_action(cx.listener(Self::open_settings))
                     .on_action(cx.listener(Self::next_tab))
                     .on_action(cx.listener(Self::prev_tab))
@@ -3189,6 +3262,15 @@ fn main() {
             KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
             KeyBinding::new("ctrl-space", ShowCompletions, Some("Editor")),
             KeyBinding::new("ctrl-right", AcceptWord, Some("Editor")),
+            KeyBinding::new("ctrl-left", WordLeft, Some("Editor")),
+            KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Editor")),
+            KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Editor")),
+            KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some("Editor")),
+            KeyBinding::new("ctrl-delete", DeleteWordRight, Some("Editor")),
+            // In the code Ctrl+/ comments lines, as other editors do; anywhere else (the box that
+            // asks the agent, the panels) it still opens the model sheet, and Ctrl+Alt+/ opens it
+            // from the code too.
+            KeyBinding::new("ctrl-/", ToggleComment, Some("Editor")),
             KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
             KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
@@ -3205,6 +3287,8 @@ fn main() {
             KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
             KeyBinding::new("ctrl-l", FocusAgent, None),
             KeyBinding::new("ctrl-/", ToggleModelPicker, None),
+            KeyBinding::new("ctrl-alt-/", ToggleModelPicker, None),
+            KeyBinding::new("ctrl-shift-p", CommandPalette, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("ctrl-`", ToggleTerminal, None),
             KeyBinding::new("up", Up, Some("Finder")),

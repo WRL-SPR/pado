@@ -554,9 +554,9 @@ pub fn wave(width: f32, height: f32) -> Div {
 }
 
 /// A key, as on a keyboard.
-pub fn kbd(label: &'static str) -> Div {
+pub fn kbd(label: impl Into<gpui::SharedString>) -> Div {
     let p = pal();
-    div().px(px(6.)).py(px(1.)).rounded(px(5.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).font(font(MONO)).text_size(px(11.)).text_color(c(p.fg2)).child(label)
+    div().px(px(6.)).py(px(1.)).rounded(px(5.)).bg(c(p.raised)).border_1().border_color(c(p.line_strong)).font(font(MONO)).text_size(px(11.)).text_color(c(p.fg2)).child(label.into())
 }
 /// A bordered block inside a panel: a board item, an agent, a notice.
 pub fn card() -> Div {

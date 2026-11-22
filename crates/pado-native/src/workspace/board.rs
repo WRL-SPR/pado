@@ -803,6 +803,9 @@ mod follow_tests {
         std::fs::write(root.join("src/a.rs"), "pub fn a() {}
 ").unwrap();
         let mut w = Workspace::new(Some(root.clone())).unwrap();
+        // The folder by the full name the workspace keeps: a temp path in the short (8.3) form,
+        // as CI runners have, never matches the plan's stamp.
+        let root = w.root.clone().unwrap();
         let settle = |w: &mut Workspace| {
             for _ in 0..500 {
                 w.poll();

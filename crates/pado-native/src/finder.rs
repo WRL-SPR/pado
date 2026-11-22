@@ -30,6 +30,9 @@ pub struct Finder {
     pub hits: Vec<usize>,
     pub at: usize,
     pub truncated: bool,
+    /// The box lists commands (Ctrl+Shift+P) rather than files: `files` holds their names and
+    /// this the keys of each, in the same order.
+    pub commands: Option<Vec<String>>,
     ranked_for: Option<String>,
 }
 
@@ -41,13 +44,17 @@ impl Finder {
         std::thread::spawn(move || {
             let _ = tx.send(listing(&root, None));
         });
-        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: Some(rx), hits: vec![], at: 0, truncated: false, ranked_for: None }
+        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: Some(rx), hits: vec![], at: 0, truncated: false, commands: None, ranked_for: None }
     }
     pub fn content(source: crate::search::Source, query: &str) -> Finder {
-        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: None, hits: vec![], at: 0, truncated: false, ranked_for: None };
+        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: None, hits: vec![], at: 0, truncated: false, commands: None, ranked_for: None };
         finder.prompt.replace(None, query, None, false);
         finder.prompt.selection = 0..finder.prompt.text.encode_utf16().count();
         finder
+    }
+    /// The command palette: `names` ranked as files are, `keys` shown beside them.
+    pub fn commands(names: Vec<String>, keys: Vec<String>) -> Finder {
+        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: names, job: None, hits: vec![], at: 0, truncated: false, commands: Some(keys), ranked_for: None }
     }
     /// The field the keys are going to.
     pub fn field(&mut self) -> &mut ai::Prompt {
@@ -109,7 +116,8 @@ impl Finder {
             return;
         }
         if self.ranked_for.as_deref() != Some(self.prompt.text.as_str()) {
-            self.hits = rank(&self.files, &self.prompt.text, SHOWN);
+            // Every command can be reached with the arrows; files only the best few.
+            self.hits = rank(&self.files, &self.prompt.text, if self.commands.is_some() { self.files.len() } else { SHOWN });
             self.at = 0;
             self.ranked_for = Some(self.prompt.text.clone());
         }
@@ -118,6 +126,10 @@ impl Finder {
         if !self.hits.is_empty() {
             self.at = (self.at as isize + by).rem_euclid(self.hits.len() as isize) as usize;
         }
+    }
+    /// Which of the listed things the keys are on, by its place in `files`.
+    pub fn chosen_index(&self) -> Option<usize> {
+        self.hits.get(self.at).copied()
     }
     pub fn chosen(&self) -> Option<&str> {
         self.hits.get(self.at).map(|i| self.files[*i].as_str())
@@ -248,6 +260,22 @@ mod tests {
         assert!(found("zzz").is_empty());
         // Nothing typed: the first files, as many as fit.
         assert_eq!(rank(&files, "  ", 2), [0, 1]);
+    }
+
+    #[test]
+    fn the_command_palette_ranks_every_command_and_keeps_their_keys() {
+        let names: Vec<String> = (0..SHOWN + 5).map(|i| format!("command {i}")).collect();
+        let keys: Vec<String> = (0..names.len()).map(|i| format!("Ctrl+{i}")).collect();
+        let mut finder = Finder::commands(names.clone(), keys);
+        finder.refresh();
+        // More than a page, and the arrows reach the last one.
+        assert_eq!(finder.hits.len(), names.len());
+        finder.step(-1);
+        assert_eq!(finder.chosen_index(), Some(names.len() - 1));
+        finder.prompt.replace(None, "command 7", None, false);
+        finder.refresh();
+        let at = finder.chosen_index().unwrap();
+        assert_eq!((finder.files[at].as_str(), finder.commands.as_ref().unwrap()[at].as_str()), ("command 7", "Ctrl+7"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //!
 //! Written from the documentation of ropey, tree-sitter and similar. No editor's source was read for it.
 pub mod buffer;
+pub mod comment;
 pub mod edit;
 pub mod files;
 pub mod hunk;
