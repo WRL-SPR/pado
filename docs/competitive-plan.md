@@ -1,7 +1,7 @@
 # Pado 경쟁력 강화 구현 계획서
 
 - **작성일:** 2026-11-19
-- **대상 저장소:** `C:\Users\user\orca\pado` (Windows·한국어 우선, GPL-3.0-or-later)
+- **대상 저장소:** `WRL-SPR/pado` (Windows·한국어 우선, GPL-3.0-or-later)
 - **원칙:** 다른 도구(Orca, Herdr, Zed, Cursor, Windsurf, jcode)의 **아이디어만 참고**하고 Pado가 직접 구현한다. 타 제품 번들·다운로드·의존 금지(허용적 라이선스 라이브러리만 부품으로 사용), Zed 등 GPL/AGPL 코드 복사 금지, 자체 서버·텔레메트리 없음.
 
 ---

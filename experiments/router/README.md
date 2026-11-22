@@ -84,7 +84,7 @@ GPU 학습 시간은 각각 약 36.7초 / 33.3초 / 7.9초였다. 다운로드·
 ```powershell
 python -m pip install -r experiments/router/export-requirements.txt
 # Windows의 긴 경로를 피하고 가중치를 git 밖에 둔다.
-$env:PADO_ROUTER_ARTIFACTS = 'C:/Users/user/.codex/models/pado-router'
+$env:PADO_ROUTER_ARTIFACTS = "$env:USERPROFILE/.codex/models/pado-router"
 python experiments/router/router.py self-test
 python experiments/router/router.py baseline
 python experiments/router/router.py train --model smol --epochs 6
@@ -103,14 +103,14 @@ python experiments/router/export.py
 
 ```powershell
 python -m pip install -r experiments/router/runtime-requirements.txt
-$env:PADO_ROUTER_ARTIFACTS = 'C:/Users/user/.codex/models/pado-router'
+$env:PADO_ROUTER_ARTIFACTS = "$env:USERPROFILE/.codex/models/pado-router"
 python experiments/router/local.py --benchmark
 python experiments/router/local.py --precision fp32 --benchmark
 python experiments/router/local.py --text '누락된 입력 검사를 넣어줘' --candidates experiments/router/candidates.example.json
 ```
 
-실제 생성된 가중치: `C:/Users/user/.codex/models/pado-router/` 아래 모델별 어댑터와 `onnx/`.
-개발 환경: `C:/Users/user/AppData/Local/Temp/pado-router-venv/` (임시 경로이므로 영구 설치는 아님).
+실제 생성된 가중치: `%USERPROFILE%/.codex/models/pado-router/` 아래 모델별 어댑터와 `onnx/`.
+개발 환경: `%TEMP%/pado-router-venv/` (임시 경로이므로 영구 설치는 아님).
 앱 기본 동작에는 아직 연결하지 않았다. 검증되지 않은 배정을 사용자의 실제 작업에 적용하지 않기 위해서다.
 
 ## 다음 채택 기준

@@ -61,19 +61,19 @@
 추론·제어에는 `runtime-requirements.txt`만 필요하다. 실제 설치 환경·경로는 [README](README.md)에 있다.
 
 ```powershell
-$env:PADO_ROUTER_ARTIFACTS = 'C:/Users/user/.codex/models/pado-router'
-$env:CARGO_TARGET_DIR = 'C:/Users/user/AppData/Local/pado-target'
+$env:PADO_ROUTER_ARTIFACTS = "$env:USERPROFILE/.codex/models/pado-router"
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA/pado-target"
 cargo +stable-x86_64-pc-windows-msvc build --manifest-path crates/pado-core/Cargo.toml --bin pado-decide
 python experiments/router/judgments.py --epochs 20
 python experiments/router/export_judge.py
 python experiments/router/check_judge.py
 
 # 예제 상태는 호스트 구조를 보여 주는 fixture이며 실제 계정이나 프로젝트 권한이 아니다.
-Copy-Item experiments/router/state.example.json C:/Users/user/.codex/models/pado-router/demo-state.json
-python experiments/router/control.py plan --engine C:/Users/user/AppData/Local/pado-target/debug/pado-decide.exe --state C:/Users/user/.codex/models/pado-router/demo-state.json --report C:/Users/user/.codex/models/pado-router/demo-plan.json
-python experiments/router/control.py reserve --engine C:/Users/user/AppData/Local/pado-target/debug/pado-decide.exe --state C:/Users/user/.codex/models/pado-router/demo-state.json --report C:/Users/user/.codex/models/pado-router/demo-plan.json
+Copy-Item experiments/router/state.example.json $env:USERPROFILE/.codex/models/pado-router/demo-state.json
+python experiments/router/control.py plan --engine $env:LOCALAPPDATA/pado-target/debug/pado-decide.exe --state $env:USERPROFILE/.codex/models/pado-router/demo-state.json --report $env:USERPROFILE/.codex/models/pado-router/demo-plan.json
+python experiments/router/control.py reserve --engine $env:LOCALAPPDATA/pado-target/debug/pado-decide.exe --state $env:USERPROFILE/.codex/models/pado-router/demo-state.json --report $env:USERPROFILE/.codex/models/pado-router/demo-plan.json
 
-$env:PADO_DECIDE_BIN = 'C:/Users/user/AppData/Local/pado-target/debug/pado-decide.exe'
+$env:PADO_DECIDE_BIN = "$env:LOCALAPPDATA/pado-target/debug/pado-decide.exe"
 $env:PADO_ROUTER_MODEL_TEST = '1'
 python experiments/router/test_control.py
 cargo +stable-x86_64-pc-windows-msvc test --manifest-path crates/pado-core/Cargo.toml --lib
