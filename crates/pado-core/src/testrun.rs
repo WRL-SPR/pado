@@ -118,6 +118,13 @@ pub fn run_with(host: &dyn Host, cwd: &str, envs: &[(String, String)]) -> Result
     run_command(command, cwd, envs, std::time::Duration::from_secs(LIMIT_SECONDS))
 }
 
+/// Runs a test command the user typed on Pado's own command line (`pado-cli --test`): typing it
+/// there is the confirmation, as nobody else writes that line. It is not stored, so the app's
+/// confirmed command for the project stays as it was.
+pub fn run_typed(command: &str, cwd: &str) -> Result<Run, String> {
+    run_command(checked(command)?, cwd, &[], std::time::Duration::from_secs(LIMIT_SECONDS))
+}
+
 fn run_command(command: String, cwd: &str, envs: &[(String, String)], limit: std::time::Duration) -> Result<Run, String> {
     let start = std::time::Instant::now();
     let mut shell = if cfg!(windows) {
@@ -221,6 +228,11 @@ mod tests {
         assert!(run(&host, &cwd).is_err());
         // Another project has its own.
         assert_eq!(info(&host, &data.to_string_lossy()).command, None);
+        // A command typed on the command line runs once and is not kept.
+        let typed = run_typed(" echo typed-ran ", &cwd).unwrap();
+        assert!(typed.success && typed.output.contains("typed-ran") && typed.command == "echo typed-ran");
+        assert!(run_typed("echo a\necho b", &cwd).is_err());
+        assert!(info(&host, &cwd).off);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&project);
     }

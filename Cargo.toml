@@ -2,6 +2,7 @@
 [workspace]
 members = [
     "crates/pado-board",
+    "crates/pado-cli",
     "crates/pado-core",
     "crates/pado-editor",
     "crates/pado-index",
