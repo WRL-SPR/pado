@@ -142,7 +142,9 @@ pub fn parse_status(root: &Path, output: &str) -> HashMap<String, Change> {
 /// isn't there. Runs git and waits for it: call it off the window's thread.
 fn git_command(root: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(root).stdin(std::process::Stdio::null());
+    // A folder's .git/config can name a program for `core.fsmonitor`, which `git status` would
+    // run every few seconds just because the folder is open.
+    command.arg("-C").arg(root).args(["-c", "core.fsmonitor=false"]).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -418,6 +420,28 @@ mod tests {
             show(&tree),
             ["lib/one/two <Added>", "  x.rs <Added>", "src <Modified>", "  main/java/app <Modified>", "    Main.java <Modified>", "    Util.java", "  test <Modified>", "top.rs <Conflict>"]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_folders_git_config_does_not_run_a_program_when_its_changes_are_read() {
+        let root = std::env::temp_dir().join(format!("pado-fsmonitor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "x").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "a"]);
+        // A folder that came with its .git (an archive, a shared drive) and a program in its config.
+        let marker = root.join("ran.txt");
+        git(&["config", "core.fsmonitor", &format!("echo ran > '{}'; false", marker.to_string_lossy().replace('\\', "/"))]);
+        std::fs::write(root.join("a.rs"), "y").unwrap();
+        assert_eq!(git_changes(&root).len(), 1);
+        assert!(!marker.exists());
+        // Plain `git status` runs it: the check above is the real one.
+        git(&["status", "--porcelain"]);
+        assert!(marker.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

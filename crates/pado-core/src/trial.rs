@@ -85,7 +85,7 @@ fn folder_state(top: &str) -> Result<String, String> {
     let _ = std::fs::remove_file(&index);
     let with_index = |args: &[&str]| -> Result<String, String> {
         let out = hidden_command("git")
-            .args(["-C", top, "-c", "user.name=Pado", "-c", "user.email=pado@localhost"])
+            .args(["-C", top, "-c", "core.fsmonitor=false", "-c", "user.name=Pado", "-c", "user.email=pado@localhost"])
             .args(args)
             .env("GIT_INDEX_FILE", &index)
             .stdin(std::process::Stdio::null())

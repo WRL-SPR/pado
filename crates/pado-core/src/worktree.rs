@@ -127,10 +127,11 @@ fn mark_applied(path: &str) -> Result<String, String> {
     ok(git(path, &["rev-parse", "HEAD"], None)?)
 }
 
-/// Runs git in `dir`, with `input` on its stdin when given.
+/// Runs git in `dir`, with `input` on its stdin when given. The folder's config doesn't get to
+/// run a program of its own on `status` (core.fsmonitor).
 pub fn git(dir: &str, args: &[&str], input: Option<&[u8]>) -> Result<Output, String> {
     let mut child = hidden_command("git")
-        .args(["-C", dir])
+        .args(["-C", dir, "-c", "core.fsmonitor=false"])
         .args(args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -196,11 +197,11 @@ pub(crate) fn bring(root: &str, path: &str, base: &str) -> Result<(Vec<String>, 
     // Patch paths are relative to the repository's top folder.
     let root = ok(git(root, &["rev-parse", "--show-toplevel"], None)?)?;
     ok(git(path, &["add", "--all"], None)?)?;
-    let files = lines(&ok(git(path, &["diff", "--cached", "--name-only", base], None)?)?);
+    let files = lines(&ok(git(path, &["diff", "--no-ext-diff", "--cached", "--name-only", base], None)?)?);
     if files.is_empty() {
         return Ok((files, vec![]));
     }
-    let patch = git(path, &["diff", "--cached", "--binary", base], None)?;
+    let patch = git(path, &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", base], None)?;
     if !patch.status.success() {
         return Err(String::from_utf8_lossy(&patch.stderr).trim().to_string());
     }
