@@ -120,6 +120,8 @@ Pado는 **`1.0.0-rc.1`(릴리스 후보)** 이에요. 혼자 만드는 프로젝
 
 ACP(Agent Client Protocol)를 말하는 에이전트라면 명령을 직접 등록해 쓸 수 있어요. 등록하는 명령은 Windows 확인 창에서 정확한 명령을 확인한 다음에만 추가돼요. 사용 요금과 지원 범위는 각 제공자의 조건을 따라요.
 
+<sub>Claude, Codex, Antigravity, GitHub Copilot, OpenCode, Ollama, LM Studio 같은 에이전트의 이름과 로고는 각 회사(Anthropic, OpenAI, Google, GitHub 등)와 프로젝트의 상표예요. Pado는 이들과 제휴하거나 후원받는 관계가 아니고, 이름과 로고는 화면에서 에이전트를 구분하는 데만 써요. 앱의 에이전트 로고 그림은 Pado 관리자가 직접 그렸어요.</sub>
+
 ## 개인정보
 
 - **텔레메트리가 없어요.** 사용 기록, 오류 보고, 분석 데이터를 어디에도 보내지 않아요. Pado 자체 서버도 없어요.
@@ -175,4 +177,4 @@ npm run dev -- C:/path/to/project
 
 ## 라이선스
 
-[MIT 라이선스](LICENSE)로 배포해요. 단, Pado 이름과 로고는 라이선스에 들어가지 않고 별도의 [브랜드 정책](brand/README.md)을 따라요. 함께 들어간 오픈소스와 그 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있어요.
+[MIT 라이선스](LICENSE)로 배포해요. 단, Pado 이름과 로고는 라이선스에 들어가지 않고 별도의 [브랜드 정책](brand/README.md)을 따라요. 함께 들어간 오픈소스와 그 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있어요. 에이전트 이름과 로고는 각 회사의 상표이고 Pado와 제휴 관계가 없어요([지원 에이전트](#지원-에이전트)).

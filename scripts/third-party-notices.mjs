@@ -60,6 +60,15 @@ ${readFileSync(join(root, "docs", "codebase-memory-attribution.md"), "utf8").tri
 ## Fonts and icons built into pado.exe
 
 ${assets.map(([name, dir]) => notice(name, dir)).join("\n\n")}
+
+## Agent names and logos
+
+The agent logos in \`crates/pado-native/assets/icons/provider-*.svg\` (Claude, Codex,
+Antigravity, OpenCode) were drawn by Pado's maintainer. The names and logos of Claude, Codex,
+Antigravity, GitHub Copilot, OpenCode, Ollama, LM Studio and the other agents Pado works with
+are trademarks of their owners (Anthropic, OpenAI, Google, GitHub and others). Pado is not
+affiliated with, endorsed by or sponsored by any of them, and uses those names and logos only to
+tell the agents apart on screen.
 `,
 );
 console.log(`crates ${crates.size}: ${count(crates)}`);

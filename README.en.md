@@ -122,6 +122,8 @@ Each vendor's official CLI does the install and sign-in. Pado never asks for or 
 
 Any agent that speaks ACP (Agent Client Protocol) can be registered by its command. A command is added only after you confirm the exact command in a Windows prompt. Fees and support follow each provider's terms.
 
+<sub>The names and logos of agents such as Claude, Codex, Antigravity, GitHub Copilot, OpenCode, Ollama and LM Studio are trademarks of their companies and projects (Anthropic, OpenAI, Google, GitHub and others). Pado is not affiliated with, endorsed by or sponsored by any of them, and uses those names and logos only to tell the agents apart on screen. The agent logo drawings in the app were drawn by Pado's maintainer.</sub>
+
 ## Privacy
 
 - **No telemetry.** Pado sends no usage data, error reports or analytics anywhere, and has no server of its own.
@@ -165,4 +167,4 @@ Bug reports, experience reports, docs and code are all welcome. Open an issue fr
 
 ## License
 
-Pado is licensed under the [MIT License](LICENSE). The Pado name and logo are not covered by it and follow a separate [brand policy](brand/README.md). The open-source software Pado ships with, and its licenses, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Pado is licensed under the [MIT License](LICENSE). The Pado name and logo are not covered by it and follow a separate [brand policy](brand/README.md). The open-source software Pado ships with, and its licenses, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Agent names and logos are their owners' trademarks; Pado is not affiliated with them ([Supported agents](#supported-agents)).
