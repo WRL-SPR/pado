@@ -23,6 +23,12 @@ pub fn line_comment(ext: &str) -> Option<&'static str> {
 /// The comment mark for a file by its name: the extension, or for a file with none (or a dot
 /// file such as `.gitignore`) the name itself.
 pub fn line_comment_for(name: &str) -> Option<&'static str> {
+    // A file known by its whole name (`Dockerfile.dev`, `.env.local`, `tsconfig.json`) by what it is.
+    match pado_index::grammar::language_id(name) {
+        Some("dockerfile" | "makefile" | "cmake" | "ignore" | "dotenv" | "shellscript") => return Some("#"),
+        Some("jsonc") => return Some("//"),
+        _ => {}
+    }
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => line_comment(ext),
@@ -135,5 +141,9 @@ mod tests {
         assert_eq!(line_comment_for("q.sql"), Some("--"));
         assert_eq!(line_comment_for("index.html"), None);
         assert_eq!(line_comment_for("README.md"), None);
+        assert_eq!(line_comment_for("deploy/Dockerfile.dev"), Some("#"));
+        assert_eq!(line_comment_for(".env.local"), Some("#"));
+        assert_eq!(line_comment_for("tsconfig.json"), Some("//"));
+        assert_eq!(line_comment_for("package.json"), None);
     }
 }

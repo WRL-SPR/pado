@@ -19,11 +19,13 @@ use std::sync::Arc;
 
 pub mod board;
 pub mod chart;
+pub mod grammar;
 pub mod service;
 pub mod calls;
 pub mod imports;
 pub mod symbols;
 pub mod work;
+pub use grammar::Grammar;
 pub use symbols::{Lang, Symbol};
 
 /// Lines of code per piece compared for similarity, and how far the next piece starts after it.

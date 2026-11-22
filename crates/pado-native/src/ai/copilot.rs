@@ -130,20 +130,7 @@ impl Session {
 }
 
 fn language(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "rs" => "rust",
-        "ts" => "typescript",
-        "tsx" => "typescriptreact",
-        "js" | "mjs" | "cjs" => "javascript",
-        "py" => "python",
-        "go" => "go",
-        "java" => "java",
-        "cs" => "csharp",
-        "c" | "h" => "c",
-        "cpp" | "hpp" | "cc" => "cpp",
-        "md" => "markdown",
-        _ => "plaintext",
-    }
+    pado_index::grammar::language_id(path).unwrap_or("plaintext")
 }
 
 /// A server's error as the chain takes it: out of requests, not signed in, or something else.

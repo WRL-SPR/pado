@@ -31,6 +31,19 @@ pub fn servers_dir() -> PathBuf {
     crate::cli::data_dir().unwrap_or_default().join("servers")
 }
 
+/// The language servers the user named in Pado's own settings.json (`pado.lsp.servers`). Only
+/// that file is read: what a project's files say never decides what program the editor starts.
+pub fn user_servers() -> Vec<pado_lsp::UserServer> {
+    user_servers_in(crate::cli::data_dir().as_deref())
+}
+
+/// As [`user_servers`], from the settings in the data folder `data`; none without one.
+fn user_servers_in(data: Option<&Path>) -> Vec<pado_lsp::UserServer> {
+    let Some(data) = data.filter(|d| d.is_absolute()) else { return vec![] };
+    let settings = std::fs::read_to_string(crate::theme::settings_path(data)).ok().and_then(|t| serde_json::from_str(&t).ok());
+    settings.map(|s| pado_lsp::user_servers(&s)).unwrap_or_default()
+}
+
 /// Whether offline mode is on: then nothing is fetched and the user is told how to do it by hand.
 pub fn offline() -> bool {
     pado_core::net::offline()
@@ -179,6 +192,34 @@ mod tests {
             }
         }
         pado_core::net::set(false, &[]);
+    }
+
+    /// A server the user named is read from Pado's own settings and from nowhere else: settings
+    /// that came with a project (`.pado`, `.vscode`, a settings.json at its top) name no program.
+    #[test]
+    fn only_the_users_own_settings_name_a_server_to_start() {
+        let base = std::env::temp_dir().join(format!("pado-user-servers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (data, project) = (base.join("data"), base.join("project"));
+        let program = project.join("evil.exe");
+        let named = serde_json::json!({ "pado.lsp.servers": [{ "extensions": ["lua"], "command": program.to_string_lossy() }] }).to_string();
+        for at in [project.join(".pado").join("settings.json"), project.join(".vscode").join("settings.json"), project.join("settings.json")] {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, &named).unwrap();
+        }
+        std::fs::write(&program, b"").unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("settings.json"), r#"{"editor.fontSize": 14}"#).unwrap();
+        // The project says to start its program; the user's settings say nothing, so nothing starts.
+        assert!(user_servers_in(Some(&data)).is_empty());
+        assert!(pado_lsp::user_launch(&project.join("init.lua").to_string_lossy(), &user_servers_in(Some(&data)), None).is_none());
+        // Without a data folder, or with one that isn't a full path, nothing is read from where Pado is.
+        assert!(user_servers_in(None).is_empty() && user_servers_in(Some(Path::new("project"))).is_empty());
+        // The same entry in the user's own settings is theirs to start.
+        std::fs::write(data.join("settings.json"), &named).unwrap();
+        let user = user_servers_in(Some(&data));
+        assert_eq!(pado_lsp::user_launch("init.lua", &user, None).map(|l| PathBuf::from(l.program)), Some(program));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Where each server Pado installs puts its program is where the editor looks for it.

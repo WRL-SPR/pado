@@ -205,6 +205,7 @@ Pado `1.0.0-rc.1`에 **지금 들어 있는 기능**을 하나씩 설명해요. 
 **무엇을 하나요.** 화면까지 Rust(GPUI)로 그린 가벼운 편집기예요. 파일 트리, 탭, 찾기, 언어 서버, 터미널이 한 창에 있어요.
 
 **어떻게 동작하나요.**
+- **문법 강조:** 코드 13가지(Rust, TypeScript·JavaScript·JSX·TSX, Python, Go, Java, Kotlin, C, C++, C#, Ruby, PHP, Swift)와 설정·문서·웹 파일 8가지(JSON, YAML, TOML, Markdown, HTML, CSS, 셸 스크립트, Dockerfile)에 색을 입혀요. Markdown의 코드 블록(```` ```ts ````)은 그 언어로, HTML의 `<script>`·`<style>`은 JavaScript·CSS로, Dockerfile의 `RUN`은 셸로 칠해요. `Dockerfile.dev`, `.env.local`, `.bashrc`, `Cargo.lock`, `tsconfig.json`처럼 이름으로 알아보는 파일도 있어요. `Makefile`, `.gitignore`, SQL은 알아보지만(줄 주석 `#`·`--`) 색은 없어요. SQL 문법은 pado.exe를 13MB 넘게 키워서 아직 넣지 않았어요. 2MiB가 넘는 파일은 색 없이 보여요.
 - **찾기:** `Ctrl+P` 파일 찾기, `Ctrl+F` 파일 안 찾기와 바꾸기, `Ctrl+Shift+F` 폴더 전체 찾기와 바꾸기. 대소문자, 낱말 단위, 정규식(묶음 쓰기 포함)을 고를 수 있어요.
 - **언어 서버:** 정의로 이동, 쓰는 곳, 진단, 설명을 실제 언어 서버에서 받아요. 언어 서버의 **자동완성 목록**이 `.` 뒤나 치는 동안 뜨고, 함수를 부를 때 **인자 도움말**이 보여요(`pado.editor.completion.auto`, `pado.editor.completion.delayMs`).
 
@@ -218,6 +219,20 @@ Pado `1.0.0-rc.1`에 **지금 들어 있는 기능**을 하나씩 설명해요. 
   | C# | csharp-ls |
 
   PATH에 있는 서버를 먼저 쓰고, 없으면 설정의 **언어 서버**에서 버전과 무결성 값을 고정한 것을 받아 데이터 폴더에 둬요. 오프라인 모드에서는 받지 않고 직접 설치하는 방법을 알려 줘요.
+
+  다른 언어 서버는 데이터 폴더의 `settings.json`(설정 → 저장 공간의 "settings.json 열기")에 직접 적어 쓸 수 있어요. 같은 파일에 Pado의 서버가 있어도 적은 쪽을 먼저 써요.
+
+  ```json
+  "pado.lsp.servers": [
+    { "extensions": ["lua"], "command": "lua-language-server", "languageId": "lua" },
+    { "fileNames": ["Dockerfile"], "command": "C:\\tools\\docker-langserver.cmd", "args": ["--stdio"] }
+  ]
+  ```
+
+  - `extensions`(점 없이)나 `fileNames`(파일 이름 전체) 중 하나는 있어야 해요. 대소문자는 가리지 않아요.
+  - `command`는 전체 경로이거나, PATH에서 찾을 이름이에요(Windows에서는 `.exe`·`.cmd`·`.bat`을 붙여 찾아요). `./server`나 `bin\server.exe` 같은 상대 경로는 받지 않고, PATH의 `.`처럼 지금 폴더를 가리키는 항목도 보지 않아요. 프로젝트에 들어 있는 프로그램이 저절로 실행되지 않게 하려는 거예요.
+  - `languageId`를 빼면 Pado가 아는 이름(`lua`라면 확장자, `Dockerfile`이면 `dockerfile`)을 보내요.
+  - 이 목록은 사용자 데이터 폴더의 `settings.json`에서만 읽어요. 저장소 안의 `.pado/`, `.vscode/`, `settings.json`은 읽지 않아요. 고친 뒤에는 파일을 다시 열면 적용돼요.
 - **스니펫:** 접두어를 치고 Tab을 누르면 VS Code 형식의 스니펫이 펼쳐져요. 같은 자리 표시는 여러 커서로 함께 채워요. 가져온 스니펫과 내 스니펫(데이터 폴더의 `snippets/<언어>.json`)을 써요(`pado.editor.snippets`).
 - **줄마다 누가 바꿨는지(git blame):** 커서가 있는 줄 끝에 마지막으로 바꾼 사람, 시간, 커밋 메시지가 흐리게 보여요. 커밋 메시지의 `Co-Authored-By`에 에이전트가 있으면 따로 표시해요(`pado.editor.lineBlame`).
 - **터미널:** 아래 패널에 터미널을 여러 개 열어요. 셸을 고를 수 있고(`pado.terminal.shell`), 한글 입력, 글 골라 복사, 높이 조절이 돼요.
@@ -309,7 +324,7 @@ Pado `1.0.0-rc.1`에 **지금 들어 있는 기능**을 하나씩 설명해요. 
 - **텔레메트리도, Pado 서버도 없어요.** 코드와 키는 사용자 PC와 사용자가 고른 AI 회사 사이만 오가요.
 - **오프라인 모드 (망분리):** 설정 → 일반에서 켜면(`pado.network.offline`) Pado가 스스로 여는 외부 연결(원격 AI 제공자, Copilot, MCP 레지스트리, GitHub 스킬과 마켓, Open VSX, 언어 서버·도구 받기, 업데이트 확인)을 모두 막아요. 이 PC와 사용자가 적은 사내 주소(`pado.network.allow`, 사설 대역이나 이름)만 연결해요. 상태 줄에 "오프라인"이 보이고, 막힌 동작은 어디를 막았는지 말해요. Claude Code·Codex 같은 에이전트 프로그램 자체의 연결은 Pado가 막을 수 없어서, 그런 에이전트로 작업을 시작하면 알려 줘요. 로컬 모델(OpenCode·Ollama, 로컬 탭 완성)은 그대로 쓸 수 있어요.
 - 비밀값은 Windows 자격 증명 관리자에 둬요. 화면에 다시 보여 주지 않고, 기록·원본 이벤트·충돌 보고서에 들어가는 비밀값은 가려요.
-- 에이전트, MCP 서버, 언어 서버는 등록된 id로만 시작돼요. 임의의 명령은 사용자가 직접 치는 터미널과 사용자가 확인 창에서 승인한 명령으로만 돌아요.
+- 에이전트, MCP 서버, 언어 서버는 등록된 id로만 시작돼요. 임의의 명령은 사용자가 직접 치는 터미널, 사용자가 확인 창에서 승인한 명령, 사용자가 자기 데이터 폴더의 `settings.json`에 직접 적은 언어 서버(`pado.lsp.servers`)로만 돌아요. 저장소 안의 파일로는 실행할 명령이 정해지지 않아요.
 - 공개 전 보안 점검 결과는 [보안 점검](security-review-2026-11.md)에, 취약점 제보 방법은 [보안 정책](../SECURITY.md)에 있어요.
 
 ---
