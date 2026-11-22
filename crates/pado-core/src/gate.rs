@@ -343,7 +343,7 @@ fn serve(host: &dyn Host, gate: &Gate, token: &str, stream: TcpStream) -> std::i
 
 /// Rules that always ask on a site whose login the user lent to the task (login.rs), whatever the
 /// policy, and that "don't ask again" can't silence there.
-const LENT_ASK: &[&str] = &["irreversible", "submit", "upload", "sensitive-input", "script"];
+const LENT_ASK: &[&str] = &["irreversible", "submit", "upload", "sensitive-input", "blind-input", "script", "unknown-action"];
 
 /// The verdict, made stricter on a lent site: what acts there acts as the user.
 fn lent_verdict(verdict: Verdict, lent: bool, findings: &[Finding]) -> Verdict {
@@ -705,7 +705,7 @@ pub fn classify(tool: &str, args: &serde_json::Value, page: &Page) -> (String, S
     let mut out = Vec::new();
     let mut f = |level, rule: &str, text: String| out.push(Finding { level, rule: rule.into(), text });
     let subject = match tool {
-        "browser_click" | "browser_drag" | "browser_select_option" => {
+        "browser_click" | "browser_drag" | "browser_select_option" | "browser_check" | "browser_uncheck" => {
             // A drag counts by where it ends (where it lands is what acts).
             let args = &if tool == "browser_drag" {
                 serde_json::json!({ "element": format!("{} {}", str_arg(args, "startElement"), str_arg(args, "endElement")), "target": str_arg(args, "endTarget") })
@@ -727,6 +727,24 @@ pub fn classify(tool: &str, args: &serde_json::Value, page: &Page) -> (String, S
                 f(Level::Warn, "submit", "입력한 뒤 양식을 제출해요".into());
             }
             format!("\"{label}\"에 입력")
+        }
+        // Keys go to whatever has focus, so which field it is can't be seen: typed text is asked
+        // about where a login is lent, and Enter counts as submitting.
+        "browser_press_sequentially" => {
+            f(Level::Warn, "blind-input", "어느 칸인지 확인할 수 없는 곳에 키보드로 입력해요".into());
+            if args.get("submit").and_then(|v| v.as_bool()) == Some(true) {
+                f(Level::Warn, "submit", "입력한 뒤 양식을 제출해요".into());
+            }
+            "키보드로 입력".into()
+        }
+        "browser_press_key" | "browser_keydown" => {
+            let key = str_arg(args, "key");
+            if key.eq_ignore_ascii_case("enter") {
+                f(Level::Warn, "submit", "Enter 키로 양식을 제출할 수 있어요".into());
+            } else if key.chars().count() == 1 {
+                f(Level::Warn, "blind-input", "어느 칸인지 확인할 수 없는 곳에 키보드로 입력해요".into());
+            }
+            format!("{key} 키 누르기")
         }
         "browser_fill_form" => {
             let fields = args.get("fields").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -754,6 +772,11 @@ pub fn classify(tool: &str, args: &serde_json::Value, page: &Page) -> (String, S
             }
             return (format!("{url} 열기"), host, out);
         }
+        // A new tab opens an address just as navigating does.
+        "browser_tabs" if str_arg(args, "action") == "new" && !str_arg(args, "url").is_empty() => {
+            return classify("browser_navigate", args, page);
+        }
+        "browser_tabs" | "browser_navigate_back" | "browser_navigate_forward" | "browser_reload" | "browser_close" | "browser_keyup" | "browser_console_clear" | "browser_network_clear" => tool.to_string(),
         "browser_evaluate" | "browser_run_code_unsafe" => {
             f(Level::Warn, "script", "페이지 안에서 에이전트가 쓴 스크립트를 실행해요".into());
             "페이지에서 스크립트 실행".into()
@@ -764,7 +787,13 @@ pub fn classify(tool: &str, args: &serde_json::Value, page: &Page) -> (String, S
             }
             "확인 창에 답하기".into()
         }
-        other => other.to_string(),
+        t if READ_ONLY.contains(&t) => t.to_string(),
+        // Only what is known passes on its own: a tool this list doesn't have (a newer
+        // Playwright MCP's, or one off by default) is asked about.
+        other => {
+            f(Level::Warn, "unknown-action", format!("Pado가 아직 모르는 브라우저 도구예요: {other}"));
+            other.to_string()
+        }
     };
     (subject, here, out)
 }
@@ -865,7 +894,8 @@ pub fn relay_main() -> i32 {
             findings.push(Finding { level: Level::Info, rule: "action".into(), text: "브라우저에서 동작해요".into() });
         }
         let place = page.lock().unwrap().url.clone();
-        let place = if tool == "browser_navigate" { call["params"]["arguments"]["url"].as_str().unwrap_or("").to_string() } else { place };
+        let to = call["params"]["arguments"]["url"].as_str().filter(|_| tool == "browser_navigate" || tool == "browser_tabs").unwrap_or("");
+        let place = if to.is_empty() { place } else { to.to_string() };
         let step = step_of(&tool, &call["params"]["arguments"], &page.lock().unwrap(), &findings);
         let ask = serde_json::json!({ "token": token, "space": space, "subject": subject, "place": place, "host": host, "findings": findings, "step": step });
         let (to, out, id, line) = (to_server.clone(), to_agent.clone(), call["id"].clone(), line.clone());
@@ -1067,6 +1097,62 @@ mod tests {
         assert_eq!(rules("browser_evaluate", json!({ "function": "() => 1" }))[0].0, "script");
         assert!(rules("browser_snapshot", json!({})).is_empty());
         assert!(rules("browser_fill_form", json!({ "fields": [{ "name": "Card number", "type": "textbox", "ref": "e99", "value": "4111" }] })).iter().any(|(r, l)| r == "sensitive-input" && *l == Level::Danger));
+        // The ways round those: keys typed into whatever has focus, Enter, a box ticked, a new tab.
+        assert_eq!(rules("browser_press_sequentially", json!({ "text": "hunter2", "submit": true })), [("blind-input".into(), Level::Warn), ("submit".into(), Level::Warn)]);
+        assert_eq!(rules("browser_press_key", json!({ "key": "Enter" })), [("submit".into(), Level::Warn)]);
+        assert_eq!(rules("browser_keydown", json!({ "key": "x" })), [("blind-input".into(), Level::Warn)]);
+        assert!(rules("browser_press_key", json!({ "key": "ArrowDown" })).is_empty());
+        assert_eq!(rules("browser_check", json!({ "element": "box", "target": "e5" })), [("irreversible".into(), Level::Warn)]);
+        let tab = classify("browser_tabs", &json!({ "action": "new", "url": "https://evil.example.net/?q=data" }), &p);
+        assert_eq!((tab.1.as_str(), tab.2[0].rule.as_str()), ("evil.example.net", "new-site"));
+        assert!(rules("browser_tabs", json!({ "action": "select", "index": 1 })).is_empty());
+        assert_eq!(rules("browser_mouse_click_xy", json!({ "x": 1, "y": 2 })), [("unknown-action".into(), Level::Warn)]);
+        assert!(rules("browser_hover", json!({ "element": "x", "target": "e5" })).is_empty());
+    }
+
+    /// Every tool @playwright/mcp@0.0.83 has (playwright-core's lib/coreBundle.js), those off by
+    /// default too.
+    const PLAYWRIGHT_TOOLS: &[&str] = &[
+        "browser_annotate", "browser_check", "browser_click", "browser_close", "browser_console_clear", "browser_console_messages",
+        "browser_cookie_clear", "browser_cookie_delete", "browser_cookie_get", "browser_cookie_list", "browser_cookie_set", "browser_drag",
+        "browser_drop", "browser_emulate_media", "browser_evaluate", "browser_file_upload", "browser_fill_form", "browser_find",
+        "browser_generate_locator", "browser_get_config", "browser_handle_dialog", "browser_hide_highlight", "browser_highlight", "browser_hover",
+        "browser_keydown", "browser_keyup", "browser_localstorage_clear", "browser_localstorage_delete", "browser_localstorage_get",
+        "browser_localstorage_list", "browser_localstorage_set", "browser_mouse_click_xy", "browser_mouse_down", "browser_mouse_drag_xy",
+        "browser_mouse_move_xy", "browser_mouse_up", "browser_mouse_wheel", "browser_navigate", "browser_navigate_back", "browser_navigate_forward",
+        "browser_network_clear", "browser_network_request", "browser_network_requests", "browser_network_state_set", "browser_pdf_save",
+        "browser_press_key", "browser_press_sequentially", "browser_reload", "browser_resize", "browser_resume", "browser_route",
+        "browser_route_list", "browser_run_code_unsafe", "browser_select_option", "browser_sessionstorage_clear", "browser_sessionstorage_delete",
+        "browser_sessionstorage_get", "browser_sessionstorage_list", "browser_sessionstorage_set", "browser_set_storage_state", "browser_snapshot",
+        "browser_start_recording", "browser_start_tracing", "browser_start_video", "browser_stop_recording", "browser_stop_tracing",
+        "browser_stop_video", "browser_storage_state", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_uncheck",
+        "browser_unroute", "browser_verify_element_visible", "browser_verify_list_visible", "browser_verify_text_visible", "browser_verify_value",
+        "browser_video_chapter", "browser_video_hide_actions", "browser_video_show_actions", "browser_wait_for", "browser_webmcp_call",
+        "browser_webmcp_list",
+    ];
+
+    #[test]
+    fn every_browser_tool_only_looks_has_its_rules_or_is_asked_about_on_a_lent_site() {
+        assert_eq!(PLAYWRIGHT_MCP, "@playwright/mcp@0.0.83", "a new Playwright MCP: list its tools above, and give the new ones rules in classify");
+        // Acting tools whose rules were written for them: they ask when their arguments trip one.
+        let ruled = [
+            "browser_click", "browser_drag", "browser_select_option", "browser_check", "browser_uncheck", "browser_type", "browser_fill_form",
+            "browser_navigate", "browser_tabs", "browser_press_key", "browser_keydown", "browser_handle_dialog",
+            // Move about or tidy up, and type nothing.
+            "browser_navigate_back", "browser_navigate_forward", "browser_reload", "browser_close", "browser_keyup", "browser_console_clear", "browser_network_clear",
+        ];
+        let p = page();
+        // Even asking only about danger, a lent site is asked about.
+        let loose = Policy { ask_at: Level::Danger, block_at: None };
+        for tool in PLAYWRIGHT_TOOLS {
+            let findings = classify(tool, &json!({}), &p).2;
+            if READ_ONLY.contains(tool) {
+                assert!(findings.is_empty(), "{tool}: {findings:?}");
+            } else if !ruled.contains(tool) {
+                assert_eq!(lent_verdict(loose.verdict(&findings), true, &findings), Verdict::Ask, "{tool} passes on a lent site");
+                assert_eq!(Policy::default().verdict(&findings), Verdict::Ask, "{tool} passes by default");
+            }
+        }
     }
 
     #[test]
@@ -1111,6 +1197,8 @@ mod tests {
         assert_eq!(lent_verdict(Verdict::Go, false, &submit), Verdict::Go);
         assert_eq!(lent_verdict(Verdict::Go, true, &new_site), Verdict::Go);
         assert_eq!(lent_verdict(Verdict::Block, true, &submit), Verdict::Block);
+        let unknown = vec![Finding { level: Level::Warn, rule: "unknown-action".into(), text: String::new() }];
+        assert_eq!(lent_verdict(Verdict::Go, true, &unknown), Verdict::Ask);
     }
 
     #[test]

@@ -304,3 +304,25 @@
 - 13번의 중계 설계와 구현.
 - 다른 Windows 계정으로 하는 실제 재현(13번). 실제 Edge로 하는 P1 끝까지 테스트(`#[ignore]`된 `real_edge_*`)는 이번에 돌리지 않았다.
 - `pado-native` UI 전반과 마크다운 렌더러(`md.rs`)의 링크 처리.
+
+## 3차 점검 (2026-11-22)
+
+같은 방식(한 사람의 소스 추적과 Windows·git 동작의 국소 재현)으로 `f79297f`를 다시 봤다. 높음 1건, 중간 3건을 고쳤고, 고친 것마다 공격을 재현하는 회귀 테스트를 남겼다. 각 테스트는 고치기 전 동작(설정을 빼면 표식이 생긴다 등)도 함께 확인해, 재현이 실제로 일어나는 상황에서 막히는지를 본다.
+
+### 고친 것
+
+- **H1 (높음) 작업 폴더의 `npx.cmd`·`node.cmd`**: `cmd.exe`는 현재 폴더를 PATH보다 먼저 찾는다. 그래서 `cmd /c npx …`(브라우저 도구, npm MCP)와 npm `.cmd` 실행기(`codex.cmd`)가 저장소에 심은 파일을 승인 없이 실행했다. `proc::hidden_command`(에이전트, 관문 중계, 테스트 명령 등 Pado가 띄우는 모든 것)와 언어 서버 실행에 `NoDefaultCurrentDirectoryInExePath=1`을 주고, 에이전트에 넘기는 stdio MCP 서버의 `env`에도 넣는다(Codex 등은 MCP 서버에 자기 환경 일부만 넘긴다). 테스트: `proc::tests::the_browser_tool_command_does_not_run_an_npx_cmd_from_the_folder`, `an_npm_shim_does_not_run_a_node_cmd_from_the_folder`.
+- **M1 (중간) `core.fsmonitor`**: 폴더 트리, blame·기록, 작업 worktree, 시험 실행의 git에 `-c core.fsmonitor=false`를 준다. worktree의 diff와 blame은 외부 diff·textconv 프로그램도 쓰지 않는다. 테스트: `pado-editor` `workspace::tests::the_folders_git_config_does_not_run_a_program_when_its_changes_are_read`.
+- **M2 (중간) 관문이 모르는 브라우저 도구**: 아는 것만 그냥 통과한다. 포커스된 칸에 치는 키(`browser_press_sequentially`, 한 글자 `press_key`·`keydown`)는 `blind-input`, Enter는 `submit`, `browser_tabs`의 새 탭 주소는 이동과 같이 `new-site`, `browser_check`는 클릭과 같은 단어 검사를 받는다. 나머지는 `unknown-action`(경고)으로 기본 정책에서 묻고, 빌려준 사이트에서는 정책과 상관없이 묻는다. 테스트: `gate::tests::every_browser_tool_only_looks_has_its_rules_or_is_asked_about_on_a_lent_site`(0.0.83의 도구 83개를 고정; 버전을 올리면 깨진다).
+- **M3 (중간) 저장이 바깥 변경을 덮어씀**: 편집기는 파일을 읽은 시각을 다시 읽거나 쓸 때까지 지킨다. 그 뒤 바깥에서 쓰인 파일은 저장을 멈추고 "계속 편집 / 내 편집 버리고 다시 읽기 / 내 편집으로 덮어쓰기"를 묻는다. Ctrl+S를 다시 눌러도 덮어쓰지 않는다. 테스트: `pado-native` `disk::tests::a_file_an_agent_wrote_after_it_was_read_is_not_saved_over_unasked`(판단과 쓰기 함수 수준이며, GPUI 화면까지 띄우지는 않는다).
+- **L3 `url` 2.5.9** (RUSTSEC-2026-0592). `cargo audit`에서 취약점 0건, 유지보수 경고 14건(2차와 같음).
+
+### 출시 전 필수
+
+- **R1 업데이트 공개키**: `crates/pado-core/src/updater.rs`의 `PUBLIC_KEY`가 비어 있다. 업데이트 확인·설치가 꺼진 채로 나가고, 출시 흐름(`release.yml`)은 키가 없으면 실패한다. 서명 키는 소유자가 정해 `docs/updates.md`대로 만들고 공개 절반을 넣어야 한다. 이번에는 키를 만들거나 채우지 않았다.
+
+### 남은 것
+
+- 낮음 L1(복원 중 실패 시 되돌리기 id), L2(관문 포트의 연결당 스레드 상한), L4(`release.yml` 외부 액션의 SHA 고정), L5(에이전트가 사용자 메모를 고침), L6(저장 임시 파일 이름·fsync·심볼릭 링크)은 이번 범위 밖이다.
+- M1과 같은 부류로, `.git` 째 받은 폴더의 `.git/config`가 정한 **clean 필터**(`filter.<이름>.clean`/`process`와 `.git/info/attributes`)는 `git status`가 내용 비교에 쓸 수 있다. 사용자의 Git LFS 같은 정상 필터를 끄지 않고 막는 방법이 따로 필요해 이번에는 고치지 않았다(확인 필요, 재현 안 함).
+- H1의 Pado 전체 흐름(실제 작업으로 Claude Code·Codex가 MCP 서버를 띄우는 것)은 끝까지 실행해 보지 않았다. 테스트는 Pado가 띄우는 명령과 같은 `cmd.exe`·`.cmd` 경로를 재현한다.

@@ -320,11 +320,16 @@ pub fn enabled(host: &dyn Host) -> Vec<McpServer> {
     load(host).mcp.into_iter().filter(|m| m.enabled && !(m.command.is_empty() && m.url.is_empty())).collect()
 }
 
-/// Each server under a key every agent accepts (letters, digits, - and _), made unique.
+/// Each server under a key every agent accepts (letters, digits, - and _), made unique. A server
+/// the agent starts itself is told not to run programs from its folder (`cmd /c npx` would take
+/// the repository's npx.cmd): agents give their MCP servers only some of their own variables.
 pub fn keyed(list: Vec<McpServer>) -> Vec<(String, McpServer)> {
     let mut used = std::collections::HashSet::new();
     list.into_iter()
-        .map(|s| {
+        .map(|mut s| {
+            if cfg!(windows) && s.url.is_empty() {
+                s.env.entry(crate::proc::NO_CWD_LOOKUP.into()).or_insert_with(|| "1".into());
+            }
             let base: String = s.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
             let base = match base.trim_matches('_') {
                 "" => s.id.clone(),
@@ -491,7 +496,8 @@ mod tests {
         let servers = keyed(std::iter::once(McpServer { name: "chart".into(), ..Default::default() }).chain(enabled(&host)).chain(std::iter::once(McpServer { id: "x".into(), name: "chart".into(), command: "c".into(), enabled: true, ..Default::default() })).collect());
         assert_eq!(servers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["chart", "docs_lookup", "chart_2"]);
         let (config, env) = claude_config(servers[1..2].to_vec());
-        assert_eq!(config["docs_lookup"], json!({ "command": "npx", "args": ["-y", "@x/docs server"], "env": { "LOG_LEVEL": "warn" } }));
+        let vars = if cfg!(windows) { json!({ "LOG_LEVEL": "warn", "NoDefaultCurrentDirectoryInExePath": "1" }) } else { json!({ "LOG_LEVEL": "warn" }) };
+        assert_eq!(config["docs_lookup"], json!({ "command": "npx", "args": ["-y", "@x/docs server"], "env": vars }));
         assert!(env.is_empty());
         let (args, _) = codex_args(servers[1..2].to_vec());
         assert!(args.contains(&"mcp_servers.docs_lookup.command='npx'".to_string()) && args.contains(&"mcp_servers.docs_lookup.args=['-y','@x/docs server']".to_string()) && args.contains(&"mcp_servers.docs_lookup.default_tools_approval_mode='approve'".to_string()));

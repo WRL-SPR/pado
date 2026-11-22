@@ -17,6 +17,7 @@ mod search;
 mod skillfetch;
 mod vsixfetch;
 mod git_info;
+mod disk;
 mod md;
 mod workspace;
 mod native_ui;
@@ -28,7 +29,7 @@ mod snippets;
 mod completion;
 mod ui;
 
-use std::io::{BufReader, BufWriter};
+use std::io::BufReader;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -197,6 +198,9 @@ struct Editor {
     /// When each open file was last written on disk, as Pado last read or saved it: a file that
     /// has changed since (an agent, a terminal) is read again. Only open files are in here.
     on_disk: HashMap<PathBuf, std::time::SystemTime>,
+    /// Open files with unsaved edits that something else has written since: the user was told
+    /// once, and saving asks first.
+    outside: std::collections::HashSet<PathBuf>,
     finder_focus: FocusHandle,
     finder_bounds: Option<Bounds<Pixels>>,
     /// How wide the tree and the work panel are; the user drags the gap beside them.
@@ -217,6 +221,8 @@ struct Editor {
     settings_scroll: gpui::ScrollHandle,
     /// The unsaved tab the user was just warned about closing.
     armed: Option<PathBuf>,
+    /// The file a save is held for: it changed on disk since the editor read it.
+    overwriting: Option<PathBuf>,
     /// The cursors besides the main one (`anchor`, `head`).
     more: Vec<Sel>,
     /// Git's answer on its way, and how long since it was last asked.
@@ -351,6 +357,7 @@ impl Editor {
             folder_undo: None,
             search_next: None,
             on_disk: HashMap::new(),
+            outside: Default::default(),
             finder_focus: cx.focus_handle(),
             finder_bounds: None,
             side_width: 215.,
@@ -364,6 +371,7 @@ impl Editor {
             chat_seen: (None, 0),
             settings_scroll: gpui::ScrollHandle::new(),
             armed: None,
+            overwriting: None,
             more: vec![],
             changes: None,
             since_git: u32::MAX / 2,
@@ -527,13 +535,16 @@ impl Editor {
             Ok(time) => { self.on_disk.insert(path.to_path_buf(), time); }
             Err(_) => { self.on_disk.remove(path); }
         }
+        self.outside.remove(path);
         // Closed files are forgotten, so this never holds more than the tabs.
         let open: Vec<PathBuf> = self.tabs.paths().to_vec();
         self.on_disk.retain(|p, _| p == path || open.contains(p));
+        self.outside.retain(|p| open.contains(p));
     }
     /// The file being shown was written by something else since Pado read it: an agent's edit
     /// must not sit unseen behind old text. Unchanged text is read again where the cursor is;
-    /// text with unsaved edits is left alone and the user is told.
+    /// text with unsaved edits is left alone, the user is told, and saving asks before it writes
+    /// over the change (the time Pado read the file is kept until then).
     fn follow_disk(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else { return };
         let Ok(now) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
@@ -547,11 +558,19 @@ impl Editor {
         if self.on_disk.get(&path).is_none_or(|seen| *seen == now) {
             return;
         }
-        self.on_disk.insert(path.clone(), now);
         if self.buffer.dirty() {
-            self.note = i18n::t("editor.note.changed_outside").into();
-            return cx.notify();
+            if self.outside.insert(path) {
+                self.note = i18n::t("editor.note.changed_outside").into();
+                cx.notify();
+            }
+            return;
         }
+        self.read_again(path, now, cx);
+    }
+    /// The file's text as it is on disk now (written at `now`), the cursor kept on its line.
+    fn read_again(&mut self, path: PathBuf, now: std::time::SystemTime, cx: &mut Context<Self>) {
+        self.on_disk.insert(path.clone(), now);
+        self.outside.remove(&path);
         let Ok(text) = std::fs::File::open(&path).and_then(|f| Rope::from_reader(BufReader::new(f))) else { return };
         if text == *self.text() {
             return;
@@ -1870,10 +1889,21 @@ impl Editor {
         }
     }
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_file(false, cx);
+    }
+    /// Writes the file. One that something else wrote since the editor read it is written over
+    /// only when `over` says the user chose to: Ctrl+S again doesn't.
+    fn save_file(&mut self, over: bool, cx: &mut Context<Self>) {
         let Some(path) = &self.path else {
             self.note = i18n::t("editor.file.none_open").into();
             return cx.notify();
         };
+        if !over && disk::changed_since(path, self.on_disk.get(path).copied()) {
+            self.overwriting = Some(path.clone());
+            self.note = i18n::t("editor.save.changed_outside").into();
+            return cx.notify();
+        }
+        self.overwriting = None;
         // A library procedure's own file: its text is checked and what is there is kept as a
         // version first, and Pado's exported copies follow afterwards (`pado_core::library`).
         let library = self.workspace.as_ref().and_then(|w| pado_core::library::dir(&*w.host).ok());
@@ -1892,10 +1922,7 @@ impl Editor {
             Some(Ok(name)) => name,
             None => None,
         };
-        // Written whole and then moved into place, so a crash mid-write can't leave half a file.
-        let tmp = path.with_extension("pado-tmp");
-        let done = std::fs::File::create(&tmp).and_then(|f| self.buffer.text().write_to(BufWriter::new(f))).and_then(|_| std::fs::rename(&tmp, path));
-        match done {
+        match disk::write(path, self.buffer.text()) {
             Ok(()) => {
                 let path = path.clone();
                 self.stamp(&path);
@@ -3062,6 +3089,7 @@ impl Render for Editor {
         let position = i18n::tr!("editor.status.position", v = line + 1, v2 = col + 1);
         let selection_count = self.more.len() + 1;
         let closing = self.armed.clone();
+        let overwriting = self.overwriting.clone().filter(|p| self.path.as_ref() == Some(p));
         let ai_prompt = self.ai_prompt.as_ref().map(|p| p.text.clone());
         // Only an edit by instruction gets the bar over the text. A line completion is drawn where
         // the cursor is: a bar that came and went with every suggestion moved the whole text
@@ -3298,6 +3326,16 @@ impl Render for Editor {
                     .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(i18n::tr!("editor.close.unsaved_bar", file_name = file_name(&path))))
                     .child(ui::secondary("cancel-close", i18n::t("editor.close.keep.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.armed = None; this.note = "".into(); cx.notify(); })))
                     .child(ui::destructive("discard-close", i18n::t("editor.close.discard.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(index) = this.tabs.position(&path) { this.finish_close(index, cx); } })))
+            ))
+            .when_some(overwriting, |view, path| view.child(
+                div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().gap(px(8.)).bg(c(p.warn_bg)).border_b_1().border_color(c(p.warn_line)).text_size(px(12.5)).text_color(c(p.warn))
+                    .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(i18n::tr!("editor.save.changed_outside_bar", file_name = file_name(&path))))
+                    .child(ui::secondary("keep-editing", i18n::t("editor.close.keep.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.overwriting = None; this.note = "".into(); cx.notify(); })))
+                    .child(ui::secondary("read-disk", i18n::t("editor.save.read_disk.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.overwriting = None;
+                        if let (true, Some(now)) = (this.path.as_ref() == Some(&path), disk::modified(&path)) { this.read_again(path.clone(), now, cx); }
+                    })))
+                    .child(ui::destructive("overwrite-disk", i18n::t("editor.save.overwrite.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.save_file(true, cx))))
             ))
             .when(self.path.is_some(), |view| {
                 let last = breadcrumb.len().saturating_sub(1);

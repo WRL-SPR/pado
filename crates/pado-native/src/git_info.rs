@@ -19,7 +19,8 @@ pub struct Info {
 
 fn git(dir: &Path, args: &[&str], input: Option<String>) -> Result<String, String> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
+    // The folder's own config doesn't get to run a program of its choosing (core.fsmonitor).
+    command.arg("-C").arg(dir).args(["-c", "core.fsmonitor=false"]).args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
@@ -59,7 +60,7 @@ pub fn inspect(path: PathBuf, epoch: u64, line: usize, text: String) -> Info {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let range = format!("{},{}", line+1, line+1);
-    let blame = git(dir, &["blame", "--line-porcelain", "-L", &range, "--contents", "-", "--", &name], Some(text)).ok().and_then(|s| parse_blame(&s));
+    let blame = git(dir, &["blame", "--no-textconv", "--line-porcelain", "-L", &range, "--contents", "-", "--", &name], Some(text)).ok().and_then(|s| parse_blame(&s));
     let history = git(dir, &["log", "-30", "--format=%H%x1f%an%x1f%s", "--", &name], None).unwrap_or_default().lines().filter_map(|l| {
         let mut fields = l.splitn(3, '\x1f');
         Some(Commit { sha: fields.next()?.into(), author: fields.next()?.into(), summary: fields.next()?.into() })
