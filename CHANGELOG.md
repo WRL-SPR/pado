@@ -33,7 +33,7 @@ Pado의 버전별 변경 기록이에요. 형식은 [Keep a Changelog](https://k
   - 코드 접기: 들여쓰기로 블록을 찾아 `Ctrl+Shift+[`로 접고 `Ctrl+Shift+]`로 펴요. 줄 번호 옆 ▾/▸를 눌러도 되고, 명령 팔레트에 모두 접기·펴기가 있어요. 접힌 곳으로 커서가 들어가면 저절로 펴져요.
   - 편집기 좌우 나누기(`Ctrl+\`): 두 쪽이 각자 파일, 위치, 커서, 접힌 상태를 가져요. 같은 파일의 다른 곳을 나란히 볼 수도 있어요. 입력은 고른 쪽에서 하고, 다른 쪽을 누르거나 `Ctrl+1`/`Ctrl+2`로 옮겨 가요.
   - 언어 서버의 자동완성 목록과 인자 도움말.
-  - 설정·문서·웹 파일의 문법 강조: JSON, YAML, TOML, Markdown, HTML, CSS, 셸 스크립트, Dockerfile, SQL. Markdown 코드 블록, HTML의 script·style, Dockerfile의 RUN은 그 안의 언어로 칠해요. Kotlin에도 색이 들어가요.
+  - 설정·문서·웹 파일의 문법 강조: JSON, YAML, TOML, Markdown, HTML, CSS, 셸 스크립트, Dockerfile. Markdown 코드 블록, HTML의 script·style, Dockerfile의 RUN은 그 안의 언어로 칠해요. Kotlin에도 색이 들어가요.
   - `Dockerfile.dev`, `.env.local`, `.bashrc`, `tsconfig.json` 같은 파일을 이름으로 알아봐요(색, 줄 주석, Copilot에 보내는 언어).
   - 내 언어 서버 등록(`pado.lsp.servers`): 사용자 `settings.json`에 확장자나 파일 이름과 실행할 명령을 적어요. 저장소 안의 설정은 읽지 않고, 상대 경로 명령은 받지 않아요.
   - 없는 언어 서버를 버전과 해시를 고정해 받아 주는 설치 도우미(Python, TypeScript, Rust, C/C++, Go, C#).

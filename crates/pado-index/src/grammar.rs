@@ -21,7 +21,6 @@ pub enum Grammar {
     Css,
     Bash,
     Dockerfile,
-    Sql,
 }
 
 /// The file's name without its folders, as written.
@@ -122,7 +121,6 @@ impl Grammar {
             "css" => Grammar::Css,
             "shellscript" | "dotenv" => Grammar::Bash,
             "dockerfile" => Grammar::Dockerfile,
-            "sql" => Grammar::Sql,
             _ => return None,
         })
     }
@@ -157,7 +155,6 @@ impl Grammar {
             Grammar::Css => tree_sitter_css::LANGUAGE.into(),
             Grammar::Bash => tree_sitter_bash::LANGUAGE.into(),
             Grammar::Dockerfile => tree_sitter_containerfile::LANGUAGE.into(),
-            Grammar::Sql => tree_sitter_sequel::LANGUAGE.into(),
         }
     }
 
@@ -186,7 +183,6 @@ impl Grammar {
             Grammar::Css => tree_sitter_css::HIGHLIGHTS_QUERY.into(),
             Grammar::Bash => tree_sitter_bash::HIGHLIGHT_QUERY.into(),
             Grammar::Dockerfile => tree_sitter_containerfile::HIGHLIGHTS_QUERY.into(),
-            Grammar::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY.into(),
         }
     }
 
@@ -246,7 +242,6 @@ mod tests {
             ("run.sh", Grammar::Bash),
             (".env", Grammar::Bash),
             ("Dockerfile", Grammar::Dockerfile),
-            ("q.sql", Grammar::Sql),
             ("a.kt", Grammar::Code(Lang::Kotlin)),
             ("a.jsx", Grammar::Code(Lang::Tsx)),
         ] {
@@ -254,6 +249,8 @@ mod tests {
         }
         assert_eq!(Grammar::of("Makefile"), None);
         assert_eq!(Grammar::of(".gitignore"), None);
+        // SQL's grammar would add 13 MB to pado.exe; a query is drawn plain for now.
+        assert_eq!((language_id("q.sql"), Grammar::of("q.sql")), (Some("sql"), None));
         // Only code is read for symbols.
         assert!(Lang::of("a.json").is_none() && Lang::of("Dockerfile").is_none());
     }

@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn every_language_with_rules_gets_a_query_that_fits_its_grammar() {
         let paths = ["a.rs", "a.ts", "a.tsx", "a.js", "a.py", "a.go", "A.java", "A.cs", "a.c", "a.cpp", "a.h", "a.rb", "a.php", "a.swift", "a.kt"];
-        let documents = ["a.json", "a.yaml", "a.toml", "a.md", "a.html", "a.css", "a.sh", "Dockerfile", "a.sql"];
+        let documents = ["a.json", "a.yaml", "a.toml", "a.md", "a.html", "a.css", "a.sh", "Dockerfile"];
         for path in paths.into_iter().chain(documents) {
             let syntax = Syntax::new(path, &Rope::from_str("x")).unwrap();
             assert!(syntax.rules.highlights.is_some(), "{path}: its colouring rules don't fit its grammar");
@@ -410,17 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn shell_scripts_dockerfiles_and_sql_are_coloured() {
+    fn shell_scripts_and_dockerfiles_are_coloured() {
         let sh = "#!/bin/sh\nif [ -n \"$X\" ]; then\n  echo hi # 인사\nfi\n";
         assert!(has("run.sh", sh, 1, "if", Kind::Keyword) && has("run.sh", sh, 2, "echo", Kind::Function) && has("run.sh", sh, 2, "# 인사", Kind::Comment), "{:?}", coloured("run.sh", sh, 2));
         let docker = "# build\nFROM rust:1.80 AS build\nRUN cargo build --release && echo done\n";
         assert!(has("Dockerfile", docker, 0, "# build", Kind::Comment) && has("Dockerfile", docker, 1, "FROM", Kind::Keyword), "{:?}", coloured("Dockerfile", docker, 1));
         // A RUN line is a shell command, coloured as one.
         assert!(has("Dockerfile.dev", docker, 2, "RUN", Kind::Keyword) && has("Dockerfile.dev", docker, 2, "echo", Kind::Function), "{:?}", coloured("Dockerfile.dev", docker, 2));
-        let sql = "-- 모두\nSELECT id, name FROM users WHERE id = 1;\n";
-        assert!(has("q.sql", sql, 0, "-- 모두", Kind::Comment), "{:?}", coloured("q.sql", sql, 0));
-        let line = coloured("q.sql", sql, 1);
-        assert!(line.contains(&"SELECT:Keyword".into()) && line.contains(&"FROM:Keyword".into()) && line.contains(&"1:Number".into()), "{line:?}");
     }
 
     #[test]

@@ -205,7 +205,7 @@ Pado `1.0.0-rc.1`에 **지금 들어 있는 기능**을 하나씩 설명해요. 
 **무엇을 하나요.** 화면까지 Rust(GPUI)로 그린 가벼운 편집기예요. 파일 트리, 탭, 찾기, 언어 서버, 터미널이 한 창에 있어요.
 
 **어떻게 동작하나요.**
-- **문법 강조:** 코드 13가지(Rust, TypeScript·JavaScript·JSX·TSX, Python, Go, Java, Kotlin, C, C++, C#, Ruby, PHP, Swift)와 설정·문서·웹 파일 9가지(JSON, YAML, TOML, Markdown, HTML, CSS, 셸 스크립트, Dockerfile, SQL)에 색을 입혀요. Markdown의 코드 블록(```` ```ts ````)은 그 언어로, HTML의 `<script>`·`<style>`은 JavaScript·CSS로, Dockerfile의 `RUN`은 셸로 칠해요. `Dockerfile.dev`, `.env.local`, `.bashrc`, `Cargo.lock`, `tsconfig.json`처럼 이름으로 알아보는 파일도 있어요. `Makefile`, `.gitignore`는 알아보지만(줄 주석 `#`) 색은 없어요. 2MiB가 넘는 파일은 색 없이 보여요.
+- **문법 강조:** 코드 13가지(Rust, TypeScript·JavaScript·JSX·TSX, Python, Go, Java, Kotlin, C, C++, C#, Ruby, PHP, Swift)와 설정·문서·웹 파일 8가지(JSON, YAML, TOML, Markdown, HTML, CSS, 셸 스크립트, Dockerfile)에 색을 입혀요. Markdown의 코드 블록(```` ```ts ````)은 그 언어로, HTML의 `<script>`·`<style>`은 JavaScript·CSS로, Dockerfile의 `RUN`은 셸로 칠해요. `Dockerfile.dev`, `.env.local`, `.bashrc`, `Cargo.lock`, `tsconfig.json`처럼 이름으로 알아보는 파일도 있어요. `Makefile`, `.gitignore`, SQL은 알아보지만(줄 주석 `#`·`--`) 색은 없어요. SQL 문법은 pado.exe를 13MB 넘게 키워서 아직 넣지 않았어요. 2MiB가 넘는 파일은 색 없이 보여요.
 - **찾기:** `Ctrl+P` 파일 찾기, `Ctrl+F` 파일 안 찾기와 바꾸기, `Ctrl+Shift+F` 폴더 전체 찾기와 바꾸기. 대소문자, 낱말 단위, 정규식(묶음 쓰기 포함)을 고를 수 있어요.
 - **언어 서버:** 정의로 이동, 쓰는 곳, 진단, 설명을 실제 언어 서버에서 받아요. 언어 서버의 **자동완성 목록**이 `.` 뒤나 치는 동안 뜨고, 함수를 부를 때 **인자 도움말**이 보여요(`pado.editor.completion.auto`, `pado.editor.completion.delayMs`).
 
