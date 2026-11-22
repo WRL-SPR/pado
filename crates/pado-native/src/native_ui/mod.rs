@@ -273,7 +273,6 @@ impl Editor {
             .when(view == View::Tasks, |v| self.tasks_view(v, &active, tasks, talk, cx))
             .when(view == View::Board, |v| self.board_view(v, cx))
             .when(view == View::Review, |v| self.review_view(v, cx))
-            .when(view == View::Review, |v| self.multibuffer_view(v, cx))
             .when(view == View::Chart, |v| v.child(self.native_chart(chart, cx)))
             .when(view == View::Settings, |v| self.settings_view(v, &input, cx))
             // The verification gate: a browser action an agent is held at until the user answers.

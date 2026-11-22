@@ -154,6 +154,19 @@ fn git_command(root: &Path) -> std::process::Command {
     command
 }
 
+/// `file` as the repository's last commit has it, for showing what changed since. None when it is
+/// not in a repository, not in the commit, or not text.
+pub fn head_text(file: &Path) -> Option<String> {
+    let (dir, name) = (file.parent()?, file.file_name()?.to_str()?);
+    let mut command = git_command(dir);
+    command.args(["show", &format!("HEAD:./{name}")]);
+    let out = command.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
 pub fn git_changes(root: &Path) -> HashMap<String, Change> {
     let mut command = git_command(root);
     command.args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
@@ -294,6 +307,11 @@ impl Tree {
         let moved = self.changes != changes;
         self.changes = changes;
         moved
+    }
+
+    /// What git says of the file at `path`, when it says anything.
+    pub fn change_at(&self, path: &Path) -> Option<Change> {
+        self.changes.get(&key(path)).copied()
     }
 
     fn change_of(&self, entry: &Entry) -> Option<Change> {
@@ -446,6 +464,25 @@ mod tests {
         // The same again is no news; a commit that leaves nothing changed is.
         assert!(!tree.set_changes(parse_status(&root, status)));
         assert!(tree.set_changes(HashMap::new()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_last_commits_text_of_a_file_is_read_and_nothing_outside_one() {
+        let root = std::env::temp_dir().join(format!("pado-head-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.py"), "x = 1\n").unwrap();
+        // Not a repository yet.
+        assert_eq!(head_text(&root.join("src/a.py")), None);
+        let git = |args: &[&str]| { git_command(&root).args(args).output().unwrap(); };
+        git(&["init", "-q"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"]);
+        std::fs::write(root.join("src/a.py"), "x = 2\n").unwrap();
+        std::fs::write(root.join("src/new.py"), "y\n").unwrap();
+        assert_eq!(head_text(&root.join("src/a.py")).as_deref(), Some("x = 1\n"));
+        assert_eq!(head_text(&root.join("src/new.py")), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

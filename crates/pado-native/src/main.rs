@@ -28,6 +28,7 @@ mod settings_meta;
 mod snippets;
 mod completion;
 mod ui;
+mod line_changes;
 mod usage;
 
 use std::io::BufReader;
@@ -58,7 +59,7 @@ actions!(
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
         WordLeft, WordRight, SelectWordLeft, SelectWordRight, DeleteWordLeft, DeleteWordRight, ToggleComment, CommandPalette,
-        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane, ToggleBoard, ToggleReview, StartSample,
+        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane, ToggleBoard, ToggleReview, StartSample, NextChange, PrevChange,
     ]
 );
 
@@ -115,6 +116,16 @@ struct Editor {
     /// The first-run guide's list, and whether more of it is below what is shown (looked at each tick).
     onboarding_scroll: gpui::ScrollHandle,
     onboarding_more: bool,
+    /// The open file's changed lines, for the gutter (`line_changes`).
+    line_changes: line_changes::LineChanges,
+    /// The review tab, there while the review's multibuffer is open: whether it is in front,
+    /// whether the multibuffer was open at the last tick, whether it is to take the keys at the
+    /// next frame, and its focus and scroll.
+    review_active: bool,
+    review_seen: bool,
+    focus_review: bool,
+    review_focus: FocusHandle,
+    review_scroll: gpui::ScrollHandle,
     /// The badges in the status bar: tasks that were running at the last frame, and how many
     /// finished since the tasks were last looked at (the one selected, others in the background),
     /// and the gate's questions with whether their badge is on.
@@ -305,6 +316,12 @@ impl Editor {
             onboarding_focus: cx.focus_handle(),
             onboarding_scroll: gpui::ScrollHandle::new(),
             onboarding_more: false,
+            line_changes: Default::default(),
+            review_active: false,
+            review_seen: false,
+            focus_review: false,
+            review_focus: cx.focus_handle(),
+            review_scroll: gpui::ScrollHandle::new(),
             badge_busy: vec![],
             badge_done: (0, 0),
             badge_gates: (0, false),
@@ -433,6 +450,8 @@ impl Editor {
     /// Shows a file: the tab it already has, with its text and cursor as they were left, or a new
     /// tab read from disk. A file that can't be read leaves everything as it was.
     fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // A file brought up goes in front of the review tab.
+        self.review_active = false;
         if self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, &path)) {
             return;
         }
@@ -674,6 +693,18 @@ impl Editor {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
         // The sample's tip moves on when what it asked for is done; a review it opens shows the tabs' text.
         if self.workspace.as_mut().is_some_and(|w| w.advance_tour()) { self.sync_tabs(); cx.notify(); }
+        // The review's multibuffer, once opened (by its button, a report's line, the sample), is
+        // a tab in the middle and comes to the front; closed, its tab goes.
+        let review_open = self.workspace.as_ref().is_some_and(|w| w.multibuffer.is_some());
+        if review_open && !self.review_seen {
+            self.show_review_tab(cx);
+        }
+        if !review_open && self.review_active {
+            self.review_active = false;
+            cx.notify();
+        }
+        self.review_seen = review_open;
+        self.tick_line_changes(cx);
         if self.workspace.as_mut().is_some_and(|w| w.update.poll()) { cx.notify(); }
         // How far the guide's list reaches past its box is known only once it is drawn.
         let more = self.workspace.as_ref().is_some_and(|w| w.onboarding.is_some()) && self.onboarding_scroll.max_offset().height + self.onboarding_scroll.offset().y > px(4.);
@@ -803,6 +834,8 @@ impl Editor {
                     }
                     self.changes = None;
                     self.follow_disk(cx);
+                    // What changed may have been committed, or a turn ended: the gutter's base again.
+                    self.request_line_changes();
                     cx.notify();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.changes = None,
@@ -1872,15 +1905,59 @@ impl Editor {
         }
         self.move_to(offset, false, cx);
     }
-    fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.tabs.step(1).map(PathBuf::from) {
-            self.load(path, cx);
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(1, window, cx);
+    }
+    fn prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_tab(-1, window, cx);
+    }
+    /// Reads, off the UI thread, what the open file's changed lines are counted from.
+    fn request_line_changes(&mut self) {
+        let Some(path) = self.path.clone() else { return };
+        if self.line_changes.job.is_some() {
+            return;
+        }
+        let change = self.tree.as_ref().and_then(|t| t.change_at(&path));
+        if let Some(w) = self.workspace.as_ref() {
+            self.line_changes.job = Some((path.clone(), w.change_base(&path, change)));
         }
     }
-    fn prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.tabs.step(-1).map(PathBuf::from) {
-            self.load(path, cx);
+    /// The gutter's marks: a base that came back, a file not asked about yet, an edit.
+    fn tick_line_changes(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, receive)) = &self.line_changes.job {
+            match receive.try_recv() {
+                Ok(base) => {
+                    let path = path.clone();
+                    self.line_changes.job = None;
+                    self.line_changes.set_base(path, base);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.line_changes.job = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
+        let Some(path) = self.path.clone() else { return };
+        if self.line_changes.job.is_none() && !self.line_changes.read_for(&path) {
+            self.request_line_changes();
+        }
+        let buffer = &self.buffer;
+        if self.line_changes.refresh(&path, buffer.revision(), || buffer.text().to_string()) {
+            cx.notify();
+        }
+    }
+    /// Alt+F5 and Shift+Alt+F5: to the next or the previous changed line of the file.
+    fn step_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let line = self.position(self.head).0;
+        if let Some(to) = self.line_changes.next(line, forward) {
+            let to = to.min(self.text().len_lines().saturating_sub(1));
+            let offset = self.text().line_to_char(to);
+            self.move_to(offset, false, cx);
+        }
+    }
+    fn next_change(&mut self, _: &NextChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(true, cx);
+    }
+    fn prev_change(&mut self, _: &PrevChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(false, cx);
     }
     fn close_active(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.active_index() {
@@ -2941,6 +3018,7 @@ impl Element for Lines {
         let cursor_line = (all.len() == 1 && all[0].range().is_empty()).then(|| ed.position(ed.head).0);
         let (total, top, dragging) = (ed.rows_total(), ed.scroll, ed.scrolling);
         let marks: Vec<(usize, bool)> = ed.problems.iter().map(|d| (ed.folds.row_of(d.line as usize), d.severity <= 1)).collect();
+        let changed = ed.line_changes.marks.clone();
 
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
         let focused = focus.is_focused(window);
@@ -2956,6 +3034,17 @@ impl Element for Lines {
             let lit = cursor_line == Some(line);
             if lit {
                 window.paint_quad(fill(Bounds::from_corners(point(bounds.left(), y), point(bounds.right(), y + height)), gpui::rgb(palette.raised)));
+            }
+            // What changed against the turn or the commit (`line_changes`): a bar at the gutter's
+            // left edge, green for new lines and amber for changed ones; a red notch where lines went.
+            match changed.get(&line) {
+                Some(pado_editor::hunk::LineMark::Added) => window.paint_quad(fill(Bounds::new(point(bounds.left() + px(2.), y), size(px(3.), height)), gpui::rgb(palette.ok))),
+                Some(pado_editor::hunk::LineMark::Modified) => window.paint_quad(fill(Bounds::new(point(bounds.left() + px(2.), y), size(px(3.), height)), gpui::rgb(palette.warn))),
+                Some(pado_editor::hunk::LineMark::RemovedAbove) => window.paint_quad(fill(Bounds::new(point(bounds.left() + px(1.), y - px(1.5)), size(px(8.), px(3.))), gpui::rgb(palette.err))),
+                None => {}
+            }
+            if line + 1 == total_lines && changed.contains_key(&total_lines) {
+                window.paint_quad(fill(Bounds::new(point(bounds.left() + px(1.), y + height - px(1.5)), size(px(8.), px(3.))), gpui::rgb(palette.err)));
             }
             let number_run = TextRun { len: number.len(), font: style.font(), color: gpui::rgb(if lit { palette.fg2 } else { palette.fg4 }).into(), background_color: None, underline: None, strikethrough: None };
             let shaped_number = window.text_system().shape_line(number.clone(), font_size, &[number_run], None);
@@ -3082,7 +3171,12 @@ impl Render for Editor {
         self.completion_check();
         let open: Vec<&std::path::Path> = self.tabs.paths().iter().map(|p| p.as_path()).collect();
         self.split.closed(if self.path.is_some() { &open } else { &[] });
-        let split_view = (self.path.is_some() && self.split.is_split()).then(|| self.render_split(cx));
+        let review_tab = self.workspace.as_ref().and_then(|w| w.multibuffer.as_ref()).map(|m| m.hunk_rows().len());
+        let review_active = self.review_active && review_tab.is_some();
+        let review_body = review_active.then(|| self.review_tab_body(cx));
+        let split_view = (self.path.is_some() && self.split.is_split() && !review_active).then(|| self.render_split(cx));
+        // What the gutter's marks are counted from, for the status line.
+        let line_base = self.path.as_deref().filter(|_| !review_active).and_then(|path| self.line_changes.base_of(path).cloned()).map(|base| (self.line_changes.count(), base));
         let wide = window.viewport_size().width;
         let board_space = self.workspace.as_ref().is_some_and(|w| w.open && matches!(w.view, workspace::View::Board | workspace::View::Settings | workspace::View::Agents));
         let chat_width = self.panel_width;
@@ -3094,6 +3188,12 @@ impl Render for Editor {
         let onboarding = self.render_onboarding(cx);
         if onboarding.is_some() && !self.onboarding_focus.is_focused(window) {
             window.focus(&self.onboarding_focus);
+        }
+        // The review tab takes the keys when it comes to the front, and gives them back when it goes.
+        if std::mem::take(&mut self.focus_review) && self.review_active && onboarding.is_none() {
+            window.focus(&self.review_focus);
+        } else if !self.review_active && self.review_focus.is_focused(window) {
+            window.focus(&self.focus);
         }
         self.count_badges();
         let (done_badge, gate_badge) = (self.badge_done, self.badge_gates);
@@ -3150,7 +3250,7 @@ impl Render for Editor {
                     let parent = self.tree.as_ref().and_then(|t| parent.strip_prefix(t.root()).ok()).unwrap_or(parent);
                     label = format!("{label} — {}", parent.display());
                 }
-                (i, label, is_current(p), if is_current(p) { self.buffer.dirty() } else { self.parked.get(p).is_some_and(|d| d.buffer.dirty()) })
+                (i, label, is_current(p) && !self.review_active, if is_current(p) { self.buffer.dirty() } else { self.parked.get(p).is_some_and(|d| d.buffer.dirty()) })
             })
             .collect();
         let p = ui::pal();
@@ -3190,7 +3290,30 @@ impl Render for Editor {
                     ))
                 // The open tab is underlined in the accent.
                 .when(active, |v| v.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(c(p.accent))))
-        }));
+        })).when_some(review_tab, |row, hunks| {
+            let active = review_active;
+            row.child(div().id("review-tab-head").h(px(32.)).flex_none().relative().pl(px(10.)).pr(px(5.)).flex().flex_row().items_center().gap(px(6.)).rounded_t(px(8.))
+                .when(active, |v| v.bg(c(p.raised)))
+                .text_color(c(if active { p.fg } else { p.fg3 }))
+                .hover(move |style| style.text_color(c(if active { p.fg } else { p.fg2 })))
+                .cursor(CursorStyle::PointingHand)
+                .tooltip(ui::tip(i18n::t("review.center.tip")))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_review_tab(cx)))
+                .child(ui::icon("git-compare-arrows", 14., if active { p.accent } else { p.fg3 }))
+                .child(div().whitespace_nowrap().child(i18n::tr!("review.center.title", n = hunks)))
+                .child(div().id("close-review-tab").group("icon-button").w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded(px(5.)).hover(move |style| style.bg(c(p.hover)))
+                    .child(ui::icon("x", 13., p.fg3).group_hover("icon-button", move |style| style.text_color(c(p.fg))))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(w) = this.workspace.as_mut() {
+                            w.close_multibuffer();
+                        }
+                        this.review_active = false;
+                        window.focus(&this.focus);
+                        cx.notify();
+                    })))
+                .when(active, |v| v.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(c(p.accent)))))
+        });
         let rows = if self.sidebar && !board_space { self.tree.as_ref().map(|t| (file_name(t.root()), t.rows())) } else { None };
         // The explorer header's buttons: as many as fit beside the folder's name, the rest under "⋯".
         let mut tree_actions = vec![("tree-new-file", i18n::t("editor.tree.new_file.btn"), i18n::t("editor.tree.new_file.tip"))];
@@ -3359,7 +3482,7 @@ impl Render for Editor {
         ui::panel()
             .flex_1()
             .min_h(px(0.))
-            .when(!self.tabs.paths().is_empty(), |view| view.child(tab_row))
+            .when(!self.tabs.paths().is_empty() || review_tab.is_some(), |view| view.child(tab_row))
             .when_some(closing, |view, path| view.child(
                 div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().gap(px(8.)).bg(c(p.warn_bg)).border_b_1().border_color(c(p.warn_line)).text_size(px(12.5)).text_color(c(p.warn))
                     .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(i18n::tr!("editor.close.unsaved_bar", file_name = file_name(&path))))
@@ -3376,7 +3499,7 @@ impl Render for Editor {
                     })))
                     .child(ui::destructive("overwrite-disk", i18n::t("editor.save.overwrite.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.save_file(true, cx))))
             ))
-            .when(self.path.is_some(), |view| {
+            .when(self.path.is_some() && !review_active, |view| {
                 let last = breadcrumb.len().saturating_sub(1);
                 view.child(div().h(px(32.)).flex_none().pl(px(16.)).pr(px(8.)).flex().items_center().gap(px(4.)).bg(c(p.raised)).border_b_1().border_color(c(p.line))
                     .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(7.)).text_size(px(12.)).text_color(c(p.fg3)).overflow_hidden().whitespace_nowrap()
@@ -3395,12 +3518,13 @@ impl Render for Editor {
                     .when_some(history_patch, |view, patch| view.child(patch))
                     .when(self.history_patch.is_none(), |view| view.children(history.into_iter().enumerate().map(|(i,c2)| div().id(("history-commit",i)).px(px(6.)).py(px(3.)).rounded(px(5.)).cursor(CursorStyle::PointingHand).hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg))).child(format!("{}  {} · {}",c2.sha.chars().take(8).collect::<String>(),c2.author,c2.summary)).on_mouse_down(MouseButton::Left,cx.listener(move |this,_,_,cx| this.show_commit(c2.sha.clone(),cx)))))))))
             .when_some(ai_prompt, |view, text| view.child(div().px(px(16.)).py(px(10.)).flex_none().bg(c(p.raised)).border_b_1().border_color(c(p.line)).child(div().flex().items_center().gap(px(8.)).child(ui::icon("sparkles", 14., p.fg3)).child(format!("{}▏", text))).child(div().mt(px(6.)).text_size(px(11.5)).text_color(c(p.fg3)).child(i18n::t("editor.ai.edit_prompt")))))
-            .children(self.lsp_install_card(cx))
+            .children(self.lsp_install_card(cx).filter(|_| !review_active))
             .when_some(preview, |view, (editing, before, after)| view.child(div().id("ai-preview").max_h(px(200.)).overflow_y_scroll().flex_none().px(px(16.)).py(px(8.)).bg(c(p.sunken)).border_b_1().border_color(c(p.line)).text_size(px(12.))
                 .child(div().text_color(c(p.fg3)).child(if editing { i18n::t("editor.ai.edit_preview") } else { i18n::t("editor.ai.completion_preview") }))
                 .when(editing && !before.is_empty(), |v| v.child(div().font(font(ui::MONO)).text_color(c(p.err)).child(before)))
                 .child(div().font(font(ui::MONO)).text_color(c(p.ok)).child(if after.is_empty() { i18n::t("editor.ai.delete_selection").to_string() } else { after }))))
-            .child(
+            .children(review_body)
+            .when(!review_active, |view| view.child(
                 div()
                     .flex()
                     .flex_col()
@@ -3480,6 +3604,8 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::toggle_board))
                     .on_action(cx.listener(Self::toggle_review))
                     .on_action(cx.listener(Self::start_sample_action))
+                    .on_action(cx.listener(Self::next_change))
+                    .on_action(cx.listener(Self::prev_change))
                     .on_action(cx.listener(Self::next_tab))
                     .on_action(cx.listener(Self::prev_tab))
                     .on_action(cx.listener(Self::close_active))
@@ -3511,12 +3637,20 @@ impl Render for Editor {
                             .child(ui::secondary("empty-open-file", i18n::t("editor.empty.open_file.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))
                         // A first turn on something that can't be harmed, for whoever has no folder in mind yet.
                         .child(ui::ghost("empty-sample", i18n::t("settings.sample.btn")).tooltip(ui::tip(i18n::t("settings.sample.desc"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.start_sample(window, cx); })))),
-            ),
+            )),
         ).children(terminal_panel)).children(right_gap).children(panel))).child(
             div().h(px(28.)).flex_none().px(px(14.)).flex().items_center().gap(px(16.)).text_size(px(12.)).text_color(c(p.fg3))
                 .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(ui::dot(if here.is_some() { p.warn } else { p.ok })).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(status.to_string())))
                 // Who last changed the line gives way first when the window is narrow; where the cursor is never does.
                 .when_some(blame, |view, text| view.child(div().max_w(px(300.)).min_w(px(0.)).flex_shrink().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c(p.fg4)).child(text)))
+                // How many lines the gutter marks, and against what.
+                .when_some(line_base, |view, (n, base)| {
+                    let (text, tip) = match base {
+                        line_changes::Base::Turn(title) => (i18n::tr!("editor.status.changes_turn", n = n), i18n::tr!("editor.status.changes_turn.tip", title = title)),
+                        line_changes::Base::Commit => (i18n::tr!("editor.status.changes_commit", n = n), i18n::t("editor.status.changes_commit.tip").to_string()),
+                    };
+                    view.child(div().id("status-changes").flex_none().text_color(c(p.fg3)).child(text).tooltip(ui::tip_owned(tip)))
+                })
                 .child(div().flex_none().text_color(c(if self.problems.is_empty() { p.fg3 } else { p.warn })).child(i18n::tr!("editor.status.problems", n = self.problems.len())))
                 .when(selection_count > 1, |view| view.child(div().flex_none().child(i18n::tr!("editor.status.cursors", selection_count = selection_count))))
                 // The agent kept for longer suggestions is a running program: said while it runs.
@@ -3697,6 +3831,20 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-p", CommandPalette, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-shift-l", ToggleBoard, None),
+        KeyBinding::new("alt-f5", NextChange, Some("Editor")),
+        KeyBinding::new("shift-alt-f5", PrevChange, Some("Editor")),
+        KeyBinding::new("alt-f5", NextChange, Some("ReviewTab")),
+        KeyBinding::new("shift-alt-f5", PrevChange, Some("ReviewTab")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("ReviewTab")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("ReviewTab")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("ReviewTab")),
+        KeyBinding::new("ctrl-pagedown", NextTab, Some("ReviewTab")),
+        KeyBinding::new("ctrl-pageup", PrevTab, Some("ReviewTab")),
+        KeyBinding::new("up", Up, Some("ReviewTab")),
+        KeyBinding::new("down", Down, Some("ReviewTab")),
+        KeyBinding::new("pageup", PageUp, Some("ReviewTab")),
+        KeyBinding::new("pagedown", PageDown, Some("ReviewTab")),
+        KeyBinding::new("escape", OneCursor, Some("ReviewTab")),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("up", Up, Some("Finder")),
         KeyBinding::new("down", Down, Some("Finder")),

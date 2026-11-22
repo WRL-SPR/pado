@@ -166,7 +166,7 @@ impl Editor {
     /// file's name, its hunks with a few lines around them, and for each hunk 수락 and 되돌리기.
     pub(super) fn multibuffer_view(&self, v: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let Some(w) = self.workspace.as_ref() else { return v };
-        let Some(m) = w.multibuffer.as_ref().filter(|m| w.selected.as_deref() == Some(m.task.as_str())) else { return v };
+        let Some(m) = w.multibuffer.as_ref() else { return v };
         let p = pal();
         let rows = m.view.rows();
         let files = m.view.files();

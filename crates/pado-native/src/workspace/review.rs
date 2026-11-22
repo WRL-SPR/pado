@@ -167,6 +167,38 @@ impl Workspace {
             );
         });
     }
+    /// What to mark the open file's changed lines against (`line_changes`), read off the UI
+    /// thread: the start of the last turn of the task on screen when that turn changed the file,
+    /// else the repository's last commit (all of it for a new file). Nothing when neither has
+    /// anything to say. `change` is what git says of the file.
+    pub fn change_base(&self, path: &Path, change: Option<pado_editor::workspace::Change>) -> std::sync::mpsc::Receiver<Option<(String, crate::line_changes::Base)>> {
+        use crate::line_changes::Base;
+        use pado_editor::workspace::Change;
+        let (send, receive) = std::sync::mpsc::channel();
+        let turn = self.active().and_then(|task| {
+            let (start, end) = (task["state"]["nativeSnapshot"].as_str()?, task["state"]["nativeSnapshotEnd"].as_str()?);
+            let root = self.root.as_ref()?.to_string_lossy().to_string();
+            let place = task_place(&*self.host, task, &root).ok()?;
+            Some((place, start.to_string(), end.to_string(), task["title"].as_str().unwrap_or("").to_string()))
+        });
+        let (host, path) = (self.host.clone(), path.to_path_buf());
+        std::thread::spawn(move || {
+            let from_turn = turn.and_then(|(place, start, end, title)| {
+                let rel = path.strip_prefix(&place).ok()?.to_string_lossy().replace('\\', "/");
+                // Not in a snapshot (new, or removed) reads as nothing there.
+                let before = pado_core::checkpoint::read(&*host, &place, &start, &rel).ok().flatten();
+                let after = pado_core::checkpoint::read(&*host, &place, &end, &rel).ok().flatten();
+                (before != after).then(|| (before.unwrap_or_default(), Base::Turn(title)))
+            });
+            let found = from_turn.or_else(|| match change {
+                Some(Change::Added) => Some((String::new(), Base::Commit)),
+                Some(Change::Modified) => pado_editor::workspace::head_text(&path).map(|text| (text, Base::Commit)),
+                _ => None,
+            });
+            let _ = send.send(found);
+        });
+        receive
+    }
     /// Commits the files the task's last turn changed, and only those, with the task's title as
     /// the message: what "commit" offers once every part is looked at. On another thread (a
     /// repository's hooks can take a while); the answer comes back as `native-turn-committed`.
@@ -314,6 +346,27 @@ fn shown_lines(text: &str) -> Vec<String> {
 }
 
 impl Multi {
+    /// The first row of each changed part, top to bottom.
+    pub fn hunk_rows(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self.view.files().iter().enumerate().flat_map(|(f, file)| (0..file.review().hunks().len()).filter_map(move |h| self.view.hunk_row(f, h))).collect();
+        rows.sort_unstable();
+        rows
+    }
+    /// Goes to the next changed part after the one marked (or the one before it), round the end:
+    /// it is marked and drawn near the top. Its row.
+    pub fn step_hunk(&mut self, forward: bool) -> Option<usize> {
+        let rows = self.hunk_rows();
+        let at = self.target;
+        let next = if forward {
+            rows.iter().copied().find(|r| at.is_none_or(|t| *r > t)).or_else(|| rows.first().copied())
+        } else {
+            rows.iter().rev().copied().find(|r| at.is_some_and(|t| *r < t)).or_else(|| rows.last().copied())
+        }?;
+        self.target = Some(next);
+        // A line or two above it stays in sight.
+        self.top = next.saturating_sub(2);
+        Some(next)
+    }
     pub fn new(task: &str, root: &Path, sources: Vec<Source>) -> Multi {
         let lines = sources.iter().take(multibuffer::MAX_FILES).map(|s| if s.base.len().max(s.current.len()) > multibuffer::MAX_FILE_BYTES { vec![] } else { shown_lines(&s.current) }).collect();
         Multi { task: task.into(), root: root.into(), view: MultiBuffer::new(sources), lines, own: HashMap::new(), seen: HashMap::new(), top: 0, target: None, editing: None, reverted: None }
@@ -546,6 +599,23 @@ mod multi_tests {
     fn source(root: &Path, name: &str, base: &str, current: &str) -> Source {
         std::fs::write(root.join(name), current).unwrap();
         Source { path: root.join(name), base: base.into(), current: current.into() }
+    }
+
+    #[test]
+    fn keys_go_from_one_changed_part_to_the_next_round_the_end() {
+        let root = folder("step");
+        let a = source(&root, "src/a.rs", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", "1\nTWO\n3\n4\n5\n6\n7\n8\nNINE\n10\n");
+        let b = source(&root, "b.txt", "x\n", "x\ny\n");
+        let mut m = Multi::new("t", &root, vec![a, b]);
+        let rows = m.hunk_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(m.step_hunk(true), Some(rows[0]));
+        assert_eq!(m.step_hunk(true), Some(rows[1]));
+        assert_eq!((m.target, m.top), (Some(rows[1]), rows[1] - 2));
+        assert_eq!(m.step_hunk(true), Some(rows[2]));
+        assert_eq!(m.step_hunk(true), Some(rows[0]));
+        assert_eq!(m.step_hunk(false), Some(rows[2]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -166,9 +166,48 @@ impl Review {
     }
 }
 
+/// How a line of the text now differs from the text before, for the editor's gutter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineMark {
+    /// New: nothing stood in its place before.
+    Added,
+    /// It took the place of other lines.
+    Modified,
+    /// Lines that were before it are gone (it is unchanged itself). At the text's end, past the
+    /// last line, this is the line count.
+    RemovedAbove,
+}
+
+/// Each changed line of the text now, by its number (from 0), first line first.
+pub fn line_marks(hunks: &[Hunk]) -> Vec<(usize, LineMark)> {
+    let mut marks = vec![];
+    for h in hunks {
+        if h.new_range.is_empty() {
+            marks.push((h.new_range.start, LineMark::RemovedAbove));
+        } else {
+            let mark = if h.old_range.is_empty() { LineMark::Added } else { LineMark::Modified };
+            marks.extend(h.new_range.clone().map(|line| (line, mark)));
+        }
+    }
+    marks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_changed_line_is_marked_as_added_changed_or_after_a_removal() {
+        let before = "a\nb\nc\nd\n";
+        let after = "a\nB\nc\nnew\n";
+        // b became B; d gave way to new at the end.
+        assert_eq!(line_marks(&diff(before, after)), [(1, LineMark::Modified), (3, LineMark::Modified)]);
+        assert_eq!(line_marks(&diff("a\nc\n", "a\nb\nc\n")), [(1, LineMark::Added)]);
+        assert_eq!(line_marks(&diff("a\nb\nc\n", "a\nc\n")), [(1, LineMark::RemovedAbove)]);
+        // A new file is all added; the same text is nothing.
+        assert_eq!(line_marks(&diff("", "x\ny\n")), [(0, LineMark::Added), (1, LineMark::Added)]);
+        assert!(line_marks(&diff(after, after)).is_empty());
+    }
 
     fn s(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|l| l.to_string()).collect()
