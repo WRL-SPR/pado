@@ -137,7 +137,7 @@ Licenses: MIT OR Apache-2.0 (226), MIT (114), Apache-2.0 OR MIT (67), Apache-2.0
 | foldhash@0.1.5 | Zlib |
 | foldhash@0.2.0 | Zlib |
 | fontdb@0.23.0 | MIT |
-| form_urlencoded@1.2.2 | MIT OR Apache-2.0 |
+| form_urlencoded@1.2.3 | MIT OR Apache-2.0 |
 | futf@0.1.5 | MIT / Apache-2.0 |
 | futures-channel@0.3.34 | MIT OR Apache-2.0 |
 | futures-core@0.3.34 | MIT OR Apache-2.0 |
@@ -465,7 +465,7 @@ Licenses: MIT OR Apache-2.0 (226), MIT (114), Apache-2.0 OR MIT (67), Apache-2.0
 | unicode-vo@0.1.0 | MIT/Apache-2.0 |
 | unicode-width@0.2.3 | MIT OR Apache-2.0 |
 | untrusted@0.9.0 | ISC |
-| url@2.5.8 | MIT OR Apache-2.0 |
+| url@2.5.9 | MIT OR Apache-2.0 |
 | usvg@0.45.1 | Apache-2.0 OR MIT |
 | utf_types@1.0.0 | Apache-2.0 OR MIT |
 | utf-8@0.7.6 | MIT OR Apache-2.0 |
