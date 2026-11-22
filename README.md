@@ -81,6 +81,7 @@ Pado는 **`1.0.0-rc.1`(릴리스 후보)** 이에요. 혼자 만드는 프로젝
 | 작업 | 열린 폴더 / 따로 복사본(git worktree) / 함께 돌리기(비교), 세션 프로필, 차례마다 체크포인트와 차례 전체 되돌리기 |
 | 검토 | 멀티버퍼에서 구역마다 수락·되돌리기·수정, 편집기 안 변경 표시, 바깥에서 바뀐 파일 알림 |
 | 검증 관문 | 위험 신호, 영향 범위, 테스트 실행, 교차 검토, 브라우저 위험 동작·스킬·MCP 설치 검사 |
+| pado-cli | 같은 판정을 창 없이 CI·다른 도구에서: `check`(AI 없이 git 변경 판정), `run`(에이전트 한 차례 + 판정), JSON·NDJSON, 판정별 종료 코드. **`run`은 기본으로 지정한 폴더를 직접 고쳐요**(`--copy`, `--read-only` 있음)([pado-cli 안내](docs/pado-cli.md)) |
 | 작업 브라우저 | 작업마다 따로 뜨는 Edge 창, 포트 없는 DevTools 파이프, 녹화와 재생 |
 | MCP·스킬·마켓 | 스킬·MCP 서버 찾기와 설치 전 검사, 절차 라이브러리, 기억 저장소, 팀 작업판 MCP |
 | 편집기 | 언어 서버(자동완성 목록, 인자 도움말, 정의·쓰는 곳, 진단), tree-sitter 구문 강조, VS Code 형식 스니펫, 찾기·바꾸기, git blame, 명령 팔레트, 여러 터미널 |
@@ -145,6 +146,7 @@ npm run dev -- C:/path/to/project
 | `npm run build` | 릴리스 빌드 |
 | `npm run test:native` | 네이티브 앱 검사 |
 | `cargo test --release --workspace` | 모든 크레이트 테스트 |
+| `cargo build --release -p pado-cli` | 명령줄 판정 엔진 `pado-cli.exe` 빌드 |
 | `installer\build.ps1 -Exe <pado-native.exe>` | MSI 만들기(WiX v5 필요) |
 
 `npm run` 명령은 긴 경로 문제를 피하려고 `%LOCALAPPDATA%\pado-native-target`에 빌드해요. 자세한 개발 규칙은 [기여 안내](CONTRIBUTING.md)에 있어요.
@@ -164,6 +166,7 @@ npm run dev -- C:/path/to/project
 | 문서 | 내용 |
 |---|---|
 | [기능 안내](docs/features.md) | 에이전트, 작업, 검토, 편집기, 설정 사용법 |
+| [pado-cli](docs/pado-cli.md) | 화면 없는 판정 엔진: 명령, 보고서 JSON, 종료 코드 |
 | [바뀐 것](CHANGELOG.md) | 버전별 변경 기록 |
 | [자동 업데이트](docs/updates.md) | 업데이트 확인·검증·설치 방식 |
 | [보안 정책](SECURITY.md) · [보안 점검](docs/security-review-2026-11.md) | 취약점 제보 방법과 공개 전 점검 결과 |

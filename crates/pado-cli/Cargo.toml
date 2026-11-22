@@ -1,0 +1,20 @@
+[package]
+name = "pado-cli"
+version.workspace = true
+description = "Pado's checks without a window: an agent's work judged by the same rules the app uses, for CI and other tools"
+authors = ["The Pado authors"]
+license = "MIT"
+edition = "2024"
+
+[[bin]]
+name = "pado-cli"
+path = "src/main.rs"
+
+[dependencies]
+pado-board = { path = "../pado-board" }
+# No updater here: the app updates itself, this program comes with it or from a release.
+pado-core = { path = "../pado-core", default-features = false }
+pado-index = { path = "../pado-index" }
+serde_json = "1"
+# The command line: its commands, flags, help and usage errors (MIT/Apache-2.0).
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }

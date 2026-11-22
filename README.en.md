@@ -84,6 +84,7 @@ Pado is at **`1.0.0-rc.1` (release candidate)** and is built by one person. Befo
 | Tasks | Open folder / separate copy (git worktree) / run together (compare), session profiles, a checkpoint every turn and undo of a whole turn |
 | Review | Accept, revert or edit each hunk in a multibuffer, change markers in the editor, notice when files change outside |
 | Verification gate | Risk signals, impact range, test runs, cross-review, checks on risky browser actions and skill/MCP installs |
+| pado-cli | The same verdicts without a window, for CI and other tools: `check` (git changes, no AI), `run` (one agent turn, then the check), JSON and NDJSON output, an exit code per verdict. **`run` edits the given folder in place by default** (`--copy`, `--read-only` keep it untouched). Its messages are in Korean for now ([pado-cli guide, Korean](docs/pado-cli.md)) |
 | Task browser | A separate Edge window per task, DevTools over a pipe with no port, record and replay |
 | MCP, skills, market | Find skills and MCP servers and check them before install, procedure library, memory store, team board MCP |
 | Editor | Language servers (completion list, signature help, definition and references, diagnostics), tree-sitter highlighting, VS Code-style snippets, find and replace, git blame, command palette, several terminals |
@@ -147,6 +148,7 @@ npm run dev -- C:/path/to/project
 | `npm run build` | Release build |
 | `npm run test:native` | Native app checks |
 | `cargo test --release --workspace` | Tests for every crate |
+| `cargo build --release -p pado-cli` | Build the command-line verdict engine `pado-cli.exe` |
 | `installer\build.ps1 -Exe <pado-native.exe>` | Build the MSI (needs WiX v5) |
 
 `npm run` builds into `%LOCALAPPDATA%\pado-native-target` to stay clear of long paths. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development rules.
