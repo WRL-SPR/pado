@@ -24,6 +24,17 @@ impl Step {
     pub const ALL: [Step; 8] = [Self::Language, Self::Theme, Self::Keymap, Self::Import, Self::Agents, Self::Context, Self::Completion, Self::Done];
 }
 
+/// The keys the keys step shows, by what they do. Each is bound (a test in `main` checks).
+pub const KEYS: [(&str, &[&str]); 7] = [
+    ("onboarding.keys.find", &["Ctrl", "P"]),
+    ("onboarding.keys.palette", &["Ctrl", "Shift", "P"]),
+    ("onboarding.keys.agent", &["Ctrl", "L"]),
+    ("onboarding.keys.board", &["Ctrl", "Shift", "L"]),
+    ("onboarding.keys.longer", &["Alt", "\\"]),
+    ("onboarding.keys.terminal", &["Ctrl", "`"]),
+    ("onboarding.keys.settings", &["Ctrl", ","]),
+];
+
 /// Where the guide is and what it has found so far.
 #[derive(Clone, Debug, Default)]
 pub struct Onboarding {

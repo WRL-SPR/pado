@@ -177,6 +177,9 @@ pub struct Row {
     pub depth: usize,
     pub folder: bool,
     pub open: bool,
+    /// Not an entry but the line after a folder's last shown one, when it holds more than
+    /// [`FOLDER_SHOWN`]: how many it leaves out. Its path is the folder's.
+    pub left_out: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +196,8 @@ pub struct Tree {
     open: HashSet<PathBuf>,
     /// What each opened folder held when it was last read.
     read: HashMap<PathBuf, Vec<Entry>>,
+    /// How many entries of a folder that was read were left out, for the folders with too many.
+    left_out: HashMap<PathBuf, usize>,
     changes: HashMap<String, Change>,
 }
 
@@ -210,7 +215,8 @@ fn compact(mut entry: Entry) -> Entry {
     entry
 }
 
-fn list(dir: &Path) -> Vec<Entry> {
+/// What `dir` holds, as the tree shows it, and how many entries were left out past [`FOLDER_SHOWN`].
+fn list(dir: &Path) -> (Vec<Entry>, usize) {
     let mut entries: Vec<Entry> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -224,15 +230,26 @@ fn list(dir: &Path) -> Vec<Entry> {
         .collect();
     // Folders first, then by name whatever its case.
     entries.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    let left_out = entries.len().saturating_sub(FOLDER_SHOWN);
     entries.truncate(FOLDER_SHOWN);
-    entries
+    (entries, left_out)
 }
 
 impl Tree {
     pub fn new(root: &Path) -> Tree {
         let mut tree = Tree { root: root.to_path_buf(), ..Default::default() };
-        tree.read.insert(tree.root.clone(), list(root));
+        tree.read_folder(root.to_path_buf());
         tree
+    }
+
+    fn read_folder(&mut self, dir: PathBuf) {
+        let (entries, left_out) = list(&dir);
+        if left_out > 0 {
+            self.left_out.insert(dir.clone(), left_out);
+        } else {
+            self.left_out.remove(&dir);
+        }
+        self.read.insert(dir, entries);
     }
 
     pub fn root(&self) -> &Path {
@@ -243,7 +260,7 @@ impl Tree {
     /// on disk since shows the next time it is opened.
     pub fn toggle(&mut self, folder: &Path) {
         if !self.open.remove(folder) {
-            self.read.insert(folder.to_path_buf(), list(folder));
+            self.read_folder(folder.to_path_buf());
             self.open.insert(folder.to_path_buf());
         }
     }
@@ -252,9 +269,9 @@ impl Tree {
     pub fn refresh(&mut self) {
         let showing: Vec<PathBuf> = self.read.keys().filter(|d| **d == self.root || self.open.contains(*d)).cloned().collect();
         self.read.retain(|d, _| showing.contains(d));
+        self.left_out.retain(|d, _| showing.contains(d));
         for dir in showing {
-            let entries = list(&dir);
-            self.read.insert(dir, entries);
+            self.read_folder(dir);
         }
     }
 
@@ -271,9 +288,12 @@ impl Tree {
         }
     }
 
-    /// What git says has changed, from [`git_changes`]; shown on the rows from now on.
-    pub fn set_changes(&mut self, changes: HashMap<String, Change>) {
+    /// What git says has changed, from [`git_changes`]; shown on the rows from now on. Whether
+    /// that is not what it said before (a commit, a new file, a file put back).
+    pub fn set_changes(&mut self, changes: HashMap<String, Change>) -> bool {
+        let moved = self.changes != changes;
         self.changes = changes;
+        moved
     }
 
     fn change_of(&self, entry: &Entry) -> Option<Change> {
@@ -299,10 +319,13 @@ impl Tree {
     fn walk(&self, dir: &Path, depth: usize, out: &mut Vec<Row>) {
         for e in self.read.get(dir).into_iter().flatten() {
             let open = e.folder && self.open.contains(&e.path);
-            out.push(Row { path: e.path.clone(), name: e.name.clone(), change: self.change_of(e), depth, folder: e.folder, open });
+            out.push(Row { path: e.path.clone(), name: e.name.clone(), change: self.change_of(e), depth, folder: e.folder, open, left_out: 0 });
             if open {
                 self.walk(&e.path, depth + 1, out);
             }
+        }
+        if let Some(&left_out) = self.left_out.get(dir) {
+            out.push(Row { path: dir.to_path_buf(), name: String::new(), change: None, depth, folder: false, open: false, left_out });
         }
     }
 }
@@ -420,6 +443,33 @@ mod tests {
             show(&tree),
             ["lib/one/two <Added>", "  x.rs <Added>", "src <Modified>", "  main/java/app <Modified>", "    Main.java <Modified>", "    Util.java", "  test <Modified>", "top.rs <Conflict>"]
         );
+        // The same again is no news; a commit that leaves nothing changed is.
+        assert!(!tree.set_changes(parse_status(&root, status)));
+        assert!(tree.set_changes(HashMap::new()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_with_too_many_entries_says_how_many_it_leaves_out() {
+        let root = std::env::temp_dir().join(format!("pado-tree-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("big")).unwrap();
+        for i in 0..FOLDER_SHOWN + 5 {
+            std::fs::write(root.join("big").join(format!("f{i}")), "").unwrap();
+        }
+        std::fs::write(root.join("top.rs"), "").unwrap();
+        let mut tree = Tree::new(&root);
+        // A folder that fits has no such line.
+        assert!(tree.rows().iter().all(|r| r.left_out == 0));
+        tree.toggle(&root.join("big"));
+        let rows = tree.rows();
+        assert_eq!(rows.len(), 2 + FOLDER_SHOWN + 1);
+        let more = &rows[1 + FOLDER_SHOWN];
+        assert_eq!((more.left_out, more.depth, more.path.clone()), (5, 1, root.join("big")));
+        assert_eq!(rows.last().unwrap().name, "top.rs");
+        // Closed again, the line goes with the folder's entries.
+        tree.toggle(&root.join("big"));
+        assert!(tree.rows().iter().all(|r| r.left_out == 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

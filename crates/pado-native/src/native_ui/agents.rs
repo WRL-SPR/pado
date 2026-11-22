@@ -499,12 +499,7 @@ impl Editor {
             .child(div().flex().items_center().gap(px(6.))
                 .child(ui::secondary("native-agent-add", i18n::t("agents.agent_add.btn")).tooltip(ui::tip(i18n::t("agents.agent_add.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     if let Some(w) = this.workspace.as_mut() {
-                        w.input = Some(ai::Prompt::default());
-                        w.typing = true;
-                        (w.naming_skill, w.fetching_skill, w.packing, w.naming_profile, w.searching_skill, w.searching_mcp, w.adding_market) = (false, false, false, false, false, false, false);
-                        w.flow_input = None;
-                        w.adding_agent = true;
-                        w.error.clear();
+                        w.start_adding_agent();
                     }
                     window.focus(&this.native_input_focus);
                     cx.notify();
@@ -677,18 +672,7 @@ impl Editor {
             }))
             .child(div().flex().flex_wrap().gap(px(6.)).child(ui::secondary("native-mcp-add", i18n::t("agents.mcp.add.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 if let Some(w) = this.workspace.as_mut() {
-                    w.input = Some(ai::Prompt::default());
-                    w.mcp_needs.clear();
-                    w.typing = true; w.adding_agent = false;
-                    w.naming_skill = false;
-                    w.fetching_skill = false;
-                    w.packing = false;
-                    w.naming_profile = false;
-                    w.searching_skill = false;
-                    w.searching_mcp = false;
-                    w.adding_market = false;
-                    w.flow_input = None;
-                    w.error.clear();
+                    w.start_adding_mcp();
                 }
                 window.focus(&this.native_input_focus);
                 cx.notify();

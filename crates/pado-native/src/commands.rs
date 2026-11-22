@@ -57,6 +57,8 @@ commands! {
     "palette.toggle_sidebar" => ToggleSidebar,
     "palette.toggle_terminal" => ToggleTerminal,
     "palette.focus_agent" => FocusAgent,
+    "palette.board" => ToggleBoard,
+    "palette.review" => ToggleReview,
     "palette.model_picker" => ToggleModelPicker,
     "palette.settings" => OpenSettings,
     "palette.quit" => Quit,

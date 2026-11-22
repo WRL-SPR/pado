@@ -57,7 +57,7 @@ actions!(
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
         WordLeft, WordRight, SelectWordLeft, SelectWordRight, DeleteWordLeft, DeleteWordRight, ToggleComment, CommandPalette,
-        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane,
+        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane, ToggleBoard, ToggleReview,
     ]
 );
 
@@ -789,7 +789,14 @@ impl Editor {
                         // A file made or removed outside the window (by an agent, a terminal) shows
                         // up with the same look that asks git: the open folders are read again.
                         tree.refresh();
-                        tree.set_changes(changes);
+                        // What git says moved (a commit outside, a file put back): a review on
+                        // screen reads the folder again rather than show what is already gone.
+                        if tree.set_changes(changes)
+                            && let Some(w) = self.workspace.as_mut()
+                            && w.open && w.view == workspace::View::Review
+                        {
+                            w.request_review();
+                        }
                     }
                     self.changes = None;
                     self.follow_disk(cx);
@@ -2394,16 +2401,24 @@ impl Editor {
             if !w.open || w.view != workspace::View::Tasks {
                 w.open = true;
                 w.view = workspace::View::Tasks;
-                w.picking = true;
+                w.set_picking(true);
             } else {
-                w.picking = !w.picking;
-            }
-            if w.picking {
-                w.typing = false;
+                let on = !w.picking;
+                w.set_picking(on);
             }
             window.focus(&self.native_input_focus);
         }
         cx.notify();
+    }
+    /// Ctrl+Shift+L: the work board, as its rail button opens it.
+    fn toggle_board(&mut self, _: &ToggleBoard, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        self.toggle_view(workspace::View::Board, window, cx);
+    }
+    /// The review of what changed, as its rail button opens it (from the palette).
+    fn toggle_review(&mut self, _: &ToggleReview, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        self.toggle_view(workspace::View::Review, window, cx);
     }
     /// Ctrl+,: toggle the native settings panel.
     fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -3191,6 +3206,17 @@ impl Render for Editor {
                     .children(tree_actions[..tree_shown].iter().map(|&(id, label, tip)| ui::ghost(id, label).tooltip(ui::tip(tip)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.tree_action(id, window, cx)))))
                     .when(tree_shown < tree_actions.len(), |v| v.child(ui::ghost("tree-more", "⋯").when(self.tree_more, |v| v.bg(c(p.raised))).tooltip(ui::tip(i18n::t("editor.tree.more.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.tree_more = !this.tree_more; cx.notify(); })))))
                 .child(div().id("tree-rows").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(6.)).pb(px(8.)).children(rows.into_iter().map(|row| {
+                    // A folder with more than the tree shows says so, and where the rest are found.
+                    if row.left_out > 0 {
+                        return div().id(SharedString::from(format!("tree-more:{}", row.path.display())))
+                            .h(px(26.)).pl(px(2. + 12. * row.depth as f32 + 19.)).pr(px(8.)).flex().items_center()
+                            .rounded(px(ui::ITEM_RADIUS)).text_size(px(11.5)).text_color(c(p.fg3))
+                            .hover(move |style| style.bg(c(p.hover)).text_color(c(p.fg2)))
+                            .cursor(CursorStyle::PointingHand)
+                            .tooltip(ui::tip_owned(i18n::tr!("editor.tree.left_out.tip", limit = pado_editor::workspace::FOLDER_SHOWN)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.quick_open(&QuickOpen, window, cx)))
+                            .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(i18n::tr!("editor.tree.left_out", n = row.left_out)));
+                    }
                     let (path, folder, shown) = (row.path.clone(), row.folder, is_current(&row.path));
                     let display_name = if self.structure_view && folder {
                         match row.name.as_str() { "src" => i18n::t("editor.tree.src"), "tests" | "test" | "__tests__" => i18n::t("editor.tree.tests"), "public" | "assets" | "res" => i18n::t("editor.tree.resources"), "build" | "dist" | "target" => i18n::t("editor.tree.build"), _ => &row.name }.to_string()
@@ -3442,6 +3468,8 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::one_cursor))
                     .on_action(cx.listener(Self::open_settings))
+                    .on_action(cx.listener(Self::toggle_board))
+                    .on_action(cx.listener(Self::toggle_review))
                     .on_action(cx.listener(Self::next_tab))
                     .on_action(cx.listener(Self::prev_tab))
                     .on_action(cx.listener(Self::close_active))
@@ -3547,6 +3575,130 @@ impl Focusable for Editor {
     }
 }
 
+/// Every key the window answers, and where (the context): the onboarding card and the palette
+/// show keys from here.
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("backspace", Backspace, Some("NativePrompt")),
+        KeyBinding::new("delete", Delete, Some("NativePrompt")),
+        KeyBinding::new("enter", Enter, Some("NativePrompt")),
+        KeyBinding::new("shift-enter", Newline, Some("NativePrompt")),
+        KeyBinding::new("left", Left, Some("NativePrompt")),
+        KeyBinding::new("right", Right, Some("NativePrompt")),
+        KeyBinding::new("up", Up, Some("NativePrompt")),
+        KeyBinding::new("down", Down, Some("NativePrompt")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("NativePrompt")),
+        KeyBinding::new("ctrl-c", Copy, Some("NativePrompt")),
+        KeyBinding::new("ctrl-v", Paste, Some("NativePrompt")),
+        KeyBinding::new("escape", OneCursor, Some("NativePrompt")),
+        KeyBinding::new("enter", Enter, Some("Onboarding")),
+        KeyBinding::new("escape", OneCursor, Some("Onboarding")),
+        KeyBinding::new("backspace", Backspace, Some("Editor")),
+        KeyBinding::new("delete", Delete, Some("Editor")),
+        KeyBinding::new("enter", Enter, Some("Editor")),
+        KeyBinding::new("shift-enter", Newline, Some("Editor")),
+        KeyBinding::new("tab", Tab, Some("Editor")),
+        KeyBinding::new("shift-tab", SnippetBack, Some("Editor")),
+        KeyBinding::new("left", Left, Some("Editor")),
+        KeyBinding::new("right", Right, Some("Editor")),
+        KeyBinding::new("up", Up, Some("Editor")),
+        KeyBinding::new("down", Down, Some("Editor")),
+        KeyBinding::new("shift-left", SelectLeft, Some("Editor")),
+        KeyBinding::new("shift-right", SelectRight, Some("Editor")),
+        KeyBinding::new("shift-up", SelectUp, Some("Editor")),
+        KeyBinding::new("shift-down", SelectDown, Some("Editor")),
+        KeyBinding::new("pageup", PageUp, Some("Editor")),
+        KeyBinding::new("pagedown", PageDown, Some("Editor")),
+        KeyBinding::new("home", Home, Some("Editor")),
+        KeyBinding::new("end", End, Some("Editor")),
+        KeyBinding::new("shift-home", SelectHome, Some("Editor")),
+        KeyBinding::new("shift-end", SelectEnd, Some("Editor")),
+        KeyBinding::new("ctrl-home", DocStart, Some("Editor")),
+        KeyBinding::new("ctrl-end", DocEnd, Some("Editor")),
+        KeyBinding::new("ctrl-shift-home", SelectDocStart, Some("Editor")),
+        KeyBinding::new("ctrl-shift-end", SelectDocEnd, Some("Editor")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
+        KeyBinding::new("ctrl-c", Copy, Some("Editor")),
+        KeyBinding::new("ctrl-x", Cut, Some("Editor")),
+        KeyBinding::new("ctrl-v", Paste, Some("Editor")),
+        KeyBinding::new("f12", GoToDefinition, Some("Editor")),
+        KeyBinding::new("shift-f12", FindReferences, Some("Editor")),
+        KeyBinding::new("f1", Describe, Some("Editor")),
+        KeyBinding::new("alt-left", GoBack, Some("Editor")),
+        KeyBinding::new("alt-up", MoveLineUp, Some("Editor")),
+        KeyBinding::new("alt-down", MoveLineDown, Some("Editor")),
+        KeyBinding::new("shift-alt-down", CopyLineDown, Some("Editor")),
+        KeyBinding::new("ctrl-shift-k", DeleteLine, Some("Editor")),
+        KeyBinding::new("ctrl-alt-up", CursorAbove, Some("Editor")),
+        KeyBinding::new("ctrl-alt-down", CursorBelow, Some("Editor")),
+        KeyBinding::new("ctrl-d", SelectNext, Some("Editor")),
+        KeyBinding::new("escape", OneCursor, Some("Editor")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Editor")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
+        KeyBinding::new("ctrl-pagedown", NextTab, Some("Editor")),
+        KeyBinding::new("ctrl-pageup", PrevTab, Some("Editor")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("Editor")),
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some("Editor")),
+        KeyBinding::new("ctrl-z", Undo, Some("Editor")),
+        KeyBinding::new("ctrl-y", Redo, Some("Editor")),
+        KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
+        KeyBinding::new("ctrl-s", Save, Some("Editor")),
+        KeyBinding::new("ctrl-o", Open, Some("Editor")),
+        KeyBinding::new("ctrl-shift-\\", GoToBracket, Some("Editor")),
+        KeyBinding::new("ctrl-alt-n", NewFile, Some("Editor")),
+        KeyBinding::new("f2", RenameFile, Some("Editor")),
+        KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
+        KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Editor")),
+        KeyBinding::new("ctrl-right", AcceptWord, Some("Editor")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Editor")),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, Some("Editor")),
+        // In the code Ctrl+/ comments lines, as other editors do; anywhere else (the box that
+        // asks the agent, the panels) it still opens the model sheet, and Ctrl+Alt+/ opens it
+        // from the code too.
+        KeyBinding::new("ctrl-/", ToggleComment, Some("Editor")),
+        KeyBinding::new("ctrl-shift-[", Fold, Some("Editor")),
+        KeyBinding::new("ctrl-shift-]", Unfold, Some("Editor")),
+        KeyBinding::new("ctrl-\\", SplitEditor, Some("Editor")),
+        KeyBinding::new("ctrl-1", FocusLeftPane, Some("Editor")),
+        KeyBinding::new("ctrl-2", FocusRightPane, Some("Editor")),
+        KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
+        KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
+        KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-p", QuickOpen, None),
+        KeyBinding::new("ctrl-f", FindText, None),
+        KeyBinding::new("ctrl-shift-f", FindFolder, None),
+        KeyBinding::new("ctrl-h", ReplaceText, None),
+        KeyBinding::new("alt-c", ToggleCase, Some("Finder")),
+        KeyBinding::new("alt-w", ToggleWord, Some("Finder")),
+        KeyBinding::new("alt-r", ToggleRegex, Some("Finder")),
+        KeyBinding::new("tab", Tab, Some("Finder")),
+        KeyBinding::new("f3", FindNext, Some("Editor")),
+        KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
+        KeyBinding::new("ctrl-l", FocusAgent, None),
+        KeyBinding::new("ctrl-/", ToggleModelPicker, None),
+        KeyBinding::new("ctrl-alt-/", ToggleModelPicker, None),
+        KeyBinding::new("ctrl-shift-p", CommandPalette, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-l", ToggleBoard, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("up", Up, Some("Finder")),
+        KeyBinding::new("down", Down, Some("Finder")),
+        KeyBinding::new("enter", Enter, Some("Finder")),
+        KeyBinding::new("escape", OneCursor, Some("Finder")),
+        KeyBinding::new("backspace", Backspace, Some("Finder")),
+        KeyBinding::new("delete", Delete, Some("Finder")),
+        KeyBinding::new("left", Left, Some("Finder")),
+        KeyBinding::new("right", Right, Some("Finder")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Finder")),
+        KeyBinding::new("ctrl-v", Paste, Some("Finder")),
+    ]
+}
+
 fn main() {
     if cli::dispatch() { return; }
     // The language first, so even a workspace that fails to open says why in it.
@@ -3556,124 +3708,7 @@ fn main() {
     Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {
         // Without the fonts the screens fall back to the system's; nothing else depends on them.
         let _ = cx.text_system().add_fonts(ui::fonts());
-        cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, Some("NativePrompt")),
-            KeyBinding::new("delete", Delete, Some("NativePrompt")),
-            KeyBinding::new("enter", Enter, Some("NativePrompt")),
-            KeyBinding::new("shift-enter", Newline, Some("NativePrompt")),
-            KeyBinding::new("left", Left, Some("NativePrompt")),
-            KeyBinding::new("right", Right, Some("NativePrompt")),
-            KeyBinding::new("up", Up, Some("NativePrompt")),
-            KeyBinding::new("down", Down, Some("NativePrompt")),
-            KeyBinding::new("ctrl-a", SelectAll, Some("NativePrompt")),
-            KeyBinding::new("ctrl-c", Copy, Some("NativePrompt")),
-            KeyBinding::new("ctrl-v", Paste, Some("NativePrompt")),
-            KeyBinding::new("escape", OneCursor, Some("NativePrompt")),
-            KeyBinding::new("enter", Enter, Some("Onboarding")),
-            KeyBinding::new("escape", OneCursor, Some("Onboarding")),
-            KeyBinding::new("backspace", Backspace, Some("Editor")),
-            KeyBinding::new("delete", Delete, Some("Editor")),
-            KeyBinding::new("enter", Enter, Some("Editor")),
-            KeyBinding::new("shift-enter", Newline, Some("Editor")),
-            KeyBinding::new("tab", Tab, Some("Editor")),
-            KeyBinding::new("shift-tab", SnippetBack, Some("Editor")),
-            KeyBinding::new("left", Left, Some("Editor")),
-            KeyBinding::new("right", Right, Some("Editor")),
-            KeyBinding::new("up", Up, Some("Editor")),
-            KeyBinding::new("down", Down, Some("Editor")),
-            KeyBinding::new("shift-left", SelectLeft, Some("Editor")),
-            KeyBinding::new("shift-right", SelectRight, Some("Editor")),
-            KeyBinding::new("shift-up", SelectUp, Some("Editor")),
-            KeyBinding::new("shift-down", SelectDown, Some("Editor")),
-            KeyBinding::new("pageup", PageUp, Some("Editor")),
-            KeyBinding::new("pagedown", PageDown, Some("Editor")),
-            KeyBinding::new("home", Home, Some("Editor")),
-            KeyBinding::new("end", End, Some("Editor")),
-            KeyBinding::new("shift-home", SelectHome, Some("Editor")),
-            KeyBinding::new("shift-end", SelectEnd, Some("Editor")),
-            KeyBinding::new("ctrl-home", DocStart, Some("Editor")),
-            KeyBinding::new("ctrl-end", DocEnd, Some("Editor")),
-            KeyBinding::new("ctrl-shift-home", SelectDocStart, Some("Editor")),
-            KeyBinding::new("ctrl-shift-end", SelectDocEnd, Some("Editor")),
-            KeyBinding::new("ctrl-a", SelectAll, Some("Editor")),
-            KeyBinding::new("ctrl-c", Copy, Some("Editor")),
-            KeyBinding::new("ctrl-x", Cut, Some("Editor")),
-            KeyBinding::new("ctrl-v", Paste, Some("Editor")),
-            KeyBinding::new("f12", GoToDefinition, Some("Editor")),
-            KeyBinding::new("shift-f12", FindReferences, Some("Editor")),
-            KeyBinding::new("f1", Describe, Some("Editor")),
-            KeyBinding::new("alt-left", GoBack, Some("Editor")),
-            KeyBinding::new("alt-up", MoveLineUp, Some("Editor")),
-            KeyBinding::new("alt-down", MoveLineDown, Some("Editor")),
-            KeyBinding::new("shift-alt-down", CopyLineDown, Some("Editor")),
-            KeyBinding::new("ctrl-shift-k", DeleteLine, Some("Editor")),
-            KeyBinding::new("ctrl-alt-up", CursorAbove, Some("Editor")),
-            KeyBinding::new("ctrl-alt-down", CursorBelow, Some("Editor")),
-            KeyBinding::new("ctrl-d", SelectNext, Some("Editor")),
-            KeyBinding::new("escape", OneCursor, Some("Editor")),
-            KeyBinding::new("ctrl-tab", NextTab, Some("Editor")),
-            KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Editor")),
-            KeyBinding::new("ctrl-pagedown", NextTab, Some("Editor")),
-            KeyBinding::new("ctrl-pageup", PrevTab, Some("Editor")),
-            KeyBinding::new("ctrl-w", CloseTab, Some("Editor")),
-            KeyBinding::new("ctrl-b", ToggleSidebar, Some("Editor")),
-            KeyBinding::new("ctrl-z", Undo, Some("Editor")),
-            KeyBinding::new("ctrl-y", Redo, Some("Editor")),
-            KeyBinding::new("ctrl-shift-z", Redo, Some("Editor")),
-            KeyBinding::new("ctrl-s", Save, Some("Editor")),
-            KeyBinding::new("ctrl-o", Open, Some("Editor")),
-            KeyBinding::new("ctrl-shift-\\", GoToBracket, Some("Editor")),
-            KeyBinding::new("ctrl-alt-n", NewFile, Some("Editor")),
-            KeyBinding::new("f2", RenameFile, Some("Editor")),
-            KeyBinding::new("ctrl-k", InlineEdit, Some("Editor")),
-            KeyBinding::new("ctrl-alt-space", RequestCompletion, Some("Editor")),
-            KeyBinding::new("ctrl-space", ShowCompletions, Some("Editor")),
-            KeyBinding::new("ctrl-right", AcceptWord, Some("Editor")),
-            KeyBinding::new("ctrl-left", WordLeft, Some("Editor")),
-            KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Editor")),
-            KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Editor")),
-            KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some("Editor")),
-            KeyBinding::new("ctrl-delete", DeleteWordRight, Some("Editor")),
-            // In the code Ctrl+/ comments lines, as other editors do; anywhere else (the box that
-            // asks the agent, the panels) it still opens the model sheet, and Ctrl+Alt+/ opens it
-            // from the code too.
-            KeyBinding::new("ctrl-/", ToggleComment, Some("Editor")),
-            KeyBinding::new("ctrl-shift-[", Fold, Some("Editor")),
-            KeyBinding::new("ctrl-shift-]", Unfold, Some("Editor")),
-            KeyBinding::new("ctrl-\\", SplitEditor, Some("Editor")),
-            KeyBinding::new("ctrl-1", FocusLeftPane, Some("Editor")),
-            KeyBinding::new("ctrl-2", FocusRightPane, Some("Editor")),
-            KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
-            KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
-            KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),
-            KeyBinding::new("ctrl-q", Quit, None),
-            KeyBinding::new("ctrl-p", QuickOpen, None),
-            KeyBinding::new("ctrl-f", FindText, None),
-            KeyBinding::new("ctrl-shift-f", FindFolder, None),
-            KeyBinding::new("ctrl-h", ReplaceText, None),
-            KeyBinding::new("alt-c", ToggleCase, Some("Finder")),
-            KeyBinding::new("alt-w", ToggleWord, Some("Finder")),
-            KeyBinding::new("alt-r", ToggleRegex, Some("Finder")),
-            KeyBinding::new("tab", Tab, Some("Finder")),
-            KeyBinding::new("f3", FindNext, Some("Editor")),
-            KeyBinding::new("shift-f3", FindPrevious, Some("Editor")),
-            KeyBinding::new("ctrl-l", FocusAgent, None),
-            KeyBinding::new("ctrl-/", ToggleModelPicker, None),
-            KeyBinding::new("ctrl-alt-/", ToggleModelPicker, None),
-            KeyBinding::new("ctrl-shift-p", CommandPalette, None),
-            KeyBinding::new("ctrl-,", OpenSettings, None),
-            KeyBinding::new("ctrl-`", ToggleTerminal, None),
-            KeyBinding::new("up", Up, Some("Finder")),
-            KeyBinding::new("down", Down, Some("Finder")),
-            KeyBinding::new("enter", Enter, Some("Finder")),
-            KeyBinding::new("escape", OneCursor, Some("Finder")),
-            KeyBinding::new("backspace", Backspace, Some("Finder")),
-            KeyBinding::new("delete", Delete, Some("Finder")),
-            KeyBinding::new("left", Left, Some("Finder")),
-            KeyBinding::new("right", Right, Some("Finder")),
-            KeyBinding::new("ctrl-a", SelectAll, Some("Finder")),
-            KeyBinding::new("ctrl-v", Paste, Some("Finder")),
-        ]);
+        cx.bind_keys(key_bindings());
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -3724,4 +3759,22 @@ fn main() {
             })
             .unwrap();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Action;
+
+    #[core::prelude::v1::test]
+    fn every_key_the_first_run_guide_shows_is_bound() {
+        let bound: Vec<String> = key_bindings().iter().map(|b| commands::shown_keys(b.keystrokes())).collect();
+        for (what, keys) in workspace::onboarding::KEYS {
+            assert!(bound.contains(&keys.join("+")), "{what}: {} is shown but not bound", keys.join("+"));
+        }
+        // The board's keys open the board, wherever the focus is.
+        let board = key_bindings().into_iter().find(|b| commands::shown_keys(b.keystrokes()) == "Ctrl+Shift+L").unwrap();
+        assert_eq!(board.action().name(), ToggleBoard.name());
+        assert!(board.predicate().is_none());
+    }
 }

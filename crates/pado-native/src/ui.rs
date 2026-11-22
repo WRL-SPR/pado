@@ -413,9 +413,13 @@ pub fn provider_icon(kind: &str, size: f32, color: u32) -> AnyElement {
     if let Some(name) = svg_name {
         return icon(name, size, color).into_any_element();
     }
-    let first = kind.trim_start_matches("custom-").chars().take(1).collect::<String>().to_uppercase();
-    let letter = if first.is_empty() { "•".to_string() } else { first };
+    let letter = initial(&crate::acp::label(kind));
     div().w(px(size)).h(px(size)).flex_none().flex().items_center().justify_center().text_color(c(color)).font_weight(FontWeight::BOLD).text_size(px(size * 0.72)).child(letter).into_any_element()
+}
+/// The letter an agent of the user's own is drawn with: the first of the name they gave it, so
+/// two such agents look apart (their ids, `custom-1`, `custom-2`, would both give "1").
+fn initial(name: &str) -> String {
+    name.trim().trim_start_matches("custom-").chars().find(|c| c.is_alphanumeric()).map_or("•".to_string(), |c| c.to_uppercase().collect())
 }
 /// An agent's badge: its monochrome provider mark on the panel's raised surface, falling back
 /// to an initial letter for custom ACP agents.
@@ -622,6 +626,12 @@ fn pressed_answer(pressed: i32, buttons: usize) -> Option<usize> {
     (pressed < 0).then(|| (-pressed - 1) as usize).filter(|&n| n < buttons)
 }
 
+/// Esc closes the dialog, and it opens over Pado's window rather than in the middle of the screen,
+/// which on a wide screen can be far from where the user is looking.
+#[cfg(windows)]
+const DIALOG_FLAGS: windows_sys::Win32::UI::Controls::TASKDIALOG_FLAGS =
+    windows_sys::Win32::UI::Controls::TDF_ALLOW_DIALOG_CANCELLATION | windows_sys::Win32::UI::Controls::TDF_POSITION_RELATIVE_TO_WINDOW;
+
 #[cfg(windows)]
 fn task_dialog(hwnd: isize, level: PromptLevel, title: &str, message: &str, detail: Option<&str>, answers: &[String]) -> Option<usize> {
     use windows_sys::Win32::UI::Controls::*;
@@ -633,7 +643,7 @@ fn task_dialog(hwnd: isize, level: PromptLevel, title: &str, message: &str, deta
     let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
     config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
     config.hwndParent = hwnd as _;
-    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    config.dwFlags = DIALOG_FLAGS;
     config.pszWindowTitle = title.as_ptr();
     config.Anonymous1.pszMainIcon = match level {
         PromptLevel::Info => TD_INFORMATION_ICON,
@@ -677,6 +687,18 @@ mod tests {
         assert_eq!((pressed_answer(-1, 2), pressed_answer(-2, 2)), (Some(0), Some(1)));
         // Esc or the close box (IDCANCEL), and a number no button has.
         assert_eq!((pressed_answer(2, 2), pressed_answer(-3, 2), pressed_answer(0, 2)), (None, None, None));
+    }
+    #[cfg(windows)]
+    #[core::prelude::v1::test]
+    fn a_dialog_opens_over_the_window_and_esc_closes_it() {
+        use windows_sys::Win32::UI::Controls::*;
+        assert_ne!(DIALOG_FLAGS & TDF_POSITION_RELATIVE_TO_WINDOW, 0);
+        assert_ne!(DIALOG_FLAGS & TDF_ALLOW_DIALOG_CANCELLATION, 0);
+    }
+    #[core::prelude::v1::test]
+    fn an_agent_of_ones_own_is_drawn_with_the_first_letter_of_its_name() {
+        assert_eq!((initial("Hermes"), initial("pi"), initial(" 하늘")), ("H".to_string(), "P".to_string(), "하".to_string()));
+        assert_eq!((initial("custom-1"), initial(""), initial("--")), ("1".to_string(), "•".to_string(), "•".to_string()));
     }
     #[core::prelude::v1::test]
     fn buttons_that_do_not_fit_leave_room_for_more() {

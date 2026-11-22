@@ -134,10 +134,13 @@ impl Editor {
             .when(!rest.is_empty(), |v| v.child(div().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(rest)))
             .when(other_advised, |v| v.child(ui::dot(p.accent)))
             .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 12., p.fg3))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                // As Ctrl+/ does: the sheet takes the arrows and Enter, wherever the focus was.
                 if let Some(w) = this.workspace.as_mut() {
-                    w.picking = !w.picking;
+                    let on = !w.picking;
+                    w.set_picking(on);
                 }
+                window.focus(&this.native_input_focus);
                 cx.stop_propagation();
                 cx.notify();
             }))
