@@ -1,12 +1,15 @@
 # Pado에 기여하기
 
-고마워요! 이슈와 풀 리퀘스트 모두 환영해요.
+> English: [below](#english).
+
+고마워요! 이슈와 풀 리퀘스트 모두 환영해요. 한국어와 영어 모두 괜찮아요. 참여하는 모든 곳에서 [행동 강령](CODE_OF_CONDUCT.md)을 지켜 주세요.
 
 ## 시작하기 전에
 
 - 버그와 기능 제안은 [이슈 템플릿](https://github.com/WRL-SPR/pado/issues/new/choose)으로 올려 주세요. 버그라면 Pado 버전, Windows 버전, 재현 단계, 충돌 보고서(있으면)를 붙여 주세요.
 - **보안 문제는 공개 이슈에 올리지 말고** [SECURITY.md](SECURITY.md)를 따라 비공개로 알려 주세요.
 - 큰 변경은 먼저 이슈에서 방향을 맞춰요. 진행 방향은 [ROADMAP.md](ROADMAP.md)에 있어요.
+- 풀 리퀘스트를 열면 [템플릿](.github/pull_request_template.md)의 확인 항목을 채워 주세요. 화면이 바뀌면 전·후 스크린샷을 붙여요.
 - 다른 제품(Zed, Cursor, VS Code 등)은 아이디어만 참고해요. GPL·AGPL이 아니더라도 다른 프로젝트의 코드를 옮겨 오려면 라이선스와 출처를 먼저 이슈에 적어 주세요.
 
 ## 서명 (DCO)
@@ -78,3 +81,15 @@ Pado는 Windows가 먼저예요. 크레이트마다 `rust-toolchain.toml`이 Win
   ```
 
   이렇게 하면 `Cargo.lock`에 덧댄 기록이 남아요. 검사가 끝나면 루트에서 `git checkout -- Cargo.lock`으로 되돌려 주세요. 시험 실행 파일은 시스템 라이브러리가 없으면 링크되지 않아요. 창과 키 입력은 Windows에서 확인해요.
+
+---
+
+## English
+
+Thanks for helping! Issues and pull requests are welcome, in Korean or English. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+- **Before you start:** file bugs and ideas with the [issue templates](https://github.com/WRL-SPR/pado/issues/new/choose). Report security issues privately as described in [SECURITY.md](SECURITY.md). Discuss large changes in an issue first; see [ROADMAP.md](ROADMAP.md). Pado borrows ideas from other editors, never their code: if you want to bring in code from another project, name its license and source in an issue first.
+- **Sign-off (DCO):** every commit needs a [Developer Certificate of Origin](https://developercertificate.org/) sign-off: `git commit -s`.
+- **Build and test (Windows):** Windows 10/11, Rust `stable-x86_64-pc-windows-msvc` with the MSVC build tools, Git, Node.js 20+. Run `npm run dev -- C:/path/to/project`, `npm run test:native`, and `cargo +stable-x86_64-pc-windows-msvc test --release --workspace` (set `CARGO_TARGET_DIR` to a short path). CI runs the same on Windows.
+- **Rules:** leave no new warnings. Put UI text in both `crates/pado-native/assets/i18n/ko.json` and `en.json` under the same key. Every connection Pado opens goes through `pado_core::net` and must be blocked in offline mode; no telemetry, no Pado server. Anything new written to disk gets a size limit. After changing dependencies, regenerate [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with `node scripts/third-party-notices.mjs`. Update [docs/features.md](docs/features.md) and the `[Unreleased]` part of [CHANGELOG.md](CHANGELOG.md) with user-facing changes.
+- **Pull requests:** fill in the [template](.github/pull_request_template.md); add before/after screenshots for UI changes.

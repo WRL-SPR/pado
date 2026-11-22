@@ -2,6 +2,8 @@
 
 Pado의 버전별 변경 기록이에요. 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 [유의적 버전(SemVer 2.0.0)](https://semver.org/lang/ko/)을 따라요. 릴리스할 때 이 파일의 해당 버전 절이 자동 업데이트의 변경 요약이 돼요([docs/updates.md](docs/updates.md)).
 
+## [Unreleased]
+
 ## [1.0.0-rc.1] - 2026-11-20
 
 첫 공개 사전 릴리스예요. 화면까지 Rust(GPUI)로 만든 네이티브 앱 하나로 옮겼고, 설치 파일(MSI)과 서명된 자동 업데이트, 오프라인 모드, 한국어·영어 화면을 갖췄어요. 멀티버퍼 검토, 로컬 우선 탭 자동완성, 언어 서버 자동완성 목록과 스니펫, 세션 복구가 새로 들어왔어요. 아직 코드 서명이 없어서 설치할 때 SmartScreen 경고가 뜰 수 있어요.
@@ -75,6 +77,7 @@ Pado의 버전별 변경 기록이에요. 형식은 [Keep a Changelog](https://k
 - 한글 입력기 조합, 실제 마우스 조작, DPI 125%·150% 화면, 작업 관리자로 끝낸 뒤 살아남는 터미널 재접속은 사람이 직접 확인하는 중이에요([docs/native-editor.md](docs/native-editor.md)의 체크리스트).
 - 오프라인 모드에서도 Claude Code·Codex 같은 에이전트 프로그램 자체의 연결은 Pado가 막을 수 없어요. 시작할 때 알려 줘요.
 - JetBrains·Vim 단축키는 아직 없어요.
+- 확장 실행, 디버거, 원격 개발(SSH·WSL·컨테이너)은 없어요.
 
 [Unreleased]: https://github.com/WRL-SPR/pado/compare/v1.0.0-rc.1...HEAD
 [1.0.0-rc.1]: https://github.com/WRL-SPR/pado/releases/tag/v1.0.0-rc.1
