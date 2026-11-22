@@ -1,51 +1,47 @@
-//! The first-run guide: language, theme, keys, settings from another editor, agents, the recent
-//! context, tab completion, then a start. Shown until `pado.setup.done` is true, and again from
-//! the settings at any time. Each step keeps its choice in `settings.json` as it is made; leaving
+//! The first-run guide, three cards: how Pado looks (language and theme), the agent to work
+//! with, then a start: the sample to try a first turn on, or a folder of one's own. The rest
+//! (keys, another editor's settings, the recent context, tab completion) is in the settings,
+//! which the last card points to. Shown until `pado.setup.done` is true, and again from the
+//! settings at any time. Each card keeps its choice in `settings.json` as it is made; leaving
 //! with Esc keeps only that the guide was seen, so a choice not made stays as it was.
 use super::*;
 use crate::workspace::settings::{DEFAULT_AGENT_KEY, KEYMAP_KEY};
-use pado_core::import::Source;
 use serde_json::Map;
 
 /// The steps, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    Language,
-    Theme,
-    Keymap,
-    Import,
+    Look,
     Agents,
-    Context,
-    Completion,
-    Done,
+    Start,
 }
 
 impl Step {
-    pub const ALL: [Step; 8] = [Self::Language, Self::Theme, Self::Keymap, Self::Import, Self::Agents, Self::Context, Self::Completion, Self::Done];
+    pub const ALL: [Step; 3] = [Self::Look, Self::Agents, Self::Start];
 }
 
-/// The keys the keys step shows, by what they do. Each is bound (a test in `main` checks).
-pub const KEYS: [(&str, &[&str]); 7] = [
+/// The keys the last card and the sample's last tip show, by what they do. Each is bound (a test
+/// in `main` checks).
+pub const KEYS: [(&str, &[&str]); 4] = [
     ("onboarding.keys.find", &["Ctrl", "P"]),
-    ("onboarding.keys.palette", &["Ctrl", "Shift", "P"]),
     ("onboarding.keys.agent", &["Ctrl", "L"]),
+    ("onboarding.keys.palette", &["Ctrl", "Shift", "P"]),
     ("onboarding.keys.board", &["Ctrl", "Shift", "L"]),
-    ("onboarding.keys.longer", &["Alt", "\\"]),
-    ("onboarding.keys.terminal", &["Ctrl", "`"]),
-    ("onboarding.keys.settings", &["Ctrl", ","]),
 ];
 
-/// Where the guide is and what it has found so far.
+/// The settings the guide leaves for later, by their place in the settings (`settings_meta`
+/// ids), with what the last card calls them.
+pub const LATER: [(&str, &str); 4] = [
+    ("keymap", "onboarding.later.keys"),
+    ("editor_import", "onboarding.later.import"),
+    ("recent_context", "onboarding.later.context"),
+    ("completion_chain", "onboarding.later.completion"),
+];
+
+/// Where the guide is.
 #[derive(Clone, Debug, Default)]
 pub struct Onboarding {
     pub at: usize,
-    /// The editors found on this computer; looked for when the step is first shown.
-    pub sources: Option<Vec<Source>>,
-    pub picked: Option<usize>,
-    /// What the last import did: how many settings it took, or why it couldn't.
-    pub imported: Option<Result<usize, String>>,
-    /// The recent-context choice on screen; the current setting until the user picks.
-    pub recent: Option<bool>,
 }
 
 impl Onboarding {
@@ -86,12 +82,17 @@ pub fn import_into(data: &Path, settings: &Map<String, Value>) -> Result<usize, 
 }
 
 /// Keeps the end of the guide. Gone through to the end, what is on screen becomes the setting
-/// where none was made yet (language, theme, keys, agent; `recent` when the step was passed).
-/// Skipped, only that it was seen.
-pub fn finish(data: &Path, through: bool, agent: &str, recent: Option<bool>) -> Result<(), String> {
+/// where none was made yet (language, theme, keys, agent). Skipped, only that it was seen. On a
+/// new install the recent context starts off: it sends what the user did lately to the agent's
+/// company, which nobody should find on without having turned it on. An install that went
+/// through the guide before keeps what it had.
+pub fn finish(data: &Path, through: bool, agent: &str) -> Result<(), String> {
+    let unset = |key: &str| crate::theme::setting(data, key).is_none();
     let mut values: Vec<(&str, Value)> = vec![("pado.setup.done", Value::Bool(true))];
+    if !crate::theme::setup_done(data) && unset(tasks::RECENT_CONTEXT_KEY) {
+        values.push((tasks::RECENT_CONTEXT_KEY, json!(false)));
+    }
     if through {
-        let unset = |key: &str| crate::theme::setting(data, key).is_none();
         if unset("pado.ui.language") {
             values.push(("pado.ui.language", json!(crate::i18n::choice().name())));
         }
@@ -105,10 +106,13 @@ pub fn finish(data: &Path, through: bool, agent: &str, recent: Option<bool>) -> 
             values.push((DEFAULT_AGENT_KEY, json!(agent)));
         }
     }
-    if let Some(on) = recent {
-        values.push((tasks::RECENT_CONTEXT_KEY, json!(on)));
-    }
     crate::theme::put_settings(data, &values)
+}
+
+/// Whether the recent context is on, as kept; when it was never chosen, on only for an install
+/// that finished the guide before it started off (they have had it on all along).
+pub fn recent_context(data: &Path) -> bool {
+    crate::theme::setting(data, tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or_else(|| crate::theme::setup_done(data))
 }
 
 /// How to get an agent that is not installed, for the user to copy: Pado runs nothing.
@@ -121,19 +125,25 @@ pub fn install_command(id: &str) -> Option<&'static str> {
     }
 }
 
-impl Workspace {
-    /// Opens the guide at its first step, with the current settings chosen.
-    pub fn open_onboarding(&mut self) {
-        self.onboarding = Some(Onboarding { recent: Some(self.recent_context), ..Default::default() });
+/// How to sign in to an agent, for the user to copy into a terminal. Pado can't tell whether an
+/// installed agent is signed in until it is asked something, so this is shown for each one.
+pub fn login_command(id: &str) -> Option<&'static str> {
+    match id {
+        "claude" => Some("claude auth login"),
+        "codex" => Some("codex login"),
+        "opencode" => Some("opencode auth login"),
+        "antigravity" => Some("agy"),
+        _ => None,
     }
-    /// Moves one step on (or back), looking for what the next step needs the first time it shows.
-    /// Passing the context step keeps the choice on screen.
+}
+
+impl Workspace {
+    /// Opens the guide at its first card.
+    pub fn open_onboarding(&mut self) {
+        self.onboarding = Some(Onboarding::default());
+    }
+    /// Moves one card on (or back).
     pub fn onboarding_step(&mut self, forward: bool) {
-        let Some(ob) = self.onboarding.as_mut() else { return };
-        if forward && ob.step() == Step::Context {
-            let on = ob.recent.unwrap_or(self.recent_context);
-            self.set_recent_context(on);
-        }
         let Some(ob) = self.onboarding.as_mut() else { return };
         if forward {
             if ob.last() {
@@ -143,30 +153,41 @@ impl Workspace {
         } else {
             ob.at = ob.at.saturating_sub(1);
         }
-        match ob.step() {
-            Step::Import if ob.sources.is_none() => {
-                ob.sources = Some(pado_core::import::app_data().map(|dir| pado_core::import::find(&dir)).unwrap_or_default());
-                ob.picked = ob.sources.as_ref().and_then(|list| list.iter().position(|s| !s.unsupported && !pado_core::import::editor_settings(&s.settings).is_empty()));
-            }
-            Step::Agents => self.installed = installed_agents(),
-            Step::Completion if crate::ai::detect::found().is_none() && !crate::ai::detect::looking() => crate::ai::detect::start(),
-            _ => {}
+        if ob.step() == Step::Agents {
+            self.look_for_agents();
         }
     }
-    /// Brings the picked editor's settings over.
-    pub fn onboarding_import(&mut self) {
-        let Some(ob) = self.onboarding.as_mut() else { return };
-        let Some(source) = ob.picked.and_then(|i| ob.sources.as_ref()?.get(i)) else { return };
-        ob.imported = Some(import_into(&self.host.data, &source.settings));
+    /// Looks for the agents again, after one was installed or signed in to in a terminal. When
+    /// the chosen one isn't ready and another is, that one is chosen.
+    pub fn look_for_agents(&mut self) {
+        self.installed = installed_agents();
+        if !self.installed.iter().any(|(id, ready)| *id == self.agent && *ready) {
+            if let Some((id, _)) = self.installed.iter().find(|(_, ready)| *ready).cloned() {
+                self.choose_agent(&id);
+            }
+        }
     }
     /// Closes the guide; `through` when it was gone through to the end rather than skipped.
     pub fn close_onboarding(&mut self, through: bool) {
-        let Some(ob) = self.onboarding.take() else { return };
-        // The context choice counts only when its step was passed.
-        let recent = (through || ob.at > Step::ALL.iter().position(|s| *s == Step::Context).unwrap_or(0)).then_some(self.recent_context);
-        if let Err(error) = finish(&self.host.data, through, &self.agent, recent) {
+        if self.onboarding.take().is_none() {
+            return;
+        }
+        if let Err(error) = finish(&self.host.data, through, &self.agent) {
             self.error = error;
         }
+        self.recent_context = recent_context(&self.host.data);
+    }
+    /// Looks for other editors' settings on this computer (Settings → Editor).
+    pub fn find_editor_settings(&mut self) {
+        let found = pado_core::import::app_data().map(|dir| pado_core::import::find(&dir)).unwrap_or_default();
+        self.editor_import = Some((found, None));
+    }
+    /// Brings the settings of the editor found at `at` over.
+    pub fn import_editor_settings(&mut self, at: usize) {
+        let data = self.host.data.clone();
+        let Some((found, done)) = self.editor_import.as_mut() else { return };
+        let Some(source) = found.get(at) else { return };
+        *done = Some((at, import_into(&data, &source.settings)));
     }
     /// Shows a part of the settings, leaving a search.
     pub fn show_settings(&mut self, index: u8) {
@@ -196,7 +217,7 @@ mod tests {
     fn going_through_keeps_every_choice_and_reopening_starts_again() {
         let data = folder("through");
         assert!(!crate::theme::setup_done(&data));
-        finish(&data, true, "claude", Some(false)).unwrap();
+        finish(&data, true, "claude").unwrap();
         assert!(crate::theme::setup_done(&data));
         for key in ["pado.ui.language", "workbench.colorTheme", KEYMAP_KEY, DEFAULT_AGENT_KEY, tasks::RECENT_CONTEXT_KEY] {
             assert!(crate::theme::setting(&data, key).is_some(), "{key} was not kept");
@@ -204,14 +225,12 @@ mod tests {
         assert_eq!(crate::theme::setting(&data, KEYMAP_KEY), Some(json!("vscode")));
         // Gone through again with other choices already made: those stay.
         crate::theme::put_setting(&data, DEFAULT_AGENT_KEY, json!("codex")).unwrap();
-        finish(&data, true, "claude", None).unwrap();
+        finish(&data, true, "claude").unwrap();
         assert_eq!(crate::theme::setting(&data, DEFAULT_AGENT_KEY), Some(json!("codex")));
-        assert_eq!(crate::theme::setting(&data, tasks::RECENT_CONTEXT_KEY), Some(json!(false)));
-        // Opened again from the settings: from the first step.
-        let ob = Onboarding::default();
-        assert_eq!(ob.step(), Step::Language);
-        assert_eq!(Onboarding { at: 7, ..Default::default() }.step(), Step::Done);
-        assert!(Onboarding { at: 7, ..Default::default() }.last());
+        // Opened again from the settings: from the first card; three in all.
+        assert_eq!(Onboarding::default().step(), Step::Look);
+        assert_eq!(Onboarding { at: 2 }.step(), Step::Start);
+        assert!(Onboarding { at: 2 }.last() && !Onboarding { at: 1 }.last());
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -219,11 +238,33 @@ mod tests {
     fn skipping_keeps_only_that_the_guide_was_seen() {
         let data = folder("skip");
         crate::theme::put_setting(&data, tasks::RECENT_CONTEXT_KEY, json!(true)).unwrap();
-        finish(&data, false, "claude", None).unwrap();
+        finish(&data, false, "claude").unwrap();
         assert!(crate::theme::setup_done(&data));
         assert_eq!(crate::theme::setting(&data, tasks::RECENT_CONTEXT_KEY), Some(json!(true)));
         assert!(crate::theme::setting(&data, KEYMAP_KEY).is_none() && crate::theme::setting(&data, DEFAULT_AGENT_KEY).is_none());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_recent_context_starts_off_on_a_new_install_only() {
+        // A new install, skipped or gone through: off, and kept so.
+        let fresh = folder("recent-new");
+        assert!(!recent_context(&fresh));
+        finish(&fresh, false, "").unwrap();
+        assert_eq!(crate::theme::setting(&fresh, tasks::RECENT_CONTEXT_KEY), Some(json!(false)));
+        assert!(!recent_context(&fresh));
+        // An install that finished the guide before, never having chosen: on, as it was, and
+        // going through the guide again does not change that.
+        let old = folder("recent-old");
+        crate::theme::put_setting(&old, "pado.setup.done", json!(true)).unwrap();
+        assert!(recent_context(&old));
+        finish(&old, true, "codex").unwrap();
+        assert!(crate::theme::setting(&old, tasks::RECENT_CONTEXT_KEY).is_none() && recent_context(&old));
+        // What the user chose is kept either way.
+        crate::theme::put_setting(&old, tasks::RECENT_CONTEXT_KEY, json!(false)).unwrap();
+        assert!(!recent_context(&old));
+        let _ = std::fs::remove_dir_all(&fresh);
+        let _ = std::fs::remove_dir_all(&old);
     }
 
     #[test]
@@ -246,8 +287,17 @@ mod tests {
     }
 
     #[test]
-    fn install_commands_are_offered_for_the_agents_pado_knows() {
+    fn install_and_sign_in_commands_are_offered_for_the_agents_pado_knows() {
         assert!(install_command("claude").is_some() && install_command("codex").is_some());
         assert!(install_command("someone-else").is_none());
+        assert_eq!((login_command("codex"), login_command("claude")), (Some("codex login"), Some("claude auth login")));
+        assert!(login_command("custom-1").is_none());
+    }
+
+    #[test]
+    fn what_the_guide_leaves_for_later_is_in_the_settings() {
+        for (id, _) in LATER {
+            assert!(crate::settings_meta::SETTINGS.iter().any(|m| m.id == id), "{id} is not a setting");
+        }
     }
 }

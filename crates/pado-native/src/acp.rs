@@ -48,8 +48,13 @@ pub fn named(word: &str) -> Option<String> {
     CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, label, _)| id == word || label.to_lowercase() == word.to_lowercase()).map(|(id, _, _)| id.clone())
 }
 
-/// What the agent is called on screen: the label the user gave a registered one, else its id.
+/// What the agent is called on screen: a built-in one by its product's name, a registered one by
+/// the label the user gave it, else its id.
 pub fn label(kind: &str) -> String {
+    // The built-in agents by their products' names, not their ids.
+    if let Some(name) = [("codex", "Codex"), ("claude", "Claude Code"), ("antigravity", "Antigravity"), ("opencode", "OpenCode")].iter().find(|(id, _)| *id == kind).map(|(_, name)| *name) {
+        return name.to_string();
+    }
     CUSTOM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(id, _, _)| id == kind).map(|(_, label, _)| label.clone()).unwrap_or_else(|| kind.to_string())
 }
 
@@ -360,6 +365,12 @@ pub fn step(run: &mut Run, msg: &Value) -> Vec<Step> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_built_in_agents_are_called_by_their_names() {
+        assert_eq!((label("codex"), label("claude"), label("opencode")), ("Codex".to_string(), "Claude Code".to_string(), "OpenCode".to_string()));
+        assert_eq!(label("someone"), "someone");
+    }
+
     fn sent(steps: &[Step]) -> Value {
         steps.iter().find_map(|s| match s {
             Step::Send(line) => serde_json::from_str(line).ok(),
@@ -529,7 +540,7 @@ mod tests {
         assert_eq!(program("custom-1"), None);
         set_custom(vec![("custom-1".into(), "My agent".into(), "\"C:\\tools\\my agent.exe\" acp --quiet".into())]);
         assert_eq!(program("custom-1"), Some(("C:\\tools\\my agent.exe".to_string(), vec!["acp".to_string(), "--quiet".to_string()])));
-        assert_eq!((label("custom-1"), label("antigravity"), custom_ids()), ("My agent".to_string(), "antigravity".to_string(), vec!["custom-1".to_string()]));
+        assert_eq!((label("custom-1"), label("antigravity"), custom_ids()), ("My agent".to_string(), "Antigravity".to_string(), vec!["custom-1".to_string()]));
         // Typed by its label or its id; a built-in one by its id.
         assert_eq!((named("my AGENT"), named("custom-1"), named("opencode"), named("nobody")), (Some("custom-1".to_string()), Some("custom-1".to_string()), Some("opencode".to_string()), None));
         assert_eq!(program("opencode"), Some(("opencode".to_string(), vec!["acp".to_string()])));

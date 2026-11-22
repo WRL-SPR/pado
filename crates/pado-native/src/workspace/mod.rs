@@ -26,6 +26,7 @@ pub(crate) mod settings;
 mod supervise;
 pub(crate) mod onboarding;
 pub(crate) mod imports;
+pub(crate) mod tour;
 mod tasks;
 pub(crate) mod updater;
 
@@ -599,6 +600,13 @@ pub struct Workspace {
     profiles_loading: bool,
     pub profiles: Vec<pado_core::profiles::Profile>,
     pub writable: bool,
+    /// The folder `writable` was turned on for by Pado (the sample); opening another turns it off.
+    pub writable_for: Option<PathBuf>,
+    /// The five-minute sample's tips, while it is being tried (`tour`).
+    pub tour: Option<tour::Tour>,
+    /// Other editors' settings found on this computer, and what the last import of one did
+    /// (which, and how many settings it took). Looked for only when asked (Settings → Editor).
+    pub editor_import: Option<(Vec<pado_core::import::Source>, Option<(usize, Result<usize, String>)>)>,
     pub tasks: Vec<Value>,
     pub selected: Option<String>,
     pub busy: HashMap<String, String>,
@@ -620,6 +628,9 @@ pub struct Workspace {
     pub revert_armed: Option<String>,
     /// The last thing put back: (task, path or "" for the whole turn, the folder as it was just before).
     pub revert_undo: Option<(String, String, String)>,
+    /// The turn's files are being committed (`commit_turn`), and what the last commit said.
+    pub committing: bool,
+    pub turn_note: String,
     pub installed: Vec<(String, bool)>,
     pub loading: bool,
     pub host: Arc<NativeHost>,
@@ -1034,6 +1045,11 @@ impl Workspace {
             profiles_loading: false,
             profiles: vec![],
             writable: false,
+            writable_for: None,
+            committing: false,
+            turn_note: String::new(),
+            tour: None,
+            editor_import: None,
             tasks: vec![],
             selected: None,
             busy: HashMap::new(),
@@ -1196,7 +1212,7 @@ impl Workspace {
             terminals_closing: vec![],
             update: updater::Updater::default(),
         };
-        this.recent_context = crate::theme::setting(&this.host.data, tasks::RECENT_CONTEXT_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
+        this.recent_context = onboarding::recent_context(&this.host.data);
         if !crate::theme::setup_done(&this.host.data) {
             this.open_onboarding();
         }
@@ -1244,6 +1260,11 @@ impl Workspace {
         let root_text = root.to_string_lossy().to_string();
         places::trust(&*self.host, &root_text)?;
         places::open(&*self.host, &self.places, root_text.clone())?;
+        // Edits Pado allowed for the sample's folder alone stop at its edge.
+        if self.writable_for.as_ref().is_some_and(|only| *only != root) {
+            self.writable = false;
+            self.writable_for = None;
+        }
         self.root = Some(root);
         self.planning = None;
         self.plan_problems.clear();

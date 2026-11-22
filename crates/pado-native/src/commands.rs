@@ -59,6 +59,7 @@ commands! {
     "palette.focus_agent" => FocusAgent,
     "palette.board" => ToggleBoard,
     "palette.review" => ToggleReview,
+    "palette.sample" => StartSample,
     "palette.model_picker" => ToggleModelPicker,
     "palette.settings" => OpenSettings,
     "palette.quit" => Quit,

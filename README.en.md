@@ -70,7 +70,7 @@ Pado is at **`1.0.0-rc.1` (release candidate)** and is built by one person. Befo
 
 1. Install an agent CLI and sign in, for example `claude auth login` or `codex login`.
 2. Open your project in Pado: `pado C:\path\to\project`, or right-click a folder in Explorer → **Open with Pado**.
-3. In the first-run guide, pick the language, theme, default agent and tab-completion provider (you can change them later in Settings).
+3. The first-run guide has three cards: language and theme, your agent, and a start. New to Pado? Press **Try the 5-minute sample** to go from handing off a task to reviewing it once. A step-by-step tutorial is in [docs/tutorial.md](docs/tutorial.md) (in Korean).
 4. Create a task and type what you want done. The permission button in the prompt picks read-only or allowed to edit; choose a **separate copy** (worktree) or **run together (compare)** if you like.
 5. When the turn ends, start from the report's "look here first", then accept or revert each hunk in **Review in multibuffer**.
 
