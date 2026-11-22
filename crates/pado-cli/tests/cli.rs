@@ -46,6 +46,25 @@ fn help_says_how_to_use_it_and_what_the_exit_codes_mean() {
 }
 
 #[test]
+fn check_fails_a_test_switched_off_and_names_the_rule_and_the_line() {
+    let (dir, data) = repo("skip");
+    let folder = dir.to_str().unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    let test = "import unittest\n\nclass A(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1 + 1, 2)\n";
+    std::fs::write(dir.join("tests/test_a.py"), test).unwrap();
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "--no-verify", "-m", "test"]);
+    std::fs::write(dir.join("tests/test_a.py"), test.replace("    def test_a", "    @unittest.skip(\"later\")\n    def test_a")).unwrap();
+    let out = pado(&["check", folder, "--json", "--no-test"], &data);
+    let report = json(&out);
+    let found = &report["findings"][0];
+    assert_eq!((out.status.code(), report["verdict"].as_str(), found["rule"].as_str(), found["level"].as_str()), (Some(4), Some("fail"), Some("test-skip-added"), Some("danger")), "{report}");
+    assert!(found["text"].as_str().unwrap().contains("test_a.py:4 `@unittest.skip(\"later\")`"), "{found}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
 fn check_passes_a_plain_change_and_fails_a_secret() {
     let (dir, data) = repo("secret");
     let folder = dir.to_str().unwrap();

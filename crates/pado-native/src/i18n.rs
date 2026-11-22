@@ -563,6 +563,20 @@ mod tests {
             }
         }
 
+        // The check's rules for weakened tests and wide deletes.
+        let file = |path: &str, before: Option<&str>, after: Option<&str>| pado_board::check::Changed { path: path.into(), before: before.map(String::from), after: after.map(String::from) };
+        let checked = "def test_a():\n    assert f() == 1\n";
+        let found = pado_board::check::risk_signals(&[
+            file("tests/test_a.py", Some(checked), Some("@pytest.mark.skip\ndef test_a():\n    assert True\n")),
+            file("tests/test_b.py", Some(checked), None),
+            file("src/cli.py", None, Some("shutil.rmtree(Path.home())\n")),
+        ]);
+        assert_eq!(found.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), ["test-skip-added", "test-assert-weakened", "test-file-removed", "wide-delete"]);
+        for f in found {
+            let english = core(&f.text);
+            assert!(!korean(&english), "{} → {english}", f.text);
+        }
+
         let notice = pado_core::filenotify::preamble(&[pado_core::filenotify::Notice { path: "src/a.rs".into(), by: "t".into(), lines: vec![(3, 5)] }]);
         let english = core_lines(&notice);
         assert!(!korean(&english), "{english}");
