@@ -4,6 +4,10 @@ Pado의 버전별 변경 기록이에요. 형식은 [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### 추가
+
+- **pado-cli**: 창 없이 판정하는 별도 실행 파일 `pado-cli.exe`. `check`는 AI 없이 git 변경(`--diff A...B` 포함)의 위험 신호·영향 범위·테스트를, `run --agent claude|codex`는 에이전트 한 차례와 그 변경을 판정해요. 요약·JSON(`pado.report/1`)·NDJSON 출력과 판정별 종료 코드(0·1·2·3·4·5·6)를 둬요. `run`은 기본으로 지정한 폴더를 직접 고치고(`--copy`, `--read-only` 있음), 권한 요청은 모두 거절해 보고서에 남겨요. 앱과 데이터 폴더(확인한 테스트 명령, 오프라인 모드)를 함께 써요([docs/pado-cli.md](docs/pado-cli.md)).
+
 ### 보안
 
 공개 전 세 번째 점검에서 찾은 것을 고쳤어요([docs/security-review-2026-11.md](docs/security-review-2026-11.md)의 3차 점검).
