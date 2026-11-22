@@ -50,6 +50,8 @@ Pado의 버전별 변경 기록이에요. 형식은 [Keep a Changelog](https://k
 - 설정은 `settings.json` 하나에 둬요. 예전 버전이 `state.json`에 둔 설정은 처음 한 번 옮겨요.
 - 큰 저장소에서 가벼워졌어요. 해도 색인은 필요할 때만 만들고 크기를 512MiB로 묶어, linux 커널 전체를 열어도 창 메모리가 2.5GB 넘게 오르던 것이 100MB 안팎이고 쓰는 곳 찾기가 16초에서 0.1초 안으로 줄었어요. 폴더 글 찾기도 여러 스레드로 읽어요.
 - 모든 크레이트가 한 Cargo workspace와 한 버전을 써요.
+- 라이선스가 MIT예요(개발 중에는 GPL-3.0-or-later였어요). Pado 이름과 로고는 [브랜드 정책](brand/README.md)을 따라요. 서드파티 고지에는 앱에 들어간 폰트와 아이콘의 라이선스 전문도 있어요.
+- 에이전트 표시는 회사 로고 대신 글자 표식이에요(Claude `Cl`, Codex `Cx`, Antigravity `Ag`, OpenCode `Oc`).
 
 ### 없앰
 

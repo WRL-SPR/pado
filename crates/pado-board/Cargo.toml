@@ -3,7 +3,7 @@ name = "pado-board"
 version.workspace = true
 description = "Pado's work board, flow and comparison scoring as plain rules: no window, no files, no processes"
 authors = ["The Pado authors"]
-license = "GPL-3.0-or-later"
+license = "MIT"
 edition = "2024"
 
 [dependencies]

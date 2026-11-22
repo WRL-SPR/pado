@@ -3,7 +3,7 @@ name = "pado-index"
 version.workspace = true
 description = "Pado's own code index: symbols, similar code and recent edits, kept in memory and fast enough to ask on every keystroke"
 authors = ["The Pado authors"]
-license = "GPL-3.0-or-later"
+license = "MIT"
 edition = "2024"
 
 [dependencies]

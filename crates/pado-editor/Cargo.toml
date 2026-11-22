@@ -3,7 +3,7 @@ name = "pado-editor"
 version.workspace = true
 description = "Pado's editor without a window: the text, its edits and undo, and how its code is coloured"
 authors = ["The Pado authors"]
-license = "GPL-3.0-or-later"
+license = "MIT"
 edition = "2024"
 
 [dependencies]

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/WRL-SPR/pado/actions/workflows/ci.yml"><img src="https://github.com/WRL-SPR/pado/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/WRL-SPR/pado/releases"><img src="https://img.shields.io/github/v/release/WRL-SPR/pado?include_prereleases&label=release&color=e68a5b" alt="최신 릴리스"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-526b77" alt="GPL-3.0-or-later"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-526b77" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/UI-Rust%20%2B%20GPUI-875f50" alt="Rust와 GPUI">
   <a href="README.en.md"><img src="https://img.shields.io/badge/Lang-English-1f6feb" alt="English"></a>
@@ -175,4 +175,4 @@ npm run dev -- C:/path/to/project
 
 ## 라이선스
 
-앱 본체는 [GPL-3.0-or-later](LICENSE)로 배포해요. 기본 테마는 [MIT](crates/pado-native/assets/themes/LICENSE), Pado 이름과 로고는 별도의 [브랜드 정책](brand/README.md)을 따라요. 사용한 오픈소스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에서 확인할 수 있어요.
+[MIT 라이선스](LICENSE)로 배포해요. 단, Pado 이름과 로고는 라이선스에 들어가지 않고 별도의 [브랜드 정책](brand/README.md)을 따라요. 함께 들어간 오픈소스와 그 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있어요.

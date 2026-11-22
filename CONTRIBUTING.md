@@ -24,11 +24,8 @@ git commit -s -m "고친 내용"
 
 ## 라이선스
 
-- 앱 본체에 낸 기여는 GPL-3.0-or-later로 배포돼요.
-- `crates/pado-native/assets/themes/`처럼 MIT 표시가 있는 폴더에 낸 기여는 MIT로 배포돼요.
+- 기여는 저장소의 [MIT 라이선스](LICENSE)로 배포돼요.
 - `brand/`(이름과 로고)는 기여를 받지 않아요.
-
-나중에 이중 라이선스가 필요해지면 CLA(기여자 라이선스 동의)를 추가로 받을 수 있어요. 그 전에 미리 알릴게요.
 
 ## 빌드와 시험 (Windows)
 
@@ -54,7 +51,7 @@ cargo +stable-x86_64-pc-windows-msvc test --release --workspace --no-fail-fast
 - **화면 글:** 쉬운 말로 써요. 화면에 보이는 글은 코드에 직접 쓰지 않고 `crates/pado-native/assets/i18n/ko.json`(원본)과 `en.json`에 같은 키로 함께 더해요. 테스트가 두 파일의 키와 자리 표시(`{name}`)가 맞는지 확인해요.
 - **네트워크:** Pado가 여는 연결은 모두 `pado_core::net`의 관문을 먼저 거쳐요. 오프라인 모드에서 막히는지 테스트해 주세요. 텔레메트리나 Pado 자체 서버는 더하지 않아요.
 - **저장:** 새로 디스크에 쌓는 것마다 한도와, 넘었을 때 무엇을 버리는지를 함께 정해요([ROADMAP.md](ROADMAP.md)의 "커지지 않는 저장").
-- **의존성:** GPL-3.0과 함께 쓸 수 있는 라이선스(MIT, Apache-2.0, BSD 등)만 써요. 바꾼 뒤 `node scripts/third-party-notices.mjs`로 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 다시 만들어요.
+- **의존성:** 허용적 라이선스(MIT, Apache-2.0, BSD, ISC, Zlib 등)만 써요. GPL·LGPL·AGPL·MPL 같은 카피레프트는 쓰지 않아요. 바꾼 뒤 `node scripts/third-party-notices.mjs`로 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 다시 만들어요.
 - **문서:** 기능을 더하거나 바꾸면 [docs/features.md](docs/features.md)와 [CHANGELOG.md](CHANGELOG.md)의 `[Unreleased]`를 함께 고쳐요. 실제 창에서 확인한 것과 못 한 것은 [docs/native-editor.md](docs/native-editor.md)에 적어요.
 
 ## 릴리스 (관리자)
@@ -89,7 +86,8 @@ Pado는 Windows가 먼저예요. 크레이트마다 `rust-toolchain.toml`이 Win
 Thanks for helping! Issues and pull requests are welcome, in Korean or English. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 - **Before you start:** file bugs and ideas with the [issue templates](https://github.com/WRL-SPR/pado/issues/new/choose). Report security issues privately as described in [SECURITY.md](SECURITY.md). Discuss large changes in an issue first; see [ROADMAP.md](ROADMAP.md). Pado borrows ideas from other editors, never their code: if you want to bring in code from another project, name its license and source in an issue first.
+- **License:** contributions are released under the repository's [MIT License](LICENSE); `brand/` (name and logo) takes no contributions.
 - **Sign-off (DCO):** every commit needs a [Developer Certificate of Origin](https://developercertificate.org/) sign-off: `git commit -s`.
 - **Build and test (Windows):** Windows 10/11, Rust `stable-x86_64-pc-windows-msvc` with the MSVC build tools, Git, Node.js 20+. Run `npm run dev -- C:/path/to/project`, `npm run test:native`, and `cargo +stable-x86_64-pc-windows-msvc test --release --workspace` (set `CARGO_TARGET_DIR` to a short path). CI runs the same on Windows.
-- **Rules:** leave no new warnings. Put UI text in both `crates/pado-native/assets/i18n/ko.json` and `en.json` under the same key. Every connection Pado opens goes through `pado_core::net` and must be blocked in offline mode; no telemetry, no Pado server. Anything new written to disk gets a size limit. After changing dependencies, regenerate [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with `node scripts/third-party-notices.mjs`. Update [docs/features.md](docs/features.md) and the `[Unreleased]` part of [CHANGELOG.md](CHANGELOG.md) with user-facing changes.
+- **Rules:** leave no new warnings. Put UI text in both `crates/pado-native/assets/i18n/ko.json` and `en.json` under the same key. Every connection Pado opens goes through `pado_core::net` and must be blocked in offline mode; no telemetry, no Pado server. Anything new written to disk gets a size limit. Use permissively licensed dependencies only (MIT, Apache-2.0, BSD, ISC, Zlib); no copyleft. After changing dependencies, regenerate [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with `node scripts/third-party-notices.mjs`. Update [docs/features.md](docs/features.md) and the `[Unreleased]` part of [CHANGELOG.md](CHANGELOG.md) with user-facing changes.
 - **Pull requests:** fill in the [template](.github/pull_request_template.md); add before/after screenshots for UI changes.

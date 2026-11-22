@@ -14,4 +14,4 @@ cargo +stable-x86_64-pc-windows-msvc test --release -p pado-native
 
 AI는 기본으로 꺼져 있습니다. `PADO_FIM_URL`을 지정하면 로컬 llama.cpp 호환 자동완성을, `PADO_EDIT_URL`·`PADO_EDIT_MODEL`을 지정하면 지시문 편집을 사용합니다. 코드는 지정한 제공자에 보내지므로 로컬 처리만 원하면 로컬 주소만 설정하세요. 모델·서버를 자동으로 설치하거나 시작하지 않습니다.
 
-GPL-3.0-or-later. GPUI의 Apache-2.0 예제/API를 바탕으로 자체 작성한 셸이며 Zed의 GPL 편집기 구현을 사용하지 않습니다.
+MIT. GPUI의 Apache-2.0 예제/API를 바탕으로 자체 작성한 셸이며 Zed의 GPL 편집기 구현을 사용하지 않습니다.

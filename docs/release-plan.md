@@ -16,7 +16,7 @@
 
 | 순위 | 서비스 | 자격 조건 (한국 기준) | 비용 | 핵심 제약·특징 | 출처 URL |
 |---|---|---|---|---|---|
-| **1순위** | **SignPath Foundation** | **공개(public) 저장소 필수**, OSI 승인 오픈소스 라이선스(GPL-3.0-or-later 적합, 상용 듀얼라이선스 금지), 이미 서명 대상 형식(MSI)으로 릴리스된 빌드 존재, 투명한 Code Signing Policy 공개, GitHub MFA 필수 | **무료** | • 게시자명이 `SignPath Foundation`으로 표기됨<br>• GitHub Actions(`windows-latest`) 등 신뢰된 CI 빌드만 서명(로컬 빌드 서명 불가)<br>• 심사 기간: **약 1주일**(수동 심사) | • `https://signpath.org/open-source/`<br>• `https://signpath.io/docs/integrations/github-actions/` |
+| **1순위** | **SignPath Foundation** | **공개(public) 저장소 필수**, OSI 승인 오픈소스 라이선스(MIT 적합, 상용 듀얼라이선스 금지), 이미 서명 대상 형식(MSI)으로 릴리스된 빌드 존재, 투명한 Code Signing Policy 공개, GitHub MFA 필수 | **무료** | • 게시자명이 `SignPath Foundation`으로 표기됨<br>• GitHub Actions(`windows-latest`) 등 신뢰된 CI 빌드만 서명(로컬 빌드 서명 불가)<br>• 심사 기간: **약 1주일**(수동 심사) | • `https://signpath.org/open-source/`<br>• `https://signpath.io/docs/integrations/github-actions/` |
 | **2순위** | **Microsoft Azure Artifact Signing** (구 Trusted Signing) | **한국 법인·등록 단체(Organization)만** Public Trust 지원.<br>**한국 개인 개발자·개인사업자는 미지원**(미국·캐나다 개인만 허용) | Basic **$9.99/월** (월 5,000건 포함, 초과 $0.005/건)<br>+ 유료 Azure 구독 필수 | • 법인/단체가 없다면 한국 개인은 Public Trust 통과 불가 → 사실상 1순위(SignPath) 또는 3순위(IV/OV)로 이동<br>• Microsoft 자체 CA라 SmartScreen 즉시 신뢰도 유리 | • `https://learn.microsoft.com/en-us/azure/artifact-signing/`<br>• `https://azure.microsoft.com/en-us/pricing/details/artifact-signing/` |
 | **3순위** | **OV / IV 코드 서명 인증서** (SSL.com, Sectigo, DigiCert) | 법인(OV) 또는 개인(IV, SSL.com·Sectigo 등 지원) 신원 검증 | • SSL.com: **$129~$230/년** (+ eSigner 클라우드 HSM 구독)<br>• Sectigo: **$220~$350/년**<br>• DigiCert: **$439~$696/년** | • CA/B Forum 규정상 FIPS USB 토큰 또는 클라우드 HSM(eSigner·KeyLocker) 필수<br>• 최대 유효기간 458~460일(매년 갱신)<br>• 초기 SmartScreen 평판 누적 필요 | • `https://www.ssl.com/certificates/code-signing/`<br>• `https://www.digicert.com/signing/code-signing-certificates` |
 
@@ -36,7 +36,7 @@
 3. **첫 공개 프리릴리스 발행 (`v1.0.0-rc.1`, 미서명):**
    - SignPath는 "서명하려는 형식(MSI)으로 이미 공개된 릴리스"를 요구하므로 태그 `v1.0.0-rc.1`을 푸시해 CI가 GitHub Releases에 MSI를 올리게 함.
 4. **SignPath Foundation 신청:**
-   - `https://signpath.org/open-source/`에서 프로젝트 등록(저장소 URL, GPL-3.0-or-later, `docs/code-signing-policy.md` 링크, 커미터·승인자 목록 제출).
+   - `https://signpath.org/open-source/`에서 프로젝트 등록(저장소 URL, MIT, `docs/code-signing-policy.md` 링크, 커미터·승인자 목록 제출).
    - 약 1주일 심사 대기 및 메일 질의 응답.
 5. **승인 후 GitHub Secrets 등록:**
    - SignPath 포털에서 프로젝트·서명 정책 생성 후 `SIGNPATH_ORG_ID`, `SIGNPATH_API_TOKEN`, `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_SIGNING_POLICY_SLUG`를 GitHub Repository Secrets에 등록.
@@ -51,7 +51,7 @@
 
 ### 2.1 도구 선택 및 라이선스 검토
 - **선택: WiX Toolset v5 (`dotnet tool install --global wix --version 5.0.2`) + 직접 작성한 `installer/pado.wxs`.**
-  - **WiX v5 라이선스:** **MS-RL(Microsoft Reciprocal License)**, 순수 오픈소스이며 추가 유지비 없음. WiX로 생성한 MSI는 도구 소스의 파생물이 아니므로 Pado의 GPL-3.0-or-later 배포와 충돌하지 않는다.
+  - **WiX v5 라이선스:** **MS-RL(Microsoft Reciprocal License)**, 순수 오픈소스이며 추가 유지비 없음. WiX로 생성한 MSI는 도구 소스의 파생물이 아니므로 Pado의 MIT 배포와 충돌하지 않는다.
   - **WiX v6을 쓰지 않는 이유:** WiX v6+는 바이너리 사용에 **Open Source Maintenance Fee(OSMF)** EULA를 도입해 정책 변동·상업적 예외 해석 부담이 생긴다.
   - **`cargo-wix`를 쓰지 않는 이유:** 구형 WiX v3 기반이며, `windows-latest` CI에서 WiX v5 CLI(`wix build`)를 직접 호출하는 편이 더 단순하고 안정적이다.
 - 출처 URL: `https://wixtoolset.org/`, `https://docs.firegiant.com/wix/`
@@ -65,7 +65,7 @@
 
 따라서 MSI 설치 디렉터리(`%LOCALAPPDATA%\Programs\Pado\`)에는 **3개 파일만** 배치하면 된다:
 1. `pado.exe` — 릴리스 빌드된 `pado-native.exe`를 복사·개명. `crates/pado-native/build.rs`에서 `winres`(MIT) 또는 `embed-resource`(MIT)로 `assets/pado.ico`와 Windows 버전 정보(ProductName, FileVersion, Copyright) 내장.
-2. `LICENSE` — GPL-3.0-or-later 전문.
+2. `LICENSE` — MIT 전문.
 3. `THIRD_PARTY_NOTICES.md` — 폰트(OFL), 아이콘(ISC), 테마(MIT), 크레이트 라이선스 고지.
 
 ### 2.3 설치·연결·업그레이드·제거 사양 (`installer/pado.wxs`)

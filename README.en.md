@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/WRL-SPR/pado/actions/workflows/ci.yml"><img src="https://github.com/WRL-SPR/pado/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/WRL-SPR/pado/releases"><img src="https://img.shields.io/github/v/release/WRL-SPR/pado?include_prereleases&label=release&color=e68a5b" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-526b77" alt="GPL-3.0-or-later"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-526b77" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/UI-Rust%20%2B%20GPUI-875f50" alt="Rust and GPUI">
   <a href="README.md"><img src="https://img.shields.io/badge/Lang-한국어-1f6feb" alt="한국어"></a>
@@ -165,4 +165,4 @@ Bug reports, experience reports, docs and code are all welcome. Open an issue fr
 
 ## License
 
-The app is licensed under [GPL-3.0-or-later](LICENSE). The default themes are [MIT](crates/pado-native/assets/themes/LICENSE); the Pado name and logo follow a separate [brand policy](brand/README.md). Open-source software Pado uses is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Pado is licensed under the [MIT License](LICENSE). The Pado name and logo are not covered by it and follow a separate [brand policy](brand/README.md). The open-source software Pado ships with, and its licenses, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

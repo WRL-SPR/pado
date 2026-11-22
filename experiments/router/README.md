@@ -72,7 +72,7 @@ GPU 학습 시간은 각각 약 36.7초 / 33.3초 / 7.9초였다. 다운로드·
 | [FunctionGemma 270M](https://ai.google.dev/gemma/terms) | Gemma 약관·사용 제한 전달 의무 | 기본 탑재 조건을 단순하게 하기 위해 이번 실험에서 제외 |
 | [LFM2.5-1.2B](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct/blob/main/LICENSE) | 자체 약관·상업 이용 매출 조건 | 이번 실험에서 제외 |
 
-코드는 저장소의 GPL-3.0-or-later를 따른다. 베이스 모델은 Apache 2.0이며 파생 가중치 배포 시
+코드는 저장소의 MIT 라이선스를 따른다. 베이스 모델은 Apache 2.0이며 파생 가중치 배포 시
 라이선스·관련 고지·수정 표시를 유지해야 한다. `NOTICE`, `LICENSE-BASE`를 내보낸 모델에 포함했다.
 원본 인코더의 sentence-embedding 기능을 그대로 제공하는 모델이 아니라, 분류 헤드를 추가해 특화한 모델이다.
 
