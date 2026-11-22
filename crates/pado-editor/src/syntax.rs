@@ -4,9 +4,15 @@
 //!
 //! What gets which colour comes from the rules each grammar ships (its highlights query). They
 //! name things in a few dozen ways; [`Kind`] is the handful a theme has colours for.
-use pado_index::Lang;
+//!
+//! A file can hold pieces in another language: a Markdown code block, an HTML page's script, a
+//! Dockerfile's RUN line, the text of a Markdown paragraph. The grammar's injections query says
+//! which; each piece on screen is parsed with its own grammar and coloured over its file's colours.
+use pado_index::Grammar;
 use ropey::Rope;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 /// What a piece of code is, as far as its colour goes.
@@ -30,6 +36,20 @@ pub enum Kind {
 impl Kind {
     /// The kind a rule's name stands for; None for what is drawn as plain text (a variable).
     fn of(capture: &str) -> Option<Kind> {
+        // Documents name their parts (`text.title`, `markup.raw`) apart from code's.
+        if let Some(part) = capture.strip_prefix("text.").or_else(|| capture.strip_prefix("markup.")) {
+            return match part.split('.').next().unwrap_or(part) {
+                "title" | "heading" | "strong" => Some(Kind::Keyword),
+                "literal" | "raw" => Some(Kind::String),
+                "uri" | "link" => Some(Kind::Constant),
+                "reference" => Some(Kind::Function),
+                _ => None,
+            };
+        }
+        // A JSON key reads as a name, not as the string it is written as.
+        if capture == "string.special.key" {
+            return Some(Kind::Property);
+        }
         let head = capture.split('.').next().unwrap_or(capture);
         Some(match head {
             "keyword" | "include" | "repeat" | "conditional" | "exception" | "storageclass" | "tag" => Kind::Keyword,
@@ -43,6 +63,8 @@ impl Kind {
             "operator" => Kind::Operator,
             "punctuation" | "delimiter" => Kind::Punctuation,
             "attribute" | "annotation" | "decorator" => Kind::Attribute,
+            // CSS's at-rules.
+            "charset" | "import" | "keyframes" | "media" | "supports" => Kind::Keyword,
             // A variable the language itself defines (`self`, `this`) reads as a keyword.
             "variable" if capture.ends_with(".builtin") => Kind::Keyword,
             _ => return None,
@@ -58,11 +80,62 @@ pub struct Span {
     pub kind: Kind,
 }
 
+/// A grammar's rules, made once a run and shared by every file of its language.
+struct Rules {
+    /// How it is coloured and what each of the rules' names stands for; None when they don't fit.
+    highlights: Option<(Query, Vec<Option<Kind>>)>,
+    /// Which of its pieces are in another language; None for a grammar with none.
+    injections: Option<Query>,
+}
+
+fn rules(grammar: Grammar) -> Arc<Rules> {
+    static ALL: OnceLock<Mutex<HashMap<Grammar, Arc<Rules>>>> = OnceLock::new();
+    let all = ALL.get_or_init(Default::default);
+    if let Some(rules) = all.lock().unwrap_or_else(|e| e.into_inner()).get(&grammar) {
+        return rules.clone();
+    }
+    let language = grammar.language();
+    // Rules that don't fit the grammar leave the file plain rather than failing it.
+    let highlights = Query::new(&language, &grammar.highlights()).ok().map(|q| {
+        let kinds = q.capture_names().iter().map(|name| Kind::of(name)).collect();
+        (q, kinds)
+    });
+    let injections = grammar.injections().and_then(|rules| Query::new(&language, rules).ok());
+    let rules = Arc::new(Rules { highlights, injections });
+    all.lock().unwrap_or_else(|e| e.into_inner()).insert(grammar, rules.clone());
+    rules
+}
+
+/// The most pieces in another language coloured at once; past them the file's own colours show.
+const MAX_PIECES: usize = 256;
+
 pub struct Syntax {
     parser: Parser,
     tree: Option<Tree>,
-    /// The grammar's colouring rules and what each of its names stands for; None when it ships none.
-    query: Option<(Query, Vec<Option<Kind>>)>,
+    rules: Arc<Rules>,
+    /// The pieces in another language parsed so far: where each is, its grammar and its tree.
+    /// Every edit empties it; scrolling over the same text parses nothing again.
+    pieces: Mutex<Vec<(Range<usize>, Grammar, Option<Tree>)>>,
+}
+
+/// The coloured pieces a highlights query finds in `tree` between `from` and `to`, pushed as
+/// (bytes, how big the piece is, which layer, which rule, kind).
+fn captured(found: &mut Vec<(Range<usize>, usize, usize, usize, Kind)>, (query, kinds): &(Query, Vec<Option<Kind>>), tree: &Tree, text: &Rope, (from, to): (usize, usize), layer: usize) {
+    let mut cursor = QueryCursor::new();
+    cursor.set_byte_range(from..to);
+    let provider = |node: Node| text.byte_slice(node.byte_range()).chunks().map(str::as_bytes);
+    let mut matches = cursor.matches(query, tree.root_node(), provider);
+    while let Some(m) = matches.next() {
+        for capture in m.captures() {
+            let Some(kind) = kinds[capture.index as usize] else { continue };
+            let range = capture.node.byte_range();
+            // Some grammars file a number under their constants; a theme colours the two apart.
+            let kind = if kind == Kind::Constant && range.start < text.len_bytes() && text.byte(range.start).is_ascii_digit() { Kind::Number } else { kind };
+            if range.end > from && range.start < to {
+                found.push((range.clone(), range.len(), layer, m.pattern_index, kind));
+            }
+        }
+    }
 }
 
 fn parse(parser: &mut Parser, text: &Rope, old: Option<&Tree>) -> Option<Tree> {
@@ -90,25 +163,16 @@ impl Syntax {
         if text.len_bytes() > MAX_BYTES {
             return None;
         }
-        let lang = Lang::of(path)?;
-        let grammar = lang.grammar();
+        let grammar = Grammar::of(path)?;
         let mut parser = Parser::new();
-        parser.set_language(&grammar).ok()?;
-        // Rules that don't fit the grammar leave the file plain rather than failing it.
-        let query = lang.highlights().and_then(|rules| Query::new(&grammar, &rules).ok()).map(|q| {
-            let kinds = q.capture_names().iter().map(|name| Kind::of(name)).collect();
-            (q, kinds)
-        });
+        parser.set_language(&grammar.language()).ok()?;
         let tree = parse(&mut parser, text, None);
-        Some(Syntax { parser, tree, query })
+        Some(Syntax { parser, tree, rules: rules(grammar), pieces: Mutex::default() })
     }
 
     /// The text changed: `edit` says where, `text` is how it reads now.
     pub fn edited(&mut self, edit: &InputEdit, text: &Rope) {
-        if let Some(tree) = &mut self.tree {
-            tree.edit(edit);
-        }
-        self.tree = parse(&mut self.parser, text, self.tree.as_ref());
+        self.edited_many(std::slice::from_ref(edit), text);
     }
 
     /// The text changed in several places at once: `edits` in the order they were made.
@@ -119,6 +183,46 @@ impl Syntax {
             }
         }
         self.tree = parse(&mut self.parser, text, self.tree.as_ref());
+        self.pieces.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The pieces in another language that reach into `from..to`: where each is and its grammar.
+    fn injected(&self, query: &Query, tree: &Tree, text: &Rope, (from, to): (usize, usize)) -> Vec<(tree_sitter::Range, Grammar)> {
+        let content = query.capture_index_for_name("injection.content");
+        let named = query.capture_index_for_name("injection.language");
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(from..to);
+        let provider = |node: Node| text.byte_slice(node.byte_range()).chunks().map(str::as_bytes);
+        let mut matches = cursor.matches(query, tree.root_node(), provider);
+        let mut out = vec![];
+        while let Some(m) = matches.next() {
+            // The language is written in the file (a code block's "```ts") or in the rule itself.
+            let language = m.captures().iter().find(|c| Some(c.index) == named).map(|c| text.byte_slice(c.node.byte_range()).to_string())
+                .or_else(|| query.property_settings(m.pattern_index).iter().find(|p| &*p.key == "injection.language").and_then(|p| p.value.as_deref().map(str::to_string)));
+            let Some(grammar) = language.and_then(|l: String| Grammar::named(&l)) else { continue };
+            for c in m.captures().iter().filter(|c| Some(c.index) == content) {
+                if out.len() < MAX_PIECES && c.node.end_byte() > c.node.start_byte() {
+                    out.push((c.node.range(), grammar));
+                }
+            }
+        }
+        out
+    }
+
+    /// The tree of one piece in another language, parsed the first time it is asked for.
+    fn piece(&self, range: tree_sitter::Range, grammar: Grammar, text: &Rope) -> Option<Tree> {
+        let bytes = range.start_byte..range.end_byte;
+        let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, tree)) = pieces.iter().find(|(r, g, _)| *r == bytes && *g == grammar) {
+            return tree.clone();
+        }
+        let mut parser = Parser::new();
+        let tree = (parser.set_language(&grammar.language()).is_ok() && parser.set_included_ranges(&[range]).is_ok()).then(|| parse(&mut parser, text, None)).flatten();
+        if pieces.len() >= 4 * MAX_PIECES {
+            pieces.clear();
+        }
+        pieces.push((bytes, grammar, tree.clone()));
+        tree
     }
 
     /// Whether the tree has a part the parser could make no sense of (code being typed often does).
@@ -132,33 +236,29 @@ impl Syntax {
     pub fn spans(&self, text: &Rope, lines: Range<usize>) -> Vec<Vec<Span>> {
         let lines = lines.start.min(text.len_lines())..lines.end.min(text.len_lines());
         let mut out = vec![vec![]; lines.len()];
-        let (Some(tree), Some((query, kinds))) = (&self.tree, &self.query) else { return out };
+        let Some(tree) = &self.tree else { return out };
         if lines.is_empty() {
             return out;
         }
         let from = text.line_to_byte(lines.start);
         let to = text.line_to_byte(lines.end);
-        let mut cursor = QueryCursor::new();
-        cursor.set_byte_range(from..to);
-        // (bytes, how big the piece is, which rule): bigger pieces are laid down first.
-        let mut found: Vec<(Range<usize>, usize, usize, Kind)> = vec![];
-        let provider = |node: Node| text.byte_slice(node.byte_range()).chunks().map(str::as_bytes);
-        let mut matches = cursor.matches(query, tree.root_node(), provider);
-        while let Some(m) = matches.next() {
-            for capture in m.captures() {
-                let Some(kind) = kinds[capture.index as usize] else { continue };
-                let range = capture.node.byte_range();
-                // Some grammars file a number under their constants; a theme colours the two apart.
-                let kind = if kind == Kind::Constant && range.start < text.len_bytes() && text.byte(range.start).is_ascii_digit() { Kind::Number } else { kind };
-                if range.end > from && range.start < to {
-                    found.push((range.clone(), range.len(), m.pattern_index, kind));
+        // (bytes, how big the piece is, which layer, which rule): bigger pieces are laid down
+        // first, and of two the same size the one in the piece's own language.
+        let mut found = vec![];
+        if let Some(highlights) = &self.rules.highlights {
+            captured(&mut found, highlights, tree, text, (from, to), 0);
+        }
+        if let Some(injections) = &self.rules.injections {
+            for (range, grammar) in self.injected(injections, tree, text, (from, to)) {
+                if let (Some(highlights), Some(piece)) = (&rules(grammar).highlights, self.piece(range, grammar, text)) {
+                    captured(&mut found, highlights, &piece, text, (from.max(range.start_byte), to.min(range.end_byte)), 1);
                 }
             }
         }
-        found.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+        found.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
         // One slot per byte of the lines asked for; what is laid down later covers what was there.
         let mut paint: Vec<Option<Kind>> = vec![None; to - from];
-        for (range, _, _, kind) in found {
+        for (range, _, _, _, kind) in found {
             for slot in &mut paint[range.start.max(from) - from..range.end.min(to) - from] {
                 *slot = Some(kind);
             }
@@ -239,13 +339,107 @@ mod tests {
 
     #[test]
     fn every_language_with_rules_gets_a_query_that_fits_its_grammar() {
-        for path in ["a.rs", "a.ts", "a.tsx", "a.js", "a.py", "a.go", "A.java", "A.cs", "a.c", "a.cpp", "a.h", "a.rb", "a.php", "a.swift"] {
+        let paths = ["a.rs", "a.ts", "a.tsx", "a.js", "a.py", "a.go", "A.java", "A.cs", "a.c", "a.cpp", "a.h", "a.rb", "a.php", "a.swift", "a.kt"];
+        let documents = ["a.json", "a.yaml", "a.toml", "a.md", "a.html", "a.css", "a.sh", "Dockerfile", "a.sql"];
+        for path in paths.into_iter().chain(documents) {
             let syntax = Syntax::new(path, &Rope::from_str("x")).unwrap();
-            assert!(syntax.query.is_some(), "{path}: its colouring rules don't fit its grammar");
+            assert!(syntax.rules.highlights.is_some(), "{path}: its colouring rules don't fit its grammar");
         }
-        // Kotlin's grammar ships no rules: it parses, and is drawn plain.
-        assert!(Syntax::new("a.kt", &Rope::from_str("fun x() {}")).unwrap().query.is_none());
-        assert!(Syntax::new("notes.md", &Rope::from_str("# x")).is_none());
+        for path in ["a.md", "a.html", "Dockerfile"] {
+            assert!(Syntax::new(path, &Rope::from_str("x")).unwrap().rules.injections.is_some(), "{path}: its injections don't fit its grammar");
+        }
+        // Every language a piece can be in has rules that fit, too.
+        assert!(rules(Grammar::MarkdownInline).highlights.is_some());
+        assert!(Syntax::new("Makefile", &Rope::from_str("all:\n")).is_none() && Syntax::new("LICENSE", &Rope::from_str("x")).is_none());
+    }
+
+    /// Whether `piece` on line `line` of the file gets `kind` somewhere.
+    fn has(path: &str, text: &str, line: usize, piece: &str, kind: Kind) -> bool {
+        // A comment that runs to the end of its line takes the line break with it.
+        coloured(path, text, line).iter().any(|s| s.rsplit_once(':').is_some_and(|(p, k)| p.trim_end() == piece && k == format!("{kind:?}")))
+    }
+
+    #[test]
+    fn kotlin_is_coloured_by_pados_own_rules() {
+        let kt = "// 인사\nfun greet(name: String): String {\n    val n = 42\n    return \"hi $name\" + null\n}\n";
+        assert!(has("a.kt", kt, 0, "// 인사", Kind::Comment));
+        assert!(has("a.kt", kt, 1, "fun", Kind::Keyword) && has("a.kt", kt, 1, "greet", Kind::Function) && has("a.kt", kt, 1, "String", Kind::Type), "{:?}", coloured("a.kt", kt, 1));
+        assert!(has("a.kt", kt, 2, "val", Kind::Keyword) && has("a.kt", kt, 2, "42", Kind::Number));
+        assert!(has("a.kt", kt, 3, "return", Kind::Keyword) && has("a.kt", kt, 3, "null", Kind::Constant), "{:?}", coloured("a.kt", kt, 3));
+        assert!(coloured("a.kt", kt, 3).iter().any(|s| s.ends_with(":String")));
+    }
+
+    #[test]
+    fn settings_files_are_coloured() {
+        let json = "{\n  \"name\": \"pado\",\n  \"n\": 3, \"ok\": true\n}\n";
+        assert!(has("package.json", json, 1, "\"name\"", Kind::Property) && has("package.json", json, 1, "\"pado\"", Kind::String), "{:?}", coloured("package.json", json, 1));
+        assert!(has("package.json", json, 2, "3", Kind::Number) && has("package.json", json, 2, "true", Kind::Constant));
+        let yaml = "# ci\non:\n  push: [main]\n  n: 3\n";
+        assert!(has("ci.yml", yaml, 0, "# ci", Kind::Comment) && has("ci.yml", yaml, 2, "push", Kind::Property) && has("ci.yml", yaml, 3, "3", Kind::Number), "{:?}", coloured("ci.yml", yaml, 2));
+        let toml = "[package]\nname = \"pado\" # x\n";
+        assert!(has("Cargo.toml", toml, 1, "name", Kind::Property) && has("Cargo.toml", toml, 1, "\"pado\"", Kind::String) && has("Cargo.toml", toml, 1, "# x", Kind::Comment), "{:?}", coloured("Cargo.toml", toml, 1));
+        let env = "# secret\nTOKEN=\"abc\"\n";
+        assert!(has(".env.local", env, 0, "# secret", Kind::Comment) && has(".env.local", env, 1, "\"abc\"", Kind::String), "{:?}", coloured(".env.local", env, 1));
+    }
+
+    #[test]
+    fn web_files_are_coloured_and_their_scripts_in_their_own_language() {
+        let html = "<!-- top -->\n<div class=\"x\">hi</div>\n<script>\nconst n = 1;\n</script>\n<style>\na { color: red; }\n</style>\n";
+        assert!(has("index.html", html, 0, "<!-- top -->", Kind::Comment));
+        let line = coloured("index.html", html, 1);
+        assert!(line.contains(&"div:Keyword".into()) && line.contains(&"class:Attribute".into()) && line.contains(&"\"x\":String".into()), "{line:?}");
+        // The script is JavaScript and the style is CSS, though the file is HTML.
+        assert!(has("index.html", html, 3, "const", Kind::Keyword) && has("index.html", html, 3, "1", Kind::Number), "{:?}", coloured("index.html", html, 3));
+        assert!(has("index.html", html, 6, "color", Kind::Property), "{:?}", coloured("index.html", html, 6));
+        let css = "/* a */\n.card > a:hover { margin: 4px; }\n@media screen {}\n";
+        assert!(has("a.css", css, 0, "/* a */", Kind::Comment) && has("a.css", css, 1, "margin", Kind::Property) && has("a.css", css, 2, "@media", Kind::Keyword), "{:?}", coloured("a.css", css, 1));
+    }
+
+    #[test]
+    fn markdown_is_coloured_inside_its_paragraphs_and_code_blocks() {
+        let md = "# 제목\n\nSome `code` and **bold** [link](https://x.y).\n\n```rust\nfn main() {}\n```\n\n- item\n";
+        assert!(has("README.md", md, 0, "제목", Kind::Keyword), "{:?}", coloured("README.md", md, 0));
+        let line = coloured("README.md", md, 2);
+        assert!(line.contains(&"code:String".into()) && line.contains(&"bold:Keyword".into()) && line.contains(&"https://x.y:Constant".into()), "{line:?}");
+        // The block says it is Rust, and is coloured as Rust.
+        assert!(has("README.md", md, 5, "fn", Kind::Keyword) && has("README.md", md, 5, "main", Kind::Function), "{:?}", coloured("README.md", md, 5));
+        assert!(has("README.md", md, 8, "-", Kind::Punctuation), "{:?}", coloured("README.md", md, 8));
+        // A block in a language not known here keeps the block's own colour.
+        let odd = "```klingon\nqapla'\n```\n";
+        assert!(coloured("a.md", odd, 1).iter().all(|s| s.ends_with(":String")), "{:?}", coloured("a.md", odd, 1));
+    }
+
+    #[test]
+    fn shell_scripts_dockerfiles_and_sql_are_coloured() {
+        let sh = "#!/bin/sh\nif [ -n \"$X\" ]; then\n  echo hi # 인사\nfi\n";
+        assert!(has("run.sh", sh, 1, "if", Kind::Keyword) && has("run.sh", sh, 2, "echo", Kind::Function) && has("run.sh", sh, 2, "# 인사", Kind::Comment), "{:?}", coloured("run.sh", sh, 2));
+        let docker = "# build\nFROM rust:1.80 AS build\nRUN cargo build --release && echo done\n";
+        assert!(has("Dockerfile", docker, 0, "# build", Kind::Comment) && has("Dockerfile", docker, 1, "FROM", Kind::Keyword), "{:?}", coloured("Dockerfile", docker, 1));
+        // A RUN line is a shell command, coloured as one.
+        assert!(has("Dockerfile.dev", docker, 2, "RUN", Kind::Keyword) && has("Dockerfile.dev", docker, 2, "echo", Kind::Function), "{:?}", coloured("Dockerfile.dev", docker, 2));
+        let sql = "-- 모두\nSELECT id, name FROM users WHERE id = 1;\n";
+        assert!(has("q.sql", sql, 0, "-- 모두", Kind::Comment), "{:?}", coloured("q.sql", sql, 0));
+        let line = coloured("q.sql", sql, 1);
+        assert!(line.contains(&"SELECT:Keyword".into()) && line.contains(&"FROM:Keyword".into()) && line.contains(&"1:Number".into()), "{line:?}");
+    }
+
+    #[test]
+    fn a_piece_in_another_language_follows_edits() {
+        let mut buffer = Buffer::from_text("# x\n\n```py\nx = 1\n```\n");
+        let mut syntax = Syntax::new("a.md", buffer.text()).unwrap();
+        let before = syntax.spans(buffer.text(), 3..4);
+        assert!(before[0].iter().any(|s| s.kind == Kind::Number), "{before:?}");
+        // Saying the block is Rust colours it as Rust on the next look.
+        let at = buffer.text().to_string().find("py").unwrap();
+        let applied = buffer.edit(at..at + 2, "rust");
+        syntax.edited(&applied.edit, buffer.text());
+        let at = buffer.text().to_string().find("x = 1").unwrap();
+        let applied = buffer.edit(at..at + 5, "let x = 1;");
+        syntax.edited(&applied.edit, buffer.text());
+        let fresh = Syntax::new("a.md", buffer.text()).unwrap();
+        let lines = 0..buffer.text().len_lines();
+        assert_eq!(syntax.spans(buffer.text(), lines.clone()), fresh.spans(buffer.text(), lines));
+        assert!(syntax.spans(buffer.text(), 3..4)[0].iter().any(|s| s.kind == Kind::Keyword));
     }
 
     #[test]

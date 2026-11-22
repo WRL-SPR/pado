@@ -1,9 +1,10 @@
 //! What a file defines: functions, types and constants with the line they start on and their
 //! signature (the declaration without its body). Read from the syntax tree, so a name inside a
 //! string or a comment is never taken for a definition.
+use std::borrow::Cow;
 use tree_sitter::{Node, Parser};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
     Rust,
     TypeScript,
@@ -44,24 +45,28 @@ impl Lang {
     }
 
     /// The rules that say how this language's code is coloured, as its grammar ships them
-    /// (tree-sitter's highlights query). None for a grammar that ships none.
-    pub fn highlights(self) -> Option<String> {
-        Some(match self {
-            Lang::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY.to_string(),
+    /// (tree-sitter's highlights query). Kotlin's grammar ships none, so its rules are Pado's own.
+    pub fn highlights(self) -> Cow<'static, str> {
+        match self {
+            Lang::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
             // TypeScript's rules add to JavaScript's, and JSX's to both.
-            Lang::TypeScript => format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY),
-            Lang::Tsx => format!("{}\n{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY),
-            Lang::Python => tree_sitter_python::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Go => tree_sitter_go::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Java => tree_sitter_java::HIGHLIGHTS_QUERY.to_string(),
-            Lang::CSharp => tree_sitter_c_sharp::HIGHLIGHTS_QUERY.to_string(),
-            Lang::C => tree_sitter_c::HIGHLIGHT_QUERY.to_string(),
-            Lang::Cpp => format!("{}\n{}", tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY),
-            Lang::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Php => tree_sitter_php::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Kotlin => return None,
-        })
+            Lang::TypeScript => format!("{}
+{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY).into(),
+            Lang::Tsx => format!("{}
+{}
+{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY).into(),
+            Lang::Python => tree_sitter_python::HIGHLIGHTS_QUERY.into(),
+            Lang::Go => tree_sitter_go::HIGHLIGHTS_QUERY.into(),
+            Lang::Java => tree_sitter_java::HIGHLIGHTS_QUERY.into(),
+            Lang::CSharp => tree_sitter_c_sharp::HIGHLIGHTS_QUERY.into(),
+            Lang::C => tree_sitter_c::HIGHLIGHT_QUERY.into(),
+            Lang::Cpp => format!("{}
+{}", tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY).into(),
+            Lang::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY.into(),
+            Lang::Php => tree_sitter_php::HIGHLIGHTS_QUERY.into(),
+            Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY.into(),
+            Lang::Kotlin => include_str!("../queries/kotlin-highlights.scm").into(),
+        }
     }
 
     /// The grammar itself, for a caller that parses on its own (the editor keeps a tree per file).
