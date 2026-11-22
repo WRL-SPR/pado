@@ -364,6 +364,48 @@ impl Editor {
         })
         .detach();
     }
+    /// The board supervisor's policy. Doing less unasked, or watching closer, just happens; doing
+    /// more unasked (starting work, a longer or no turn limit, more retries) is asked in the
+    /// system's own dialog first.
+    pub fn choose_supervisor_policy(&mut self, new: pado_core::supervise::Policy, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspace.as_mut() else { return };
+        let old = w.supervise_policy.clone();
+        if old == new {
+            return;
+        }
+        if old.loosened(&new).is_empty() {
+            if let Err(e) = w.set_supervisor_policy(new, false) {
+                w.error = e;
+            }
+            return cx.notify();
+        }
+        let mut lines = vec![];
+        if !old.auto_start && new.auto_start {
+            lines.push(i18n::t("settings.supervisor.more.auto_start"));
+        }
+        if old.turn_seconds != 0 && (new.turn_seconds == 0 || new.turn_seconds > old.turn_seconds) {
+            lines.push(i18n::t("settings.supervisor.more.turn"));
+        }
+        if new.tries > old.tries {
+            lines.push(i18n::t("settings.supervisor.more.tries"));
+        }
+        let folder = w.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default();
+        let detail = i18n::tr!("settings.supervisor.detail", lines = lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"), folder = folder);
+        let answer = ui::ask(window, PromptLevel::Warning, i18n::t("settings.supervisor.change_title"), Some(&detail), &[i18n::t("settings.change.btn"), i18n::t("common.cancel")], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(w) = this.workspace.as_mut()
+                        && let Err(e) = w.set_supervisor_policy(new, true)
+                    {
+                        w.error = e;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
     /// Who reads a finished item's diff. Asking for a reader, or another one, checks more and just
     /// happens. Asking for none checks less, so the user is asked in the system's own dialog first.
     pub fn choose_reviewer(&mut self, reviewer: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -442,6 +484,7 @@ impl Editor {
         let storage_folders = w.storage_folders.clone();
         let (copy_survey, surveying, copy_note, copies_done) = (w.copy_survey.clone().filter(|_| view == View::Settings), w.surveying, w.copy_note.clone(), w.copies_done().len());
         let auto_next = w.flow.auto_next;
+        let policy = w.supervise_policy.clone();
         let settings_tab = w.settings_tab;
         let ai_field = w.ai_field;
         let shell_now = w.shell.clone();
@@ -1077,6 +1120,33 @@ impl Editor {
                             .child(ui::switch("native-compare-auto-switch", auto_check).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::workspace::compare::AUTO_CHECK_KEY, serde_json::json!(!auto_check)); }
                                 cx.notify();
+                            })))))
+                    .child(ui::section(i18n::t("settings.supervisor.section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(div().flex().items_center().gap(px(12.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                                .child(setting_label(i18n::t("settings.supervisor.auto_start.label")))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.supervisor.auto_start.desc"))))
+                            .child(ui::switch("native-supervisor-auto-switch", policy.auto_start).on_mouse_down(MouseButton::Left, cx.listener({
+                                let policy = policy.clone();
+                                move |this, _, window, cx| this.choose_supervisor_policy(pado_core::supervise::Policy { auto_start: !policy.auto_start, ..policy.clone() }, window, cx)
+                            }))))
+                        .child(div().flex().items_center().gap(px(12.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                                .child(setting_label(i18n::t("settings.supervisor.turn.label")))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.supervisor.turn.desc"))))
+                            .child(ui::segmented().children([0u64, 600, 1800, 3600].into_iter().enumerate().map(|(i, seconds)| {
+                                let label = if seconds == 0 { i18n::t("common.off.btn").to_string() } else { ui::seconds_text(seconds) };
+                                let policy = policy.clone();
+                                ui::segment(("native-supervisor-turn", i), label, policy.turn_seconds == seconds).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_supervisor_policy(pado_core::supervise::Policy { turn_seconds: seconds, ..policy.clone() }, window, cx)))
+                            }))))
+                        .child(div().flex().items_center().gap(px(12.))
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                                .child(setting_label(i18n::t("settings.supervisor.tries.label")))
+                                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("settings.supervisor.tries.desc"))))
+                            .child(ui::segmented().children((1..=pado_core::dispatch::TRIES_MOST).map(|tries| {
+                                let policy = policy.clone();
+                                ui::segment(("native-supervisor-tries", tries as usize), tries.to_string(), policy.tries == tries).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose_supervisor_policy(pado_core::supervise::Policy { tries, ..policy.clone() }, window, cx)))
                             })))))
                     .child(ui::section(i18n::t("settings.gate.section")))
                     .child(ui::card().gap(px(10.))

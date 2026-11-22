@@ -61,6 +61,7 @@ impl Editor {
             .cloned()
             .collect();
         let filter_empty = filtered_board.is_empty() && !board.is_empty();
+        let supervisor = self.supervisor_card(cx);
         v.when(board.is_empty(), |v| v.child(ui::muted(i18n::t("board.intro"))))
             .when(board_full, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child(if done_count > 0 { i18n::t("board.full_with_done") } else { i18n::t("board.full") })))
             .when(done_count > 0, |v| v.child(div().flex().child(ui::secondary("native-clear-done", i18n::tr!("board.clear_done.btn", done_count = done_count)).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.clear_done_dialog(window, cx))))))
@@ -94,6 +95,7 @@ impl Editor {
                 .child(div().flex().gap(px(6.)).pt(px(2.))
                     .when(!given.is_empty(), |v| v.child(ui::primary("native-share-start", i18n::t("board.share.start.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.error.clear(); if let Err(e) = w.share_start() { w.error = e; } } cx.notify(); }))))
                     .child(ui::ghost("native-share-drop", i18n::t("board.share.drop.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.share = None; } cx.notify(); }))))))
+            .when_some(supervisor, |v, card| v.child(card))
             .when(goal_mode, |v| v.child(ui::muted(i18n::tr!("board.goal.note", agent = agent))))
             .when(planning, |v| v.child(ui::muted(i18n::t("board.goal.planning"))))
             // An item with no range is one line for all of them, and the rest stop at five cards:
@@ -297,5 +299,80 @@ impl Editor {
                         )
                     })
             }))
+    }
+}
+
+/// A line of the supervisor's log in the user's words: what it did, to which item, by whom.
+fn log_line(entry: &pado_core::supervise::Entry, title: &str) -> String {
+    let what = match entry.kind.as_str() {
+        "start" => i18n::t("board.supervisor.log.start"),
+        "start-failed" => i18n::t("board.supervisor.log.start_failed"),
+        "propose" => i18n::t("board.supervisor.log.propose"),
+        "timeout" => i18n::t("board.supervisor.log.timeout"),
+        "halt-stop" => i18n::t("board.supervisor.log.halt_stop"),
+        "wait" => i18n::t("board.supervisor.log.wait"),
+        "stuck" => i18n::t("board.supervisor.log.stuck"),
+        "judge" => i18n::t("board.supervisor.log.judge"),
+        "pause" => i18n::t("board.supervisor.log.pause"),
+        "resume" => i18n::t("board.supervisor.log.resume"),
+        "halt" => i18n::t("board.supervisor.log.halt"),
+        "approve" => i18n::t("board.supervisor.log.approve"),
+        "policy" => i18n::t("board.supervisor.log.policy"),
+        _ => i18n::t("board.status.unknown"),
+    };
+    let mut line = what.to_string();
+    if !title.is_empty() {
+        line = format!("{line} · {title}");
+    }
+    if !entry.agent.is_empty() {
+        line = format!("{line} → {}", crate::acp::label(&entry.agent));
+    }
+    line
+}
+
+impl Editor {
+    /// The board's supervisor: whether it acts, what runs, what waits for a person, what it
+    /// would start once approved, and its last decisions, with a person's switches over it.
+    pub(super) fn supervisor_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        use pado_core::supervise::Control;
+        let w = self.workspace.as_ref()?;
+        let report = w.supervisor_report()?.clone();
+        if w.board.items.is_empty() {
+            return None;
+        }
+        let p = pal();
+        let title = |id: &str| w.board.items.iter().find(|i| i.id == id).map(|i| i.title.chars().take(60).collect::<String>()).unwrap_or_default();
+        let state = match report.control {
+            Control::Running => i18n::t("board.supervisor.running"),
+            Control::Paused => i18n::t("board.supervisor.paused"),
+            Control::Halted => i18n::t("board.supervisor.halted"),
+        };
+        let counts = i18n::tr!("board.supervisor.counts", running = report.running.len(), waiting = report.waiting.len(), proposed = report.proposed.len());
+        let elsewhere = !report.owner.is_empty() && !report.owner.starts_with("window:");
+        let proposed: Vec<(String, String)> = report.proposed.iter().take(3).map(|(id, agent)| (id.clone(), format!("{} → {}", title(id), crate::acp::label(agent)))).collect();
+        let lines: Vec<String> = w.supervise_lines.iter().rev().take(4).map(|e| log_line(e, &title(&e.item))).collect();
+        let control = report.control;
+        Some(ui::card().gap(px(6.))
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{} · {state}", i18n::t("board.supervisor.title"))))
+                .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(counts)))
+            .when(elsewhere, |v| v.child(ui::muted(i18n::t("board.supervisor.elsewhere")).text_size(px(12.))))
+            .when(report.stuck, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child(i18n::t("board.supervisor.stuck"))))
+            .children(proposed.into_iter().enumerate().map(|(n, (id, line))| div().flex().items_center().gap(px(6.))
+                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5)).overflow_hidden().text_ellipsis().child(line))
+                .when(control == Control::Running, |v| v.child(ui::secondary(("native-supervisor-approve", n), i18n::t("board.supervisor.approve.btn")).tooltip(ui::tip(i18n::t("board.supervisor.approve.tip"))).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    if let Some(w) = this.workspace.as_mut() && let Err(e) = w.supervisor_approve(&id) { w.error = e; }
+                    cx.notify();
+                }))))))
+            .children(lines.into_iter().map(|line| div().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg3)).child(line)))
+            .child(div().flex().gap(px(6.)).pt(px(2.))
+                .child(ui::secondary("native-supervisor-pause", if control == Control::Running { i18n::t("board.supervisor.pause.btn") } else { i18n::t("board.supervisor.resume.btn") }).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    if let Some(w) = this.workspace.as_mut() && let Err(e) = w.supervisor_control(if control == Control::Running { "pause" } else { "resume" }) { w.error = e; }
+                    cx.notify();
+                })))
+                .when(control != Control::Halted, |v| v.child(ui::ghost("native-supervisor-halt", i18n::t("board.supervisor.halt.btn")).tooltip(ui::tip(i18n::t("board.supervisor.halt.tip"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    if let Some(w) = this.workspace.as_mut() && let Err(e) = w.supervisor_control("halt") { w.error = e; }
+                    cx.notify();
+                }))))))
     }
 }

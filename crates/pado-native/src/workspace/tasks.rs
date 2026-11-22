@@ -935,6 +935,7 @@ impl Workspace {
             self.note_limit_hit(&kind);
         }
         let mut changed = self.follow_board();
+        changed |= self.supervise();
         changed |= self.login_poll();
         changed |= self.poll_imports();
         // A candidate's run ended, or a result was brought in: its count is old.
@@ -1350,6 +1351,7 @@ impl Workspace {
                 let mut ask_review = false;
                 let mut done: Vec<String> = vec![];
                 let mut back: Vec<(String, String)> = vec![];
+                let mut judged: Vec<pado_core::supervise::Entry> = vec![];
                 let answer = self.tasks.iter().find(|t| t["id"] == id).and_then(|t| t["state"]["items"].as_array().into_iter().flatten().rev().filter(|i| i["kind"] == "text").find_map(|i| i["text"].as_str().map(String::from))).unwrap_or_default();
                 if let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) {
                     for item in board.items.iter().filter(|i| i.session == id && i.status == pado_board::Status::Doing) {
@@ -1363,6 +1365,8 @@ impl Workspace {
                             }
                             continue;
                         }
+                        // What the rules made of it is kept, the reviewer's turn aside.
+                        judged.push(pado_core::supervise::judged(item, &settled, bounce.is_some(), now()));
                         if let Some(text) = bounce {
                             back.push((item.id.clone(), text));
                         }
@@ -1400,6 +1404,9 @@ impl Workspace {
                         again["diff"] = Value::Null;
                         host.emit("native-settled", again);
                     });
+                }
+                for entry in judged {
+                    self.supervisor_note(entry);
                 }
                 // Work done in a copy comes into the folder first; its commit and the next item follow that.
                 let mut closed = false;
@@ -1788,6 +1795,8 @@ impl Workspace {
                 let run_tests = !failed && said_done && self.board.items.iter().any(|i| i.session == id && i.status == "doing" && i.tests);
                 let mut waiting = false;
                 let failed_kind = task["agent"]["kind"].as_str().unwrap_or("").to_string();
+                // Stopped by the supervisor for running too long: its own record counts the failure.
+                let timed_out = self.timed_out.remove(&id);
                 for item in self
                     .board
                     .items
@@ -1797,14 +1806,14 @@ impl Workspace {
                     if failed {
                         // Remembered, so the item is not given to the same agent again. A stop
                         // the user asked for is not the agent's failure.
-                        if !stopped && !failed_kind.is_empty() {
+                        if !stopped && !timed_out && !failed_kind.is_empty() {
                             self.share_failed.push((item.id.clone(), failed_kind.clone()));
                             let extra = self.share_failed.len().saturating_sub(200);
                             self.share_failed.drain(..extra);
                         }
                         item.status = "blocked".into();
                         item.stopped = "work".into();
-                        item.reason = i18n::t("work.tasks.agent_failed").into();
+                        item.reason = if timed_out { i18n::t("work.tasks.turn_timeout") } else { i18n::t("work.tasks.agent_failed") }.into();
                     } else {
                         // What it changed is read off the folder first; the item is judged when that arrives.
                         item.reason = if run_tests && item.tests { i18n::t("work.tasks.checking_tests") } else { i18n::t("work.tasks.checking") }.into();
