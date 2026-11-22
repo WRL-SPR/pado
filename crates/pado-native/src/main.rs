@@ -40,6 +40,7 @@ use gpui::{
     Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
 use pado_editor::buffer::Done;
+use pado_editor::fold::Folds;
 use pado_editor::cursors::{self, Outcome};
 use pado_editor::{Buffer, Change, Kind, Sel, Syntax, Tabs, Tree};
 use std::collections::HashMap;
@@ -54,6 +55,7 @@ actions!(
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
         WordLeft, WordRight, SelectWordLeft, SelectWordRight, DeleteWordLeft, DeleteWordRight, ToggleComment, CommandPalette,
+        Fold, Unfold, FoldAll, UnfoldAll,
     ]
 );
 
@@ -68,6 +70,8 @@ fn colour(kind: Kind) -> u32 {
 }
 const GUTTER: f32 = 64.;
 fn gutter() -> f32 { if theme::editor_prefs().line_numbers { GUTTER } else { 18. } }
+/// Where a fold's triangle is drawn, from the editor's left: at the gutter's right edge.
+fn fold_mark_x() -> f32 { gutter() - 14. }
 /// How wide the strip at the editor's right edge is where the scroll bar sits.
 const SCROLL_BAR: f32 = 12.;
 const ASYNC_SYNTAX_BYTES: usize = 128 * 1024;
@@ -82,6 +86,7 @@ struct Doc {
     anchor: usize,
     head: usize,
     scroll: f32,
+    folds: Folds,
 }
 
 /// The folder a file belongs to: the nearest one above it that is a project.
@@ -237,8 +242,10 @@ struct Editor {
     head: usize,
     /// Text an input method is still composing, in chars.
     marked: Option<Range<usize>>,
-    /// The first line shown.
+    /// The first row shown: a line, unless lines above it are folded away.
     scroll: f32,
+    /// What is folded away in the file shown.
+    folds: Folds,
     goal_col: Option<usize>,
     selecting: bool,
     note: SharedString,
@@ -370,6 +377,7 @@ impl Editor {
             head: 0,
             marked: None,
             scroll: 0.,
+            folds: Folds::default(),
             goal_col: None,
             selecting: false,
             note: i18n::t("editor.note.start").into(),
@@ -392,6 +400,7 @@ impl Editor {
             anchor: self.anchor,
             head: self.head,
             scroll: self.scroll,
+            folds: std::mem::take(&mut self.folds),
         }
     }
 
@@ -402,6 +411,7 @@ impl Editor {
         self.crlf = doc.crlf;
         self.problems = doc.problems;
         (self.anchor, self.head, self.scroll) = (doc.anchor, doc.head, doc.scroll);
+        self.folds = doc.folds;
         (self.marked, self.goal_col, self.unsent, self.asked) = (None, None, false, (None, None, None));
     }
 
@@ -554,6 +564,7 @@ impl Editor {
         let line = line.min(self.text().len_lines().saturating_sub(1));
         self.head = self.offset(line, col.min(self.line_len(line)));
         self.anchor = self.head;
+        self.folds.unfold_all();
         self.scroll = self.scroll.min(self.text().len_lines().saturating_sub(1) as f32);
         self.problems.clear();
         self.unsent = true;
@@ -574,6 +585,7 @@ impl Editor {
                 self.problems.clear();
                 self.asked = (None, None, None);
                 (self.anchor, self.head, self.scroll, self.marked) = (0, 0, 0., None);
+                self.folds.unfold_all();
                 self.more.clear();
                 true
             }
@@ -860,7 +872,7 @@ impl Editor {
         self.goal_col = None;
         self.move_to(self.offset(line, col), false, cx);
         // Not at the very edge of the window.
-        self.scroll = (line as f32 - (self.rows as f32 / 3.).floor()).max(0.);
+        self.scroll = (self.folds.row_of(line) as f32 - (self.rows as f32 / 3.).floor()).max(0.);
         self.note = format!("{}:{}", place.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), line + 1).into();
         cx.notify();
     }
@@ -961,6 +973,7 @@ impl Editor {
         if let Some(syntax) = &mut self.syntax {
             syntax.edited_many(&done.edits, self.buffer.text());
         }
+        self.folds.edited(&done.edits, self.buffer.text());
         self.unsent = true;
         if let Some(at) = done.cursors.get(main.min(done.cursors.len().saturating_sub(1))).copied() {
             self.set_sels(done.cursors.iter().map(|c| Sel::caret(*c)).collect(), at);
@@ -980,6 +993,7 @@ impl Editor {
         if let Some(syntax) = &mut self.syntax {
             syntax.edited_many(&done.edits, self.buffer.text());
         }
+        self.folds.edited(&done.edits, self.buffer.text());
         self.unsent = true;
         let main = sels.last().map_or(0, |s| s.head);
         self.set_sels(sels, main);
@@ -1003,20 +1017,34 @@ impl Editor {
     fn vertical(&mut self, by: isize, select: bool, cx: &mut Context<Self>) {
         // Several cursors each keep their own column as far as the line reaches.
         if !self.more.is_empty() {
-            let last = self.text().len_lines().saturating_sub(1) as isize;
-            return self.move_all(select, |ed, s| { let (line, col) = ed.position(s.head); ed.offset((line as isize + by).clamp(0, last) as usize, col) }, cx);
+            return self.move_all(select, |ed, s| { let (line, col) = ed.position(s.head); ed.offset(ed.line_by_rows(line, by), col) }, cx);
         }
         let (line, col) = self.position(self.head);
         let col = *self.goal_col.get_or_insert(col);
-        let last = self.text().len_lines().saturating_sub(1) as isize;
-        let target = (line as isize + by).clamp(0, last) as usize;
+        let target = self.line_by_rows(line, by);
         self.move_to(self.offset(target, col), select, cx);
         self.goal_col = Some(col);
     }
 
-    /// Scrolls so the cursor's line is shown.
+    /// The line `by` rows above or below `line`, folded lines counting as none.
+    fn line_by_rows(&self, line: usize, by: isize) -> usize {
+        let lines = self.text().len_lines();
+        let last = self.folds.rows(lines).saturating_sub(1) as isize;
+        self.folds.line_of((self.folds.row_of(line) as isize + by).clamp(0, last) as usize, lines)
+    }
+
+    /// How many rows the file takes, with what is folded.
+    fn rows_total(&self) -> usize {
+        self.folds.rows(self.text().len_lines())
+    }
+
+    /// Scrolls so the cursor's line is shown, unfolding what it went into.
     fn reveal(&mut self) {
-        let line = self.text().char_to_line(self.head) as f32;
+        for s in self.sels() {
+            let line = self.text().char_to_line(s.head);
+            self.folds.reveal(line);
+        }
+        let line = self.folds.row_of(self.text().char_to_line(self.head)) as f32;
         let rows = self.rows.max(1) as f32;
         if line < self.scroll {
             self.scroll = line;
@@ -1067,7 +1095,7 @@ impl Editor {
     fn offset_at(&self, p: Point<Pixels>) -> usize {
         let Some(bounds) = self.bounds else { return 0 };
         let row = ((p.y - bounds.top()) / self.line_height).floor().max(0.);
-        let line = ((self.scroll.floor() + row) as usize).min(self.text().len_lines().saturating_sub(1));
+        let line = self.folds.line_of((self.scroll.floor() + row) as usize, self.text().len_lines());
         let Some((_, shaped)) = self.shown.iter().find(|(l, _)| *l == line) else { return self.offset(line, usize::MAX) };
         let byte = shaped.closest_index_for_x(p.x - bounds.left() - px(gutter()));
         let col = self.line_text(line).char_indices().take_while(|(i, _)| *i < byte).count();
@@ -1511,8 +1539,11 @@ impl Editor {
     }
     /// Ctrl+/ in the code: the lines the cursors are on become line comments, or stop being ones,
     /// with the mark the file's kind uses (`pado_editor::comment`).
-    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_input_mut().is_some() { return; }
+        // With no file open there is nothing to comment: Ctrl+/ is the model sheet, as the empty
+        // editor says.
+        if self.path.is_none() { return self.toggle_model_picker(&ToggleModelPicker, window, cx); }
         let name = self.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let Some(mark) = pado_editor::comment::line_comment_for(&name) else {
             self.note = i18n::t("editor.comment.none").into();
@@ -1642,6 +1673,9 @@ impl Editor {
                 "word-right" => self.word_right(&WordRight, window, cx),
                 "word-delete" => self.delete_word_left(&DeleteWordLeft, window, cx),
                 "palette" => self.command_palette(&CommandPalette, window, cx),
+                "fold" => self.fold(&Fold, window, cx),
+                "unfold" => self.unfold(&Unfold, window, cx),
+                "fold-all" => self.fold_all(&FoldAll, window, cx),
                 "down" => self.down(&Down, window, cx),
                 "end" => self.end(&End, window, cx),
                 "backspace" => self.backspace(&Backspace, window, cx),
@@ -2101,7 +2135,7 @@ impl Editor {
         self.head = hit.found.range.end;
         self.marked = None;
         self.goal_col = None;
-        self.scroll = (hit.found.line as f32 - (self.rows as f32 / 3.).floor()).max(0.);
+        self.scroll = (self.folds.row_of(hit.found.line) as f32 - (self.rows as f32 / 3.).floor()).max(0.);
         self.note = i18n::tr!("editor.search.at", file_name = file_name(&hit.path), v = hit.found.line+1).into();
         cx.notify();
     }
@@ -2116,6 +2150,74 @@ impl Editor {
         self.finder = Some(finder::Finder::open(&root));
         window.focus(&self.finder_focus);
         cx.notify();
+    }
+    /// Ctrl+Shift+[: the block each cursor is in folds; again, the one around it.
+    fn fold(&mut self, _: &Fold, _: &mut Window, cx: &mut Context<Self>) {
+        let mut lines: Vec<usize> = self.sels().iter().map(|s| self.text().char_to_line(s.head)).collect();
+        lines.dedup();
+        let mut any = false;
+        for line in lines {
+            // A cursor in what another cursor just folded asks nothing more.
+            if !self.folds.is_hidden(line) {
+                any |= self.folds.fold(self.buffer.text(), line);
+            }
+        }
+        if !any {
+            self.note = i18n::t("editor.fold.none").into();
+            return cx.notify();
+        }
+        self.folded(cx);
+    }
+    /// Ctrl+Shift+]: what each cursor's line is folded in, or folds, opens.
+    fn unfold(&mut self, _: &Unfold, _: &mut Window, cx: &mut Context<Self>) {
+        for s in self.sels() {
+            let line = self.text().char_to_line(s.head);
+            self.folds.unfold(line);
+        }
+        cx.notify();
+    }
+    fn fold_all(&mut self, _: &FoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.folds.fold_all(self.buffer.text());
+        self.folded(cx);
+    }
+    fn unfold_all(&mut self, _: &UnfoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.folds.unfold_all();
+        cx.notify();
+    }
+    /// After a fold: a cursor it hid goes to the end of the line that stays.
+    fn folded(&mut self, cx: &mut Context<Self>) {
+        let lines = self.text().len_lines();
+        let sels: Vec<Sel> = self.sels().into_iter().map(|s| {
+            let line = self.text().char_to_line(s.head);
+            if self.folds.is_hidden(line) { Sel::caret(self.offset(self.folds.line_of(self.folds.row_of(line), lines), usize::MAX)) } else { s }
+        }).collect();
+        let main = sels.last().map_or(self.head, |s| s.head);
+        self.set_sels(cursors::normalize(sels), main);
+        self.scroll = self.scroll.min(self.rows_total().saturating_sub(1) as f32);
+        self.reveal();
+        cx.notify();
+    }
+    /// A click on a fold's triangle folds or unfolds it. True when the click was one.
+    fn fold_click(&mut self, at: Point<Pixels>) -> bool {
+        let Some(bounds) = self.bounds else { return false };
+        let x = at.x - bounds.left();
+        if x < px(fold_mark_x() - 2.) || x >= px(gutter()) {
+            return false;
+        }
+        let row = ((at.y - bounds.top()) / self.line_height).floor().max(0.) as usize;
+        let line = self.folds.line_of(self.scroll.floor() as usize + row, self.text().len_lines());
+        if !self.folds.folded(line) && !pado_editor::fold::foldable(self.text(), line) {
+            return false;
+        }
+        self.folds.toggle(self.buffer.text(), line);
+        let lines = self.text().len_lines();
+        let sels: Vec<Sel> = self.sels().into_iter().map(|s| {
+            let l = self.text().char_to_line(s.head);
+            if self.folds.is_hidden(l) { Sel::caret(self.offset(self.folds.line_of(self.folds.row_of(l), lines), usize::MAX)) } else { s }
+        }).collect();
+        let main = sels.last().map_or(self.head, |s| s.head);
+        self.set_sels(cursors::normalize(sels), main);
+        true
     }
     /// Ctrl+Shift+P: every command by its name, with the keys that do it in the code.
     fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -2344,16 +2446,19 @@ impl Editor {
     /// Puts the line that far down the scroll bar at the top.
     fn scroll_to_y(&mut self, y: Pixels) {
         let Some(bounds) = self.bounds else { return };
-        let last = self.text().len_lines().saturating_sub(1) as f32;
+        let last = self.rows_total().saturating_sub(1) as f32;
         let share = ((y - bounds.top()) / bounds.size.height).clamp(0., 1.);
         self.scroll = (share * (last + self.rows as f32) - self.rows as f32 / 2.).clamp(0., last).floor();
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(w)=self.workspace.as_mut(){w.typing=false;}
         self.ai_prompt = None;
-        if self.path.is_some() && self.bounds.is_some_and(|b| e.position.x >= b.right() - px(SCROLL_BAR) && self.text().len_lines() > self.rows) {
+        if self.path.is_some() && self.bounds.is_some_and(|b| e.position.x >= b.right() - px(SCROLL_BAR) && self.rows_total() > self.rows) {
             self.scrolling = true;
             self.scroll_to_y(e.position.y);
+            return cx.notify();
+        }
+        if self.fold_click(e.position) {
             return cx.notify();
         }
         self.selecting = true;
@@ -2385,7 +2490,7 @@ impl Editor {
     }
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let lines = e.delta.pixel_delta(self.line_height).y / self.line_height;
-        let last = self.text().len_lines().saturating_sub(1) as f32;
+        let last = self.rows_total().saturating_sub(1) as f32;
         self.scroll = (self.scroll - lines).clamp(0., last);
         cx.notify();
     }
@@ -2498,7 +2603,7 @@ impl EntityInputHandler for Editor {
         let (line, col) = self.position(self.from_utf16(&range).start);
         let (_, shaped) = self.shown.iter().find(|(l, _)| *l == line)?;
         let byte = self.line_text(line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
-        let origin = point(bounds.left() + px(gutter()) + shaped.x_for_index(byte), bounds.top() + self.line_height * (line as f32 - self.scroll.floor()));
+        let origin = point(bounds.left() + px(gutter()) + shaped.x_for_index(byte), bounds.top() + self.line_height * (self.folds.row_of(line) as f32 - self.scroll.floor()));
         Some(Bounds::new(origin, size(px(2.), self.line_height)))
     }
 
@@ -2550,16 +2655,26 @@ impl Element for Lines {
         let ed = self.editor.read(cx);
         let focus = ed.focus.clone();
         let first = ed.scroll.floor() as usize;
-        let last = (first + rows).min(ed.text().len_lines());
+        let total_lines = ed.text().len_lines();
+        // The lines the rows on screen show: a folded line stands for the lines under it.
+        let on_screen: Vec<usize> = (first..(first + rows).min(ed.rows_total())).map(|row| ed.folds.line_of(row, total_lines)).collect();
         let all = ed.sels();
         let marked = ed.marked.clone();
-        // (line, text, where the line starts in chars)
-        let lines: Vec<(usize, String, usize)> = (first..last).map(|l| (l, ed.line_text(l), ed.text().line_to_char(l))).collect();
+        // (line, text, where the line starts in chars, its fold: Some(true) folded, Some(false) can be)
+        let lines: Vec<(usize, String, usize, Option<bool>)> = on_screen.iter().map(|&l| (l, ed.line_text(l), ed.text().line_to_char(l), if ed.folds.folded(l) { Some(true) } else { pado_editor::fold::foldable(ed.text(), l).then_some(false) })).collect();
+        // The lines on screen as runs with nothing folded inside, for the colours.
+        let mut stretches: Vec<Range<usize>> = vec![];
+        for &l in &on_screen {
+            match stretches.last_mut() {
+                Some(r) if r.end == l => r.end += 1,
+                _ => stretches.push(l..l + 1),
+            }
+        }
         // Colours for the lines on screen only.
         // Errors are drawn last, so a warning on the same code doesn't hide one.
         let mut problems = ed.problems.clone();
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
-        let mut colours = ed.syntax.as_ref().map(|s| s.spans(ed.text(), first..last)).unwrap_or_default().into_iter();
+        let mut colours = ed.syntax.as_ref().map(|s| stretches.iter().flat_map(|r| s.spans(ed.text(), r.clone())).collect::<Vec<_>>()).unwrap_or_default().into_iter();
         // Not under the completion list: the two would sit on each other.
         let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none() && completion::ghost_shown(ed.completion_shown())).map(|s| (s.stamp.range.start, s.replacement.clone()));
         // A suggestion for a cursor inside a line, drawn once the lines are: on a plate under it.
@@ -2567,15 +2682,15 @@ impl Element for Lines {
         let palette = ui::pal();
         // The line the cursor is on is lit, unless something is selected: then the selection speaks.
         let cursor_line = (all.len() == 1 && all[0].range().is_empty()).then(|| ed.position(ed.head).0);
-        let (total, top, dragging) = (ed.text().len_lines(), ed.scroll, ed.scrolling);
-        let marks: Vec<(usize, bool)> = ed.problems.iter().map(|d| (d.line as usize, d.severity <= 1)).collect();
+        let (total, top, dragging) = (ed.rows_total(), ed.scroll, ed.scrolling);
+        let marks: Vec<(usize, bool)> = ed.problems.iter().map(|d| (ed.folds.row_of(d.line as usize), d.severity <= 1)).collect();
 
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
         let focused = focus.is_focused(window);
         let run = |len: usize, color: u32| TextRun { len, font: style.font(), color: rgb(color).into(), background_color: None, underline: None, strikethrough: None };
         let mut shown = Vec::with_capacity(lines.len());
         let show_numbers = theme::editor_prefs().line_numbers;
-        for (row, (line, text, start)) in lines.into_iter().enumerate() {
+        for (row, (line, text, start, fold)) in lines.into_iter().enumerate() {
             let y = bounds.top() + height * row as f32;
             let x = bounds.left() + px(gutter());
             let chars = text.chars().count();
@@ -2633,6 +2748,19 @@ impl Element for Lines {
                 let _ = shaped_number.paint(point(bounds.left() + px(8.), y), height, window, cx);
             }
             let _ = shaped.paint(point(x, y), height, window, cx);
+            // A block that can fold has a triangle at the gutter's right; a folded one points at
+            // its line, and the line ends in a mark for what is hidden.
+            if let Some(folded) = fold {
+                let mark: SharedString = if folded { "▸" } else { "▾" }.into();
+                let colour = gpui::rgb(if folded { palette.fg2 } else { palette.fg4 });
+                let shaped_mark = window.text_system().shape_line(mark.clone(), font_size, &[TextRun { len: mark.len(), font: style.font(), color: colour.into(), background_color: None, underline: None, strikethrough: None }], None);
+                let _ = shaped_mark.paint(point(bounds.left() + px(fold_mark_x()), y), height, window, cx);
+                if folded {
+                    let rest: SharedString = " ⋯ ".into();
+                    let shaped_rest = window.text_system().shape_line(rest.clone(), font_size, &[TextRun { len: rest.len(), font: style.font(), color: gpui::rgb(palette.fg3).into(), background_color: Some(gpui::rgb(palette.raised).into()), underline: None, strikethrough: None }], None);
+                    let _ = shaped_rest.paint(point(x + shaped.width + px(6.), y), height, window, cx);
+                }
+            }
             // The suggestion, faint, where the cursor is. At a line's end it follows the text.
             // Inside a line it goes on a plate just under the cursor instead: over the line it
             // would hide the text that is really there.
@@ -3047,6 +3175,10 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::delete_word_left))
                     .on_action(cx.listener(Self::delete_word_right))
                     .on_action(cx.listener(Self::toggle_comment))
+                    .on_action(cx.listener(Self::fold))
+                    .on_action(cx.listener(Self::unfold))
+                    .on_action(cx.listener(Self::fold_all))
+                    .on_action(cx.listener(Self::unfold_all))
                     .on_action(cx.listener(Self::select_up))
                     .on_action(cx.listener(Self::select_down))
                     .on_action(cx.listener(Self::page_up))
@@ -3271,6 +3403,8 @@ fn main() {
             // asks the agent, the panels) it still opens the model sheet, and Ctrl+Alt+/ opens it
             // from the code too.
             KeyBinding::new("ctrl-/", ToggleComment, Some("Editor")),
+            KeyBinding::new("ctrl-shift-[", Fold, Some("Editor")),
+            KeyBinding::new("ctrl-shift-]", Unfold, Some("Editor")),
             KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
             KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),

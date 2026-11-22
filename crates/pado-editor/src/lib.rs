@@ -8,6 +8,7 @@ pub mod buffer;
 pub mod comment;
 pub mod edit;
 pub mod files;
+pub mod fold;
 pub mod hunk;
 pub mod multibuffer;
 pub mod search;

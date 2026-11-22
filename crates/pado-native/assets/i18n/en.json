@@ -1842,5 +1842,10 @@
   "palette.query": "▏A few letters of a command",
   "palette.none": "No matching commands.",
   "palette.keys": "↑↓ choose · Enter run · Esc close",
-  "editor.comment.none": "This kind of file has no line comments"
+  "editor.comment.none": "This kind of file has no line comments",
+  "palette.fold": "Fold",
+  "palette.unfold": "Unfold",
+  "palette.fold_all": "Fold all",
+  "palette.unfold_all": "Unfold all",
+  "editor.fold.none": "There is no block to fold here"
 }
