@@ -1,4 +1,5 @@
-//! One turn with an agent that speaks ACP (Agent Client Protocol: Antigravity's `agy acp`).
+//! One turn with an agent that speaks ACP (Agent Client Protocol: Antigravity's `agy acp`,
+//! OpenCode's `opencode acp`, Hermes Agent's `hermes acp`).
 //! JSON-RPC lines over the agent's stdin and stdout: say who we are, open the conversation (or
 //! reopen the one before), send the request, and take what comes back until the agent says the
 //! turn is over.
@@ -12,7 +13,7 @@ use crate::i18n;
 use serde_json::{Value, json};
 
 /// The agents reached this way, by their id in Pado, with the program that speaks ACP.
-pub const AGENTS: [(&str, &str, &[&str]); 2] = [("antigravity", "agy", &["acp"]), ("opencode", "opencode", &["acp"])];
+pub const AGENTS: [(&str, &str, &[&str]); 3] = [("antigravity", "agy", &["acp"]), ("opencode", "opencode", &["acp"]), ("hermes", "hermes", &["acp"])];
 
 /// The ACP agents the user registered (`pado_core::registry`), as (id, label, command line).
 /// Kept here so the rules that only have an agent's id can tell it speaks ACP.
@@ -87,11 +88,13 @@ pub struct Run {
     /// The agent offers its models as a session option of this id (`configOptions`), so the
     /// model is set through that option rather than `session/set_model`.
     pub model_option: Option<String>,
+    /// The agent's id in Pado, for the modes it works in ([`working`]). Empty: the usual ones.
+    pub agent: String,
 }
 
 impl Run {
     pub fn new(prompt: String, resume: Option<String>, read_only: bool) -> Self {
-        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false, model: None, model_option: None }
+        Run { prompt, resume, session: None, stage: Stage::Init, read_only, streaming: false, done: false, model: None, model_option: None, agent: String::new() }
     }
 }
 
@@ -227,6 +230,18 @@ fn model_or_prompt(run: &mut Run) -> Step {
     }
 }
 
+/// The modes a task that may change files puts the agent in, the first it offers, as a mode and
+/// as a session option's value. Hermes asks before every edit in its "default" mode, so it works
+/// in the one that takes edits inside the task's folder (as Claude Code's acceptEdits does) and
+/// still asks about sensitive files (.env, .git, .ssh) and commands it thinks dangerous. The
+/// built-in one only: a command the user registered keeps the usual modes.
+fn working(agent: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match agent {
+        "hermes" => (&["accept_edits", "default"], &["workspace_session", "ask"]),
+        _ => (&["default"], &["default", "build"]),
+    }
+}
+
 /// With the conversation open: what is still to settle before the request goes out.
 fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
     // A model the agent doesn't list is not asked for: the task does not start on another
@@ -241,18 +256,18 @@ fn opened(run: &mut Run, msg: &Value, session: String) -> Vec<Step> {
     }
     // An agent decides by its own settings what it asks about, so a read-only task is not
     // kept read-only by refusing questions alone: the agent is put in its planning mode,
-    // where it changes nothing. A task that may change things is put back in the usual one.
+    // where it changes nothing. A task that may change things is put in its working one.
     let has = |id: &str| msg["result"]["modes"]["availableModes"].as_array().is_some_and(|modes| modes.iter().any(|m| m["id"] == id));
-    let wanted = if run.read_only { "plan" } else { "default" };
-    if has(wanted) {
+    let (modes, working_values) = working(&run.agent);
+    if let Some(wanted) = if run.read_only { Some("plan").filter(|m| has(m)) } else { modes.iter().copied().find(|m| has(m)) } {
         run.stage = Stage::Mode;
         return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"sessionId": session, "modeId": wanted}}).to_string())];
     }
-    // The same said as a session option: its planning value for a read-only task, its usual
-    // working value ("default", or "build" as some agents call it) for one that may change things.
+    // The same said as a session option: its planning value for a read-only task, its working
+    // value ("default", or "build" as some agents call it) for one that may change things.
     if let Some((option, values)) = option_in(&msg["result"], "mode") {
         let offers = |value: &str| values.iter().any(|(v, _)| v == value);
-        let wanted = if run.read_only { ["plan"].iter().find(|v| offers(v)) } else { ["default", "build"].iter().find(|v| offers(v)) };
+        let wanted = if run.read_only { ["plan"].iter().find(|v| offers(v)) } else { working_values.iter().find(|v| offers(v)) };
         if let Some(value) = wanted {
             run.stage = Stage::Mode;
             return vec![Step::Session(session.clone()), Step::Send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": {"sessionId": session, "configId": option, "value": value}}).to_string())];
@@ -546,5 +561,83 @@ mod tests {
         assert_eq!(program("opencode"), Some(("opencode".to_string(), vec!["acp".to_string()])));
         set_custom(vec![]);
         assert_eq!(program("custom-1"), None);
+    }
+
+    /// What `hermes acp` (Hermes Agent, 2026-11) said and asked in a real run, trimmed: modes with
+    /// no planning one, the same as a session option, and questions whose id is 0.
+    #[test]
+    fn hermes_is_asked_and_kept_as_it_answers() {
+        assert_eq!((program("hermes"), named("hermes")), (Some(("hermes".to_string(), vec!["acp".to_string()])), Some("hermes".to_string())));
+        let opened = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "local-1",
+            "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "accept_edits", "name": "Accept Edits"}, {"id": "dont_ask", "name": "Don't Ask"}]},
+            "models": {"availableModels": [{"modelId": "custom:fake-model", "name": "Custom · fake-model"}]},
+            "configOptions": [
+                {"id": "edit_approval_policy", "category": "mode", "type": "select", "currentValue": "ask", "options": [{"value": "ask", "name": "Default"}, {"value": "workspace_session", "name": "Accept Edits"}, {"value": "session", "name": "Don't Ask"}]},
+                {"id": "reasoning_effort", "category": "thought_level", "type": "select", "options": [{"value": "low"}]},
+            ]}});
+        // Its terminal runs what it doesn't think dangerous without asking, so with no planning
+        // mode a read-only task does not start.
+        let mut run = Run::new("x".into(), None, true);
+        run.stage = Stage::Session;
+        assert!(step(&mut run, &opened).iter().any(|s| matches!(s, Step::Failed(text) if text.contains("읽기만 하는 모드"))));
+        // Read-only stays refused for the built-in one too.
+        let mut run = Run::new("x".into(), None, true);
+        run.agent = "hermes".into();
+        run.stage = Stage::Session;
+        assert!(step(&mut run, &opened).iter().any(|s| matches!(s, Step::Failed(text) if text.contains("읽기만 하는 모드"))));
+        // A task that may change files: the built-in one takes edits inside the folder, as a
+        // mode or as the option's value when it says only that.
+        let start = |agent: &str| {
+            let mut run = Run::new("x".into(), None, false);
+            run.agent = agent.into();
+            run.stage = Stage::Session;
+            run
+        };
+        let mut run = start("hermes");
+        let steps = step(&mut run, &opened);
+        assert!(steps.contains(&Step::Models(vec![("custom:fake-model".into(), "Custom · fake-model".into())])));
+        assert_eq!((sent(&steps)["method"].as_str(), sent(&steps)["params"]["modeId"].as_str()), (Some("session/set_mode"), Some("accept_edits")));
+        assert_eq!(sent(&step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "result": {}})))["method"], "session/prompt");
+        let mut as_option = opened.clone();
+        as_option["result"].as_object_mut().unwrap().remove("modes");
+        let steps = step(&mut start("hermes"), &as_option);
+        assert_eq!((sent(&steps)["params"]["configId"].as_str(), sent(&steps)["params"]["value"].as_str()), (Some("edit_approval_policy"), Some("workspace_session")));
+        // One without that mode still goes to its usual one rather than none.
+        let mut older = opened.clone();
+        older["result"]["modes"]["availableModes"] = json!([{"id": "default"}]);
+        assert_eq!(sent(&step(&mut start("hermes"), &older))["params"]["modeId"], "default");
+        // The same agent registered by the user, and every other one, keep the usual modes.
+        for agent in ["custom-1", "antigravity", "opencode", ""] {
+            assert_eq!(sent(&step(&mut start(agent), &opened))["params"]["modeId"], "default", "{agent}");
+        }
+        let opencode = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "configOptions": [{"id": "mode", "category": "mode", "type": "select", "options": [{"value": "build"}, {"value": "plan"}, {"value": "workspace_session"}]}]}});
+        assert_eq!(sent(&step(&mut start("opencode"), &opencode))["params"]["value"], "build");
+        let mut run = start("hermes");
+        step(&mut run, &opened);
+        step(&mut run, &json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+        // An edit it asks about, and a command it thinks dangerous: yes is once, no is "deny".
+        let edit = json!({"jsonrpc": "2.0", "id": 0, "method": "session/request_permission", "params": {"sessionId": "local-1",
+            "toolCall": {"toolCallId": "edit-approval-1", "title": "Approve edit: NEW.md", "kind": "edit", "status": "pending", "rawInput": {"tool": "write_file", "arguments": {"path": "NEW.md"}}},
+            "options": [{"optionId": "allow_once", "kind": "allow_once", "name": "Allow edit"}, {"optionId": "deny", "kind": "reject_once", "name": "Deny"}]}});
+        let command = json!({"jsonrpc": "2.0", "id": 1, "method": "session/request_permission", "params": {"sessionId": "local-1",
+            "toolCall": {"toolCallId": "perm-check-1", "title": "recursive delete: rm -rf NEW.md", "kind": "execute", "status": "pending", "rawInput": {"command": "rm -rf NEW.md"}},
+            "options": [{"optionId": "allow_once", "kind": "allow_once"}, {"optionId": "allow_session", "kind": "allow_always"}, {"optionId": "allow_always", "kind": "allow_always"}, {"optionId": "deny", "kind": "reject_once"}, {"optionId": "deny_always", "kind": "reject_always"}]}});
+        run.stage = Stage::Prompt;
+        for (ask, id) in [(&edit, 0), (&command, 1)] {
+            let steps = step(&mut run, ask);
+            let Step::Ask(question) = &steps[0] else { panic!("{steps:?}") };
+            assert_eq!(question["request_id"].as_i64(), Some(id));
+            let yes: Value = serde_json::from_str(&answer(&question["request_id"], &question["acp"], true)).unwrap();
+            let no: Value = serde_json::from_str(&answer(&question["request_id"], &question["acp"], false)).unwrap();
+            assert_eq!((yes["id"].as_i64(), yes["result"]["outcome"]["optionId"].as_str(), no["result"]["outcome"]["optionId"].as_str()), (Some(id), Some("allow_once"), Some("deny")));
+        }
+        // Read-only, both are refused without asking.
+        let mut run = Run::new("x".into(), None, true);
+        run.stage = Stage::Prompt;
+        for ask in [&edit, &command] {
+            let steps = step(&mut run, ask);
+            assert_eq!(sent(&steps)["result"]["outcome"]["optionId"], "deny");
+            assert!(matches!(&steps[1], Step::Tool(_)));
+        }
     }
 }

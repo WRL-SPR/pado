@@ -558,7 +558,7 @@ impl Workspace {
                 .ok_or(i18n::tr!("work.tasks.install_first", v = crate::acp::label(&kind)))?;
                 // The turn's state is in place before the agent's first line can arrive.
                 if acp.is_some() {
-                    host.emit("native-acp", json!({"run": run, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty()).or(own_model.as_ref().filter(|_| prepared.is_none()))}));
+                    host.emit("native-acp", json!({"run": run, "agent": kind, "prompt": prompt, "resume": resume, "read_only": mode == "plan" || mode == "read-only", "model": options.and_then(|o| o.get("model")).filter(|m| !m.is_empty()).or(own_model.as_ref().filter(|_| prepared.is_none()))}));
                 }
                 agent::start(
                     host.clone(),
@@ -1523,6 +1523,7 @@ impl Workspace {
                 if let Some(run) = p["run"].as_str() {
                     let mut turn = crate::acp::Run::new(p["prompt"].as_str().unwrap_or("").into(), p["resume"].as_str().map(String::from), p["read_only"] == true);
                     turn.model = p["model"].as_str().map(String::from);
+                    turn.agent = p["agent"].as_str().unwrap_or("").into();
                     self.acp.insert(run.into(), turn);
                 }
                 continue;

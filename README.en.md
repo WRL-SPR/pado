@@ -119,11 +119,14 @@ Each vendor's official CLI does the install and sign-in. Pado never asks for or 
 | GitHub Copilot | ACP through OpenCode | Copilot subscription |
 | OpenCode | ACP | OpenCode's free default model or one you connect |
 | Ollama · LM Studio | ACP through OpenCode | Local models on your PC |
+| Hermes Agent | ACP (`hermes acp`) | The provider you connect in Hermes (Nous Portal, OpenRouter, an API key, a local model…) |
 | **Your own** | [ACP](https://agentclientprotocol.com/) | Whatever that agent uses |
+
+In tasks that may edit, Hermes Agent changes files inside the task's folder without asking (it still asks about sensitive places such as `.env`, `.git` and `.ssh`, and about dangerous shell commands). **It can't do read-only tasks or cross reviews:** it has no read-only (plan) mode, and it runs shell commands it doesn't consider dangerous (such as `echo hi > out.txt`) without asking, so Pado can't keep it read-only. Pick its model and provider in Hermes with `hermes model`.
 
 Any agent that speaks ACP (Agent Client Protocol) can be registered by its command. A command is added only after you confirm the exact command in a Windows prompt. Fees and support follow each provider's terms.
 
-<sub>The names and logos of agents such as Claude, Codex, Antigravity, GitHub Copilot, OpenCode, Ollama and LM Studio are trademarks of their companies and projects (Anthropic, OpenAI, Google, GitHub and others). Pado is not affiliated with, endorsed by or sponsored by any of them, and uses those names and logos only to tell the agents apart on screen. The agent logo drawings in the app were drawn by Pado's maintainer.</sub>
+<sub>The names and logos of agents such as Claude, Codex, Antigravity, GitHub Copilot, OpenCode, Ollama, LM Studio and Hermes Agent are trademarks of their companies and projects (Anthropic, OpenAI, Google, GitHub, Nous Research and others). Pado is not affiliated with, endorsed by or sponsored by any of them, and uses those names and logos only to tell the agents apart on screen. The agent logo drawings in the app were drawn by Pado's maintainer.</sub>
 
 ## Privacy
 

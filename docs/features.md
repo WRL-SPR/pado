@@ -38,11 +38,13 @@ Pado `1.0.0-rc.1`에 **지금 들어 있는 기능**을 하나씩 설명해요. 
 | GitHub Copilot | OpenCode를 통해 ACP | Copilot 구독 |
 | OpenCode | ACP | OpenCode 기본 무료 모델, 또는 연결한 모델 |
 | Ollama · LM Studio | OpenCode를 통해 ACP | 내 PC의 로컬 모델 |
+| Hermes Agent | ACP(`hermes acp`) | Hermes에 연결한 제공자(Nous Portal, OpenRouter, API 키, 로컬 모델 등) |
 | 직접 등록한 명령 | ACP | 그 에이전트가 정한 대로 |
 
 **어떻게 동작하나요.**
 - 설치와 로그인은 각 회사의 공식 CLI가 해요(`codex login`, `claude auth login` 등). Pado는 로그인 정보를 따로 받거나 저장하지 않아요.
 - ACP(Agent Client Protocol) 에이전트에게는 Pado가 파일을 대신 읽고 써 줘요. 그래서 모든 수정에 "바꾸기 전 내용"이 남고, 검토할 수 있어요.
+- Hermes Agent(`hermes acp`)는 PATH에 있으면 등록 없이 써요. 수정 허용 작업에서는 작업 폴더 안의 수정을 묻지 않고, `.env`·`.git`·`.ssh` 같은 민감한 곳과 위험한 셸 명령은 카드로 물어요. 읽기 전용 작업과 교차 검토에는 쓸 수 없어요(읽기만 하는 모드가 없고, 위험하지 않다고 보는 셸 명령은 묻지 않고 실행해요). 확인 기록: [native-editor.md](native-editor.md#hermes-agent-내장-2026-11-23).
 - 직접 등록한 에이전트 명령은 Windows 확인 창에서 정확한 명령을 확인한 다음에만 추가돼요.
 - 에이전트가 보낸 원본 이벤트는 작업의 **원본 기록**에서 볼 수 있어요. 대화에 안 보이는 것을 찾거나 문제를 제보할 때 써요.
 

@@ -2679,6 +2679,25 @@ F1 설치본 확인의 미해결 이슈 3·4·5·6·9를 고쳤다(`WRL-SPR/f2-r
 | `npm run test:native` | 통과(native 160) |
 | `npm run build`, `installer\build.ps1` | 통과, `Pado-1.0.0-rc.1-x64.msi` 13,385,728바이트 |
 
+## Hermes Agent 내장 (2026-11-23)
+
+`hermes acp`(Nous Research Hermes Agent, MIT)를 ACP 내장 목록에 넣었다(`acp::AGENTS`의 `hermes`). PATH에 `hermes`가 있으면 등록 없이 쓰고, 없으면 첫 실행 안내에서 설치 명령(`iex (irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1)`)을 복사할 수 있다. 쓸 모델과 제공자는 `hermes model`(또는 `hermes acp --setup`)로 Hermes에서 고른다. Pado는 키를 받지 않는다.
+
+- **수정 허용 작업:** Hermes의 `default` 모드는 파일을 고칠 때마다 묻는다. 그래서 내장 `hermes`에 한해 `accept_edits`(작업 폴더와 임시 폴더 안의 수정은 묻지 않음, Claude Code의 `acceptEdits`와 같은 수준)로 둔다. 그 모드가 없는 판은 `default`로 간다. 사용자가 직접 등록한 `hermes acp`와 다른 ACP 에이전트(Antigravity, OpenCode)는 지금처럼 `default`/`build`다(`acp::working`, 시험 `hermes_is_asked_and_kept_as_it_answers`).
+- **읽기 전용 작업은 시작하지 않는다.** Hermes에는 plan 모드가 없고, 위험하지 않다고 보는 셸 명령은 묻지 않고 실행한다(`echo hi > out.txt`가 질문 없이 파일을 만들었다). 질문을 거절하는 것만으로는 읽기 전용을 지킬 수 없어서 `acp.no_read_only`로 거절한다. 같은 이유로 교차 검토자로도 쓸 수 없다(교차 검토는 지금 Claude Code·Codex만).
+
+실측(격리한 uv 환경과 `HERMES_HOME`, 응답을 미리 정한 가짜 OpenAI 호환 서버. 실제 모델·실제 창 없이 Pado와 같은 순서의 ACP 줄로 돌림):
+
+- `initialize`: `loadSession: true`, `authMethods`에 `hermes acp --setup`(터미널). `session/new`: `modes`가 `default`·`accept_edits`·`dont_ask`, `configOptions`에 같은 뜻의 `edit_approval_policy`(값 `ask`·`workspace_session`·`session`)와 모델·생각 깊이. 모델 목록은 `provider:model` 꼴.
+- 제공자가 없으면 대화는 열리고, 요청에 "Hermes is not connected to any AI provider yet…" 글을 보낸 뒤 `-32603 Internal error`로 끝난다.
+- 권한 질문의 id는 0부터, 선택지 kind는 표준(`allow_once`·`allow_always`·`reject_once`·`reject_always`, 거절의 optionId는 `deny`). Pado의 허용·거절이 그대로 맞는다.
+- `default`: 새 파일 쓰기에 질문 → 거절하면 파일이 생기지 않았고, 허용하면 생겼다. `rm -rf`는 위험 명령 질문 → 거절하면 실행하지 않았다.
+- `accept_edits`: 작업 폴더의 새 파일은 묻지 않고 썼다. `.env`, `.git/` 아래 쓰기와 `rm -rf`는 여전히 물었고 거절하면 아무것도 바뀌지 않았다(`.ssh`도 Hermes 코드에서 같은 민감 경로).
+- 질문에 답하지 않으면 Hermes가 `approvals.timeout`(기본 300초) 뒤 스스로 거절하고("timed out without user response") 차례를 `end_turn`으로 끝낸다. 질문을 거두는 알림은 따로 없어서, Pado의 권한 카드는 차례가 끝나 프로세스를 닫을 때 지워진다. 감독자는 이 기다림을 "사람 대기"로 세지 않고 도는 일로 본다(`turn_seconds`를 정했다면 그 시간에 포함). 차례가 끝나면 평소처럼 판정한다.
+- Pado가 넘긴 `mcpServers`는 Hermes가 세션에 붙인다(도구는 `tool_search` 뒤에 감춰짐). 다만 Windows에서 명령을 `node`처럼 이름만 적으면 연결에 실패했고 절대 경로면 붙었다. Pado 자체 서버(차트·기억·팀 보드·관문)는 절대 경로라 괜찮고, 사용자가 이름만 적어 등록한 MCP 서버는 Hermes에서 빠질 수 있다.
+- `hermes acp`는 Hermes 게이트웨이를 따로 띄우고(크론·칸반 포함), 손님이 없어도 약 10분 남아 있다.
+- 확인 못 한 것: 실제 모델로 한 작업, 실제 창에서의 카드·비교·작업판, 모델 바꾸기(`session/set_model`).
+
 ## 구축 순서
 
 | 순서 | 반드시 제공할 기능 | 완료를 판단할 검사 |
