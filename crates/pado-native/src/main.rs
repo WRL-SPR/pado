@@ -1539,8 +1539,11 @@ impl Editor {
     }
     /// Ctrl+/ in the code: the lines the cursors are on become line comments, or stop being ones,
     /// with the mark the file's kind uses (`pado_editor::comment`).
-    fn toggle_comment(&mut self, _: &ToggleComment, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace_input_mut().is_some() { return; }
+        // With no file open there is nothing to comment: Ctrl+/ is the model sheet, as the empty
+        // editor says.
+        if self.path.is_none() { return self.toggle_model_picker(&ToggleModelPicker, window, cx); }
         let name = self.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let Some(mark) = pado_editor::comment::line_comment_for(&name) else {
             self.note = i18n::t("editor.comment.none").into();
