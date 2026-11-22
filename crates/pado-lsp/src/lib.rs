@@ -24,7 +24,7 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     /// What the server calls the language of the files it is sent ("python", "typescript").
-    pub language: &'static str,
+    pub language: String,
 }
 
 /// The server for a file, by its name, when one is there to start. `servers` is the folder Pado
@@ -33,14 +33,14 @@ pub struct Launch {
 /// comes first, then the PATH.
 pub fn launch_for(path: &str, servers: &Path) -> Option<Launch> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    let node = |id: &str, script: &[&str], args: &[&str], language| {
+    let node = |id: &str, script: &[&str], args: &[&str], language: &str| {
         let file = [servers.join(id).join("node_modules"), servers.join("node_modules")].into_iter().map(|d| script.iter().fold(d, |p, s| p.join(s))).find(|f| f.is_file())?;
-        Some(Launch { program: "node".into(), args: std::iter::once(file.to_string_lossy().into_owned()).chain(args.iter().map(|a| a.to_string())).collect(), language })
+        Some(Launch { program: "node".into(), args: std::iter::once(file.to_string_lossy().into_owned()).chain(args.iter().map(|a| a.to_string())).collect(), language: language.into() })
     };
-    let exe = |id: &str, inside: &[&str], program: &str, args: &[&str], language| {
+    let exe = |id: &str, inside: &[&str], program: &str, args: &[&str], language: &str| {
         let own = inside.iter().fold(servers.join(id), |p, s| p.join(s));
         let program = if own.is_file() { own } else { on_path(program)? };
-        Some(Launch { program: program.to_string_lossy().into_owned(), args: args.iter().map(|a| a.to_string()).collect(), language })
+        Some(Launch { program: program.to_string_lossy().into_owned(), args: args.iter().map(|a| a.to_string()).collect(), language: language.into() })
     };
     let clangd = ["--background-index", "--header-insertion=never"];
     match ext.as_str() {
@@ -61,7 +61,90 @@ pub fn launch_for(path: &str, servers: &Path) -> Option<Launch> {
 /// A program on the PATH, as Windows finds one (`.exe` added).
 fn on_path(program: &str) -> Option<PathBuf> {
     let name = if cfg!(windows) { format!("{program}.exe") } else { program.to_string() };
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&name)).find(|p| p.is_file())
+    find_on(&std::env::var_os("PATH")?, &[name])
+}
+
+/// The first of `names` in the folders of `path` (a PATH). Only folders written out in full are
+/// looked in: a `.` or a bare folder name would mean the folder Pado was started in, which may be
+/// a project's, and a program there is not one the user chose.
+fn find_on(path: &std::ffi::OsStr, names: &[String]) -> Option<PathBuf> {
+    std::env::split_paths(path).filter(|d| d.is_absolute()).find_map(|d| names.iter().map(|n| d.join(n)).find(|p| p.is_file()))
+}
+
+/// A language server the user named in their own settings (`pado.lsp.servers` in Pado's
+/// settings.json, never a file in a project): which files it is for and what starts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserServer {
+    /// Extensions without the dot, in lower case.
+    pub extensions: Vec<String>,
+    /// Whole file names, in lower case (`dockerfile`).
+    pub file_names: Vec<String>,
+    /// A program's full path, or a name looked for on the PATH.
+    pub command: String,
+    pub args: Vec<String>,
+    /// What the server calls the files' language; when not given, what Pado calls it.
+    pub language_id: Option<String>,
+}
+
+/// The servers listed under `pado.lsp.servers` in the user's settings. One that names no
+/// program, or no file it is for, is left out.
+///
+/// ```json
+/// "pado.lsp.servers": [
+///   { "extensions": ["lua"], "command": "lua-language-server", "args": [], "languageId": "lua" }
+/// ]
+/// ```
+pub fn user_servers(settings: &Value) -> Vec<UserServer> {
+    let strings = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    let Some(list) = settings["pado.lsp.servers"].as_array() else { return vec![] };
+    list.iter()
+        .filter_map(|s| {
+            let command = s["command"].as_str().map(str::trim).filter(|c| !c.is_empty())?.to_string();
+            let extensions: Vec<String> = strings(&s["extensions"]).iter().map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+            let file_names: Vec<String> = strings(&s["fileNames"]).iter().map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect();
+            if extensions.is_empty() && file_names.is_empty() {
+                return None;
+            }
+            let language_id = s["languageId"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+            Some(UserServer { extensions, file_names, command, args: strings(&s["args"]), language_id })
+        })
+        .collect()
+}
+
+/// The program a user's server names, as a full path: the path itself when it is one, else the
+/// name looked for in the folders of `path` (a PATH; `.exe`, `.cmd`, `.bat` added on Windows).
+/// A path of any other kind (`./server`, `tools\server.exe`) would be read from the folder Pado
+/// happens to be in, so it is refused.
+pub fn resolve_command(command: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let given = Path::new(command);
+    if given.is_absolute() {
+        return given.is_file().then(|| given.to_path_buf());
+    }
+    if command.contains(['/', '\\', ':']) || command.starts_with('.') {
+        return None;
+    }
+    let mut names = vec![];
+    if cfg!(windows) {
+        if given.extension().is_some() {
+            names.push(command.to_string());
+        }
+        names.extend(["exe", "cmd", "bat"].iter().map(|e| format!("{command}.{e}")));
+    } else {
+        names.push(command.to_string());
+    }
+    find_on(path?, &names)
+}
+
+/// The server the user named for a file, when one is for it and its program is found
+/// ([`resolve_command`]). `language` is what Pado calls the file's language, for a server that
+/// doesn't say. The user's come before Pado's own ([`launch_for`]).
+pub fn user_launch(path: &str, user: &[UserServer], language: Option<&str>) -> Option<Launch> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    let ext = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, e)| e.to_string());
+    let server = user.iter().find(|s| s.file_names.contains(&name) || ext.as_ref().is_some_and(|e| s.extensions.contains(e)))?;
+    let program = resolve_command(&server.command, std::env::var_os("PATH").as_deref())?;
+    let language = server.language_id.clone().or_else(|| language.map(str::to_string)).or(ext).unwrap_or(name);
+    Some(Launch { program: program.to_string_lossy().into_owned(), args: server.args.clone(), language })
 }
 
 /// One message as it goes over the wire: a length line, a blank line, the JSON.
@@ -446,7 +529,7 @@ pub struct Client {
     asked: HashMap<u64, Asked>,
     /// The version of each open file, which goes up with every change the server is told of.
     versions: HashMap<PathBuf, i64>,
-    language: &'static str,
+    language: String,
     abilities: Abilities,
     exited: bool,
 }
@@ -466,16 +549,16 @@ impl Client {
         let mut child = command.spawn().map_err(|e| format!("언어 서버를 시작하지 못했어요 ({}): {e}", launch.program))?;
         let stdin = child.stdin.take().ok_or("언어 서버에 쓸 수 없어요")?;
         let stdout = child.stdout.take().ok_or("언어 서버에서 읽을 수 없어요")?;
-        Client::connect(Some(child), Box::new(stdin), stdout, launch.language, root, timeout)
+        Client::connect(Some(child), Box::new(stdin), stdout, launch.language.clone(), root, timeout)
     }
 
     /// Talks to a server that reads `output` and writes `input`, a stand-in in this process
     /// (`fake`); otherwise as [`Client::start`].
-    pub fn over(input: impl Read + Send + 'static, output: impl Write + Send + 'static, language: &'static str, root: &Path, timeout: Duration) -> Result<Client, String> {
-        Client::connect(None, Box::new(output), input, language, root, timeout)
+    pub fn over(input: impl Read + Send + 'static, output: impl Write + Send + 'static, language: &str, root: &Path, timeout: Duration) -> Result<Client, String> {
+        Client::connect(None, Box::new(output), input, language.to_string(), root, timeout)
     }
 
-    fn connect(child: Option<Child>, stdin: Box<dyn Write + Send>, stdout: impl Read + Send + 'static, language: &'static str, root: &Path, timeout: Duration) -> Result<Client, String> {
+    fn connect(child: Option<Child>, stdin: Box<dyn Write + Send>, stdout: impl Read + Send + 'static, language: String, root: &Path, timeout: Duration) -> Result<Client, String> {
         let (send, incoming) = channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -948,12 +1031,78 @@ mod tests {
         }
         let rust = launch_for("a.rs", &servers).unwrap();
         // Paths compared as paths: the folder is joined with `\`, the names above with `/`.
-        assert_eq!((rust.language, PathBuf::from(&rust.program)), ("rust", servers.join("rust").join("rust-analyzer.exe")));
+        assert_eq!((rust.language.as_str(), PathBuf::from(&rust.program)), ("rust", servers.join("rust").join("rust-analyzer.exe")));
         let cpp = launch_for("a.HPP", &servers).unwrap();
-        assert_eq!((cpp.language, PathBuf::from(&cpp.program)), ("cpp", servers.join("cpp").join("bin").join("clangd.exe")));
+        assert_eq!((cpp.language.as_str(), PathBuf::from(&cpp.program)), ("cpp", servers.join("cpp").join("bin").join("clangd.exe")));
         let python = launch_for("a.py", &servers).unwrap();
         assert_eq!((python.program.as_str(), PathBuf::from(&python.args[0])), ("node", ["python", "node_modules", "basedpyright", "langserver.index.js"].iter().fold(servers.clone(), |p, s| p.join(s))));
         let _ = std::fs::remove_dir_all(&servers);
+    }
+
+    #[test]
+    fn a_users_own_server_is_read_from_their_settings() {
+        let settings = json!({ "pado.lsp.servers": [
+            { "extensions": [".LUA", "luau"], "command": "lua-language-server", "args": ["--stdio"], "languageId": "lua" },
+            { "fileNames": ["Dockerfile"], "command": "C:/tools/docker-langserver.exe" },
+            { "extensions": ["x"] },
+            { "command": "nothing-for-it" },
+            "not a server"
+        ]});
+        let all = user_servers(&settings);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!((all[0].extensions.clone(), all[0].args.clone(), all[0].language_id.as_deref()), (vec!["lua".to_string(), "luau".to_string()], vec!["--stdio".to_string()], Some("lua")));
+        assert_eq!((all[1].file_names.clone(), all[1].language_id.clone()), (vec!["dockerfile".to_string()], None));
+        assert!(user_servers(&json!({})).is_empty() && user_servers(&json!({ "pado.lsp.servers": "lua" })).is_empty());
+    }
+
+    #[test]
+    fn a_users_server_program_is_a_full_path_or_found_on_the_path_never_in_the_folder_pado_is_in() {
+        let base = std::env::temp_dir().join(format!("pado-lsp-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (tools, here) = (base.join("tools"), base.join("project"));
+        for dir in [&tools, &here.join("bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let exe = if cfg!(windows) { "myls.exe" } else { "myls" };
+        std::fs::write(tools.join(exe), b"").unwrap();
+        std::fs::write(here.join(exe), b"").unwrap();
+        std::fs::write(here.join("bin").join(exe), b"").unwrap();
+        let path = std::env::join_paths([tools.clone()]).unwrap();
+        // A name is looked for on the PATH, with the extension Windows adds.
+        assert_eq!(resolve_command("myls", Some(&path)), Some(tools.join(exe)));
+        // A full path is taken as it is, when there is a program there.
+        assert_eq!(resolve_command(&tools.join(exe).to_string_lossy(), None), Some(tools.join(exe)));
+        assert_eq!(resolve_command(&tools.join("gone.exe").to_string_lossy(), None), None);
+        // A path from where Pado is (a project's folder) is never taken, though a program is there.
+        for relative in ["./myls", ".\\myls.exe", "bin/myls", "bin\\myls.exe", "..\\project\\myls.exe", "C:myls.exe"] {
+            assert_eq!(resolve_command(relative, Some(&path)), None, "{relative}");
+        }
+        // Nor does the PATH reach the current folder through a `.` or a bare folder name.
+        let sneaky = std::env::join_paths([PathBuf::from("."), PathBuf::from("bin"), PathBuf::from("")]).unwrap();
+        assert_eq!(resolve_command("myls", Some(&sneaky)), None);
+        assert_eq!(resolve_command("myls", None), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_users_server_is_picked_by_extension_or_whole_name_and_says_the_language() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let user = user_servers(&json!({ "pado.lsp.servers": [
+            { "extensions": ["lua"], "command": exe, "args": ["--stdio"] },
+            { "fileNames": ["dockerfile"], "command": exe, "languageId": "dockerfile" },
+            { "extensions": ["py"], "command": exe, "languageId": "python" },
+            { "extensions": ["zig"], "command": "./zls" }
+        ]}));
+        let lua = user_launch("C:\\p\\init.LUA", &user, None).unwrap();
+        assert_eq!((lua.program.as_str(), lua.args.clone(), lua.language.as_str()), (exe.as_str(), vec!["--stdio".to_string()], "lua"));
+        // Pado's name for the language is used when the server doesn't give one.
+        assert_eq!(user_launch("init.lua", &user, Some("lua-pado")).unwrap().language, "lua-pado");
+        assert_eq!(user_launch("deploy/Dockerfile", &user, None).unwrap().language, "dockerfile");
+        assert!(user_launch("Dockerfile.dev", &user, None).is_none() && user_launch("a.rs", &user, None).is_none());
+        // The user's comes before Pado's own for the same files.
+        assert_eq!(user_launch("a.py", &user, Some("python")).unwrap().program, exe);
+        // A program that can't be found safely starts nothing.
+        assert!(user_launch("a.zig", &user, None).is_none());
     }
 
     /// With a Python server Pado installed: a real conversation, start to finish. `PADO_LSP_SERVERS`

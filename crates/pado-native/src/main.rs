@@ -612,7 +612,11 @@ impl Editor {
             return;
         }
         let servers = workspace::lsp_servers::servers_dir();
-        let launch = pado_lsp::launch_for(&path.to_string_lossy(), &servers);
+        // A server the user named in their settings comes before Pado's own for its files.
+        let name = path.to_string_lossy();
+        let theirs = pado_lsp::user_launch(&name, &workspace::lsp_servers::user_servers(), pado_index::grammar::language_id(&name));
+        let mine = theirs.is_none();
+        let launch = theirs.or_else(|| pado_lsp::launch_for(&name, &servers));
         if let (Some((_, client)), Some(old)) = (&mut self.server, &self.path) {
             client.close(old);
         }
@@ -633,7 +637,7 @@ impl Editor {
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf()).filter(|r| path.starts_with(r)).unwrap_or_else(|| project_root(path));
         let (send, receive) = std::sync::mpsc::channel();
         let starting = launch.clone();
-        let used = pado_core::servers::of_language(launch.language);
+        let used = pado_core::servers::of_language(&launch.language).filter(|_| mine);
         std::thread::spawn(move || {
             // Written down so a server nobody starts any more can be offered for removal.
             if let Some(id) = used {
