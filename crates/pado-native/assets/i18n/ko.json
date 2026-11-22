@@ -1847,5 +1847,8 @@
   "palette.unfold": "펴기",
   "palette.fold_all": "모두 접기",
   "palette.unfold_all": "모두 펴기",
-  "editor.fold.none": "여기에는 접을 블록이 없어요"
+  "editor.fold.none": "여기에는 접을 블록이 없어요",
+  "palette.split": "편집기 나누기·합치기",
+  "palette.focus_left": "왼쪽 편집기로",
+  "palette.focus_right": "오른쪽 편집기로"
 }

@@ -12,6 +12,7 @@ mod cli;
 mod ai;
 mod finder;
 mod commands;
+mod split;
 mod search;
 mod skillfetch;
 mod vsixfetch;
@@ -55,7 +56,7 @@ actions!(
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
         WordLeft, WordRight, SelectWordLeft, SelectWordRight, DeleteWordLeft, DeleteWordRight, ToggleComment, CommandPalette,
-        Fold, Unfold, FoldAll, UnfoldAll,
+        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane,
     ]
 );
 
@@ -246,6 +247,9 @@ struct Editor {
     scroll: f32,
     /// What is folded away in the file shown.
     folds: Folds,
+    /// The editor split in two (Ctrl+\): the other side's view, and where it was last drawn.
+    split: split::Split,
+    other_bounds: Option<Bounds<Pixels>>,
     goal_col: Option<usize>,
     selecting: bool,
     note: SharedString,
@@ -378,6 +382,8 @@ impl Editor {
             marked: None,
             scroll: 0.,
             folds: Folds::default(),
+            split: split::Split::default(),
+            other_bounds: None,
             goal_col: None,
             selecting: false,
             note: i18n::t("editor.note.start").into(),
@@ -903,7 +909,7 @@ impl Editor {
 
     /// The line as drawn: no line break, and a tab as one space so byte positions stay the same.
     fn line_text(&self, line: usize) -> String {
-        self.text().line(line).chars().take(self.line_len(line)).map(|c| if c == '\t' { ' ' } else { c }).collect()
+        drawn_line(self.text(), line)
     }
 
     fn position(&self, offset: usize) -> (usize, usize) {
@@ -974,6 +980,7 @@ impl Editor {
             syntax.edited_many(&done.edits, self.buffer.text());
         }
         self.folds.edited(&done.edits, self.buffer.text());
+        if let Some(other) = self.split.other_on(self.path.as_deref()) { other.folds.edited(&done.edits, self.buffer.text()); }
         self.unsent = true;
         if let Some(at) = done.cursors.get(main.min(done.cursors.len().saturating_sub(1))).copied() {
             self.set_sels(done.cursors.iter().map(|c| Sel::caret(*c)).collect(), at);
@@ -994,6 +1001,7 @@ impl Editor {
             syntax.edited_many(&done.edits, self.buffer.text());
         }
         self.folds.edited(&done.edits, self.buffer.text());
+        if let Some(other) = self.split.other_on(self.path.as_deref()) { other.folds.edited(&done.edits, self.buffer.text()); }
         self.unsent = true;
         let main = sels.last().map_or(0, |s| s.head);
         self.set_sels(sels, main);
@@ -1676,6 +1684,8 @@ impl Editor {
                 "fold" => self.fold(&Fold, window, cx),
                 "unfold" => self.unfold(&Unfold, window, cx),
                 "fold-all" => self.fold_all(&FoldAll, window, cx),
+                "split" => self.split_editor(&SplitEditor, window, cx),
+                "other-side" => self.change_sides(cx),
                 "down" => self.down(&Down, window, cx),
                 "end" => self.end(&End, window, cx),
                 "backspace" => self.backspace(&Backspace, window, cx),
@@ -2219,6 +2229,70 @@ impl Editor {
         self.set_sels(cursors::normalize(sels), main);
         true
     }
+    /// Where this side is in its file, to keep while the other side takes the keys.
+    fn pane(&self) -> Option<split::Pane> {
+        Some(split::Pane { path: self.path.clone()?, sels: self.sels(), scroll: self.scroll, folds: self.folds.clone() })
+    }
+    /// The text the other side of a split shows, with its colours: this side's when it is the
+    /// same file, else the copy kept for its tab.
+    fn other_doc(&self) -> Option<(&Rope, Option<&Syntax>)> {
+        let other = self.split.other.as_ref()?;
+        if self.path.as_ref() == Some(&other.path) {
+            return Some((self.buffer.text(), self.syntax.as_ref()));
+        }
+        self.parked.get(&other.path).map(|d| (d.buffer.text(), d.syntax.as_ref()))
+    }
+    /// Ctrl+\: splits the editor, or joins it back into the side being typed in.
+    fn split_editor(&mut self, _: &SplitEditor, _: &mut Window, cx: &mut Context<Self>) {
+        let current = self.pane();
+        self.split.toggle(current);
+        self.other_bounds = None;
+        cx.notify();
+    }
+    /// Ctrl+1 and Ctrl+2: the keys go to the left or the right side.
+    fn focus_left_pane(&mut self, _: &FocusLeftPane, _: &mut Window, cx: &mut Context<Self>) {
+        if self.split.is_other(false) { self.change_sides(cx); }
+    }
+    fn focus_right_pane(&mut self, _: &FocusRightPane, _: &mut Window, cx: &mut Context<Self>) {
+        if self.split.is_other(true) { self.change_sides(cx); }
+    }
+    /// The other side of the split takes the keys, as it was left; this side is kept as it is.
+    fn change_sides(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.pane() else { return };
+        let Some(next) = self.split.swap(current) else { return };
+        if self.path.as_ref() != Some(&next.path) {
+            self.load(next.path.clone(), cx);
+            // The file couldn't be shown (it says why): the split goes rather than show it twice.
+            if self.path.as_ref() != Some(&next.path) {
+                self.split.other = None;
+                return cx.notify();
+            }
+        }
+        let rows = next.folds.rows(self.text().len_lines());
+        let next = next.clamped(self.text().len_chars(), rows);
+        self.folds = next.folds;
+        self.scroll = next.scroll;
+        let main = next.sels.last().map_or(0, |s| s.head);
+        self.set_sels(next.sels, main);
+        (self.goal_col, self.marked) = (None, None);
+        cx.notify();
+    }
+    /// The two sides of a split editor, each under its file's name; the one typed in is marked.
+    fn render_split(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let p = ui::pal();
+        let other = self.split.other.as_ref().map(|o| file_name(&o.path)).unwrap_or_default();
+        let mine = self.path.as_deref().map(file_name).unwrap_or_default();
+        let head = |id: &'static str, name: String, typed: bool| div().id(id).h(px(24.)).flex_none().px(px(12.)).flex().items_center().font(font(ui::UI)).text_size(px(11.5))
+            .text_color(ui::c(if typed { p.fg } else { p.fg3 })).border_b_1().border_color(ui::c(if typed { theme::SEAL } else { p.line })).whitespace_nowrap().overflow_hidden().child(name);
+        let typed = div().flex_1().min_w(px(0.)).overflow_hidden().flex().flex_col()
+            .child(head("split-typed", mine, true).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+            .child(Lines { editor: cx.entity() });
+        let shown = div().flex_1().min_w(px(0.)).overflow_hidden().flex().flex_col().cursor(CursorStyle::Arrow)
+            .child(head("split-other", other, false).cursor(CursorStyle::PointingHand).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.change_sides(cx); })))
+            .child(OtherLines { editor: cx.entity() });
+        let (left, right) = if self.split.other_right { (typed, shown) } else { (shown, typed) };
+        div().flex_1().min_h(px(0.)).flex().flex_row().child(left).child(right.border_l_1().border_color(ui::c(p.line)))
+    }
     /// Ctrl+Shift+P: every command by its name, with the keys that do it in the code.
     fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(w) = self.workspace.as_mut() { w.typing = false; }
@@ -2453,6 +2527,10 @@ impl Editor {
     fn mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(w)=self.workspace.as_mut(){w.typing=false;}
         self.ai_prompt = None;
+        // A click on the other side of a split gives it the keys.
+        if self.split.is_split() && self.other_bounds.is_some_and(|b| b.contains(&e.position)) {
+            return self.change_sides(cx);
+        }
         if self.path.is_some() && self.bounds.is_some_and(|b| e.position.x >= b.right() - px(SCROLL_BAR) && self.rows_total() > self.rows) {
             self.scrolling = true;
             self.scroll_to_y(e.position.y);
@@ -2490,6 +2568,13 @@ impl Editor {
     }
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let lines = e.delta.pixel_delta(self.line_height).y / self.line_height;
+        // Over the other side of a split, that side scrolls.
+        if let (Some(b), Some(total)) = (self.other_bounds, self.other_doc().map(|(text, _)| text.len_lines())) && self.split.is_split() && b.contains(&e.position) {
+            if let Some(other) = self.split.other.as_mut() {
+                other.scroll = (other.scroll - lines).clamp(0., other.folds.rows(total).saturating_sub(1) as f32);
+            }
+            return cx.notify();
+        }
         let last = self.rows_total().saturating_sub(1) as f32;
         self.scroll = (self.scroll - lines).clamp(0., last);
         cx.notify();
@@ -2613,6 +2698,130 @@ impl EntityInputHandler for Editor {
 }
 
 /// Draws the lines that fit, each shaped on its own; nothing off screen is touched.
+/// The line as drawn: no line break, and a tab as one space so byte positions stay the same.
+fn drawn_line(text: &Rope, line: usize) -> String {
+    text.line(line).chars().take(cursors::line_len(text, line)).map(|c| if c == '\t' { ' ' } else { c }).collect()
+}
+
+/// The lines on screen as runs with nothing folded inside, for the colours.
+fn stretches(on_screen: &[usize]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = vec![];
+    for &l in on_screen {
+        match out.last_mut() {
+            Some(r) if r.end == l => r.end += 1,
+            _ => out.push(l..l + 1),
+        }
+    }
+    out
+}
+
+/// A line in coloured stretches with plain text between them; a span never ends inside a char.
+fn code_runs(text: &str, spans: Vec<pado_editor::Span>, font: &gpui::Font) -> Vec<TextRun> {
+    let run = |len: usize, color: u32| TextRun { len, font: font.clone(), color: rgb(color).into(), background_color: None, underline: None, strikethrough: None };
+    let mut runs = vec![];
+    let mut at = 0;
+    for span in spans {
+        let (start, end) = (span.start.min(text.len()), span.end.min(text.len()));
+        if start < at || start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if start > at {
+            runs.push(run(start - at, PLAIN));
+        }
+        runs.push(run(end - start, colour(span.kind)));
+        at = end;
+    }
+    if at < text.len() || runs.is_empty() {
+        runs.push(run(text.len() - at, PLAIN));
+    }
+    runs
+}
+
+/// The other side of a split editor: its file's lines, numbers, folds and cursors, not typed in.
+struct OtherLines {
+    editor: Entity<Editor>,
+}
+
+impl IntoElement for OtherLines {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for OtherLines {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.flex_grow = 1.;
+        style.flex_basis = px(0.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let height = window.line_height();
+        let rows = ((bounds.size.height / height).floor() as usize).max(1);
+        let ed = self.editor.read(cx);
+        let (Some(other), Some((text, syntax))) = (ed.split.other.as_ref(), ed.other_doc()) else { return };
+        let total = text.len_lines();
+        let first = other.scroll.floor() as usize;
+        let on_screen: Vec<usize> = (first..(first + rows).min(other.folds.rows(total))).map(|row| other.folds.line_of(row, total)).collect();
+        let mut colours = syntax.map(|s| stretches(&on_screen).iter().flat_map(|r| s.spans(text, r.clone())).collect::<Vec<_>>()).unwrap_or_default().into_iter();
+        let heads: Vec<usize> = other.sels.iter().map(|s| s.head.min(text.len_chars())).collect();
+        // (line, text, folded, the columns of the cursors on it)
+        let lines: Vec<(usize, String, bool, Vec<usize>)> = on_screen
+            .iter()
+            .map(|&l| {
+                let start = text.line_to_char(l);
+                (l, drawn_line(text, l), other.folds.folded(l), heads.iter().filter(|h| text.char_to_line(**h) == l).map(|h| h - start).collect())
+            })
+            .collect();
+        let palette = ui::pal();
+        let show_numbers = theme::editor_prefs().line_numbers;
+        let plain = |len: usize, color: u32| TextRun { len, font: style.font(), color: gpui::rgb(color).into(), background_color: None, underline: None, strikethrough: None };
+        for (row, (line, text, folded, cols)) in lines.into_iter().enumerate() {
+            let y = bounds.top() + height * row as f32;
+            let x = bounds.left() + px(gutter());
+            if show_numbers {
+                let number: SharedString = format!("{:>5}", line + 1).into();
+                let shaped = window.text_system().shape_line(number.clone(), font_size, &[plain(number.len(), palette.fg4)], None);
+                let _ = shaped.paint(point(bounds.left() + px(8.), y), height, window, cx);
+            }
+            let runs = code_runs(&text, colours.next().unwrap_or_default(), &style.font());
+            let shaped = window.text_system().shape_line(text.clone().into(), font_size, &runs, None);
+            let _ = shaped.paint(point(x, y), height, window, cx);
+            if folded {
+                let mark = window.text_system().shape_line("▸".into(), font_size, &[plain("▸".len(), palette.fg2)], None);
+                let _ = mark.paint(point(bounds.left() + px(fold_mark_x()), y), height, window, cx);
+                let rest = window.text_system().shape_line(" ⋯ ".into(), font_size, &[plain(" ⋯ ".len(), palette.fg3)], None);
+                let _ = rest.paint(point(x + shaped.width + px(6.), y), height, window, cx);
+            }
+            // Where the cursors were left, faint: this side isn't typed in.
+            for col in cols {
+                let byte = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
+                window.paint_quad(fill(Bounds::new(point(x + shaped.x_for_index(byte), y), size(px(2.), height)), gpui::rgb(palette.fg4)));
+            }
+        }
+        self.editor.update(cx, |ed, _| ed.other_bounds = Some(bounds));
+    }
+}
+
 struct Lines {
     editor: Entity<Editor>,
 }
@@ -2662,14 +2871,7 @@ impl Element for Lines {
         let marked = ed.marked.clone();
         // (line, text, where the line starts in chars, its fold: Some(true) folded, Some(false) can be)
         let lines: Vec<(usize, String, usize, Option<bool>)> = on_screen.iter().map(|&l| (l, ed.line_text(l), ed.text().line_to_char(l), if ed.folds.folded(l) { Some(true) } else { pado_editor::fold::foldable(ed.text(), l).then_some(false) })).collect();
-        // The lines on screen as runs with nothing folded inside, for the colours.
-        let mut stretches: Vec<Range<usize>> = vec![];
-        for &l in &on_screen {
-            match stretches.last_mut() {
-                Some(r) if r.end == l => r.end += 1,
-                _ => stretches.push(l..l + 1),
-            }
-        }
+        let stretches = stretches(&on_screen);
         // Colours for the lines on screen only.
         // Errors are drawn last, so a warning on the same code doesn't hide one.
         let mut problems = ed.problems.clone();
@@ -2702,23 +2904,7 @@ impl Element for Lines {
             }
             let number_run = TextRun { len: number.len(), font: style.font(), color: gpui::rgb(if lit { palette.fg2 } else { palette.fg4 }).into(), background_color: None, underline: None, strikethrough: None };
             let shaped_number = window.text_system().shape_line(number.clone(), font_size, &[number_run], None);
-            // Coloured stretches with plain text between them; a span never ends inside a char.
-            let mut runs = vec![];
-            let mut at = 0;
-            for span in colours.next().unwrap_or_default() {
-                let (start, end) = (span.start.min(text.len()), span.end.min(text.len()));
-                if start < at || start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-                    continue;
-                }
-                if start > at {
-                    runs.push(run(start - at, PLAIN));
-                }
-                runs.push(run(end - start, colour(span.kind)));
-                at = end;
-            }
-            if at < text.len() || runs.is_empty() {
-                runs.push(run(text.len() - at, PLAIN));
-            }
+            let runs = code_runs(&text, colours.next().unwrap_or_default(), &style.font());
             let shaped = window.text_system().shape_line(text.clone().into(), font_size, &runs, None);
 
             // The part of the selection on this line; a selected line break shows as a little extra.
@@ -2839,6 +3025,9 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The list and the help go once the cursor has left where they were for.
         self.completion_check();
+        let open: Vec<&std::path::Path> = self.tabs.paths().iter().map(|p| p.as_path()).collect();
+        self.split.closed(if self.path.is_some() { &open } else { &[] });
+        let split_view = (self.path.is_some() && self.split.is_split()).then(|| self.render_split(cx));
         let wide = window.viewport_size().width;
         let board_space = self.workspace.as_ref().is_some_and(|w| w.open && matches!(w.view, workspace::View::Board | workspace::View::Settings | workspace::View::Agents));
         let chat_width = self.panel_width;
@@ -3179,6 +3368,9 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::unfold))
                     .on_action(cx.listener(Self::fold_all))
                     .on_action(cx.listener(Self::unfold_all))
+                    .on_action(cx.listener(Self::split_editor))
+                    .on_action(cx.listener(Self::focus_left_pane))
+                    .on_action(cx.listener(Self::focus_right_pane))
                     .on_action(cx.listener(Self::select_up))
                     .on_action(cx.listener(Self::select_down))
                     .on_action(cx.listener(Self::page_up))
@@ -3221,7 +3413,8 @@ impl Render for Editor {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_scroll_wheel(cx.listener(Self::wheel))
-                    .when(self.path.is_some(), |view| view.child(Lines { editor: cx.entity() }))
+                    .when(self.path.is_some() && !self.split.is_split(), |view| view.child(Lines { editor: cx.entity() }))
+                    .children(split_view)
                     .children(self.completion_overlay(window, cx))
                     .when(self.path.is_none(), |view| view.font(font(ui::UI)).cursor(CursorStyle::Arrow).items_center().justify_center().gap(px(18.))
                         // The mark, faint: the seal too.
@@ -3405,6 +3598,9 @@ fn main() {
             KeyBinding::new("ctrl-/", ToggleComment, Some("Editor")),
             KeyBinding::new("ctrl-shift-[", Fold, Some("Editor")),
             KeyBinding::new("ctrl-shift-]", Unfold, Some("Editor")),
+            KeyBinding::new("ctrl-\\", SplitEditor, Some("Editor")),
+            KeyBinding::new("ctrl-1", FocusLeftPane, Some("Editor")),
+            KeyBinding::new("ctrl-2", FocusRightPane, Some("Editor")),
             KeyBinding::new("ctrl-down", AcceptLine, Some("Editor")),
             KeyBinding::new("alt-\\", SuggestLonger, Some("Editor")),
             KeyBinding::new("ctrl-alt-h", FileHistory, Some("Editor")),

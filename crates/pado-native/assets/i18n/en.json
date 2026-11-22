@@ -1847,5 +1847,8 @@
   "palette.unfold": "Unfold",
   "palette.fold_all": "Fold all",
   "palette.unfold_all": "Unfold all",
-  "editor.fold.none": "There is no block to fold here"
+  "editor.fold.none": "There is no block to fold here",
+  "palette.split": "Split or join the editor",
+  "palette.focus_left": "Focus the left editor",
+  "palette.focus_right": "Focus the right editor"
 }
