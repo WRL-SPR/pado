@@ -1349,6 +1349,8 @@ impl Workspace {
                 let diff = p["diff"].as_str().unwrap_or("").to_string();
                 let can_review = said.is_none() && !reviewer.is_empty() && reviewer != worker && !diff.trim().is_empty();
                 let mut ask_review = false;
+                // What the items under review asked for, for the reviewer to read the diff against.
+                let mut asked: Vec<String> = vec![];
                 let mut done: Vec<String> = vec![];
                 let mut back: Vec<(String, String)> = vec![];
                 let mut judged: Vec<pado_core::supervise::Entry> = vec![];
@@ -1360,6 +1362,7 @@ impl Workspace {
                         let past_tests = bounce.is_none() && (settled.status == pado_board::Status::Done || (settled.status == pado_board::Status::Review && !matches!(settled.stopped, Some(pado_board::Stage::Tests | pado_board::Stage::Result))));
                         if can_review && past_tests {
                             ask_review = true;
+                            asked.push(pado_board::rules::requirement(item));
                             if let Some(slot) = self.board.items.iter_mut().find(|i| i.id == item.id) {
                                 slot.reason = i18n::tr!("work.tasks.reviewing", v = if reviewer == "codex" { "Codex" } else { "Claude Code" });
                             }
@@ -1395,9 +1398,9 @@ impl Workspace {
                 }
                 // The same event comes back with the reviewer's answer in it, and is judged again then.
                 if ask_review {
-                    let (host, mut again, cwd) = (self.host.clone(), p.clone(), root.to_string_lossy().to_string());
+                    let (host, mut again, cwd, asked) = (self.host.clone(), p.clone(), root.to_string_lossy().to_string(), asked.join("\n\n"));
                     std::thread::spawn(move || {
-                        again["review"] = match pado_core::crossreview::run(&cwd, &reviewer, &diff) {
+                        again["review"] = match pado_core::crossreview::run(&cwd, &reviewer, Some(&asked), &diff) {
                             Ok(answer) => json!({"state": "done", "answer": answer.chars().take(20_000).collect::<String>()}),
                             Err(error) => json!({"state": "error", "message": error}),
                         };

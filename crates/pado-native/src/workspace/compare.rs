@@ -43,6 +43,8 @@ pub struct Job {
     pub tree: String,
     pub test: bool,
     pub reviewer: Option<&'static str>,
+    /// What the user asked the candidate, for the reviewer to read its diff against.
+    pub asked: Option<String>,
 }
 
 /// The checks to start now, within [`AT_ONCE`]: for each idle candidate of an undecided
@@ -68,7 +70,7 @@ pub(super) fn plan(tasks: &[Value], auto: &AutoChecks, busy: &dyn Fn(&str) -> bo
         let reviewer = if check["review"]["state"].is_null() { ["claude", "codex"].into_iter().find(|r| *r != kind && ready(r)) } else { None };
         let test = check["test"].is_null() && has_tests(&place);
         if test || reviewer.is_some() {
-            jobs.push(Job { task: id.into(), check: check_id.into(), place, tree: tree.into(), test, reviewer });
+            jobs.push(Job { task: id.into(), check: check_id.into(), place, tree: tree.into(), test, reviewer, asked: super::review::asked(task) });
         }
     }
     jobs
@@ -77,7 +79,7 @@ pub(super) fn plan(tasks: &[Value], auto: &AutoChecks, busy: &dyn Fn(&str) -> bo
 /// Does one job: the tests, then the cross review, `review` being the reviewer
 /// (`crossreview::run` in the app). What came of it, as the event the window takes it in by.
 /// Runs programs: off the UI thread.
-pub(super) fn run_job(host: &dyn pado_core::Host, job: &Job, review: &dyn Fn(&str, &str, &str) -> Result<String, String>) -> Value {
+pub(super) fn run_job(host: &dyn pado_core::Host, job: &Job, review: &dyn Fn(&str, &str, Option<&str>, &str) -> Result<String, String>) -> Value {
     let test = job.test.then(|| match pado_core::testrun::run(host, &job.place) {
         Ok(run) => json!({"state": "done", "command": run.command, "success": run.success, "seconds": run.seconds, "output": tail(&run.output, CHECK_OUTPUT), "timedOut": run.timed_out}),
         Err(error) => json!({"state": "error", "message": error.chars().take(300).collect::<String>()}),
@@ -90,7 +92,7 @@ pub(super) fn run_job(host: &dyn pado_core::Host, job: &Job, review: &dyn Fn(&st
                 return Err(i18n::t("work.review.turn.gone").into());
             }
             let diff = pado_board::check::diff_text(&changed_texts(host, &job.place, &job.tree, &changed), pado_core::crossreview::DIFF_LIMIT);
-            review(&job.place, reviewer, &diff)
+            review(&job.place, reviewer, job.asked.as_deref(), &diff)
         })();
         let found: Option<Vec<Value>> = answer.as_ref().ok().map(|said| pado_board::check::review_findings(reviewer, said).into_iter().map(|f| json!({"level": level_name(f.level), "rule": f.rule, "text": f.text})).collect());
         done["reviewer"] = json!(reviewer);
@@ -172,7 +174,7 @@ impl Workspace {
             }
             let host = self.host.clone();
             std::thread::spawn(move || {
-                let done = run_job(&*host, &job, &|place, reviewer, diff| pado_core::crossreview::run(place, reviewer, diff));
+                let done = run_job(&*host, &job, &|place, reviewer, asked, diff| pado_core::crossreview::run(place, reviewer, asked, diff));
                 host.emit("native-auto-check", done);
             });
         }
@@ -210,7 +212,7 @@ mod tests {
         dir
     }
     fn candidate(id: &str, kind: &str, tree: &str) -> Value {
-        json!({"id": id, "agent": {"kind": kind}, "compare": {"group": "cmp-1"}, "worktree": {"state": "open"}, "state": {"status": "idle", "items": [{"kind": "check", "id": format!("c-{id}"), "tree": tree, "findings": []}]}})
+        json!({"id": id, "agent": {"kind": kind}, "compare": {"group": "cmp-1"}, "worktree": {"state": "open"}, "state": {"status": "idle", "items": [{"kind": "user", "id": "n-1", "text": format!("{id}: a.txt에 two를 더해요")}, {"kind": "check", "id": format!("c-{id}"), "tree": tree, "findings": []}]}})
     }
 
     #[test]
@@ -238,8 +240,8 @@ mod tests {
         assert!(plan(&decided, &AutoChecks::default(), &|_| false, &both, &|t| t["id"].as_str().map(String::from), &|_| true).is_empty());
         // A check with tests already run and a review asked for has nothing left.
         let mut done = candidate("d", "codex", "t");
-        done["state"]["items"][0]["test"] = json!({"state": "done", "success": true});
-        done["state"]["items"][0]["review"] = json!({"state": "running"});
+        done["state"]["items"][1]["test"] = json!({"state": "done", "success": true});
+        done["state"]["items"][1]["review"] = json!({"state": "running"});
         assert!(plan(&[done], &AutoChecks::default(), &|_| false, &both, &|t| t["id"].as_str().map(String::from), &|_| true).is_empty());
     }
 
@@ -282,15 +284,16 @@ mod tests {
         assert_eq!(jobs.len(), 2);
         assert!(jobs.iter().all(|j| j.test && j.reviewer.is_some()));
         // A fake reviewer: sees the diff, finds nothing in one and a must-fix in the other.
-        let fake = |place: &str, reviewer: &str, diff: &str| -> Result<String, String> {
+        let fake = |place: &str, reviewer: &str, asked: Option<&str>, diff: &str| -> Result<String, String> {
             assert!(diff.contains("+two"), "the reviewer reads the turn's change");
+            assert!(asked.is_some_and(|a| a.ends_with(": a.txt에 two를 더해요")), "and what the user asked for it: {asked:?}");
             Ok(if place == bad_place { format!("[필수] a.txt:2 — {reviewer}가 본 문제") } else { "[없음]".into() })
         };
         for job in &jobs {
             let done = run_job(&host, job, &fake);
             apply(tasks.iter_mut().find(|t| t["id"] == job.task.as_str()).unwrap(), &done);
         }
-        let check = |id: &str| tasks.iter().find(|t| t["id"] == id).unwrap()["state"]["items"][0].clone();
+        let check = |id: &str| tasks.iter().find(|t| t["id"] == id).unwrap()["state"]["items"][1].clone();
         assert_eq!((check("good")["test"]["success"].clone(), check("bad")["test"]["success"].clone()), (json!(true), json!(false)));
         assert_eq!((check("good")["review"]["reviewer"].clone(), check("bad")["review"]["reviewer"].clone()), (json!("claude"), json!("codex")));
         // Into the scorecard's numbers: the one whose tests pass and the reviewer let by is ahead.
@@ -302,9 +305,9 @@ mod tests {
         assert!(plan(&tasks, &AutoChecks::default(), &|_| false, &|_| true, &|t| places.get(t["id"].as_str()?).map(|p| p.to_string()), &|_| true).is_empty());
         // A reviewer that fails is said in the check, and is not counted as a review.
         let mut again = candidate("x", "codex", &good_tree);
-        let job = Job { task: "x".into(), check: "c-x".into(), place: good_place.clone(), tree: good_tree.clone(), test: false, reviewer: Some("claude") };
-        apply(&mut again, &run_job(&host, &job, &|_, _, _| Err("시간 초과".into())));
-        assert_eq!(again["state"]["items"][0]["review"]["state"], "error");
+        let job = Job { task: "x".into(), check: "c-x".into(), place: good_place.clone(), tree: good_tree.clone(), test: false, reviewer: Some("claude"), asked: None };
+        apply(&mut again, &run_job(&host, &job, &|_, _, _, _| Err("시간 초과".into())));
+        assert_eq!(again["state"]["items"][1]["review"]["state"], "error");
         assert!(!turn_checks(Some(&again))[0].reviewed);
         for dir in [data, PathBuf::from(good_place), PathBuf::from(bad_place)] {
             let _ = std::fs::remove_dir_all(dir);

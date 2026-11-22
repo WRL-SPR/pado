@@ -3,7 +3,20 @@ use crate::i18n;
 use super::*;
 use pado_editor::{Buffer, MultiBuffer, Source, buffer::Done, hunk, multibuffer::{self, Row}};
 
+/// What the user first asked a task, cut to what a reviewer is given: what its turns are read
+/// against when no board item says more.
+pub(super) fn asked(task: &Value) -> Option<String> {
+    let text = task["state"]["items"].as_array()?.iter().find(|i| i["kind"] == "user")?["text"].as_str()?;
+    Some(text.chars().take(pado_core::crossreview::REQUIREMENT_LIMIT).collect())
+}
+
 impl Workspace {
+    /// What a task's work was for, as its cross reviewer reads it: the board item it has, or else
+    /// what the user first asked it.
+    pub(super) fn requirement_of(&self, id: &str) -> Option<String> {
+        let item = self.board.items.iter().filter(|i| i.session == id).max_by_key(|i| i.updated).and_then(|i| recast::<_, pado_board::Item>(i).ok());
+        item.map(|i| pado_board::rules::requirement(&i)).or_else(|| self.tasks.iter().find(|t| t["id"] == id).and_then(asked))
+    }
     /// Who may read the last turn check of a task: the other vendors' agents that are installed,
     /// when the task isn't working, that check has no review yet (or it failed) and none is being
     /// asked for. The check's id comes with them.
@@ -73,6 +86,7 @@ impl Workspace {
         let check = task["state"]["items"].as_array_mut().and_then(|items| items.iter_mut().find(|i| i["id"] == check_id.as_str())).ok_or(i18n::t("work.review.turn_check.not_found"))?;
         let tree = check["tree"].as_str().unwrap_or("").to_string();
         check["review"] = json!({"state": "running", "reviewer": reviewer});
+        let requirement = self.requirement_of(id);
         self.reviewing = Some(id.to_string());
         let (host, task_id, reviewer) = (self.host.clone(), id.to_string(), reviewer.to_string());
         std::thread::spawn(move || {
@@ -82,7 +96,7 @@ impl Workspace {
                     return Err(i18n::t("work.review.turn.gone").into());
                 }
                 let diff = pado_board::check::diff_text(&changed_texts(&*host, &place, &tree, &changed), pado_core::crossreview::DIFF_LIMIT);
-                pado_core::crossreview::run(&place, &reviewer, &diff)
+                pado_core::crossreview::run(&place, &reviewer, requirement.as_deref(), &diff)
             })();
             let found: Option<Vec<Value>> = answer.as_ref().ok().map(|said| pado_board::check::review_findings(&reviewer, said).into_iter().map(|f| json!({"level": match f.level { pado_board::scoring::Level::Danger => "danger", pado_board::scoring::Level::Warn => "warn", pado_board::scoring::Level::Info => "info", pado_board::scoring::Level::Ok => "ok" }, "rule": f.rule, "text": f.text})).collect());
             host.emit("native-turn-review", json!({"task": task_id, "check": check_id, "reviewer": reviewer, "findings": found, "error": answer.err().map(|e| e.chars().take(300).collect::<String>())}));
