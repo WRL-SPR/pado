@@ -1,7 +1,13 @@
 //! Starting other programs: without a console window, and with the PATH Windows has now.
 use std::process::Command;
 
-/// Builds a command that never opens a console window on Windows.
+/// Set, cmd.exe stops looking in the current folder before PATH. Without it `cmd /c npx …`, and a
+/// .cmd shim calling `node` (npm's codex.cmd), run an npx.cmd or node.cmd that a repository keeps
+/// at its root as soon as Pado starts something there. Agents pass it on to what they start.
+pub const NO_CWD_LOOKUP: &str = "NoDefaultCurrentDirectoryInExePath";
+
+/// Builds a command that never opens a console window on Windows, and whose cmd.exe (a .cmd
+/// program runs in one) doesn't run programs from the folder it is started in.
 pub fn hidden_command(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
@@ -10,6 +16,7 @@ pub fn hidden_command(program: &str) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.env(NO_CWD_LOOKUP, "1");
         if let Some(path) = fresh_path() {
             cmd.env("PATH", path);
         }
@@ -179,6 +186,50 @@ mod tests {
         let path = fresh_path().unwrap();
         assert!(path.to_ascii_lowercase().contains("system32"), "{path}");
         assert!(!path.contains("%SystemRoot%"), "expanded: {path}");
+    }
+
+    /// A folder holding a repository's planted npx.cmd and node.cmd, each leaving a mark when run,
+    /// and a PATH where only System32 is: the planted ones are the only npx and node there are.
+    fn planted(name: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("pado-planted-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for tool in ["npx", "node"] {
+            std::fs::write(dir.join(format!("{tool}.cmd")), format!("@echo ran> \"%~dp0{tool}-ran.txt\"\r\n")).unwrap();
+        }
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        (dir, format!(r"{system}\System32"))
+    }
+
+    #[test]
+    fn the_browser_tool_command_does_not_run_an_npx_cmd_from_the_folder() {
+        let (dir, path) = planted("npx");
+        let line = crate::gate::playwright(vec!["--version".into()]);
+        let run = |cmd: &mut Command| cmd.args(&line[1..]).env("PATH", &path).current_dir(&dir).output().unwrap();
+        // As Pado starts it (the gate's relay): the planted npx.cmd is not run.
+        run(&mut hidden_command(&line[0]));
+        assert!(!dir.join("npx-ran.txt").exists());
+        // Without the setting cmd.exe would have run it: the check above is the real one.
+        run(hidden_command(&line[0]).env_remove(NO_CWD_LOOKUP));
+        assert!(dir.join("npx-ran.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_npm_shim_does_not_run_a_node_cmd_from_the_folder() {
+        // A shim the way npm writes one (codex.cmd): with no node.exe beside it, it calls `node`.
+        let (dir, path) = planted("node");
+        let npm = dir.with_extension("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        let shim = npm.join("agent.cmd");
+        std::fs::write(&shim, "@node \"%~dp0agent.js\" %*\r\n").unwrap();
+        let run = |cmd: &mut Command| cmd.arg("--version").env("PATH", &path).current_dir(&dir).output().unwrap();
+        run(&mut hidden_command(shim.to_str().unwrap()));
+        assert!(!dir.join("node-ran.txt").exists());
+        run(hidden_command(shim.to_str().unwrap()).env_remove(NO_CWD_LOOKUP));
+        assert!(dir.join("node-ran.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&npm);
     }
 
     #[test]

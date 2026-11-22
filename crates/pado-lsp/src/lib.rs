@@ -462,6 +462,9 @@ impl Client {
             use std::os::windows::process::CommandExt;
             // No console window flashing up behind the editor.
             command.creation_flags(0x0800_0000);
+            // A server installed as a .cmd shim runs in cmd.exe, which would otherwise take a
+            // node.cmd from the opened folder before PATH's (pado-core proc::NO_CWD_LOOKUP).
+            command.env("NoDefaultCurrentDirectoryInExePath", "1");
         }
         let mut child = command.spawn().map_err(|e| format!("언어 서버를 시작하지 못했어요 ({}): {e}", launch.program))?;
         let stdin = child.stdin.take().ok_or("언어 서버에 쓸 수 없어요")?;
