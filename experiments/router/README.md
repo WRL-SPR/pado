@@ -109,7 +109,7 @@ python experiments/router/local.py --precision fp32 --benchmark
 python experiments/router/local.py --text '누락된 입력 검사를 넣어줘' --candidates experiments/router/candidates.example.json
 ```
 
-실제 생성된 가중치: `%USERPROFILE%/.codex/models/pado-router/` 아래 모델별 어댑터와 `onnx/`.
+실제 생성된 가중치: `%USERPROFILE%/.codex/models/pado-router/` 아래 모델별 어댑터와 `onnx/`. 학습된 가중치는 이 공개 저장소에 두지 않고 따로 보관한다([docs/model-weights-separation.md](../../docs/model-weights-separation.md)).
 개발 환경: `%TEMP%/pado-router-venv/` (임시 경로이므로 영구 설치는 아님).
 앱 기본 동작에는 아직 연결하지 않았다. 검증되지 않은 배정을 사용자의 실제 작업에 적용하지 않기 위해서다.
 
