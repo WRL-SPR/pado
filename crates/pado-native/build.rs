@@ -10,7 +10,7 @@ fn main() {
         .set("ProductName", "Pado")
         .set("FileDescription", "Pado")
         .set("OriginalFilename", "pado.exe")
-        .set("LegalCopyright", "GPL-3.0-or-later");
+        .set("LegalCopyright", "Copyright (c) 2026 김세진 (WRL-SPR). MIT License");
     if let Err(error) = res.compile() {
         panic!("could not embed the icon and version: {error}");
     }

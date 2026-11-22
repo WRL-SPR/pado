@@ -13,7 +13,7 @@ Pado의 보안 문제를 찾아 주셔서 고마워요. 사용자를 보호할 �
    - 재현 단계, 가능하면 작은 재현 프로그램이나 폴더 구조
    - 로그나 충돌 보고서(데이터 폴더의 `crashes`). 비밀값은 가려져 있지만, 붙이기 전에 한 번 더 확인해 주세요.
 
-한국어와 영어 모두 받아요.
+한국어와 영어 모두 받아요. 제보 창이 열리지 않으면 내용 없이 "비공개로 보안 문제를 알리고 싶다"는 이슈만 열어 주세요. 비공개로 이어 갈 방법을 알려 드려요.
 
 ## 처리 과정
 
@@ -54,4 +54,4 @@ Pado는 Windows 데스크톱 앱이에요. 다음을 경계로 보고 있어요.
 
 ## English
 
-Please **do not** report security issues in public issues, discussions or pull requests. Use GitHub's private vulnerability reporting: [Security → Report a vulnerability](https://github.com/WRL-SPR/pado/security/advisories/new). Include the affected version, your Windows version, what an attacker can do and under which conditions, and steps to reproduce. We acknowledge reports within 7 days, keep you updated in the advisory, and publish a GitHub Security Advisory once a fixed release is out. Only the latest release receives security fixes. There is no bug bounty. Earlier security reviews: [docs/security-review-2026-11.md](docs/security-review-2026-11.md).
+Please **do not** report security issues in public issues, discussions or pull requests. Use GitHub's private vulnerability reporting: [Security → Report a vulnerability](https://github.com/WRL-SPR/pado/security/advisories/new). If that form is not available, open an issue that only asks for a private channel, with no details. Include the affected version, your Windows version, what an attacker can do and under which conditions, and steps to reproduce. We acknowledge reports within 7 days, keep you updated in the advisory, and publish a GitHub Security Advisory once a fixed release is out. Only the latest release receives security fixes. There is no bug bounty. Earlier security reviews: [docs/security-review-2026-11.md](docs/security-review-2026-11.md).

@@ -187,7 +187,7 @@
 2. **헤드리스 런타임 검증 (`--verify-native`):**
    ```powershell
    $exe = Join-Path $env:LOCALAPPDATA "pado-native-target\release\pado-native.exe"
-   & $exe --verify-native "C:\Users\user\orca\pado"
+   & $exe --verify-native "C:\path\to\pado"
    ```
 3. **가벼움 측정 (`scripts/measure-native.ps1`):**
    - 대상 1: 작은 테스트 Git 저장소(기준선 — **150MB 이하, 0.5초 이하, 프로세스 1개** 확인).

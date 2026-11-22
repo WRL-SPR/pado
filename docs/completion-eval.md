@@ -225,7 +225,7 @@ node scripts/completion-eval.mjs run cases.json --server http://127.0.0.1:8089 -
 | tokio-rs/axum | Rust | MIT | 73 |
 | BurntSushi/ripgrep | Rust | Unlicense | 60 |
 | colinhacks/zod | TypeScript | MIT | 39 |
-| 이 저장소 | Rust, TypeScript | GPL-3.0-or-later | 35 |
+| 이 저장소 | Rust, TypeScript | MIT | 35 |
 | pallets/flask | Python | BSD-3-Clause | 34 |
 | pmndrs/zustand | TypeScript | MIT | 32 |
 | encode/httpx | Python | BSD-3-Clause | 28 |

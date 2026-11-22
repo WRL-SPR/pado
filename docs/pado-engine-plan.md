@@ -10,7 +10,7 @@
 - 수집
 - 여러 페이지 동시 점검
 
-Lightpanda에서 아이디어(화면을 그리지 않고 DOM, JS, CDP만)를 가져와요. **코드는 가져오지 않아요.** Lightpanda는 AGPL-3.0이라 Pado(GPL-3.0, SDK는 MIT)에 넣지 않아요.
+Lightpanda에서 아이디어(화면을 그리지 않고 DOM, JS, CDP만)를 가져와요. **코드는 가져오지 않아요.** Lightpanda는 AGPL-3.0이라 MIT인 Pado에 넣지 않아요.
 
 ## 약속: CDP 포트 하나
 

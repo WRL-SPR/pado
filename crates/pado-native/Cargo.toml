@@ -2,7 +2,7 @@
 name = "pado-native"
 version.workspace = true
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "MIT"
 
 [dependencies]
 gpui = "0.2.2"

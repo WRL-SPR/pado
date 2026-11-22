@@ -1,0 +1,32 @@
+name: 질문·설치 도움 · Question or setup help
+description: 설치, 에이전트 연결, 설정이 잘 안 될 때 / Trouble installing, connecting an agent or setting something up
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        먼저 [기능 안내](https://github.com/WRL-SPR/pado/blob/main/docs/features.md)와 README의 [지금 상태](https://github.com/WRL-SPR/pado#지금-상태)를 확인해 주세요. 버그라면 버그 제보 템플릿을 써 주세요.
+        Please check the [feature guide](https://github.com/WRL-SPR/pado/blob/main/docs/features.md) and the README's [Status](https://github.com/WRL-SPR/pado/blob/main/README.en.md#status) first. For bugs, use the bug report template.
+  - type: textarea
+    id: question
+    attributes:
+      label: 무엇을 하려고 하나요 · What are you trying to do
+      description: 하려는 것과 막힌 곳 / What you want to do and where you got stuck
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pado 버전 · Pado version
+      placeholder: 1.0.0-rc.1
+  - type: input
+    id: agent
+    attributes:
+      label: 에이전트·제공자 · Agent or provider
+      description: 관련 있으면 이름과 버전 / If relevant, name and version
+      placeholder: Claude Code 2.x, Codex, OpenCode + Ollama …
+  - type: textarea
+    id: tried
+    attributes:
+      label: 해 본 것 · What you tried
+      description: 해 본 설정이나 명령, 보인 안내 문구 / Settings or commands you tried, and any message shown

@@ -72,7 +72,7 @@ GPU 학습 시간은 각각 약 36.7초 / 33.3초 / 7.9초였다. 다운로드·
 | [FunctionGemma 270M](https://ai.google.dev/gemma/terms) | Gemma 약관·사용 제한 전달 의무 | 기본 탑재 조건을 단순하게 하기 위해 이번 실험에서 제외 |
 | [LFM2.5-1.2B](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct/blob/main/LICENSE) | 자체 약관·상업 이용 매출 조건 | 이번 실험에서 제외 |
 
-코드는 저장소의 GPL-3.0-or-later를 따른다. 베이스 모델은 Apache 2.0이며 파생 가중치 배포 시
+코드는 저장소의 MIT 라이선스를 따른다. 베이스 모델은 Apache 2.0이며 파생 가중치 배포 시
 라이선스·관련 고지·수정 표시를 유지해야 한다. `NOTICE`, `LICENSE-BASE`를 내보낸 모델에 포함했다.
 원본 인코더의 sentence-embedding 기능을 그대로 제공하는 모델이 아니라, 분류 헤드를 추가해 특화한 모델이다.
 
@@ -84,7 +84,7 @@ GPU 학습 시간은 각각 약 36.7초 / 33.3초 / 7.9초였다. 다운로드·
 ```powershell
 python -m pip install -r experiments/router/export-requirements.txt
 # Windows의 긴 경로를 피하고 가중치를 git 밖에 둔다.
-$env:PADO_ROUTER_ARTIFACTS = 'C:/Users/user/.codex/models/pado-router'
+$env:PADO_ROUTER_ARTIFACTS = "$env:USERPROFILE/.codex/models/pado-router"
 python experiments/router/router.py self-test
 python experiments/router/router.py baseline
 python experiments/router/router.py train --model smol --epochs 6
@@ -103,14 +103,14 @@ python experiments/router/export.py
 
 ```powershell
 python -m pip install -r experiments/router/runtime-requirements.txt
-$env:PADO_ROUTER_ARTIFACTS = 'C:/Users/user/.codex/models/pado-router'
+$env:PADO_ROUTER_ARTIFACTS = "$env:USERPROFILE/.codex/models/pado-router"
 python experiments/router/local.py --benchmark
 python experiments/router/local.py --precision fp32 --benchmark
 python experiments/router/local.py --text '누락된 입력 검사를 넣어줘' --candidates experiments/router/candidates.example.json
 ```
 
-실제 생성된 가중치: `C:/Users/user/.codex/models/pado-router/` 아래 모델별 어댑터와 `onnx/`.
-개발 환경: `C:/Users/user/AppData/Local/Temp/pado-router-venv/` (임시 경로이므로 영구 설치는 아님).
+실제 생성된 가중치: `%USERPROFILE%/.codex/models/pado-router/` 아래 모델별 어댑터와 `onnx/`. 학습된 가중치는 이 공개 저장소에 두지 않고 따로 보관한다([docs/model-weights-separation.md](../../docs/model-weights-separation.md)).
+개발 환경: `%TEMP%/pado-router-venv/` (임시 경로이므로 영구 설치는 아님).
 앱 기본 동작에는 아직 연결하지 않았다. 검증되지 않은 배정을 사용자의 실제 작업에 적용하지 않기 위해서다.
 
 ## 다음 채택 기준

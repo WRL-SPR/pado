@@ -2247,7 +2247,7 @@ ROADMAP 13번의 방식으로 Cua-Driver(MIT, github.com/trycua/cua)를 헬퍼�
 
 W8(한/영 문구)·W9(설정 개편, 첫 실행 안내) 뒤의 릴리스 빌드를 실제 창으로 띄워 화면마다 보고, 에이전트 둘을 함께 돌리는 동선을 끝까지 따라갔다. 모두 격리한 데이터 폴더(`LOCALAPPDATA`를 `%TEMP%` 아래로)로 했고, 사용자의 Pado 데이터는 건드리지 않았다.
 
-**어떻게 했나.** 창은 PowerShell로 띄우고, `PrintWindow`(System.Drawing)로 창만 찍고, 클릭·키·글자는 `PostMessageW`로 창에 보냈다(실제 마우스·키보드는 쓰지 않음). 자동 조작을 할 때는 `settings.json`에 `"pado.setup.done": true`를 넣고 시작했고, 첫 실행 안내를 찍을 때만 뺐다. 스크린샷 80장은 `C:\Users\user\AppData\Local\Temp\pado-w10-shots\`에 있다(커밋하지 않음). 대표 3장만 `docs/images/`에 넣었다.
+**어떻게 했나.** 창은 PowerShell로 띄우고, `PrintWindow`(System.Drawing)로 창만 찍고, 클릭·키·글자는 `PostMessageW`로 창에 보냈다(실제 마우스·키보드는 쓰지 않음). 자동 조작을 할 때는 `settings.json`에 `"pado.setup.done": true`를 넣고 시작했고, 첫 실행 안내를 찍을 때만 뺐다. 스크린샷 80장은 `%TEMP%\pado-w10-shots\`에 있다(커밋하지 않음). 대표 3장만 `docs/images/`에 넣었다.
 
 ![첫 실행 안내 1/8 (한국어)](images/w10-onboarding-ko.png)
 ![설정 검색 (영어)](images/w10-settings-search-en.png)
@@ -2330,7 +2330,7 @@ W8(한/영 문구)·W9(설정 개편, 첫 실행 안내) 뒤의 릴리스 빌드
 
 ## 남은 이슈 정리 (2026-11-20, W11)
 
-W10 이슈 목록의 2~9를 고치고, 릴리스 빌드 실제 창으로 다시 봤다. 방법은 W10과 같다(격리한 `LOCALAPPDATA`, `PrintWindow`로 찍기, `PostMessageW`로 누르기, 자동 조작 때 `"pado.setup.done": true`). 스크린샷은 `C:\Users\user\AppData\Local\Temp\pado-w11-shots\`에 있다(커밋하지 않음).
+W10 이슈 목록의 2~9를 고치고, 릴리스 빌드 실제 창으로 다시 봤다. 방법은 W10과 같다(격리한 `LOCALAPPDATA`, `PrintWindow`로 찍기, `PostMessageW`로 누르기, 자동 조작 때 `"pado.setup.done": true`). 스크린샷은 `%TEMP%\pado-w11-shots\`에 있다(커밋하지 않음).
 
 ### 이슈별 결과
 
@@ -2544,7 +2544,7 @@ R6a의 1~5를 고쳤다. 같은 기계(Ryzen 9 5900X, 32GB), 같은 linux 복제
 
 R5c·R8(`WRL-SPR/r8-docs`)에 R5d·R6a·R6b(`WRL-SPR/r6b-big-repo`)를 합친 빌드로 MSI를 만들고, 그 MSI를 이 PC에 설치해 설치된 `pado.exe`로 W10과 같은 방식의 실제 창 확인을 했다. 고칠 수 있는 결함 둘은 고쳐 커밋했다(아래 이슈 1·2).
 
-**어떻게 했나.** W10과 같다: `LOCALAPPDATA`를 `%TEMP%\pado-f1-main` 같은 임시 폴더로 바꿔 설치본을 띄우고, `PrintWindow`로 찍고, `PostMessageW`로 누르고 쳤다. 이번에는 Windows 확인 창(TaskDialog)의 단추를 `TDM_CLICK_BUTTON`(0x0466) 메시지로 눌렀다(언어 서버 설치의 "설치", 충돌 보고의 "보고서 복사"). 실제 사용자 데이터(`%LOCALAPPDATA%\dev.pado.app`, 파일 17,517개)는 시작 전과 끝난 뒤의 SHA-256 목록을 비교했다(아래 "데이터 폴더"). 스크린샷 93장은 `%TEMP%\pado-f1-shots\`(`C:\Users\user\AppData\Local\Temp\pado-f1-shots\`)에 있다(커밋하지 않음). 대표 3장만 `docs/images/`에 넣었다.
+**어떻게 했나.** W10과 같다: `LOCALAPPDATA`를 `%TEMP%\pado-f1-main` 같은 임시 폴더로 바꿔 설치본을 띄우고, `PrintWindow`로 찍고, `PostMessageW`로 누르고 쳤다. 이번에는 Windows 확인 창(TaskDialog)의 단추를 `TDM_CLICK_BUTTON`(0x0466) 메시지로 눌렀다(언어 서버 설치의 "설치", 충돌 보고의 "보고서 복사"). 실제 사용자 데이터(`%LOCALAPPDATA%\dev.pado.app`, 파일 17,517개)는 시작 전과 끝난 뒤의 SHA-256 목록을 비교했다(아래 "데이터 폴더"). 스크린샷 93장은 `%TEMP%\pado-f1-shots\`에 있다(커밋하지 않음). 대표 3장만 `docs/images/`에 넣었다.
 
 ![탭 자동완성: 로컬 llama.cpp(Qwen2.5-Coder 1.5B)의 제안](images/f1-tab-completion-ko.png)
 ![비교의 자동 검사: 두 후보의 교차 검토가 채운 점수표](images/f1-compare-scorecard-ko.png)

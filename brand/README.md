@@ -26,10 +26,10 @@
 
 ## 상표와 권리
 
-이 폴더의 로고와 "Pado"라는 이름은 모든 권리가 보유돼 있고, 저장소의 GPL-3.0이나 MIT 라이선스로 제공되지 않아요.
+이 폴더의 로고와 "Pado"라는 이름은 모든 권리가 보유돼 있고, 저장소의 MIT 라이선스로 제공되지 않아요.
 
 - Pado 코드를 고쳐서 배포하는 건 자유지만, 고친 버전에는 다른 이름과 다른 로고를 써 주세요.
 - "Pado용 확장", "Pado와 호환"처럼 Pado를 가리키는 데 이름을 쓰는 건 괜찮아요.
 - 로고를 다른 제품이나 서비스의 로고로 쓰거나, 공식 Pado로 오해하게 쓰면 안 돼요.
 
-All rights reserved for the Pado name and the logos in this folder; they are not covered by the repository's GPL-3.0 or MIT licenses. Forks must ship under a different name and logo.
+All rights reserved for the Pado name and the logos in this folder; they are not covered by the repository's MIT license. Forks must ship under a different name and logo.
