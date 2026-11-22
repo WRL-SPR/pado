@@ -186,15 +186,10 @@ impl Workspace {
         // the one that gets the work, as it did before work was shared out.
         let mut agents: Vec<String> = self.installed.iter().filter(|(_, ready)| *ready).map(|(id, _)| id.clone()).collect();
         agents.sort_by_key(|id| *id != self.agent);
-        // Who stopped on what: what was seen while this window was open, and for an item still
-        // stopped from before, the agent of the work it was given to.
-        let mut failed = self.share_failed.clone();
-        for item in self.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work") {
-            if let Some(kind) = self.tasks.iter().find(|t| t["id"] == item.session.as_str()).and_then(|t| t["agent"]["kind"].as_str()) {
-                if !failed.iter().any(|(id, agent)| *id == item.id && agent == kind) {
-                    failed.push((item.id.clone(), kind.to_string()));
-                }
-            }
+        let mut failed = self.stopped_on();
+        // And the turns the supervisor stopped for running too long.
+        if let Ok(state) = pado_core::supervise::load(&*self.host, &root.to_string_lossy()) {
+            failed.extend(state.failed);
         }
         // Where an item an agent stopped on was being worked, and the folder as that work found
         // it: what the agent changed before it stopped is still there for whoever takes it next.
@@ -248,6 +243,19 @@ impl Workspace {
         });
         Ok(())
     }
+    /// Who stopped on what: what was seen while this window was open, and for an item still
+    /// stopped from before, the agent of the work it was given to.
+    pub(super) fn stopped_on(&self) -> Vec<(String, String)> {
+        let mut failed = self.share_failed.clone();
+        for item in self.board.items.iter().filter(|i| i.status == "blocked" && i.stopped == "work") {
+            if let Some(kind) = self.tasks.iter().find(|t| t["id"] == item.session.as_str()).and_then(|t| t["agent"]["kind"].as_str()) {
+                if !failed.iter().any(|(id, agent)| *id == item.id && agent == kind) {
+                    failed.push((item.id.clone(), kind.to_string()));
+                }
+            }
+        }
+        failed
+    }
     /// Starts the sharing-out that was shown: each item goes to its agent as if handed over one
     /// by one, with the board's own rules checked again for each. Returns how many started; what
     /// could not start is said in `error` and stays on the board as it was.
@@ -259,29 +267,34 @@ impl Workspace {
         }
         let (mut started, mut failed) = (0, vec![]);
         for (id, title, agent, code) in &share.given {
-            // An item an agent stopped on goes back to waiting first, as it was before it was
-            // handed over; if it cannot start after all it stays as it was.
-            let stopped = self.board.items.iter().find(|i| i.id == *id && i.status == "blocked").cloned();
-            if let Some(item) = self.board.items.iter_mut().find(|i| i.id == *id && i.status == "blocked") {
-                item.status = "todo".into();
-                item.session.clear();
-                item.reason.clear();
-                item.stopped.clear();
-            }
-            match self.assign_checked(id, code, Some(agent)) {
+            match self.start_given(id, code, agent) {
                 Ok(()) => started += 1,
-                Err(error) => {
-                    if let (Some(was), Some(item)) = (stopped, self.board.items.iter_mut().find(|i| i.id == *id)) {
-                        *item = was;
-                    }
-                    failed.push(format!("{title}: {error}"));
-                }
+                Err(error) => failed.push(format!("{title}: {error}")),
             }
         }
         if !failed.is_empty() {
             self.error = failed.join(" · ");
         }
         Ok(started)
+    }
+    /// Hands one item of a sharing-out to its agent. An item an agent stopped on goes back to
+    /// waiting first, as it was before it was handed over; if it cannot start after all it stays
+    /// as it was.
+    pub(super) fn start_given(&mut self, id: &str, code: &str, agent: &str) -> Result<(), String> {
+        let stopped = self.board.items.iter().find(|i| i.id == id && i.status == "blocked").cloned();
+        if let Some(item) = self.board.items.iter_mut().find(|i| i.id == id && i.status == "blocked") {
+            item.status = "todo".into();
+            item.session.clear();
+            item.reason.clear();
+            item.stopped.clear();
+        }
+        let started = self.assign_checked(id, code, Some(agent));
+        if started.is_err() {
+            if let (Some(was), Some(item)) = (stopped, self.board.items.iter_mut().find(|i| i.id == id)) {
+                *item = was;
+            }
+        }
+        started
     }
     /// `agent`: the agent to give it to instead of the one chosen for new tasks (a sharing-out
     /// names one for each item); an item's own session profile still comes first.
@@ -544,7 +557,8 @@ impl Workspace {
     /// being asked. Not past the review queue's limit, and never an item that clashes with work
     /// in progress. Here the next item gets a session of its own.
     pub(super) fn hand_next(&mut self) {
-        if !self.flow.auto_next {
+        // A person paused or halted the board's supervisor: nothing new goes out.
+        if !self.flow.auto_next || self.supervisor_holds() {
             return;
         }
         let (Ok(board), Ok(flow)) = (recast::<_, pado_board::Board>(&self.board), recast::<_, pado_board::Flow>(&self.flow)) else { return };

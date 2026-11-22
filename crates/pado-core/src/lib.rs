@@ -37,6 +37,7 @@ pub mod servers;
 pub mod skills;
 pub mod space;
 pub mod storage;
+pub mod supervise;
 pub mod taskbrowser;
 pub mod taskstore;
 pub mod team_mcp;

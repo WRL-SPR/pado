@@ -3,7 +3,7 @@ use crate::i18n;
 use pado_core::{Confirm, Host, agent, board, places};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -23,6 +23,7 @@ mod layout;
 pub(crate) mod lsp_servers;
 mod review;
 pub(crate) mod settings;
+mod supervise;
 pub(crate) mod onboarding;
 pub(crate) mod imports;
 mod tasks;
@@ -646,6 +647,16 @@ pub struct Workspace {
     /// (board item, agent) for each time an agent stopped with an error on an item, so the item
     /// is not given to that agent again. Kept while the window is open, the last 200.
     share_failed: Vec<(String, String)>,
+    /// The folder's board supervisor (`pado_core::supervise`), what it last found, its policy,
+    /// and when it last beat.
+    supervisor: Option<pado_core::supervise::Supervisor>,
+    supervised: Option<pado_core::supervise::Report>,
+    pub supervise_policy: pado_core::supervise::Policy,
+    supervise_looked: std::time::Instant,
+    /// The newest lines of the supervisor's log, read again when what it found changed.
+    pub supervise_lines: Vec<pado_core::supervise::Entry>,
+    /// Sessions the supervisor stopped for running past the turn time limit.
+    timed_out: HashSet<String>,
     /// The review's multibuffer (멀티버퍼 검토 상태): the turn's changes as one text, while open.
     pub multibuffer: Option<review::Multi>,
     // 작업 공간 복구·알림·문맥 (W6): workspace/layout.rs, workspace/tasks.rs.
@@ -800,8 +811,8 @@ fn now() -> u64 {
 fn text_item(text: &str, kind: &str) -> Value {
     json!({"kind":kind,"id":format!("n-{}",now()),"text":text})
 }
-/// What the board says of an item once its worker's turn has ended, by the same rules the old
-/// shell applies (`pado-board`): the worker's closing line, the files it changed, whether it kept
+/// What the board says of an item once its worker's turn has ended, by the supervisor's judging
+/// (`pado_core::supervise::settle`, the rules of `pado-board`) in the app's words: the worker's closing line, the files it changed, whether it kept
 /// to its range, and whether any test reaches what it changed.
 ///
 /// `files` are the folder's changes since the turn began, `untested` those among them no test
@@ -814,96 +825,38 @@ fn text_item(text: &str, kind: &str) -> Value {
 /// The second value is what to send back to the worker when its work didn't pass (failing tests,
 /// a result too long); the item then stays with it.
 pub fn settle(item: &pado_board::Item, board: &pado_board::Board, flow: &pado_board::Flow, answer: &str, tests: &pado_board::rules::Tests, check: Option<&[pado_board::scoring::Finding]>, review: Option<Result<&[pado_board::scoring::Finding], &str>>, files: &[String], untested: &[String], now: u64) -> (pado_board::Item, Option<String>) {
-    use pado_board::{Stage, Status, rules::{self, Reply, Tests, Verdict}};
-    let mut out = item.clone();
-    for file in rules::own_changes(item, board, files) {
-        if !out.changed.iter().any(|c| c == file) && out.changed.len() < 500 {
-            out.changed.push(file.to_string());
-        }
+    let turn = pado_core::supervise::Turn { answer, tests, check, review, files, untested };
+    pado_core::supervise::settle(item, board, flow, &turn, &Localized, now)
+}
+
+/// The supervisor's words on a card, in the app's language.
+struct Localized;
+
+impl pado_core::supervise::Words for Localized {
+    fn no_result(&self) -> String {
+        i18n::t("work.verdict.no_result").into()
     }
-    out.updated = now;
-    out.ran = vec![];
-    out.signals = vec![];
-    let reply = rules::parse_reply(answer);
-    let wait = |out: &mut pado_board::Item, at: Stage, result: String, reason: String, checked: String| {
-        out.status = Status::Review;
-        out.stopped = Some(at);
-        out.result = result.chars().take(600).collect();
-        out.reason = reason;
-        out.checked = checked;
-        out.waiting = now;
-    };
-    let verdict = match &reply {
-        // The process has ended, so there is no more to wait for: a person reads what it said.
-        None => {
-            let said = answer.split_whitespace().collect::<Vec<_>>().join(" ");
-            wait(&mut out, Stage::Result, said, i18n::t("work.verdict.no_result").into(), i18n::t("work.verdict.no_result_short").into());
-            return (out, None);
-        }
-        Some(Reply::Blocked(_)) => rules::judge(&out, reply.as_ref(), &Tests::None, &[], flow, &[]),
-        Some(Reply::Done(_)) => {
-            // Only tests that ran and passed count as a check that ran.
-            if out.tests && matches!(tests, Tests::Pass { .. }) {
-                out.ran.push(Stage::Tests);
-            }
-            // What the look at the changed text found: dangers hold the item, the rest is read on its report.
-            let found = check.unwrap_or(&[]);
-            let danger: Vec<String> = found.iter().filter(|f| f.level == pado_board::scoring::Level::Danger && f.rule != "tests" && !f.rule.starts_with("review-")).map(|f| f.text.clone()).collect();
-            if check.is_some() {
-                out.ran.push(Stage::Danger);
-            }
-            // What the other agent insists on holds the item; a review that couldn't be had does too,
-            // rather than passing for one that found nothing.
-            let (insisted, reviewed): (Vec<String>, &[pado_board::scoring::Finding]) = match review {
-                Some(Ok(said)) => {
-                    out.ran.push(Stage::Review);
-                    (said.iter().filter(|f| f.level == pado_board::scoring::Level::Danger).map(|f| f.text.clone()).collect(), said)
-                }
-                Some(Err(why)) => (vec![i18n::tr!("work.verdict.review_failed", v = why.chars().take(160).collect::<String>())], &[]),
-                None => (vec![], &[]),
-            };
-            let all: Vec<pado_board::scoring::Finding> = found.iter().chain(reviewed).cloned().collect();
-            out.signals = pado_board::review::signals_of(&all);
-            let judged = rules::judge(&out, reply.as_ref(), tests, &danger, flow, &insisted);
-            let seen = out.clone();
-            let outside = pado_board::review::outside(&seen);
-            let bare: Vec<&str> = untested.iter().map(String::as_str).filter(|f| seen.changed.iter().any(|c| c == f)).collect();
-            if !bare.is_empty() {
-                let shown = if bare.len() > 5 { i18n::tr!("agents.store.listed_more", v = bare[..5].join(", "), v2 = bare.len() - 5) } else { bare.join(", ") };
-                out.signals.push(i18n::tr!("work.verdict.no_tests", shown = shown));
-                out.signals.truncate(10);
-            }
-            rules::hold_untested(rules::hold_outside(judged, &outside), &seen, &bare)
-        }
-    };
-    match verdict {
-        Verdict::Keep => {}
-        Verdict::Blocked { reason, at } => {
-            out.status = Status::Blocked;
-            out.reason = reason;
-            out.stopped = Some(at);
-        }
-        // Back to the worker with only what failed; the item stays with it.
-        Verdict::Bounce { text, checked, at } => {
-            out.bounces += 1;
-            out.stopped = Some(at);
-            out.reason = i18n::tr!("work.verdict.sent_back", bounces = out.bounces, bounce_limit = flow.bounce_limit, checked = i18n::core(&checked));
-            out.checked = checked;
-            return (out, Some(i18n::core(&text).into_owned()));
-        }
-        Verdict::Review { result, reason, checked, at } => wait(&mut out, at, result, reason, checked),
-        // Nothing asked for a person and every check ran: the item is done.
-        Verdict::Done { result, checked } if check.is_some() => {
-            out.status = Status::Done;
-            out.stopped = None;
-            out.result = result.chars().take(600).collect();
-            out.reason = String::new();
-            out.checked = checked;
-            out.waiting = 0;
-        }
-        Verdict::Done { result, checked } => wait(&mut out, Stage::Danger, result, i18n::t("work.verdict.unread").into(), checked),
+    fn no_result_short(&self) -> String {
+        i18n::t("work.verdict.no_result_short").into()
     }
-    (out, None)
+    fn review_failed(&self, why: &str) -> String {
+        i18n::tr!("work.verdict.review_failed", v = why)
+    }
+    fn no_tests(&self, shown: &str) -> String {
+        i18n::tr!("work.verdict.no_tests", shown = shown)
+    }
+    fn listed_more(&self, shown: &str, more: usize) -> String {
+        i18n::tr!("agents.store.listed_more", v = shown, v2 = more)
+    }
+    fn sent_back(&self, bounces: u32, limit: u32, checked: &str) -> String {
+        i18n::tr!("work.verdict.sent_back", bounces = bounces, bounce_limit = limit, checked = checked)
+    }
+    fn unread(&self) -> String {
+        i18n::t("work.verdict.unread").into()
+    }
+    fn board_line(&self, text: &str) -> String {
+        i18n::core(text).into_owned()
+    }
 }
 
 /// The files and folders an item may touch, from what the user wrote: separated by commas or
@@ -1223,6 +1176,12 @@ impl Workspace {
             share_pending: false,
             share_auto: false,
             share_failed: vec![],
+            supervisor: None,
+            supervised: None,
+            supervise_policy: Default::default(),
+            supervise_looked: std::time::Instant::now(),
+            supervise_lines: vec![],
+            timed_out: HashSet::new(),
             multibuffer: None,
             files: Default::default(),
             turn_files: Default::default(),
