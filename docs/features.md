@@ -208,7 +208,7 @@ Pado `1.0.0-rc.1`에 **지금 들어 있는 기능**을 하나씩 설명해요. 
 - **터미널:** 아래 패널에 터미널을 여러 개 열어요. 셸을 고를 수 있고(`pado.terminal.shell`), 한글 입력, 글 골라 복사, 높이 조절이 돼요.
 - **밖에서 바뀐 파일:** 저장하지 않은 변경이 없으면 다시 읽고, 있으면 덮어쓰기 전에 알려 줘요.
 
-**자주 쓰는 단축키:** `Ctrl+P` 파일 찾기, `Ctrl+O` 열기, `Ctrl+S` 저장, `F12` 정의로 이동, `Shift+F12` 쓰는 곳, `F1` 설명, `Ctrl+F` 찾기, `Ctrl+Shift+F` 폴더 찾기, `Ctrl+Shift+P` 명령 팔레트, `Ctrl+/` 줄 주석(입력창에서는 모델 선택기), `Ctrl+Alt+/` 모델 선택기, `Ctrl+←/→` 단어 단위 이동(`Shift`를 더하면 선택), `Ctrl+Backspace`/`Ctrl+Delete` 단어 지우기, `Ctrl+Shift+[`/`Ctrl+Shift+]` 접기·펴기(줄 번호 옆 ▾/▸를 눌러도 돼요). 단축키는 VS Code 방식이에요. JetBrains·Vim 방식은 아직 없어요.
+**자주 쓰는 단축키:** `Ctrl+P` 파일 찾기, `Ctrl+O` 열기, `Ctrl+S` 저장, `F12` 정의로 이동, `Shift+F12` 쓰는 곳, `F1` 설명, `Ctrl+F` 찾기, `Ctrl+Shift+F` 폴더 찾기, `Ctrl+Shift+P` 명령 팔레트, `Ctrl+/` 줄 주석(입력창에서는 모델 선택기), `Ctrl+Alt+/` 모델 선택기, `Ctrl+←/→` 단어 단위 이동(`Shift`를 더하면 선택), `Ctrl+Backspace`/`Ctrl+Delete` 단어 지우기, `Ctrl+Shift+[`/`Ctrl+Shift+]` 접기·펴기(줄 번호 옆 ▾/▸를 눌러도 돼요), `Ctrl+\` 편집기 좌우 나누기·합치기, `Ctrl+1`/`Ctrl+2` 왼쪽·오른쪽 편집기로. 단축키는 VS Code 방식이에요. JetBrains·Vim 방식은 아직 없어요.
 
 ## 탭 자동완성
 
