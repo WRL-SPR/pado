@@ -36,7 +36,6 @@ icons!(
     "chevron-right", "chevron-down", "x", "minus", "square", "copy", "plus", "arrow-up", "search", "panel-left", "panel-right",
     "refresh-cw", "circle-stop", "check", "terminal", "bookmark", "list-checks", "bot", "panel-bottom", "code", "message-square", "box", "lock", "pencil", "globe",
     "pado-chart", "pado-tasks", "pado-memory", "pado-agents", "pado-mode-code", "pado-mode-board",
-    "provider-codex", "provider-claude", "provider-antigravity", "provider-opencode",
 );
 
 /// The drawings and fonts built into the app: nothing is read from disk at run time.
@@ -401,24 +400,27 @@ pub fn stepper_btn(id: impl Into<ElementId>, symbol: &'static str, enabled: bool
         disabled(base).child(symbol)
     }
 }
-/// Monochrome provider icon without a surrounding tile, for compact inline controls.
+/// An agent's mark without a surrounding tile, for compact inline controls: two letters for the
+/// agents Pado knows (no vendor logos), the first letter of the name for custom ACP agents.
 pub fn provider_icon(kind: &str, size: f32, color: u32) -> AnyElement {
-    let svg_name = match kind {
-        "codex" => Some("provider-codex"),
-        "claude" => Some("provider-claude"),
-        "antigravity" => Some("provider-antigravity"),
-        "opencode" => Some("provider-opencode"),
-        _ => None,
-    };
-    if let Some(name) = svg_name {
-        return icon(name, size, color).into_any_element();
-    }
-    let first = kind.trim_start_matches("custom-").chars().take(1).collect::<String>().to_uppercase();
-    let letter = if first.is_empty() { "•".to_string() } else { first };
-    div().w(px(size)).h(px(size)).flex_none().flex().items_center().justify_center().text_color(c(color)).font_weight(FontWeight::BOLD).text_size(px(size * 0.72)).child(letter).into_any_element()
+    let mark = provider_mark(kind);
+    let scale = if mark.chars().count() > 1 { 0.56 } else { 0.72 };
+    div().w(px(size)).h(px(size)).flex_none().flex().items_center().justify_center().text_color(c(color)).font_weight(FontWeight::BOLD).text_size(px(size * scale)).child(mark).into_any_element()
 }
-/// An agent's badge: its monochrome provider mark on the panel's raised surface, falling back
-/// to an initial letter for custom ACP agents.
+fn provider_mark(kind: &str) -> String {
+    let mark = match kind {
+        "codex" => "Cx",
+        "claude" => "Cl",
+        "antigravity" => "Ag",
+        "opencode" => "Oc",
+        _ => {
+            let first = kind.trim_start_matches("custom-").chars().take(1).collect::<String>().to_uppercase();
+            return if first.is_empty() { "•".to_string() } else { first };
+        }
+    };
+    mark.to_string()
+}
+/// An agent's badge: its letter mark ([`provider_icon`]) on the panel's raised surface.
 pub fn provider_tile(kind: &str, size: f32) -> Div {
     let p = pal();
     div()
@@ -671,6 +673,13 @@ mod tests {
         assert_eq!(file_kind("a.tar.gz").0, "•");
         assert_eq!(file_kind("Makefile").0, "•");
         assert_eq!(fonts().len(), 2);
+    }
+    #[core::prelude::v1::test]
+    fn agents_have_letter_marks_and_no_vendor_logos() {
+        let marks: Vec<_> = ["claude", "codex", "antigravity", "opencode"].map(provider_mark).into();
+        assert_eq!(marks, ["Cl", "Cx", "Ag", "Oc"]);
+        assert_eq!((provider_mark("custom-gemini"), provider_mark("custom-")), ("G".to_string(), "•".to_string()));
+        assert!(Assets.load("provider-claude").unwrap().is_none());
     }
     #[core::prelude::v1::test]
     fn a_dialog_answer_names_its_button_or_none() {
