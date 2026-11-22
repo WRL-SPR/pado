@@ -372,6 +372,11 @@ impl Workspace {
         task["state"]["status"] = json!("starting");
         let resume = task["state"]["sessionId"].as_str().map(str::to_string);
         let profile_id = task["state"]["profile"]["id"].as_str().map(str::to_string);
+        // What the turn starts from, for what it took once it ends (`usage`).
+        task["state"]["turnStart"] = json!(now());
+        task["state"]["turnTokens"] = task["state"]["tokens"].clone();
+        task["state"]["turnCost"] = Value::Null;
+        task["state"]["turnModel"] = json!(self.agent_model.get(&kind).cloned().unwrap_or_default());
         let initial_task = task.clone();
         let run = format!("{}-{}", id, now());
         if !space_env.is_empty() {
@@ -1751,10 +1756,23 @@ impl Workspace {
                     add_usage(task, &message["usage"]);
                 }
                 if kind == "claude" && message["type"] == "result" {
+                    // Claude Code says what the turn cost, and which model did the work.
+                    if let Some(cost) = message["total_cost_usd"].as_f64() {
+                        task["state"]["turnCost"] = json!(cost);
+                    }
+                    if let Some(model) = message["modelUsage"].as_object().and_then(|m| m.keys().next()) {
+                        task["state"]["turnModel"] = json!(model);
+                    }
                     agent::close_input(&self.state, run);
                 }
             } else if event == "agent-exit" || event == "native-failed" {
                 self.busy.remove(&id);
+                // What the turn took, under it in the conversation.
+                if let Some(start) = task["state"]["turnStart"].as_u64() {
+                    let record = crate::usage::turn_record(now().saturating_sub(start) / 1000, &task["state"]["turnTokens"], &task["state"]["tokens"], task["state"]["turnModel"].as_str().unwrap_or(""), task["state"]["turnCost"].as_f64());
+                    task["state"]["turnStart"] = Value::Null;
+                    append(task, record);
+                }
                 self.candidates_stale |= task["compare"]["group"].is_string();
                 self.runs.remove(run);
                 let stopped = self.cancelled.remove(run).is_some_and(|c| c.load(Ordering::Relaxed));

@@ -555,6 +555,7 @@ impl Editor {
         let agent_name = crate::acp::label(w.selected_agent());
         let busy = tasks.iter().any(|t| t.2);
         let working = w.selected_busy();
+        let working_for = active.as_ref().and_then(|t| t["state"]["turnStart"].as_u64()).filter(|_| working).map(|start| crate::workspace::now_ms().saturating_sub(start) / 1000);
         let overview = w.overview && view == View::Tasks;
         let cards = if overview { w.sessions() } else { vec![] };
         let width = self.panel_width;
@@ -752,7 +753,10 @@ impl Editor {
         })
         .when_some(talk.filter(|_| !overview), |v, talk| {
             v.child(div().pt(px(10.)).border_t_1().border_color(c(p.line)).flex().flex_col().gap(px(10.)).children(talk.into_iter().map(|(user, text)| {
-                if user == crate::workspace::TALK_TOOLS_ROW {
+                if user == crate::workspace::TALK_USAGE {
+                    // What the turn took: time, tokens, cost.
+                    div().flex().justify_end().text_size(px(11.5)).text_color(c(p.fg4)).child(text)
+                } else if user == crate::workspace::TALK_TOOLS_ROW {
                     // What the agent did with its tools: small and quiet, the newest last.
                     div().flex().flex_col().text_size(px(12.)).line_height(px(18.)).text_color(c(p.fg3)).children(text.lines().map(|l| div().whitespace_nowrap().overflow_hidden().child(l.to_string())))
                 } else if user >= 2 {
@@ -811,7 +815,9 @@ impl Editor {
                 .text_size(px(12.5))
                 .text_color(c(p.fg2))
                 .child(ui::wave(36., 16.))
-                .child(i18n::tr!("tasks.working", agent_name = agent_name)),
+                .child(i18n::tr!("tasks.working", agent_name = agent_name))
+                // How long it has been at it, so a long quiet turn reads as working, not stuck.
+                .when_some(working_for, |v, secs| v.child(div().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(crate::usage::clock(secs)))),
         ))
     }
 }
