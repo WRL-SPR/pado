@@ -378,7 +378,7 @@ impl Editor {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Enter, window, cx| {
-                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking && !w.typing) {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picker_has_keys()) {
                         w.picking = false;
                         cx.notify();
                         return;
@@ -394,7 +394,7 @@ impl Editor {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Left, _, cx| {
-                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking && !w.typing) {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picker_has_keys()) {
                         w.step_picker_agent(-1);
                         cx.notify();
                         return;
@@ -405,7 +405,7 @@ impl Editor {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &crate::Right, _, cx| {
-                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picking && !w.typing) {
+                    if let Some(w) = this.workspace.as_mut().filter(|w| w.picker_has_keys()) {
                         w.step_picker_agent(1);
                         cx.notify();
                         return;
@@ -735,7 +735,7 @@ impl Editor {
                                                     cx.listener(|this, _, window, cx| {
                                                         if let Some(w) = this.workspace.as_mut() {
                                                             if w.input.is_some() {
-                                                                w.typing = true; w.adding_agent = false;
+                                                                w.typing = true;
                                                             }
                                                         }
                                                         if !this.settings_submit(window, cx) {
@@ -750,12 +750,7 @@ impl Editor {
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
-                                            w.typing = true; w.adding_agent = false;
-                                            if w.view == View::Tasks {
-                                                w.input.get_or_insert_with(ai::Prompt::chat);
-                                            } else {
-                                                w.input.get_or_insert_with(Default::default);
-                                            }
+                                            w.type_in_box();
                                         }
                                         window.focus(&this.native_input_focus);
                                         cx.notify();
@@ -900,7 +895,7 @@ impl Editor {
                                         .hover(move |s| s.bg(c(p.hover)).text_color(c(p.fg)))
                                         .cursor(CursorStyle::PointingHand)
                                         .when(!palette, |v| v.child(ui::file_icon(&name)))
-                                        .child(div().min_w(px(0.)).when(content || palette, |v| v.flex_1().overflow_hidden().text_ellipsis()).when(!content, |v| v.flex_none()).whitespace_nowrap().child(name))
+                                        .child(div().min_w(px(0.)).when(content || palette, |v| v.flex_1().overflow_hidden().text_ellipsis()).when(!content && !palette, |v| v.flex_none()).whitespace_nowrap().child(name))
                                         .when(!content && !palette, |v| v.child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder)))
                                         .when(palette && !keys.is_empty(), |v| v.child(ui::kbd(keys)))
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {

@@ -3,6 +3,36 @@ use crate::i18n;
 use super::*;
 
 impl Workspace {
+    /// Starts typing an ACP agent of the user's own into the agents box: its name, then its
+    /// command. Whatever else the box was doing, and a half-typed draft, is left.
+    pub fn start_adding_agent(&mut self) {
+        self.start_agents_line();
+        self.adding_agent = true;
+    }
+    /// Starts typing an MCP server into the agents box: name, command, then its environment.
+    pub fn start_adding_mcp(&mut self) {
+        self.start_agents_line();
+        self.mcp_needs.clear();
+    }
+    fn start_agents_line(&mut self) {
+        self.input = Some(crate::ai::Prompt::default());
+        self.typing = true;
+        (self.naming_skill, self.fetching_skill, self.packing, self.naming_profile, self.searching_skill, self.searching_mcp, self.adding_market) = (false, false, false, false, false, false, false);
+        self.flow_input = None;
+        self.adding_agent = false;
+        self.draft_parts.clear();
+        self.error.clear();
+    }
+    /// The box was clicked, or its button pressed: typing goes on in whatever it was doing (an
+    /// agent being added stays one; it is not taken for an MCP server).
+    pub fn type_in_box(&mut self) {
+        self.typing = true;
+        if self.view == View::Tasks {
+            self.input.get_or_insert_with(crate::ai::Prompt::chat);
+        } else {
+            self.input.get_or_insert_with(Default::default);
+        }
+    }
     pub(super) fn library_at(&self) -> Result<(PathBuf, Vec<PathBuf>), String> {
         Ok((pado_core::library::dir(&*self.host)?, pado_core::library::skill_roots()?))
     }
@@ -690,5 +720,39 @@ impl Workspace {
         picks.truncate(16);
         let room = ready.iter().filter_map(|id| self.limit_status(id).map(|s| ((*id).clone(), (1.0 - s.ratio()).clamp(0.0, 1.0)))).collect();
         pado_core::dispatch::advise_picks(&self.dispatch, "", &[], &picks, &room, (self.time_limit > 0).then_some(self.time_limit), &self.role_names())
+    }
+}
+
+#[cfg(test)]
+mod adding_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_being_added_stays_one_when_the_box_is_clicked() {
+        let mut w = Workspace::new(None).unwrap();
+        w.view = View::Agents;
+        w.draft_parts = vec!["half".into()];
+        w.start_adding_agent();
+        assert!(w.adding_agent && w.typing && w.draft_parts.is_empty());
+        // Its name typed, then the box clicked to type the command.
+        w.draft_parts.push("Hermes".into());
+        w.type_in_box();
+        assert!(w.adding_agent);
+        assert_eq!(w.draft_parts, ["Hermes"]);
+        // An MCP server is another line from the start.
+        w.start_adding_mcp();
+        assert!(!w.adding_agent && w.draft_parts.is_empty() && w.input.is_some());
+    }
+
+    #[test]
+    fn the_agent_sheet_opened_by_its_button_takes_the_arrows_and_enter() {
+        let mut w = Workspace::new(None).unwrap();
+        w.type_in_box();
+        assert!(w.typing);
+        w.set_picking(true);
+        assert!(w.picker_has_keys());
+        // Clicking the box again gives the keys back to it, the sheet still open.
+        w.type_in_box();
+        assert!(w.picking && !w.picker_has_keys());
     }
 }

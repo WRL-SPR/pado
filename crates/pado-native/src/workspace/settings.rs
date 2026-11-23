@@ -237,6 +237,18 @@ impl Workspace {
         }
     }
     /// Steps through ready providers in the model picker (`delta` = -1 or +1).
+    /// Opens the agent/model sheet or puts it away. Open, its arrows and Enter are its own, not
+    /// the box's: typing stops until the box is clicked again.
+    pub fn set_picking(&mut self, on: bool) {
+        self.picking = on;
+        if on {
+            self.typing = false;
+        }
+    }
+    /// Whether the arrows and Enter go to the agent/model sheet rather than the box.
+    pub fn picker_has_keys(&self) -> bool {
+        self.picking && !self.typing
+    }
     pub fn step_picker_agent(&mut self, delta: isize) {
         let ready: Vec<String> = self.installed.iter().filter(|(_, ok)| *ok).map(|(id, _)| id.clone()).collect();
         if ready.is_empty() {

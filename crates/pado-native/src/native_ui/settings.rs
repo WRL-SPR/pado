@@ -1017,9 +1017,7 @@ impl Editor {
                         })))
             })
             .when(tab == Category::Workspace.index(), |col| {
-                let ready: Vec<String> = installed.iter().filter(|(_, ok)| *ok).map(|(id, _)| id.clone()).collect();
-                let mut agents: Vec<String> = ["codex", "claude"].map(String::from).into_iter().chain(ready.iter().cloned()).collect();
-                agents.dedup();
+                let agents = default_agent_choices(installed.iter().filter(|(_, ok)| *ok).map(|(id, _)| id.as_str()));
                 let default_agent = if defaults.agent.is_empty() { agent_now.clone() } else { defaults.agent.clone() };
                 let claude_model = defaults.models.get("claude").cloned().or_else(|| agent_models.get("claude").cloned()).unwrap_or_default();
                 let codex_effort = defaults.efforts.get("codex").cloned().or_else(|| agent_efforts.get("codex").cloned()).unwrap_or_default();
@@ -1299,9 +1297,28 @@ impl Editor {
     }
 }
 
+/// The agents to choose the default from: Codex and Claude always, then the others found ready,
+/// each once.
+fn default_agent_choices<'a>(ready: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut agents: Vec<String> = vec!["codex".into(), "claude".into()];
+    for id in ready {
+        if !agents.iter().any(|a| a == id) {
+            agents.push(id.to_string());
+        }
+    }
+    agents
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn each_agent_is_offered_once_as_the_default() {
+        assert_eq!(default_agent_choices(["codex", "claude", "antigravity"]), ["codex", "claude", "antigravity"]);
+        assert_eq!(default_agent_choices(["antigravity", "codex"]), ["codex", "claude", "antigravity"]);
+        assert_eq!(default_agent_choices([]), ["codex", "claude"]);
+    }
 
     #[core::prelude::v1::test]
     fn a_search_hit_goes_to_its_setting_and_marks_it_until_another_category() {

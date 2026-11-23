@@ -74,14 +74,7 @@ impl Editor {
                     let card = choice_card(("onboarding-keymap", i), name, if ready { i18n::t("onboarding.keymap.default") } else { i18n::t("onboarding.keymap.soon") }, now == id, ready);
                     if ready { card.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if let Some(w) = this.workspace.as_mut() { w.put_setting(crate::workspace::settings::KEYMAP_KEY, serde_json::json!(id)); } cx.notify(); })) } else { card }
                 })))
-                .child(div().flex().flex_col().gap(px(5.)).text_size(px(12.5)).text_color(c(p.fg2)).children([
-                    (i18n::t("onboarding.keys.find"), &["Ctrl", "P"][..]),
-                    (i18n::t("onboarding.keys.agent"), &["Ctrl", "L"]),
-                    (i18n::t("onboarding.keys.board"), &["Ctrl", "Shift", "L"]),
-                    (i18n::t("onboarding.keys.longer"), &["Alt", "\\"]),
-                    (i18n::t("onboarding.keys.terminal"), &["Ctrl", "`"]),
-                    (i18n::t("onboarding.keys.settings"), &["Ctrl", ","]),
-                ].into_iter().map(|(what, keys)| div().flex().items_center().gap(px(8.)).child(div().flex_1().child(what)).child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(keys.join(" + "))))))
+                .child(div().flex().flex_col().gap(px(5.)).text_size(px(12.5)).text_color(c(p.fg2)).children(crate::workspace::onboarding::KEYS.into_iter().map(|(what, keys)| (i18n::t(what), keys)).map(|(what, keys)| div().flex().items_center().gap(px(8.)).child(div().flex_1().child(what)).child(div().flex_none().font(font(ui::MONO)).text_size(px(11.5)).text_color(c(p.fg3)).child(keys.join(" + "))))))
             }
             Step::Import => {
                 let sources = ob.sources.clone().unwrap_or_default();

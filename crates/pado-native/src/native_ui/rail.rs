@@ -38,6 +38,35 @@ pub(super) fn rail_divider() -> Div {
 }
 
 impl Editor {
+    /// Opens a view of the workbench panel, or puts the panel away if that view is already showing:
+    /// what a rail button and its keys (Ctrl+Shift+L for the board) do.
+    pub(crate) fn toggle_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w) = self.workspace.as_mut() {
+            w.input = None;
+            w.ranging = None;
+            w.returning = None;
+            w.typing = false;
+            w.open = !(w.open && w.view == view);
+            w.view = view;
+            if w.open && view == View::Chart {
+                w.query_chart(String::new());
+                if w.chart_city {
+                    w.query_city();
+                }
+            }
+            if w.open && view == View::Review {
+                w.request_review();
+            }
+            if w.open && view == View::Memory {
+                w.naming_note = false;
+                w.reload_notes();
+            }
+        }
+        if view == View::Board {
+            window.focus(&self.native_input_focus);
+        }
+        cx.notify();
+    }
     /// Rail buttons that open a view of the workbench panel; a second press puts the panel away.
     pub(super) fn rail_group(&self, items: &[(View, &'static str, &'static str, usize)], selected: Option<View>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         // What finished or asks while the tasks were not in view, by the badge settings.
@@ -49,33 +78,7 @@ impl Editor {
                     .when(view == View::Tasks && waiting > 0, |b| b.child(rail_badge(waiting)))
                     .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(w) = this.workspace.as_mut() {
-                            w.input = None;
-                            w.ranging = None;
-                            w.returning = None;
-                            w.typing = false;
-                            w.open = !(w.open && w.view == view);
-                            w.view = view;
-                            if w.open && view == View::Chart {
-                                w.query_chart(String::new());
-                                if w.chart_city {
-                                    w.query_city();
-                                }
-                            }
-                            if w.open && view == View::Review {
-                                w.request_review();
-                            }
-                            if w.open && view == View::Memory {
-                                w.naming_note = false;
-                                w.reload_notes();
-                            }
-                        }
-                        if view == View::Board {
-                            window.focus(&this.native_input_focus);
-                        }
-                        cx.notify();
-                    }),
+                    cx.listener(move |this, _, window, cx| this.toggle_view(view, window, cx)),
                 )
             })
             .collect()
