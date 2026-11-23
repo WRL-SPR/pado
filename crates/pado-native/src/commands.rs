@@ -60,6 +60,8 @@ commands! {
     "palette.board" => ToggleBoard,
     "palette.review" => ToggleReview,
     "palette.sample" => StartSample,
+    "palette.next_change" => NextChange,
+    "palette.prev_change" => PrevChange,
     "palette.model_picker" => ToggleModelPicker,
     "palette.settings" => OpenSettings,
     "palette.quit" => Quit,
