@@ -623,7 +623,7 @@ impl Editor {
                 self.crlf = text.lines().next().is_some_and(|l| l.len_chars() >= 2 && l.char(l.len_chars() - 2) == '\r');
                 self.syntax = if text.len_bytes() <= ASYNC_SYNTAX_BYTES { Syntax::new(&path.to_string_lossy(), &text) } else { None };
                 self.buffer = Buffer::from_rope(text);
-                self.note = i18n::tr!("editor.note.lines_more", len_lines = self.text().len_lines(), v = if self.syntax.is_some() { "" } else if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { i18n::t("editor.note.no_color_big") } else { i18n::t("editor.note.no_color") }).into();
+                self.note = self.opened_note();
                 self.serve(&path);
                 self.stamp(&path);
                 self.path = Some(path);
@@ -639,6 +639,11 @@ impl Editor {
                 false
             }
         }
+    }
+
+    /// What the status line says of a file just opened: its lines, and whether it has colours.
+    fn opened_note(&self) -> SharedString {
+        i18n::tr!("editor.note.lines_more", len_lines = self.text().len_lines(), v = if self.syntax.is_some() { "" } else if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { i18n::t("editor.note.no_color_big") } else { i18n::t("editor.note.no_color") }).into()
     }
 
     /// Makes sure the language server for `path` is running and knows the file; the one for
@@ -737,20 +742,32 @@ impl Editor {
             match job.try_recv() {
                 Ok((path, epoch, revision, syntax)) => {
                     self.syntax_job = None;
-                    if self.path.as_ref() == Some(&path) && self.document_epoch == epoch && self.buffer.revision() == revision { self.syntax = syntax; cx.notify(); }
+                    if self.path.as_ref() == Some(&path) && self.document_epoch == epoch && self.buffer.revision() == revision {
+                        // The note the file opened with no longer says it has no colours.
+                        let opened = self.opened_note();
+                        self.syntax = syntax;
+                        if self.note == opened { self.note = self.opened_note(); }
+                        cx.notify();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.syntax_job = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES && self.text().len_bytes() <= pado_editor::syntax::MAX_BYTES && self.syntax.is_none() && self.syntax_job.is_none() && self.ai_changed.elapsed()>=Duration::from_millis(350)
+        // A big file is parsed off the window's thread, again once typing pauses; meanwhile its
+        // colours move with the text (`settle`), and the tree they came from is parsed on from.
+        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES && self.text().len_bytes() <= pado_editor::syntax::MAX_BYTES && self.syntax_job.is_none() && self.ai_changed.elapsed()>=Duration::from_millis(350)
             && let Some(path) = &self.path {
             let stamp = (path.clone(),self.document_epoch,self.buffer.revision());
             if self.syntax_requested.as_ref()!=Some(&stamp) {
                 let (path,epoch,revision)=stamp.clone();
                 let text=self.text().clone();
                 let (send,receive)=std::sync::mpsc::channel();
-                std::thread::spawn(move || {let syntax=Syntax::new(&path.to_string_lossy(),&text);let _=send.send((path,epoch,revision,syntax));});
+                let fork=self.syntax.as_ref().and_then(Syntax::fork);
+                std::thread::spawn(move || {
+                    let syntax=match fork { Some(mut s) => { s.reparse(&text); Some(s) } None => Syntax::new(&path.to_string_lossy(),&text) };
+                    let _=send.send((path,epoch,revision,syntax));
+                });
                 self.syntax_job=Some(receive);
                 self.syntax_requested=Some(stamp);
             }
@@ -1041,9 +1058,9 @@ impl Editor {
     fn settle(&mut self, done: Done, main: usize, cx: &mut Context<Self>) {
         self.invalidate_ai();
         self.snippet_edited(&done);
-        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES { self.syntax = None; }
+        if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { self.syntax = None; }
         if let Some(syntax) = &mut self.syntax {
-            syntax.edited_many(&done.edits, self.buffer.text());
+            if self.buffer.text().len_bytes() > ASYNC_SYNTAX_BYTES { syntax.moved(&done.edits) } else { syntax.edited_many(&done.edits, self.buffer.text()) }
         }
         self.folds.edited(&done.edits, self.buffer.text());
         if let Some(other) = self.split.other_on(self.path.as_deref()) { other.folds.edited(&done.edits, self.buffer.text()); }
@@ -1062,9 +1079,9 @@ impl Editor {
         if self.ai_prompt.is_some() { return; }
         let Some((edits, sels)) = outcome else { return };
         let done = self.buffer.edit_many(&edits);
-        if self.text().len_bytes() > ASYNC_SYNTAX_BYTES { self.syntax = None; }
+        if self.text().len_bytes() > pado_editor::syntax::MAX_BYTES { self.syntax = None; }
         if let Some(syntax) = &mut self.syntax {
-            syntax.edited_many(&done.edits, self.buffer.text());
+            if self.buffer.text().len_bytes() > ASYNC_SYNTAX_BYTES { syntax.moved(&done.edits) } else { syntax.edited_many(&done.edits, self.buffer.text()) }
         }
         self.folds.edited(&done.edits, self.buffer.text());
         if let Some(other) = self.split.other_on(self.path.as_deref()) { other.folds.edited(&done.edits, self.buffer.text()); }

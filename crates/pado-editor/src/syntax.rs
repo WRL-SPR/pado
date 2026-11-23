@@ -110,6 +110,7 @@ fn rules(grammar: Grammar) -> Arc<Rules> {
 const MAX_PIECES: usize = 256;
 
 pub struct Syntax {
+    grammar: Grammar,
     parser: Parser,
     tree: Option<Tree>,
     rules: Arc<Rules>,
@@ -167,7 +168,32 @@ impl Syntax {
         let mut parser = Parser::new();
         parser.set_language(&grammar.language()).ok()?;
         let tree = parse(&mut parser, text, None);
-        Some(Syntax { parser, tree, rules: rules(grammar), pieces: Mutex::default() })
+        Some(Syntax { grammar, parser, tree, rules: rules(grammar), pieces: Mutex::default() })
+    }
+
+    /// A copy to parse again elsewhere (another thread) from the tree as it is: parsing it after
+    /// [`moved`](Self::moved) only reads again what the edits touched.
+    pub fn fork(&self) -> Option<Syntax> {
+        let mut parser = Parser::new();
+        parser.set_language(&self.grammar.language()).ok()?;
+        Some(Syntax { grammar: self.grammar, parser, tree: self.tree.clone(), rules: self.rules.clone(), pieces: Mutex::default() })
+    }
+
+    /// Parses `text` again, from the tree as it is.
+    pub fn reparse(&mut self, text: &Rope) {
+        self.tree = parse(&mut self.parser, text, self.tree.as_ref());
+        self.pieces.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The text changed by `edits` but is not parsed again yet: the colours move with the text
+    /// they were on, and what was typed takes its colour when [`reparse`](Self::reparse)d.
+    pub fn moved(&mut self, edits: &[InputEdit]) {
+        if let Some(tree) = &mut self.tree {
+            for edit in edits {
+                tree.edit(edit);
+            }
+        }
+        self.pieces.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// The text changed: `edit` says where, `text` is how it reads now.
@@ -177,13 +203,8 @@ impl Syntax {
 
     /// The text changed in several places at once: `edits` in the order they were made.
     pub fn edited_many(&mut self, edits: &[InputEdit], text: &Rope) {
-        if let Some(tree) = &mut self.tree {
-            for edit in edits {
-                tree.edit(edit);
-            }
-        }
-        self.tree = parse(&mut self.parser, text, self.tree.as_ref());
-        self.pieces.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.moved(edits);
+        self.reparse(text);
     }
 
     /// The pieces in another language that reach into `from..to`: where each is and its grammar.
@@ -488,5 +509,22 @@ mod tests {
         syntax.edited(&applied.edit, buffer.text());
         assert!(syntax.has_errors());
         assert!(syntax.spans(buffer.text(), 0..1)[0].iter().any(|s| s.kind == Kind::Keyword));
+    }
+
+    /// An edit not parsed yet keeps the colours where their text went; a fork parsed again
+    /// colours what was typed, and the same as parsing it all.
+    #[test]
+    fn colours_move_with_an_edit_until_it_is_parsed_again() {
+        let mut buffer = Buffer::from_text("let a = 1;\nlet b = 2;\n");
+        let mut syntax = Syntax::new("a.ts", buffer.text()).unwrap();
+        let before = syntax.spans(buffer.text(), 1..2);
+        let typed = buffer.edit(0..0, "// x\n");
+        syntax.moved(&[typed.edit]);
+        assert_eq!(syntax.spans(buffer.text(), 2..3), before);
+        assert!(!syntax.spans(buffer.text(), 0..1)[0].iter().any(|s| s.kind == Kind::Comment));
+        let mut fork = syntax.fork().unwrap();
+        fork.reparse(buffer.text());
+        assert!(fork.spans(buffer.text(), 0..1)[0].iter().any(|s| s.kind == Kind::Comment));
+        assert_eq!(fork.spans(buffer.text(), 0..3), Syntax::new("a.ts", buffer.text()).unwrap().spans(buffer.text(), 0..3));
     }
 }
