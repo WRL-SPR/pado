@@ -1,6 +1,6 @@
 {
   "acp.connect_failed": "Couldn't connect to the agent: {error}",
-  "acp.login": "Sign-in needed. Sign in to this agent in a terminal first, then send again (Antigravity: run agy once; OpenCode: opencode auth login). ({error})",
+  "acp.login": "Sign-in needed. Sign in to this agent in a terminal first, then send again (Antigravity: run agy once; OpenCode: opencode auth login; Hermes: hermes model). ({error})",
   "acp.model_failed": "Couldn't change the model, so it didn't start: {error}",
   "acp.no_model": "This agent has no {v} model, so it didn't start. Models it can use: {v2}",
   "acp.no_read_only": "This agent has no read-only mode, so it didn't start read-only. Switch to \"Can edit\" and send again.",
@@ -87,7 +87,7 @@
   "agents.library.versions": "Older versions {versions}",
   "agents.library.versus.btn": "Compare versions",
   "agents.library.versus.tip": "See what changed from an older version to now",
-  "agents.login.note": "Sign in from a terminal: codex login, claude auth login, agy (run Antigravity once to sign in). Other agents sign in through their own CLI.",
+  "agents.login.note": "Sign in from a terminal: codex login, claude auth login, agy (run Antigravity once to sign in), hermes model (Hermes: pick its model and provider). Other agents sign in through their own CLI.",
   "agents.make.intro": "Write what you want to do and an agent makes it. The authoring guide goes along with the request.",
   "agents.make.mcp.btn": "Connect an MCP server",
   "agents.make.mcp_guide": "\n\n---\nAuthoring guide (Pado)\n- Don't create files; just give me one registration line: name = command (e.g. name = npx -y @scope/package). For a remote server, name = address\n- Join the needed environment variables with || as var=value; write secrets as secret TOKEN=value, leaving only a blank for me to fill where the value goes\n- Pin the version if you can\n- I'll paste it into \"Add MCP server\" on the extensions tab and approve it in the confirmation dialog",

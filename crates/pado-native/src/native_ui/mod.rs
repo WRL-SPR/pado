@@ -524,7 +524,7 @@ impl Editor {
                         })
                         .when(view == View::Agents && naming_profile && draft_parts.len() == 1, |panel| {
                             panel.child(div().mx(px(12.)).mb(px(6.)).flex().flex_wrap().items_center().gap(px(5.))
-                                .children(["claude", "codex", "antigravity", "opencode"].into_iter().enumerate().map(|(i, kind)| {
+                                .children(["claude", "codex", "antigravity", "opencode", "hermes"].into_iter().enumerate().map(|(i, kind)| {
                                     ui::secondary(("native-profile-pick-agent", i), crate::acp::label(kind)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                         if let Some(w) = this.workspace.as_mut() {
                                             w.draft_parts.push(kind.to_string());

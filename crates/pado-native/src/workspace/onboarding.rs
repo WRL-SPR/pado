@@ -121,6 +121,8 @@ pub fn install_command(id: &str) -> Option<&'static str> {
         "claude" => Some("npm install -g @anthropic-ai/claude-code"),
         "codex" => Some("npm install -g @openai/codex"),
         "opencode" => Some("npm install -g opencode-ai"),
+        // Its own installer, into the user's folder: no admin rights, `hermes` on the user's PATH.
+        "hermes" => Some("iex (irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1)"),
         _ => None,
     }
 }
@@ -133,6 +135,8 @@ pub fn login_command(id: &str) -> Option<&'static str> {
         "codex" => Some("codex login"),
         "opencode" => Some("opencode auth login"),
         "antigravity" => Some("agy"),
+        // Hermes has no sign-in of its own: it is told which model and provider to use.
+        "hermes" => Some("hermes model"),
         _ => None,
     }
 }
@@ -288,9 +292,10 @@ mod tests {
 
     #[test]
     fn install_and_sign_in_commands_are_offered_for_the_agents_pado_knows() {
-        assert!(install_command("claude").is_some() && install_command("codex").is_some());
+        assert!(install_command("claude").is_some() && install_command("codex").is_some() && install_command("hermes").is_some());
         assert!(install_command("someone-else").is_none());
         assert_eq!((login_command("codex"), login_command("claude")), (Some("codex login"), Some("claude auth login")));
+        assert_eq!(login_command("hermes"), Some("hermes model"));
         assert!(login_command("custom-1").is_none());
     }
 
