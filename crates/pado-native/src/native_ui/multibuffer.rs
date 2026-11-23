@@ -96,7 +96,7 @@ impl Editor {
         self.path.as_deref().is_some_and(|p| pado_lsp::same_file(p, file)) || self.parked.keys().any(|p| pado_lsp::same_file(p, file))
     }
     /// The files under review that are open in a tab show that tab's text.
-    fn sync_tabs(&mut self) {
+    pub(crate) fn sync_tabs(&mut self) {
         let Some((w, mut open)) = self.with_tabs() else { return };
         let Some(m) = w.multibuffer.as_mut() else { return };
         for file in 0..m.view.files().len() {
@@ -189,7 +189,7 @@ impl Editor {
                 cx.notify();
             }))))
         .when(left_out > 0, |v| v.child(div().text_size(px(12.)).text_color(c(p.warn)).child(i18n::tr!("multibuffer.left_out", v = pado_editor::multibuffer::MAX_FILES, left_out = left_out))))
-        .when(hunks == 0 && shown == 0, |v| v.child(ui::muted(i18n::t("multibuffer.empty"))))
+        .when(hunks == 0 && shown == 0, |v| v.child(ui::muted(i18n::t("multibuffer.empty"))).child(self.next_steps(cx)))
         .when_some(editing, |v, row| v.child(div().flex().items_center().gap(px(8.))
             .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(c(p.fg2)).child(i18n::tr!("multibuffer.editing", v = m.file_at(row).map(|(f, _)| m.name(f)).unwrap_or_default(), v2 = m.view.line_of(row).map_or(0, |(_, l)| l + 1))))
             .child(ui::ghost("native-mb-edit-cancel", i18n::t("board.share.drop.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {

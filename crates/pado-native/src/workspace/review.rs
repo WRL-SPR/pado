@@ -167,6 +167,38 @@ impl Workspace {
             );
         });
     }
+    /// Commits the files the task's last turn changed, and only those, with the task's title as
+    /// the message: what "commit" offers once every part is looked at. On another thread (a
+    /// repository's hooks can take a while); the answer comes back as `native-turn-committed`.
+    pub fn commit_turn(&mut self) -> Result<(), String> {
+        if self.committing {
+            return Ok(());
+        }
+        let task = self.active().ok_or(i18n::t("work.review.choose_task"))?;
+        let id = task["id"].as_str().unwrap_or("").to_string();
+        if self.busy.contains_key(&id) {
+            return Err(i18n::t("work.review.revert.busy").into());
+        }
+        let files: Vec<String> = self.review_files.iter().map(|f| f.path.clone()).collect();
+        if files.is_empty() {
+            return Err(i18n::t("review.next.commit.nothing").into());
+        }
+        let open = self.root.as_ref().ok_or(i18n::t("editor.folder.open_first"))?.to_string_lossy().to_string();
+        places::check_place(&*self.host, &self.places, &open)?;
+        let place = task_place(&*self.host, task, &open)?;
+        let message = task["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or_else(|| i18n::t("review.next.commit.message").to_string());
+        self.committing = true;
+        self.turn_note.clear();
+        let (host, places) = (self.host.clone(), self.places.clone());
+        std::thread::spawn(move || {
+            let done = board::board_commit(&*host, &places, place, files, message);
+            host.emit("native-turn-committed", match done {
+                Ok(commit) => json!({"task": id, "commit": commit}),
+                Err(error) => json!({"task": id, "error": error.chars().take(300).collect::<String>()}),
+            });
+        });
+        Ok(())
+    }
     /// Puts one file of the task's last turn back to how it was before the turn. **Two presses**:
     /// the first says so, the second does it. The folder as it was just before is kept, so the
     /// last one can be taken back (`undo_revert`). Not while the task is working.
@@ -448,6 +480,56 @@ impl Workspace {
     /// The input box was left: a multibuffer line being changed is given up. True when one was.
     pub fn leave_row(&mut self) -> bool {
         self.multibuffer.as_mut().is_some_and(Multi::leave_row)
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The turn's files are committed with the task's title; another change in the folder is not.
+    #[test]
+    fn committing_a_turn_takes_its_files_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("pado-commit-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.name", "Pado Test"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("cart.py"), "a\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "x\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "start"]);
+        std::fs::write(dir.join("cart.py"), "a\nb\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "x\ny\n").unwrap();
+        let mut w = Workspace::new(None).unwrap();
+        w.set_root(dir.clone()).unwrap();
+        let root = w.root.clone().unwrap().to_string_lossy().to_string();
+        // Nothing on screen to commit: said so, nothing started.
+        w.tasks = vec![json!({"id": "t1", "title": "empty cart", "agent": {"cwd": root}, "state": {}})];
+        w.selected = Some("t1".into());
+        assert!(w.commit_turn().is_err() && !w.committing);
+        w.review_files = vec![ReviewFile { path: "cart.py".into(), status: "M".into(), diff: String::new(), later: false }];
+        w.commit_turn().unwrap();
+        assert!(w.committing);
+        for _ in 0..200 {
+            // The folder's own load comes back too, and puts its tasks in: ours stays chosen.
+            w.poll();
+            if !w.committing {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!w.committing && w.error.is_empty(), "{}", w.error);
+        assert!(!w.turn_note.is_empty());
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s"]), "empty cart");
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "M other.txt");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

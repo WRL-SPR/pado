@@ -1144,6 +1144,17 @@ impl Workspace {
                 }
                 continue;
             }
+            if event == "native-turn-committed" {
+                self.committing = false;
+                match p["commit"].as_str() {
+                    Some(commit) => {
+                        self.turn_note = i18n::tr!("review.next.committed", commit = commit);
+                        self.request_review();
+                    }
+                    None => self.error = p["error"].as_str().unwrap_or("").to_string(),
+                }
+                continue;
+            }
             if event == "native-folder-changes" {
                 self.folder_files = serde_json::from_value(p["files"].clone()).unwrap_or_default();
                 self.folder_total = p["total"].as_u64().unwrap_or(0) as usize;

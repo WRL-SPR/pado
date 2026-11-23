@@ -509,6 +509,7 @@ impl Editor {
         let (agent_now, agent_models, agent_efforts, installed) = (w.agent.clone(), w.agent_model.clone(), w.agent_effort.clone(), w.installed.clone());
         let defaults = crate::workspace::settings::AgentDefaults::load(&data);
         let recent_on = w.recent_context;
+        let editor_import = w.editor_import.clone();
         let keep_on = self.terminal_keep();
         let (offline_on, allow_now) = (pado_core::net::offline(), pado_core::net::allowed().join(", "));
         let (update_settings, update_state, update_signed) = (pado_core::updater::Settings::load(&data), w.update.state.clone(), pado_core::updater::Source::github().signed());
@@ -687,6 +688,32 @@ impl Editor {
                                     seg.opacity(0.5).tooltip(ui::tip(i18n::t("settings.editor.keymap.soon.tip")))
                                 }
                             })))))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.editor.import.label"), i18n::t("settings.editor.import.desc"))
+                            .child(ui::secondary("native-editor-import-find", if editor_import.is_some() { i18n::t("settings.ai.detect_again.btn") } else { i18n::t("settings.editor.import.find.btn") }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.find_editor_settings(); }
+                                cx.notify();
+                            }))))
+                        .when_some(editor_import.clone(), |card, (found, done)| card
+                            .when(found.is_empty(), |card| card.child(ui::muted(i18n::t("onboarding.import.none")).text_size(px(12.))))
+                            .children(found.into_iter().enumerate().map(|(i, source)| {
+                                let n = pado_core::import::editor_settings(&source.settings).len();
+                                let note = match &done {
+                                    Some((at, Ok(taken))) if *at == i => i18n::tr!("onboarding.import.done", n = taken),
+                                    Some((at, Err(e))) if *at == i => e.clone(),
+                                    _ if source.unsupported => i18n::t("onboarding.import.unsupported").to_string(),
+                                    _ => i18n::tr!("onboarding.import.found", n = n),
+                                };
+                                div().flex().items_center().gap(px(10.)).text_size(px(12.5))
+                                    .child(div().flex_1().min_w(px(0.)).flex().flex_col()
+                                        .child(div().font_weight(FontWeight::MEDIUM).child(source.label))
+                                        .child(div().text_size(px(11.5)).text_color(c(p.fg3)).child(note)))
+                                    .when(!source.unsupported && n > 0, |d| d.child(ui::secondary(("native-editor-import", i), i18n::t("onboarding.import.btn")).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        if let Some(w) = this.workspace.as_mut() { w.import_editor_settings(i); }
+                                        cx.notify();
+                                    }))))
+                            }))
+                            .child(div().text_size(px(11.5)).text_color(c(p.fg4)).child(i18n::t("onboarding.import.why")))))
                     .child(ui::section(i18n::t("settings.completion.section")))
                     .child(ui::card().gap(px(10.))
                         .child(row(i18n::t("settings.completion.auto.label"), i18n::t("settings.completion.auto.desc"))
@@ -712,7 +739,26 @@ impl Editor {
                         }))))
             })
             .when(tab == Category::General.index(), |col| {
-                col.child(ui::section(i18n::t("settings.look.section")))
+                // How to begin, first: the sample, the guide, and what the guide leaves to here.
+                col.child(ui::section(i18n::t("settings.onboarding.section")))
+                    .child(ui::card().gap(px(10.))
+                        .child(row(i18n::t("settings.sample.label"), i18n::t("settings.sample.desc"))
+                            .child(ui::primary("native-sample-start", i18n::t("settings.sample.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.start_sample(window, cx)))))
+                        .child(row(i18n::t("settings.onboarding.label"), i18n::t("settings.onboarding.desc")).pt(px(8.)).border_t_1().border_color(c(p.line))
+                            .child(ui::secondary("native-onboarding-open", i18n::t("settings.onboarding.open.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                if let Some(w) = this.workspace.as_mut() { w.open_onboarding(); }
+                                window.focus(&this.onboarding_focus);
+                                cx.notify();
+                            }))))
+                        .child(div().pt(px(8.)).border_t_1().border_color(c(p.line)).flex().flex_wrap().items_center().gap(px(6.))
+                            .child(div().text_size(px(12.)).text_color(c(p.fg3)).child(i18n::t("onboarding.later.title")))
+                            .children(crate::workspace::onboarding::LATER.into_iter().enumerate().map(|(i, (id, label))| {
+                                ui::ghost(("native-later", i), i18n::t(label)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    if let (Some(w), Some(m)) = (this.workspace.as_mut(), crate::settings_meta::SETTINGS.iter().find(|m| m.id == id)) { seek(w, m, &this.settings_scroll); }
+                                    cx.notify();
+                                }))
+                            }))))
+                    .child(ui::section(i18n::t("settings.look.section")))
                     .child(ui::card().gap(px(10.))
                         .child(div().flex().items_center().gap(px(12.))
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
@@ -839,14 +885,6 @@ impl Editor {
                                 if let Some(w) = this.workspace.as_mut() { let data = w.host.data.clone(); w.update.check_now(&data); }
                                 cx.notify();
                             }))))))
-                    .child(ui::section(i18n::t("settings.onboarding.section")))
-                    .child(ui::card()
-                        .child(row(i18n::t("settings.onboarding.label"), i18n::t("settings.onboarding.desc"))
-                            .child(ui::secondary("native-onboarding-open", i18n::t("settings.onboarding.open.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                if let Some(w) = this.workspace.as_mut() { w.open_onboarding(); }
-                                window.focus(&this.onboarding_focus);
-                                cx.notify();
-                            })))))
             })
             .when(tab == Category::Ai.index(), |col| {
                 let chosen = ai::provider();

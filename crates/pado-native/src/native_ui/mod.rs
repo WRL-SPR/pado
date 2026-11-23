@@ -19,6 +19,7 @@ mod rail;
 mod review;
 mod settings;
 mod tasks;
+mod tour;
 pub(crate) use settings::{SEARCH_FIELD, setting_label};
 
 /// A number of bytes as a person reads it.
@@ -537,7 +538,7 @@ impl Editor {
                                 })))
                         })
                         .when_some(ranging_title.clone(), |panel, title| panel.child(div().mx(px(12.)).mb(px(4.)).text_size(px(11.5)).text_color(c(p.fg3)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(title)))
-                        .when(view == View::Tasks && !overview, |panel| panel.child(self.model_picker_sheet(cx)))
+                        .when(view == View::Tasks && !overview, |panel| panel.children(self.coach_mark(View::Tasks, cx)).child(self.model_picker_sheet(cx)))
                         .child(
                             div()
                                 .id("native-prompt")
@@ -695,6 +696,7 @@ impl Editor {
                                                     if let Some(w) = this.workspace.as_mut() {
                                                         if w.busy.is_empty() {
                                                             w.writable = !w.writable;
+                                                            w.writable_for = None;
                                                         }
                                                     }
                                                     cx.stop_propagation();

@@ -57,7 +57,7 @@ actions!(
         Backspace, Delete, Left, Right, Up, Down, Home, End, DocStart, DocEnd, SelectDocStart, SelectDocEnd, PageUp, PageDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectAll, Enter, Newline, Tab, Copy, Cut, Paste, Undo, Redo, Save, Open, Quit, GoToDefinition, FindReferences, Describe, GoBack, NextTab, PrevTab, CloseTab, ToggleSidebar, MoveLineUp, MoveLineDown, CopyLineDown, DeleteLine, CursorAbove, CursorBelow, SelectNext, OneCursor, RequestCompletion, AcceptWord, AcceptLine, SuggestLonger, InlineEdit, FileHistory, QuickOpen, FocusAgent, ToggleModelPicker, OpenSettings, FindText, FindFolder, FindNext, FindPrevious, ReplaceText, ToggleCase, ToggleWord, ToggleRegex, ToggleTerminal, GoToBracket, NewFile, RenameFile, DeleteFile, SnippetBack, ShowCompletions,
         WordLeft, WordRight, SelectWordLeft, SelectWordRight, DeleteWordLeft, DeleteWordRight, ToggleComment, CommandPalette,
-        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane, ToggleBoard, ToggleReview,
+        Fold, Unfold, FoldAll, UnfoldAll, SplitEditor, FocusLeftPane, FocusRightPane, ToggleBoard, ToggleReview, StartSample,
     ]
 );
 
@@ -671,6 +671,8 @@ impl Editor {
     /// Looks in on the server: has it started, has the text it knows gone stale, what has it said.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.workspace.as_mut().is_some_and(|w| w.poll()) { cx.notify(); }
+        // The sample's tip moves on when what it asked for is done; a review it opens shows the tabs' text.
+        if self.workspace.as_mut().is_some_and(|w| w.advance_tour()) { self.sync_tabs(); cx.notify(); }
         if self.workspace.as_mut().is_some_and(|w| w.update.poll()) { cx.notify(); }
         // How far the guide's list reaches past its box is known only once it is drawn.
         let more = self.workspace.as_ref().is_some_and(|w| w.onboarding.is_some()) && self.onboarding_scroll.max_offset().height + self.onboarding_scroll.offset().y > px(4.);
@@ -1711,6 +1713,7 @@ impl Editor {
                 "word-right" => self.word_right(&WordRight, window, cx),
                 "word-delete" => self.delete_word_left(&DeleteWordLeft, window, cx),
                 "palette" => self.command_palette(&CommandPalette, window, cx),
+                "sample" => self.start_sample(window, cx),
                 "fold" => self.fold(&Fold, window, cx),
                 "unfold" => self.unfold(&Unfold, window, cx),
                 "fold-all" => self.fold_all(&FoldAll, window, cx),
@@ -2419,6 +2422,11 @@ impl Editor {
     fn toggle_review(&mut self, _: &ToggleReview, window: &mut Window, cx: &mut Context<Self>) {
         self.finder = None;
         self.toggle_view(workspace::View::Review, window, cx);
+    }
+    /// The five-minute sample (from the palette).
+    fn start_sample_action(&mut self, _: &StartSample, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
+        self.start_sample(window, cx);
     }
     /// Ctrl+,: toggle the native settings panel.
     fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -3470,6 +3478,7 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::open_settings))
                     .on_action(cx.listener(Self::toggle_board))
                     .on_action(cx.listener(Self::toggle_review))
+                    .on_action(cx.listener(Self::start_sample_action))
                     .on_action(cx.listener(Self::next_tab))
                     .on_action(cx.listener(Self::prev_tab))
                     .on_action(cx.listener(Self::close_active))
@@ -3498,7 +3507,9 @@ impl Render for Editor {
                         // The two ways in, as things to press: nobody has to know a key first.
                         .child(div().flex().gap(px(8.)).pt(px(6.))
                             .child(ui::primary("empty-open-folder", i18n::t("editor.title.open_folder")).on_mouse_down(MouseButton::Left, cx.listener(|this, e, window, cx| { cx.stop_propagation(); this.open_project(e, window, cx); })))
-                            .child(ui::secondary("empty-open-file", i18n::t("editor.empty.open_file.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))),
+                            .child(ui::secondary("empty-open-file", i18n::t("editor.empty.open_file.btn")).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.open(&Open, window, cx); }))))
+                        // A first turn on something that can't be harmed, for whoever has no folder in mind yet.
+                        .child(ui::ghost("empty-sample", i18n::t("settings.sample.btn")).tooltip(ui::tip(i18n::t("settings.sample.desc"))).on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.start_sample(window, cx); })))),
             ),
         ).children(terminal_panel)).children(right_gap).children(panel))).child(
             div().h(px(28.)).flex_none().px(px(14.)).flex().items_center().gap(px(16.)).text_size(px(12.)).text_color(c(p.fg3))
