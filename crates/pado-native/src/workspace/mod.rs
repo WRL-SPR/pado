@@ -185,6 +185,8 @@ pub const TALK_USER: u8 = 1;
 pub const TALK_CHECK: u8 = 2;
 /// A run of the agent's tool uses, folded into one row.
 pub const TALK_TOOLS_ROW: u8 = 5;
+/// What a turn took: its time, tokens and cost, in one quiet line.
+pub const TALK_USAGE: u8 = 6;
 
 /// A task's conversation as rows to draw, oldest first: what was said, the turn checks, and the
 /// agent's tool uses (the notices that start with "· ") folded so that a long run of them shows
@@ -206,6 +208,11 @@ pub fn talk_rows(items: &[Value]) -> Vec<(u8, String)> {
             fold(&mut tools, &mut rows);
             let (worst, lines) = check_lines(item);
             rows.push((TALK_CHECK + match worst { "danger" => 2, "warn" => 1, _ => 0 }, lines.join("\n")));
+            continue;
+        }
+        if item["kind"] == "usage" {
+            fold(&mut tools, &mut rows);
+            rows.push((TALK_USAGE, crate::usage::turn_line(item)));
             continue;
         }
         let Some(text) = item["text"].as_str() else { continue };
@@ -812,6 +819,10 @@ fn task_place(host: &dyn Host, task: &Value, root: &str) -> Result<String, Strin
         Some("removed") => Err(i18n::t("work.resume.removed").into()),
         _ => Err(i18n::t("work.resume.elsewhere").into()),
     }
+}
+/// Now, in milliseconds since 1970: what tasks keep their times in.
+pub fn now_ms() -> u64 {
+    now()
 }
 fn now() -> u64 {
     SystemTime::now()

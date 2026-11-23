@@ -1151,6 +1151,8 @@
   "tasks.window.week": "7 days",
   "tasks.within": "within {v}",
   "tasks.working": "{agent_name} is working",
+  "usage.tokens": "in {input} · out {output} tokens",
+  "usage.cost_estimated": "≈{cost} (estimate, API rates as of {date})",
   "terminal.add.tip": "One more terminal · Opens in the copy of the task on screen if it has one",
   "terminal.copied": "Copied the selected text",
   "terminal.end.btn": "End",

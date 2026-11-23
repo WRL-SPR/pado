@@ -1151,6 +1151,8 @@
   "tasks.window.week": "7일",
   "tasks.within": "{v} 안",
   "tasks.working": "{agent_name}가 일하는 중이에요",
+  "usage.tokens": "입력 {input} · 출력 {output} 토큰",
+  "usage.cost_estimated": "≈{cost} (추정, {date} API 단가)",
   "terminal.add.tip": "터미널 하나 더 · 지금 보는 작업에 복사본이 있으면 거기서 열어요",
   "terminal.copied": "고른 글을 복사했어요",
   "terminal.end.btn": "끝내기",

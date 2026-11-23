@@ -1,0 +1,11 @@
+{
+  "asOf": "2026-10-06",
+  "source": "Anthropic API price list (first-party rates)",
+  "note": "USD per million tokens. Only for estimating what a turn would cost at API rates when the agent says nothing itself; a subscription is billed differently. A model name is matched to the entry whose id it contains, or whose alias it is. cacheRead is left out where the price list did not give it; a turn that read from the cache is then not estimated. Models with no verified price (OpenAI, Google, local) are left out on purpose: no number is better than a wrong one.",
+  "models": [
+    { "id": "claude-fable-5-1", "aliases": ["fable"], "input": 10.0, "output": 50.0, "cacheRead": 0.25 },
+    { "id": "claude-opus-5-5", "aliases": ["opus"], "input": 4.0, "output": 20.0, "cacheRead": 0.2 },
+    { "id": "claude-sonnet-5-5", "aliases": ["sonnet"], "input": 2.0, "output": 10.0, "cacheRead": 0.2 },
+    { "id": "claude-haiku-5-5", "aliases": ["haiku"], "input": 0.1, "output": 0.5 }
+  ]
+}

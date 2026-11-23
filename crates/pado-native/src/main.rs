@@ -28,6 +28,7 @@ mod settings_meta;
 mod snippets;
 mod completion;
 mod ui;
+mod usage;
 
 use std::io::BufReader;
 use std::ops::Range;
