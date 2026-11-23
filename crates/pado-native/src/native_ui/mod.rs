@@ -909,7 +909,7 @@ impl Editor {
                                 }))
                                 .when_some(detail, |v, detail| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(detail).child(if with_replace { i18n::t("ui.finder.keys_replace") } else { i18n::t("ui.finder.keys") })))
                                 .when(palette, |v| v.child(div().px(px(10.)).py(px(6.)).text_size(px(11.)).text_color(c(p.fg3)).child(i18n::t("palette.keys"))))
-                                .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(i18n::tr!("ui.finder.truncated", v = crate::finder::LIMIT)))),
+                                .when(full, |v| v.child(div().px(px(10.)).pt(px(6.)).text_size(px(11.5)).text_color(c(p.fg4)).child(i18n::tr!("ui.finder.truncated", v = crate::finder::ALL)))),
                         ),
                 ),
         )

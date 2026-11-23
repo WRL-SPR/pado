@@ -1,13 +1,27 @@
 //! Opening a file by a few letters of its name (Ctrl+P), as editors do.
 //!
-//! The list of files lives only while the box is open and is capped, so nothing is kept on disk
-//! and a huge folder can't grow it without end.
+//! The box lists the whole folder, a batch at a time as it is walked, so it can be typed in at
+//! once. A list that isn't too big is kept in memory (never on disk) for the next time the box
+//! opens on the same folder, and walked again behind it.
 use crate::ai;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-/// No more files than this are listed; past it the box says so.
+/// No more entries than this are listed by a folder search; past it the box says so.
 pub const LIMIT: usize = 20_000;
+/// No more entries than this are listed by the box: a drive's root or a home folder could
+/// otherwise grow it without end. Past it the box says so.
+pub const ALL: usize = 1_000_000;
+/// A list is kept for the next time only while it is at most this many files and bytes.
+const KEPT_FILES: usize = 200_000;
+const KEPT_BYTES: usize = 20 * 1024 * 1024;
+
+/// What the walk sends the box: some more files, then that it is done (and whether it stopped
+/// before the end).
+pub enum Listed {
+    More(Vec<String>),
+    Done(bool),
+}
 /// How many matches are shown.
 pub const SHOWN: usize = 12;
 /// Folders nobody opens files from by name, and which are big.
@@ -25,7 +39,13 @@ pub struct Finder {
     /// Paths under the folder, with `/` between the parts.
     pub files: Vec<String>,
     /// The listing still on its way from another thread.
-    pub job: Option<Receiver<(Vec<String>, bool)>>,
+    pub job: Option<Receiver<Listed>>,
+    /// The folder listed.
+    pub root: PathBuf,
+    /// While a kept list is shown, the new walk's files gather here and take its place at the end.
+    fresh: Option<Vec<String>>,
+    /// The walk reached its end, and the list is small enough to keep: taken by [`Finder::to_keep`].
+    complete: bool,
     /// The matches for `ranked_for`, best first, and the one the keys are on.
     pub hits: Vec<usize>,
     pub at: usize,
@@ -37,24 +57,44 @@ pub struct Finder {
 }
 
 impl Finder {
-    /// Starts listing `root` on another thread; the box is usable at once.
-    pub fn open(root: &Path) -> Finder {
+    /// Starts listing `root` on another thread; the box is usable at once. `kept`, the list from
+    /// the last time, is shown until the walk is done, and then the new one in its place.
+    pub fn open(root: &Path, kept: Option<Vec<String>>) -> Finder {
         let (tx, rx) = std::sync::mpsc::channel();
-        let root = root.to_path_buf();
+        let walked = root.to_path_buf();
         std::thread::spawn(move || {
-            let _ = tx.send(listing(&root, None));
+            let mut batch = vec![];
+            let mut sent = std::time::Instant::now();
+            // The box going away drops the receiver, and the walk stops at its next batch.
+            let gone = std::cell::Cell::new(false);
+            let partial = walk(&walked, ALL, &mut || gone.get(), &mut |files| {
+                batch.extend(files);
+                if batch.len() >= 2_000 || sent.elapsed() >= std::time::Duration::from_millis(100) {
+                    gone.set(tx.send(Listed::More(std::mem::take(&mut batch))).is_err());
+                    sent = std::time::Instant::now();
+                }
+            });
+            let _ = tx.send(Listed::More(batch));
+            let _ = tx.send(Listed::Done(partial));
         });
-        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: Some(rx), hits: vec![], at: 0, truncated: false, commands: None, ranked_for: None }
+        let fresh = kept.is_some().then(Vec::new);
+        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: kept.unwrap_or_default(), job: Some(rx), root: root.to_path_buf(), fresh, complete: false, hits: vec![], at: 0, truncated: false, commands: None, ranked_for: None }
+    }
+    /// The whole list once the walk is done, if it is small enough to keep for the next time.
+    pub fn to_keep(&mut self) -> Option<(PathBuf, Vec<String>)> {
+        if !std::mem::take(&mut self.complete) { return None; }
+        let bytes: usize = self.files.iter().map(|f| f.len() + std::mem::size_of::<String>()).sum();
+        (self.files.len() <= KEPT_FILES && bytes <= KEPT_BYTES).then(|| (self.root.clone(), self.files.clone()))
     }
     pub fn content(source: crate::search::Source, query: &str) -> Finder {
-        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: None, hits: vec![], at: 0, truncated: false, commands: None, ranked_for: None };
+        let mut finder = Finder { prompt: ai::Prompt::default(), content: Some(crate::search::Search::new(source)), replace: ai::Prompt::default(), with_replace: false, replacing: false, files: vec![], job: None, root: PathBuf::new(), fresh: None, complete: false, hits: vec![], at: 0, truncated: false, commands: None, ranked_for: None };
         finder.prompt.replace(None, query, None, false);
         finder.prompt.selection = 0..finder.prompt.text.encode_utf16().count();
         finder
     }
     /// The command palette: `names` ranked as files are, `keys` shown beside them.
     pub fn commands(names: Vec<String>, keys: Vec<String>) -> Finder {
-        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: names, job: None, hits: vec![], at: 0, truncated: false, commands: Some(keys), ranked_for: None }
+        Finder { prompt: ai::Prompt::default(), content: None, replace: ai::Prompt::default(), with_replace: false, replacing: false, files: names, job: None, root: PathBuf::new(), fresh: None, complete: false, hits: vec![], at: 0, truncated: false, commands: Some(keys), ranked_for: None }
     }
     /// The field the keys are going to.
     pub fn field(&mut self) -> &mut ai::Prompt {
@@ -88,19 +128,32 @@ impl Finder {
             return changed;
         }
         let Some(job) = &self.job else { return false };
-        match job.try_recv() {
-            Ok((files, truncated)) => {
-                self.files = files;
-                self.truncated = truncated;
-                self.job = None;
-                self.ranked_for = None;
-                true
+        let mut changed = false;
+        loop {
+            match job.try_recv() {
+                Ok(Listed::More(files)) => match self.fresh.as_mut() {
+                    Some(fresh) => fresh.extend(files),
+                    None if files.is_empty() => {}
+                    None => {
+                        self.files.extend(files);
+                        self.ranked_for = None;
+                        changed = true;
+                    }
+                },
+                Ok(Listed::Done(truncated)) => {
+                    // A file gone since the kept list goes with it; one made since comes in.
+                    if let Some(fresh) = self.fresh.take() { self.files = fresh; }
+                    (self.truncated, self.complete) = (truncated, !truncated);
+                    self.job = None;
+                    self.ranked_for = None;
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return changed,
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.job = None;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
         }
     }
     /// Brings the matches up to date with what is typed.
@@ -116,9 +169,11 @@ impl Finder {
             return;
         }
         if self.ranked_for.as_deref() != Some(self.prompt.text.as_str()) {
-            // Every command can be reached with the arrows; files only the best few.
+            // Every command can be reached with the arrows; files only the best few. More files
+            // arriving keep the row the keys are on, as far as it is still among the best.
+            let was = self.chosen_index();
             self.hits = rank(&self.files, &self.prompt.text, if self.commands.is_some() { self.files.len() } else { SHOWN });
-            self.at = 0;
+            self.at = was.and_then(|w| self.hits.iter().position(|h| *h == w)).unwrap_or(0);
             self.ranked_for = Some(self.prompt.text.clone());
         }
     }
@@ -145,25 +200,34 @@ pub fn files(root: &Path) -> Vec<String> { listing(root, None).0 }
 pub fn listing(root: &Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> (Vec<String>, bool) {
     use std::sync::atomic::Ordering;
     let began = std::time::Instant::now();
-    let stopped = || began.elapsed() > std::time::Duration::from_secs(3) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let mut stopped = || began.elapsed() > std::time::Duration::from_secs(3) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let mut out = vec![];
+    let partial = walk(root, LIMIT, &mut stopped, &mut |files| out.extend(files));
+    (out, partial)
+}
+
+/// Walks `root` nearest the top first, a folder at a time, handing `found` each folder's files;
+/// no more than `limit` directory entries (empty directories too), and links are skipped.
+/// True when it ended early (`stopped`, or the limit) or something couldn't be read.
+fn walk(root: &Path, limit: usize, stopped: &mut dyn FnMut() -> bool, found: &mut dyn FnMut(Vec<String>)) -> bool {
     let mut folders = std::collections::VecDeque::from([(root.to_path_buf(), String::new())]);
     let mut count = 0;
     let mut partial = false;
     while let Some((folder, prefix)) = folders.pop_front() {
-        if stopped() { return (out, true); }
+        let mut out = vec![];
+        if stopped() { return true; }
         let Ok(entries) = std::fs::read_dir(&folder) else { partial = true; continue };
         let mut sorted = vec![];
         for entry in entries {
             let Ok(entry) = entry else { partial = true; continue };
-            if stopped() { return (out, true); }
-            if count >= LIMIT { break; }
+            if stopped() { return true; }
+            if count >= limit { break; }
             count += 1;
             sorted.push(entry);
         }
         sorted.sort_by_key(|e| e.file_name());
         for entry in sorted {
-            if stopped() { return (out, true); }
+            if stopped() { found(out); return true; }
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(kind) = entry.file_type() else { partial = true; continue };
             if kind.is_symlink() { continue; }
@@ -173,9 +237,10 @@ pub fn listing(root: &Path, cancel: Option<&std::sync::atomic::AtomicBool>) -> (
                 out.push(format!("{prefix}{name}"));
             }
         }
-        if count >= LIMIT { return (out, true); }
+        found(out);
+        if count >= limit { return true; }
     }
-    (out, partial)
+    partial
 }
 
 /// How well `path` answers `query`, lower being better; None when it doesn't.
@@ -290,9 +355,9 @@ mod tests {
         }
         // Nearest the top first; nothing from the skipped folders.
         assert_eq!(files(&root), ["b.md", "src/store.ts", "src/ui/panel.ts"]);
-        let mut finder = Finder::open(&root);
+        let mut finder = Finder::open(&root, None);
         for _ in 0..200 {
-            if finder.poll() {
+            if finder.poll() && finder.job.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -302,6 +367,54 @@ mod tests {
         assert_eq!(finder.chosen(), Some("src/ui/panel.ts"));
         finder.step(-1);
         assert_eq!(finder.chosen(), Some("src/ui/panel.ts"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn walked(finder: &mut Finder) {
+        for _ in 0..500 {
+            finder.poll();
+            if finder.job.is_none() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the walk did not finish");
+    }
+
+    /// The box lists past the folder search's limit, and its list is kept for the next time:
+    /// shown at once, then put right by the new walk (a file gone goes, a new one comes).
+    #[test]
+    fn the_box_lists_every_file_and_keeps_the_list_for_next_time() {
+        let root = std::env::temp_dir().join(format!("pado-finder-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for i in 0..30 {
+            let folder = root.join(format!("d{i:02}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for j in 0..(LIMIT / 30 + 50) { std::fs::write(folder.join(format!("f{j}")), "").unwrap(); }
+        }
+        std::fs::create_dir_all(root.join("x/y/z")).unwrap();
+        std::fs::write(root.join("x/y/z/deep_one.rs"), "").unwrap();
+        // The folder search still stops at its limit.
+        assert!(listing(&root, None).1);
+        let mut finder = Finder::open(&root, None);
+        walked(&mut finder);
+        assert!(!finder.truncated && finder.files.len() > LIMIT);
+        finder.prompt.replace(None, "deep_one", None, false);
+        finder.refresh();
+        assert_eq!(finder.chosen(), Some("x/y/z/deep_one.rs"));
+        let (kept_root, kept) = finder.to_keep().expect("small enough to keep");
+        assert!(kept_root == root && finder.to_keep().is_none());
+        std::fs::remove_file(root.join("x/y/z/deep_one.rs")).unwrap();
+        std::fs::write(root.join("x/new_one.rs"), "").unwrap();
+        let mut again = Finder::open(&root, Some(kept));
+        again.prompt.replace(None, "deep_one", None, false);
+        again.refresh();
+        assert_eq!(again.chosen(), Some("x/y/z/deep_one.rs"));
+        walked(&mut again);
+        again.refresh();
+        assert_eq!(again.chosen(), None);
+        again.prompt = ai::Prompt::default();
+        again.prompt.replace(None, "new_one", None, false);
+        again.refresh();
+        assert_eq!(again.chosen(), Some("x/new_one.rs"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
