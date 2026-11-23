@@ -973,9 +973,9 @@ impl Editor {
         n
     }
 
-    /// The line as drawn: no line break, and a tab as one space so byte positions stay the same.
+    /// The whole line: no line break, and a tab as one space so byte positions stay the same.
     fn line_text(&self, line: usize) -> String {
-        drawn_line(self.text(), line)
+        self.text().line(line).chars().take(self.line_len(line)).map(|c| if c == '\t' { ' ' } else { c }).collect()
     }
 
     fn position(&self, offset: usize) -> (usize, usize) {
@@ -1172,7 +1172,7 @@ impl Editor {
         let line = self.folds.line_of((self.scroll.floor() + row) as usize, self.text().len_lines());
         let Some((_, shaped)) = self.shown.iter().find(|(l, _)| *l == line) else { return self.offset(line, usize::MAX) };
         let byte = shaped.closest_index_for_x(p.x - bounds.left() - px(gutter()));
-        let col = self.line_text(line).char_indices().take_while(|(i, _)| *i < byte).count();
+        let col = drawn_line(self.text(), line).char_indices().take_while(|(i, _)| *i < byte).count();
         self.offset(line, col)
     }
 
@@ -2819,7 +2819,7 @@ impl EntityInputHandler for Editor {
         let bounds = self.bounds?;
         let (line, col) = self.position(self.from_utf16(&range).start);
         let (_, shaped) = self.shown.iter().find(|(l, _)| *l == line)?;
-        let byte = self.line_text(line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
+        let byte = drawn_line(self.text(), line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
         let origin = point(bounds.left() + px(gutter()) + shaped.x_for_index(byte), bounds.top() + self.line_height * (self.folds.row_of(line) as f32 - self.scroll.floor()));
         Some(Bounds::new(origin, size(px(2.), self.line_height)))
     }
@@ -2830,9 +2830,14 @@ impl EntityInputHandler for Editor {
 }
 
 /// Draws the lines that fit, each shaped on its own; nothing off screen is touched.
-/// The line as drawn: no line break, and a tab as one space so byte positions stay the same.
+/// No line is drawn past its first this many chars. The editor doesn't scroll sideways, so no
+/// screen shows more of a line, and shaping all of a 5 MB line took seconds on every key.
+const DRAWN_CHARS: usize = 4096;
+
+/// The line as drawn: no line break, a tab as one space so byte positions stay the same, and
+/// no further than [`DRAWN_CHARS`].
 fn drawn_line(text: &Rope, line: usize) -> String {
-    text.line(line).chars().take(cursors::line_len(text, line)).map(|c| if c == '\t' { ' ' } else { c }).collect()
+    text.line(line).chars().take(cursors::line_len(text, line).min(DRAWN_CHARS)).map(|c| if c == '\t' { ' ' } else { c }).collect()
 }
 
 /// The lines on screen as runs with nothing folded inside, for the colours.
@@ -2914,7 +2919,7 @@ impl Element for OtherLines {
         let total = text.len_lines();
         let first = other.scroll.floor() as usize;
         let on_screen: Vec<usize> = (first..(first + rows).min(other.folds.rows(total))).map(|row| other.folds.line_of(row, total)).collect();
-        let mut colours = syntax.map(|s| stretches(&on_screen).iter().flat_map(|r| s.spans(text, r.clone())).collect::<Vec<_>>()).unwrap_or_default().into_iter();
+        let mut colours = syntax.map(|s| stretches(&on_screen).iter().flat_map(|r| s.spans_within(text, r.clone(), DRAWN_CHARS * 4)).collect::<Vec<_>>()).unwrap_or_default().into_iter();
         let heads: Vec<usize> = other.sels.iter().map(|s| s.head.min(text.len_chars())).collect();
         // (line, text, folded, the columns of the cursors on it)
         let lines: Vec<(usize, String, bool, Vec<usize>)> = on_screen
@@ -3001,14 +3006,14 @@ impl Element for Lines {
         let on_screen: Vec<usize> = (first..(first + rows).min(ed.rows_total())).map(|row| ed.folds.line_of(row, total_lines)).collect();
         let all = ed.sels();
         let marked = ed.marked.clone();
-        // (line, text, where the line starts in chars, its fold: Some(true) folded, Some(false) can be)
-        let lines: Vec<(usize, String, usize, Option<bool>)> = on_screen.iter().map(|&l| (l, ed.line_text(l), ed.text().line_to_char(l), if ed.folds.folded(l) { Some(true) } else { pado_editor::fold::foldable(ed.text(), l).then_some(false) })).collect();
+        // (line, text as drawn, its length in chars, where it starts in chars, its fold: Some(true) folded, Some(false) can be)
+        let lines: Vec<(usize, String, usize, usize, Option<bool>)> = on_screen.iter().map(|&l| (l, drawn_line(ed.text(), l), ed.line_len(l), ed.text().line_to_char(l), if ed.folds.folded(l) { Some(true) } else { pado_editor::fold::foldable(ed.text(), l).then_some(false) })).collect();
         let stretches = stretches(&on_screen);
         // Colours for the lines on screen only.
         // Errors are drawn last, so a warning on the same code doesn't hide one.
         let mut problems = ed.problems.clone();
         problems.sort_by_key(|d| std::cmp::Reverse(d.severity));
-        let mut colours = ed.syntax.as_ref().map(|s| stretches.iter().flat_map(|r| s.spans(ed.text(), r.clone())).collect::<Vec<_>>()).unwrap_or_default().into_iter();
+        let mut colours = ed.syntax.as_ref().map(|s| stretches.iter().flat_map(|r| s.spans_within(ed.text(), r.clone(), DRAWN_CHARS * 4)).collect::<Vec<_>>()).unwrap_or_default().into_iter();
         // Not under the completion list: the two would sit on each other.
         let ghost = ed.suggestion.as_ref().filter(|s| !s.editing && s.target.is_none() && completion::ghost_shown(ed.completion_shown())).map(|s| (s.stamp.range.start, s.replacement.clone()));
         // A suggestion for a cursor inside a line, drawn once the lines are: on a plate under it.
@@ -3025,10 +3030,9 @@ impl Element for Lines {
         let run = |len: usize, color: u32| TextRun { len, font: style.font(), color: rgb(color).into(), background_color: None, underline: None, strikethrough: None };
         let mut shown = Vec::with_capacity(lines.len());
         let show_numbers = theme::editor_prefs().line_numbers;
-        for (row, (line, text, start, fold)) in lines.into_iter().enumerate() {
+        for (row, (line, text, chars, start, fold)) in lines.into_iter().enumerate() {
             let y = bounds.top() + height * row as f32;
             let x = bounds.left() + px(gutter());
-            let chars = text.chars().count();
             let byte_of = |col: usize| text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
             let number: SharedString = format!("{:>5}", line + 1).into();
             let lit = cursor_line == Some(line);
@@ -3925,6 +3929,14 @@ fn main() {
 mod tests {
     use super::*;
     use gpui::Action;
+
+    /// A line of megabytes is drawn only as far as a screen could show; a short one whole.
+    #[core::prelude::v1::test]
+    fn a_long_line_is_drawn_only_as_far_as_a_screen_shows() {
+        let text = Rope::from_str(&format!("\tshort\r\n{}\n", "가".repeat(DRAWN_CHARS * 10)));
+        assert_eq!(drawn_line(&text, 0), " short");
+        assert_eq!(drawn_line(&text, 1), "가".repeat(DRAWN_CHARS));
+    }
 
     #[core::prelude::v1::test]
     fn every_key_the_first_run_guide_shows_is_bound() {
