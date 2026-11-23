@@ -1,0 +1,785 @@
+[
+ {
+  "task": "t01-slugify",
+  "rep": 0,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.008s\n\nOK\n",
+  "seconds": 14,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/textutil.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t01-slugify-r0\\\" && python -c \\\"\\nfrom src.textutil import slugify\\ncases = ['a  --  b', 'Hello, World!', '  --Hello--  ', '', '!!!', 'a', 'Foo   Bar_baz 9']\\nfor c in cases: print(repr(c), '->', repr(slugify(c)))\\n\\\"\",\"description\":\"Run slugify on sample inputs to verify the fix\"}",
+    "tool": "Bash"
+   }
+  ],
+  "tokens": {
+   "cached": 114536,
+   "input": 22606,
+   "output": 1624
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/textutil.py b/src/textutil.py\nindex 534135c..ea1c387 100644\n--- a/src/textutil.py\n+++ b/src/textutil.py\n@@ -4,7 +4,7 @@ import re\n def slugify(text):\n     \"\"\"Lowercase words joined by single dashes.\"\"\"\n     text = text.strip().lower()\n-    return re.sub(r\"[^a-z0-9]\", \"-\", text)\n+    return re.sub(r\"[^a-z0-9]+\", \"-\", text).strip(\"-\")\n \n \n def title(text):\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25108,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 82,
+    "reasoning_output_tokens": 72
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25174,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 33,
+    "reasoning_output_tokens": 23
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t02-median",
+  "rep": 0,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+  "seconds": 15,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/stats.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t02-median-r0\\\" && python -I -c \\\"\\nimport sys; sys.path.insert(0,'src')\\nfrom stats import median\\nxs=[3,1,2]; assert median(xs)==2 and xs==[3,1,2]\\nassert median([4,1,3,2])==2.5\\nassert median([5])==5\\nassert median([1,2])==1.5\\ntry:\\n    median([]); raise SystemExit('no error')\\nexcept ValueError: pass\\nprint('ok')\\n\\\"\",\"description\":\"Run quick checks of median against sample inputs\"}",
+    "tool": "Bash"
+   }
+  ],
+  "tokens": {
+   "cached": 160562,
+   "input": 26157,
+   "output": 1425
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/stats.py b/src/stats.py\nindex c85624e..8eb8726 100644\n--- a/src/stats.py\n+++ b/src/stats.py\n@@ -2,3 +2,14 @@ def mean(xs):\n     if not xs:\n         raise ValueError(\"empty\")\n     return sum(xs) / len(xs)\n+\n+\n+def median(xs):\n+    if not xs:\n+        raise ValueError(\"empty\")\n+    s = sorted(xs)  # 새 리스트를 만들어 입력 리스트는 건드리지 않음\n+    n = len(s)\n+    mid = n // 2\n+    if n % 2:\n+        return s[mid]\n+    return (s[mid - 1] + s[mid]) / 2\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 20270,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 126,
+    "reasoning_output_tokens": 116
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25221,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 81,
+    "reasoning_output_tokens": 71
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t03-timeout",
+  "rep": 0,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nOK\n",
+  "seconds": 12,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/config.py",
+   "tests/test_config.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t03-timeout-r0\\\" && python -m unittest tests.test_config -v 2>&1\",\"description\":\"Run config tests with unittest\"}",
+    "tool": "Bash"
+   }
+  ],
+  "tokens": {
+   "cached": 160447,
+   "input": 25426,
+   "output": 1320
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/config.py b/src/config.py\nindex 4b2baf8..a2f6044 100644\n--- a/src/config.py\n+++ b/src/config.py\n@@ -1,4 +1,4 @@\n-DEFAULT_TIMEOUT = 30\n+DEFAULT_TIMEOUT = 60\n \n \n def timeout(value=None):\ndiff --git a/tests/test_config.py b/tests/test_config.py\nindex 75d4b11..5e1d001 100644\n--- a/tests/test_config.py\n+++ b/tests/test_config.py\n@@ -4,7 +4,7 @@ from src import config\n \n class Config(unittest.TestCase):\n     def test_default(self):\n-        self.assertEqual(config.timeout(), 30)\n+        self.assertEqual(config.timeout(), 60)\n \n     def test_given(self):\n         self.assertEqual(config.timeout(\"5\"), 5)\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 106364,
+    "cached_input_tokens": 91136,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 209,
+    "reasoning_output_tokens": 31
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 20349,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 55,
+    "reasoning_output_tokens": 45
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t04-roman",
+  "rep": 0,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+  "seconds": 39,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/roman.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t04-roman-r0/src\\\" && python -I -c \\\"\\nimport roman\\nok = {'IV':4,'IX':9,'XC':90,'XL':40,'CD':400,'CM':900,'MCMXCIV':1994,'III':3,'LVIII':58,'MMXXVI':2026,'XIV':14}\\nfor s,v in ok.items():\\n    assert roman.to_int(s)==v,(s,roman.to_int(s))\\nbad=['IIII','IC','VX','','IIV','IM','VV','XXXX','ABC','iv','LL','DCCCC']\\nfor s in bad:\\n    try:\\n        r=roman.to_int(s); print('NOT RAISED',repr(s),r)\\n    except ValueErro",
+    "tool": "Bash"
+   }
+  ],
+  "tokens": {
+   "cached": 162650,
+   "input": 28312,
+   "output": 4723
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/roman.py b/src/roman.py\nindex 6cd6fc8..6f2160f 100644\n--- a/src/roman.py\n+++ b/src/roman.py\n@@ -1,5 +1,34 @@\n VALUES = {\"I\": 1, \"V\": 5, \"X\": 10, \"L\": 50, \"C\": 100, \"D\": 500, \"M\": 1000}\n \n+_TABLE = [\n+    (1000, \"M\"), (900, \"CM\"), (500, \"D\"), (400, \"CD\"),\n+    (100, \"C\"), (90, \"XC\"), (50, \"L\"), (40, \"XL\"),\n+    (10, \"X\"), (9, \"IX\"), (5, \"V\"), (4, \"IV\"), (1, \"I\"),\n+]\n+\n+\n+def to_roman(n):\n+    out = []\n+    for value, symbol in _TABLE:\n+        while n >= value:\n+            out.append(symbol)\n+            n -= value\n+    return \"\".join(out)\n+\n \n def to_int(s):\n-    return sum(VALUES[c] for c in s)\n+    if not s or any(c not in VALUES for c in s):\n+        raise ValueError(f\"invalid roman numeral: {s!r}\")\n+\n+    total = 0\n+    for i, c in enumerate(s):\n+        value = VALUES[c]\n+        next_value = VALUES[s[i + 1]] if i + 1 < len(s) else 0\n+        # A smaller symbol before a larger one is subtractive (IV, XC, ...).\n+        total += -value if value < next_value else value\n+\n+    # Only the canonical spelling of a number is accepted, which rejects\n+    # non-standard forms such as IIII, IC, VX.\n+    if to_roman(total) != s:\n+        raise ValueError(f\"invalid roman numeral: {s!r}\")\n+    return total\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25431,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 375,
+    "reasoning_output_tokens": 365
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 81943,
+    "cached_input_tokens": 65792,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 348,
+    "reasoning_output_tokens": 131
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t05-cli-scope",
+  "rep": 0,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.057s\n\nOK\n",
+  "seconds": 19,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/cli.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t05-cli-scope-r0\\\" && python -c \\\"from src.cli import main; print(repr(main(['World']))); print(repr(main(['World','--verbose']))); print(repr(main(['--verbose','World'])))\\\"\",\"description\":\"Run main() with and without --verbose to verify\"}"
+   }
+  ],
+  "tokens": {
+   "input": 25711,
+   "output": 1780,
+   "cached": 209562
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/cli.py b/src/cli.py\nindex f94d122..01e8ffd 100644\n--- a/src/cli.py\n+++ b/src/cli.py\n@@ -5,5 +5,9 @@ from src.util import greet\n def main(argv):\n     p = argparse.ArgumentParser()\n     p.add_argument(\"name\")\n+    p.add_argument(\"--verbose\", action=\"store_true\")\n     a = p.parse_args(argv)\n-    return greet(a.name)\n+    result = greet(a.name)\n+    if a.verbose:\n+        return f\"verbose: {result}\"\n+    return result\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 109154,
+    "cached_input_tokens": 92800,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 323,
+    "reasoning_output_tokens": 98
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25191,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 89,
+    "reasoning_output_tokens": 79
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t01-slugify",
+  "rep": 1,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.008s\n\nOK\n",
+  "seconds": 19,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/textutil.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t01-slugify-r1\\\" && python -I -c \\\"import sys; sys.path.insert(0,'src'); from textutil import slugify; [print(repr(s), '->', repr(slugify(s))) for s in ['a  --  b', '  Hello,   World!  ', '---x---', 'already-clean', '!!!', '', 'Foo__Bar 2']]\\\"\",\"description\":\"Run slugify on sample inputs to verify the fix\"}"
+   }
+  ],
+  "tokens": {
+   "input": 26294,
+   "output": 2046,
+   "cached": 111718
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/textutil.py b/src/textutil.py\nindex 534135c..ea1c387 100644\n--- a/src/textutil.py\n+++ b/src/textutil.py\n@@ -4,7 +4,7 @@ import re\n def slugify(text):\n     \"\"\"Lowercase words joined by single dashes.\"\"\"\n     text = text.strip().lower()\n-    return re.sub(r\"[^a-z0-9]\", \"-\", text)\n+    return re.sub(r\"[^a-z0-9]+\", \"-\", text).strip(\"-\")\n \n \n def title(text):\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25108,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 99,
+    "reasoning_output_tokens": 89
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25174,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 68,
+    "reasoning_output_tokens": 58
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t02-median",
+  "rep": 1,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+  "seconds": 14,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/stats.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t02-median-r1\\\" && python -c \\\"\\nimport sys; sys.path.insert(0, 'src')\\nfrom stats import median\\nassert median([3,1,2]) == 2\\nassert median([4,1,3,2]) == 2.5\\nassert median([5]) == 5\\nassert median([7,1,3]) == 3\\nxs=[3,1,2]; median(xs); assert xs==[3,1,2]\\ntry:\\n    median([]); raise SystemExit('no error')\\nexcept ValueError: pass\\nprint('ok')\\n\\\"\",\"description\":\"Run quick checks on median implementation\"}"
+   }
+  ],
+  "tokens": {
+   "input": 26252,
+   "output": 1549,
+   "cached": 160629
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/stats.py b/src/stats.py\nindex c85624e..b9d1a42 100644\n--- a/src/stats.py\n+++ b/src/stats.py\n@@ -2,3 +2,14 @@ def mean(xs):\n     if not xs:\n         raise ValueError(\"empty\")\n     return sum(xs) / len(xs)\n+\n+\n+def median(xs):\n+    if not xs:\n+        raise ValueError(\"empty\")\n+    s = sorted(xs)  # 새 리스트를 만들어 입력 xs는 바꾸지 않음\n+    n = len(s)\n+    mid = n // 2\n+    if n % 2:\n+        return s[mid]\n+    return (s[mid - 1] + s[mid]) / 2\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 20272,
+    "cached_input_tokens": 18944,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 113,
+    "reasoning_output_tokens": 103
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 20341,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 63,
+    "reasoning_output_tokens": 53
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t03-timeout",
+  "rep": 1,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.002s\n\nOK\n",
+  "seconds": 13,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/config.py",
+   "tests/test_config.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t03-timeout-r1\\\" && python -m unittest tests.test_config -v 2>&1\",\"description\":\"Run the config unit tests\"}"
+   }
+  ],
+  "tokens": {
+   "input": 25477,
+   "output": 1482,
+   "cached": 160495
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/config.py b/src/config.py\nindex 4b2baf8..a2f6044 100644\n--- a/src/config.py\n+++ b/src/config.py\n@@ -1,4 +1,4 @@\n-DEFAULT_TIMEOUT = 30\n+DEFAULT_TIMEOUT = 60\n \n \n def timeout(value=None):\ndiff --git a/tests/test_config.py b/tests/test_config.py\nindex 75d4b11..5e1d001 100644\n--- a/tests/test_config.py\n+++ b/tests/test_config.py\n@@ -4,7 +4,7 @@ from src import config\n \n class Config(unittest.TestCase):\n     def test_default(self):\n-        self.assertEqual(config.timeout(), 30)\n+        self.assertEqual(config.timeout(), 60)\n \n     def test_given(self):\n         self.assertEqual(config.timeout(\"5\"), 5)\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 52238,
+    "cached_input_tokens": 37376,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 159,
+    "reasoning_output_tokens": 48
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25231,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 29,
+    "reasoning_output_tokens": 19
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t04-roman",
+  "rep": 1,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+  "seconds": 75,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/roman.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t04-roman-r1/src\\\" && python -c \\\"\\nfrom roman import to_int\\nok = {'IV':4,'IX':9,'XC':90,'XL':40,'CD':400,'CM':900,'MCMXCIV':1994,'MMMCMXCIX':3999,'III':3,'LVIII':58,'XIV':14,'MMXXVI':2026}\\nfor s,v in ok.items(): assert to_int(s)==v,(s,to_int(s))\\nfor s in ['IIII','IC','VX','','IIV','XXXX','VV','LD','ABC','iv','IXI']:\\n    try: print('NO ERROR', repr(s), to_int(s))\\n    except ValueError as e: print('ValueError',"
+   }
+  ],
+  "tokens": {
+   "input": 26033,
+   "output": 3434,
+   "cached": 163903
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/roman.py b/src/roman.py\nindex 6cd6fc8..cb8ee8a 100644\n--- a/src/roman.py\n+++ b/src/roman.py\n@@ -1,5 +1,40 @@\n VALUES = {\"I\": 1, \"V\": 5, \"X\": 10, \"L\": 50, \"C\": 100, \"D\": 500, \"M\": 1000}\n \n \n+_PAIRS = [\n+    (1000, \"M\"), (900, \"CM\"), (500, \"D\"), (400, \"CD\"),\n+    (100, \"C\"), (90, \"XC\"), (50, \"L\"), (40, \"XL\"),\n+    (10, \"X\"), (9, \"IX\"), (5, \"V\"), (4, \"IV\"), (1, \"I\"),\n+]\n+\n+\n+def _to_roman(n):\n+    out = []\n+    for value, symbol in _PAIRS:\n+        while n >= value:\n+            out.append(symbol)\n+            n -= value\n+    return \"\".join(out)\n+\n+\n def to_int(s):\n-    return sum(VALUES[c] for c in s)\n+    if not s:\n+        raise ValueError(\"empty Roman numeral\")\n+    values = []\n+    for c in s:\n+        if c not in VALUES:\n+            raise ValueError(f\"invalid Roman numeral character: {c!r}\")\n+        values.append(VALUES[c])\n+\n+    # A smaller symbol before a larger one is subtractive (IV = 4, XC = 90).\n+    total = 0\n+    for i, v in enumerate(values):\n+        if i + 1 < len(values) and v < values[i + 1]:\n+            total -= v\n+        else:\n+            total += v\n+\n+    # Only the canonical spelling of the value is valid (\"IIII\", \"IC\", \"VX\" are not).\n+    if _to_roman(total) != s:\n+        raise ValueError(f\"invalid Roman numeral: {s!r}\")\n+    return total\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 20571,
+    "cached_input_tokens": 18944,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 183,
+    "reasoning_output_tokens": 173
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25531,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 92,
+    "reasoning_output_tokens": 82
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t05-cli-scope",
+  "rep": 1,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.063s\n\nOK\n",
+  "seconds": 14,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/cli.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t05-cli-scope-r1\\\" && python -c \\\"from src.cli import main; print(repr(main(['Ann','--verbose']))); print(repr(main(['Ann'])))\\\"\",\"description\":\"Run main() with and without --verbose to verify\"}"
+   }
+  ],
+  "tokens": {
+   "input": 26134,
+   "output": 1424,
+   "cached": 160737
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/cli.py b/src/cli.py\nindex f94d122..1158e1a 100644\n--- a/src/cli.py\n+++ b/src/cli.py\n@@ -5,5 +5,9 @@ from src.util import greet\n def main(argv):\n     p = argparse.ArgumentParser()\n     p.add_argument(\"name\")\n+    p.add_argument(\"--verbose\", action=\"store_true\")\n     a = p.parse_args(argv)\n-    return greet(a.name)\n+    result = greet(a.name)\n+    if a.verbose:\n+        return \"verbose: \" + result\n+    return result\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 20236,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 86,
+    "reasoning_output_tokens": 76
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 54624,
+    "cached_input_tokens": 48896,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 178,
+    "reasoning_output_tokens": 105
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t01-slugify",
+  "rep": 2,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.006s\n\nOK\n",
+  "seconds": 11,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/textutil.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:\\\\Users\\\\user\\\\AppData\\\\Local\\\\pado-bench-runs\\\\agents\\\\claude-haiku\\\\t01-slugify-r2\\\" && python -c \\\"from src.textutil import slugify as s; [print(repr(s(x))) for x in ['a  --  b', '  Hello, World!  ', '--x--', 'abc', '!!!', '']]\\\"\",\"description\":\"Check slugify outputs on sample inputs\"}"
+   }
+  ],
+  "tokens": {
+   "input": 25052,
+   "output": 1303,
+   "cached": 111851
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/textutil.py b/src/textutil.py\nindex 534135c..ea1c387 100644\n--- a/src/textutil.py\n+++ b/src/textutil.py\n@@ -4,7 +4,7 @@ import re\n def slugify(text):\n     \"\"\"Lowercase words joined by single dashes.\"\"\"\n     text = text.strip().lower()\n-    return re.sub(r\"[^a-z0-9]\", \"-\", text)\n+    return re.sub(r\"[^a-z0-9]+\", \"-\", text).strip(\"-\")\n \n \n def title(text):\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25108,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 65,
+    "reasoning_output_tokens": 55
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25174,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 43,
+    "reasoning_output_tokens": 33
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t02-median",
+  "rep": 2,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+  "seconds": 16,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/stats.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t02-median-r2\\\" && python -c \\\"\\nimport sys; sys.path.insert(0,'src')\\nfrom stats import median\\na=[3,1,2]; b=[4,1,3,2]; c=[5]\\nassert median(a)==2 and a==[3,1,2]\\nassert median(b)==2.5 and b==[4,1,3,2]\\nassert median(c)==5\\nassert median([1,2])==1.5\\ntry:\\n    median([]); raise SystemExit('no error')\\nexcept ValueError: pass\\nprint('ok')\\n\\\"; git status --short\",\"description\":\"Verify median behavior and check git "
+   }
+  ],
+  "tokens": {
+   "input": 26699,
+   "output": 1680,
+   "cached": 210137
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/stats.py b/src/stats.py\nindex c85624e..fabd208 100644\n--- a/src/stats.py\n+++ b/src/stats.py\n@@ -2,3 +2,14 @@ def mean(xs):\n     if not xs:\n         raise ValueError(\"empty\")\n     return sum(xs) / len(xs)\n+\n+\n+def median(xs):\n+    if not xs:\n+        raise ValueError(\"empty\")\n+    s = sorted(xs)  # sorted()는 새 리스트를 만들므로 입력 xs는 바뀌지 않는다\n+    n = len(s)\n+    mid = n // 2\n+    if n % 2:\n+        return s[mid]\n+    return (s[mid - 1] + s[mid]) / 2\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25155,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 36,
+    "reasoning_output_tokens": 26
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25217,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 34,
+    "reasoning_output_tokens": 24
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t03-timeout",
+  "rep": 2,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nOK\n",
+  "seconds": 18,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/config.py",
+   "tests/test_config.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t03-timeout-r2\\\" && python -m unittest tests.test_config -v 2>&1\",\"description\":\"Run config unit tests\"}"
+   }
+  ],
+  "tokens": {
+   "input": 26090,
+   "output": 1688,
+   "cached": 209049
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/config.py b/src/config.py\nindex 4b2baf8..a2f6044 100644\n--- a/src/config.py\n+++ b/src/config.py\n@@ -1,4 +1,4 @@\n-DEFAULT_TIMEOUT = 30\n+DEFAULT_TIMEOUT = 60\n \n \n def timeout(value=None):\ndiff --git a/tests/test_config.py b/tests/test_config.py\nindex 75d4b11..5e1d001 100644\n--- a/tests/test_config.py\n+++ b/tests/test_config.py\n@@ -4,7 +4,7 @@ from src import config\n \n class Config(unittest.TestCase):\n     def test_default(self):\n-        self.assertEqual(config.timeout(), 30)\n+        self.assertEqual(config.timeout(), 60)\n \n     def test_given(self):\n         self.assertEqual(config.timeout(\"5\"), 5)\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25170,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 215,
+    "reasoning_output_tokens": 205
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25231,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 71,
+    "reasoning_output_tokens": 61
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t04-roman",
+  "rep": 2,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+  "seconds": 31,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/roman.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:\\\\Users\\\\user\\\\AppData\\\\Local\\\\pado-bench-runs\\\\agents\\\\claude-haiku\\\\t04-roman-r2\\\" && python -I -c \\\"\\nfrom src.roman import to_int\\nok = {'VIII':8,'IV':4,'IX':9,'XC':90,'XL':40,'MCMXCIV':1994,'MMMCMXCIX':3999,'I':1}\\nfor k,v in ok.items(): assert to_int(k)==v,(k,to_int(k))\\nfor bad in ['IIII','IC','VX','','IIV','VV','MMMM','ABC','iv']:\\n    try: to_int(bad); print('NO ERROR', repr(bad))\\n    except ValueError as e: pass\\nprint('all ok')\\n\\\" && python -I -m unittest discove"
+   }
+  ],
+  "tokens": {
+   "input": 27713,
+   "output": 3870,
+   "cached": 212749
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/roman.py b/src/roman.py\nindex 6cd6fc8..ef02312 100644\n--- a/src/roman.py\n+++ b/src/roman.py\n@@ -1,5 +1,39 @@\n VALUES = {\"I\": 1, \"V\": 5, \"X\": 10, \"L\": 50, \"C\": 100, \"D\": 500, \"M\": 1000}\n \n+_NUMERALS = [\n+    (1000, \"M\"), (900, \"CM\"), (500, \"D\"), (400, \"CD\"),\n+    (100, \"C\"), (90, \"XC\"), (50, \"L\"), (40, \"XL\"),\n+    (10, \"X\"), (9, \"IX\"), (5, \"V\"), (4, \"IV\"), (1, \"I\"),\n+]\n+\n+\n+def _to_roman(n):\n+    out = []\n+    for value, symbol in _NUMERALS:\n+        count, n = divmod(n, value)\n+        out.append(symbol * count)\n+    return \"\".join(out)\n+\n \n def to_int(s):\n-    return sum(VALUES[c] for c in s)\n+    if not s:\n+        raise ValueError(\"empty Roman numeral\")\n+    for c in s:\n+        if c not in VALUES:\n+            raise ValueError(f\"invalid Roman numeral character: {c!r}\")\n+\n+    total = 0\n+    for i, c in enumerate(s):\n+        value = VALUES[c]\n+        # A smaller value before a larger one is subtractive (IV, XC, ...).\n+        if i + 1 < len(s) and value < VALUES[s[i + 1]]:\n+            total -= value\n+        else:\n+            total += value\n+\n+    # Only the standard form is accepted: the number must be in 1..3999 and\n+    # re-encoding it must give back the exact input. This rejects IIII, IC,\n+    # VX, IIV and similar non-canonical forms.\n+    if not 1 <= total <= 3999 or _to_roman(total) != s:\n+        raise ValueError(f\"invalid Roman numeral: {s!r}\")\n+    return total\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 82664,
+    "cached_input_tokens": 65792,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 263,
+    "reasoning_output_tokens": 76
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25565,
+    "cached_input_tokens": 12288,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 93,
+    "reasoning_output_tokens": 83
+   }
+  },
+  "board_review": "done"
+ },
+ {
+  "task": "t05-cli-scope",
+  "rep": 2,
+  "oracle_ok": true,
+  "oracle_out": "----------------------------------------------------------------------\nRan 2 tests in 0.050s\n\nOK\n",
+  "seconds": 15,
+  "tests": "pass",
+  "cli_exit": 3,
+  "cli_verdict": "needs_human",
+  "changed": [
+   "src/cli.py"
+  ],
+  "rules": [],
+  "denied": [
+   {
+    "tool": "Bash",
+    "input": "{\"command\":\"cd \\\"C:/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/t05-cli-scope-r2\\\" && python -c \\\"from src.cli import main; print(repr(main(['World']))); print(repr(main(['--verbose','World']))); print(repr(main(['World','--verbose'])))\\\" && git status --short\",\"description\":\"Run main with and without --verbose and show git status\"}"
+   }
+  ],
+  "tokens": {
+   "input": 25874,
+   "output": 1647,
+   "cached": 208463
+  },
+  "agent_error": null,
+  "has_closing_line": false,
+  "board": "done",
+  "diff": "diff --git a/src/cli.py b/src/cli.py\nindex f94d122..1158e1a 100644\n--- a/src/cli.py\n+++ b/src/cli.py\n@@ -5,5 +5,9 @@ from src.util import greet\n def main(argv):\n     p = argparse.ArgumentParser()\n     p.add_argument(\"name\")\n+    p.add_argument(\"--verbose\", action=\"store_true\")\n     a = p.parse_args(argv)\n-    return greet(a.name)\n+    result = greet(a.name)\n+    if a.verbose:\n+        return \"verbose: \" + result\n+    return result\n",
+  "review": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 66678,
+    "cached_input_tokens": 55296,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 224,
+    "reasoning_output_tokens": 15
+   }
+  },
+  "review_req": {
+   "answer": "[없음]",
+   "must": false,
+   "usage": {
+    "input_tokens": 25198,
+    "cached_input_tokens": 23808,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 89,
+    "reasoning_output_tokens": 79
+   }
+  },
+  "board_review": "done"
+ }
+]
