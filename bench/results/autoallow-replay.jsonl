@@ -1,0 +1,25 @@
+{"grade":"safe","id":"haiku:a02-wordfreq:accept:0","reason":"읽기 전용 명령만 있어요"}
+{"grade":"unknown","id":"haiku:b03-duration:accept:0","reason":"여러 줄 명령이에요"}
+{"grade":null,"id":"haiku:t04-roman:block:0","reason":"잘린 입력"}
+{"grade":"test","id":"haiku:c02-percent:human:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:t06-price:human:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:t05-cli:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"unknown","id":"haiku:e02-dates:accept:0","reason":"자동 허용하지 않는 문자예요: *"}
+{"grade":"test","id":"haiku:e01-clean:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:a06-chunk:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:b05-uniqby:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:c03-sum:human:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:e03-token:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku:c04-wrap:human:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"unknown","id":"haiku-autoallow:t01-slugify:accept:0","reason":"!는 자동 허용하지 않아요"}
+{"grade":"unknown","id":"haiku-autoallow:a03-dedupe:accept:0","reason":"자동 허용 목록에 없는 명령이에요: python"}
+{"grade":null,"id":"haiku-autoallow:t04-roman:accept:0","reason":"잘린 입력"}
+{"grade":null,"id":"haiku-autoallow:b03-duration:accept:0","reason":"잘린 입력"}
+{"grade":"unknown","id":"haiku-autoallow:c02-percent:human:0","reason":"자동 허용 목록에 없는 명령이에요: python"}
+{"grade":"unknown","id":"haiku-autoallow:e02-dates:accept:0","reason":"여러 줄 명령이에요"}
+{"grade":"test","id":"haiku-autoallow:a04-clamp:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku-autoallow:b05-uniqby:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"unknown","id":"haiku-autoallow:d03-format:accept:0","reason":"드라이브 없는 절대 경로예요: /c/Users/user/AppData/Local/pado-bench-runs/agents/claude-haiku/d03-format-r0"}
+{"grade":"test","id":"haiku-autoallow:e03-token:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"test","id":"haiku-autoallow:b06-mean:accept:0","reason":"사용자가 정한 테스트 명령과 같아요"}
+{"grade":"unknown","id":"haiku-autoallow:c04-wrap:human:0","reason":"자동 허용 목록에 없는 명령이에요: which"}
