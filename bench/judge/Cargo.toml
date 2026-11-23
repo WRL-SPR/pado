@@ -1,0 +1,13 @@
+[package]
+name = "pado-bench-judge"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not a member of the pado workspace: a measuring tool, never shipped.
+[workspace]
+
+[dependencies]
+pado-board = { path = "../../crates/pado-board" }
+pado-core = { path = "../../crates/pado-core", default-features = false }
+serde_json = "1"
