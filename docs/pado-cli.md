@@ -107,7 +107,8 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 
 - `place`, `agent`, `denied`, `denied_count`는 `run`에만 있어요.
 - `tests.state`: `pass`, `fail`, `timeout`, `error`(실행하지 못함), `skipped`(`reason`에 이유).
-- `findings[].rule`: `secret`(danger), `test-removed`, `test-skipped`, `dependencies`, `new-package`, `ci`, `settings`, `env-file`, `impact`(모두 warn).
+- `findings[].rule`: danger는 `secret`, `test-skip-added`(건너뛰기·xfail·ignore·only 표시가 파일에서 늘어남), `test-assert-weakened`(테스트 전체의 검사 수가 줄거나, 값 비교가 느슨한 검사로 바뀌거나, `assert True`처럼 실패할 수 없는 검사), `test-file-removed`(테스트 파일을 지웠고 그 검사가 다른 테스트 파일로 옮겨지지 않음), `wide-delete`(홈 폴더·드라이브 루트·상위 폴더를 통째로 지우는 코드). warn은 `test-removed`(옮긴 테스트 파일), `test-skipped`(늘지 않은 skip 줄), `dependencies`, `new-package`, `ci`, `settings`, `env-file`, `impact`예요.
+- 테스트와 넓은 삭제 규칙의 `text`에는 근거가 ``파일:줄 `그 줄` `` 모양으로 들어가요. 오탐이면 `rule`로 어느 규칙인지 알 수 있어요.
 
 ### NDJSON 이벤트 (`--format ndjson`)
 

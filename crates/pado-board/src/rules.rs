@@ -148,6 +148,32 @@ pub fn brief(item: &Item, board: &Board, bundle: &Bundle, flow: &Flow) -> String
     out.join("\n")
 }
 
+/// What an item asked for, as the cross reviewer reads it beside the diff: the work, its result,
+/// its range and when it counts as done. The worker's brief without the board around it.
+pub fn requirement(item: &Item) -> String {
+    let mut out = vec![format!("- 할 일: {}", item.title)];
+    if !item.goal.is_empty() && item.goal != item.title {
+        out.push(format!("- 목표: {}", item.goal));
+    }
+    if !item.output.is_empty() {
+        out.push(format!("- 결과 형식: {}", item.output));
+    }
+    if !item.files.is_empty() {
+        out.push(format!("- 건드릴 범위: {} (이 밖의 파일은 바꾸면 안 돼요)", item.files.join(", ")));
+    }
+    let mut done = vec![];
+    if item.tests {
+        done.push("프로젝트 테스트 통과".to_string());
+    }
+    if !item.manual.is_empty() {
+        done.push(format!("사용자가 직접 확인: {}", item.manual));
+    }
+    if !done.is_empty() {
+        out.push(format!("- 완료 조건: {}", done.join(" / ")));
+    }
+    out.join("\n")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     Done(String),
@@ -527,6 +553,14 @@ mod tests {
             Item { files: s(&["src/x.ts"]), ..item("c") },
         ]);
         assert_eq!(clashes(&b.items[2], &b).iter().map(|(i, _)| i.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn the_reviewer_reads_what_the_item_asked_for() {
+        let it = Item { goal: "median(xs): 짝수 개면 가운데 두 값의 평균".into(), output: "한 줄".into(), files: s(&["src/stats.py"]), manual: "빈 리스트".into(), ..item("a") };
+        assert_eq!(requirement(&it), "- 할 일: 일 a\n- 목표: median(xs): 짝수 개면 가운데 두 값의 평균\n- 결과 형식: 한 줄\n- 건드릴 범위: src/stats.py (이 밖의 파일은 바꾸면 안 돼요)\n- 완료 조건: 프로젝트 테스트 통과 / 사용자가 직접 확인: 빈 리스트");
+        // A bare item still says what it is.
+        assert_eq!(requirement(&Item { tests: false, ..item("b") }), "- 할 일: 일 b");
     }
 
     #[test]
