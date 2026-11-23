@@ -160,6 +160,9 @@ impl Report {
             out["agent"] = agent.to_json();
             out["denied"] = json!(agent.denied);
             out["denied_count"] = json!(agent.denied_count);
+            out["allowed"] = json!(agent.allowed);
+            out["allowed_count"] = json!(agent.allowed_count);
+            out["auto_allow"] = json!({"safe": agent.auto_allow.0, "tests": agent.auto_allow.1});
         }
         out
     }
@@ -183,12 +186,23 @@ impl Report {
                 let first: Vec<&str> = reply.lines().filter(|l| !l.trim().is_empty()).take(6).collect();
                 out.push(format!("  마지막 답: {}", first.join("\n    ")));
             }
+            let line = |ask: &Value| {
+                let input: String = ask["input"].as_str().unwrap_or("").chars().take(120).collect();
+                let grade = match ask["grade"].as_str() {
+                    Some("safe") => "안전",
+                    Some("test") => "테스트",
+                    Some("danger") => "위험",
+                    _ => "불명",
+                };
+                format!("  - [{grade}] {} {input} — {}", ask["tool"].as_str().unwrap_or("?"), ask["reason"].as_str().unwrap_or(""))
+            };
+            if agent.allowed_count > 0 {
+                out.push(format!("자동 허용한 권한 요청 {}개:", agent.allowed_count));
+                out.extend(agent.allowed.iter().map(line));
+            }
             if agent.denied_count > 0 {
-                out.push(format!("거절한 권한 요청 {}개 (화면이 없어 모두 거절했어요):", agent.denied_count));
-                for ask in &agent.denied {
-                    let input: String = ask["input"].as_str().unwrap_or("").chars().take(120).collect();
-                    out.push(format!("  - {} {input}", ask["tool"].as_str().unwrap_or("?")));
-                }
+                out.push(format!("거절한 권한 요청 {}개 (화면이 없어 확실히 안전한 것만 허용해요):", agent.denied_count));
+                out.extend(agent.denied.iter().map(line));
             }
         }
         if let Some(error) = &self.error {
