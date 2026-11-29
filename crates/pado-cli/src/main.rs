@@ -1,19 +1,22 @@
 //! `pado-cli`: Pado's checks without a window, for CI and for other tools to call. The same rules
 //! the app judges a turn by (pado-board's risk signals, the code index's reach, the project's
-//! confirmed tests), on a folder's changes (`check`) or on one agent turn it runs (`run`), ending
-//! in a report and an exit code that says how it went.
+//! confirmed tests), on a folder's changes (`check`), on one agent turn it runs (`run`), or with
+//! another vendor's agent reading the changes too (`review`), ending in a report and an exit code
+//! that says how it went. `--scope` holds a change to the files it was meant to touch.
 //!
 //! A console program of its own, apart from the app's window: it links no UI toolkit and prints
 //! where it was started.
 mod allow;
 mod changes;
 mod report;
+mod scope;
 mod turn;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pado_board::scoring::{Finding, Level};
 use pado_core::{DirHost, Host, testrun};
-use report::{Report, Tests};
+use report::{Report, ReviewRun, ReviewState, Tests};
+use scope::Scope;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +27,8 @@ const EXIT_CODES: &str = "종료 코드:
   0  통과
   1  실행 오류 (프로그램을 찾지 못함, git 저장소가 아님 등)
   2  사용법 오류
-  3  사람이 봐야 함 (에이전트의 권한 요청을 거절했음)
+  3  사람이 봐야 함 (권한 요청 거절, 교차 검토의 [필수] 지적, 검토자 무응답, --scope 밖 변경)
+     보고서의 reasons에 어느 이유인지 적혀요
   4  검사 실패 (테스트 실패, 위험 신호, --strict에서는 경고도)
   5  에이전트 시간 초과
   6  에이전트 사용량 한도
@@ -49,6 +53,9 @@ enum Command {
 사용자가 정한 테스트 명령(--test 또는 앱에서 확인한 명령)만 허용하고, 나머지는 거절해요.
 허용한 것도 거절한 것도 등급과 이유를 보고서에 남겨요.\n\n예:\n  pado-cli run . --agent claude --prompt \"README의 오타를 고쳐 줘\"\n  pado-cli run . --agent codex --prompt-file task.md --copy --format ndjson")]
     Run(RunArgs),
+    /// 이미 있는 변경을 check와 같이 검사하고, 다른 회사 에이전트가 읽기만 하며 교차 검토해요
+    #[command(after_help = "교차 검토는 검토자 에이전트의 계정(토큰)을 써요. 테스트가 실패하면 검토하지 않아요(앱과 같아요).\n검토자는 변경을 만든 에이전트(--worker)와 다른 회사여야 해요. --reviewer를 빼면 --worker의 다른 회사를 골라요.\n[필수] 지적은 사람이 봐야 함(종료 코드 3), [권장]은 경고예요.\n\n예:\n  pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md --json\n  pado-cli review --reviewer claude --model haiku --requirement \"빈 리스트면 ValueError\" --scope src/stats.py")]
+    Review(ReviewArgs),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -81,6 +88,9 @@ struct Common {
     /// 코드 색인으로 영향 범위(바뀐 선언을 가져다 쓰는 다른 파일)를 보지 않아요. 큰 저장소에서 빨라요
     #[arg(long)]
     no_impact: bool,
+    /// 바꿔도 되는 파일·폴더 (여러 번 또는 쉼표로). 글롭 *, **, ? 를 써요. 글롭이 없으면 그 파일이나 그 폴더 아래 전체예요. 밖의 파일을 바꾸면 사람이 봐야 함(3)
+    #[arg(long, value_name = "경로", value_delimiter = ',', value_parser = scope_entry)]
+    scope: Vec<String>,
     /// Pado 데이터 폴더 (기본: 앱과 같은 폴더)
     #[arg(long, env = "PADO_DATA_DIR", value_name = "폴더")]
     data_dir: Option<PathBuf>,
@@ -143,6 +153,38 @@ struct RunArgs {
     common: Common,
 }
 
+#[derive(Args)]
+struct ReviewArgs {
+    /// 검토할 폴더 (git 저장소 안)
+    #[arg(default_value = ".")]
+    folder: PathBuf,
+    /// 검토할 변경: check의 --diff와 같아요. 없으면 커밋하지 않은 변경
+    #[arg(long, value_name = "범위")]
+    diff: Option<String>,
+    /// 작업 목표와 완료 기준: 파일 경로(그 내용), -(표준 입력), 또는 글. 앞 4000자만 보내요. 없으면 검토자에게 받지 못했다고 알려요
+    #[arg(long, value_name = "파일|글")]
+    requirement: Option<String>,
+    /// 검토할 에이전트. 빼면 --worker와 다른 회사
+    #[arg(long, value_parser = ["claude", "codex"])]
+    reviewer: Option<String>,
+    /// 변경을 만든 에이전트. 검토자는 이와 다른 회사여야 해요
+    #[arg(long, value_parser = ["claude", "codex"])]
+    worker: Option<String>,
+    /// 검토자의 모델 (예: Claude haiku, sonnet)
+    #[arg(long)]
+    model: Option<String>,
+    /// 검토의 제한 시간 (예: 90s, 5m)
+    #[arg(long, value_parser = duration, default_value = "5m")]
+    timeout: Duration,
+    #[command(flatten)]
+    common: Common,
+}
+
+fn scope_entry(text: &str) -> Result<String, String> {
+    Scope::new(&[text.to_string()])?;
+    Ok(text.trim().to_string())
+}
+
 fn duration(text: &str) -> Result<Duration, String> {
     let text = text.trim();
     let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
@@ -193,6 +235,9 @@ impl Out {
             let _ = writeln!(std::io::stdout(), "{payload}");
         }
     }
+    fn finding(&self, f: &Finding) {
+        self.event("finding", json!({"level": match f.level { Level::Danger => "danger", Level::Warn => "warn", Level::Info => "info", Level::Ok => "ok" }, "rule": f.rule, "text": f.text}));
+    }
     /// Progress a person watching wants, kept off stdout so the report stays clean.
     fn say(&self, text: &str) {
         if self.format == Format::Text {
@@ -214,6 +259,12 @@ impl Out {
 fn judge(report: &mut Report, out: &Out, host: &dyn Host, place: &str, common: &Common, tests_too: bool) {
     let Some(changes) = &report.changes else { return };
     report.findings = pado_board::check::risk_signals(&changes.texts);
+    report.scope = Scope::new(&common.scope).unwrap_or_default();
+    report.outside = report.scope.outside(changes.files.iter().map(|f| f.path.as_str())).into_iter().map(String::from).collect();
+    if !report.outside.is_empty() {
+        let shown = if report.outside.len() > 5 { format!("{} 외 {}개", report.outside[..5].join(", "), report.outside.len() - 5) } else { report.outside.join(", ") };
+        report.findings.push(Finding { level: Level::Warn, rule: report::OUT_OF_SCOPE.into(), text: format!("건드리기로 한 범위 밖의 파일을 바꿨어요: {shown}") });
+    }
     if !common.no_impact && changes.texts.iter().any(|c| c.before.is_some()) {
         let index = pado_index::Index::build(Path::new(place));
         let texts: Vec<(String, Option<String>, Option<String>)> = changes.texts.iter().map(|c| (c.path.clone(), c.before.clone(), c.after.clone())).collect();
@@ -223,7 +274,7 @@ fn judge(report: &mut Report, out: &Out, host: &dyn Host, place: &str, common: &
         report.notes.push(format!("바뀐 파일이 많아 처음 {}개만 읽었어요", changes::READ_FILES));
     }
     for f in &report.findings {
-        out.event("finding", json!({"level": match f.level { Level::Danger => "danger", Level::Warn => "warn", Level::Info => "info", Level::Ok => "ok" }, "rule": f.rule, "text": f.text}));
+        out.finding(f);
     }
     report.tests = if !tests_too {
         Tests::Skipped("에이전트가 제대로 끝나지 않았어요".into())
@@ -327,6 +378,115 @@ fn run(args: &RunArgs, launch: Option<pado_core::agent::Launch>) -> Report {
     report
 }
 
+/// What the work was for, from `--requirement`: a file's text, stdin's, or the words given.
+fn requirement(given: Option<&str>) -> Result<Option<String>, String> {
+    let Some(given) = given else { return Ok(None) };
+    let text = if given == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text).map_err(|e| format!("표준 입력을 읽지 못했어요: {e}"))?;
+        text
+    } else if Path::new(given).is_file() {
+        std::fs::read_to_string(given).map_err(|e| format!("{given}을(를) 읽지 못했어요: {e}"))?
+    } else {
+        given.to_string()
+    };
+    Ok(Some(text).filter(|t| !t.trim().is_empty()))
+}
+
+/// The requirement the reviewer reads: the one given, with the range in the board's words.
+fn with_scope(requirement: Option<String>, scope: &Scope) -> Option<String> {
+    if scope.is_empty() {
+        return requirement;
+    }
+    // The range goes first, so cutting a long requirement doesn't lose it.
+    Some(match requirement {
+        Some(text) => format!("{}\n{text}", scope.requirement_line()),
+        None => scope.requirement_line(),
+    })
+}
+
+/// Who reviews: the one asked for, else the other vendor than the one that made the change. The
+/// same vendor reading its own work is refused, as the app refuses it. Err is a usage mistake.
+fn reviewer_of(args: &ReviewArgs) -> Result<(String, Option<String>), String> {
+    match (&args.reviewer, &args.worker) {
+        (Some(r), Some(w)) if r == w => Err(format!("검토자({r})가 변경을 만든 에이전트와 같은 회사예요. 다른 회사 에이전트를 골라 주세요")),
+        (Some(r), Some(_)) => Ok((r.clone(), None)),
+        (Some(r), None) => Ok((r.clone(), Some("변경을 만든 에이전트(--worker)를 알려 주지 않아 같은 회사 규칙을 확인하지 못했어요".into()))),
+        (None, Some(w)) => Ok((if w == "claude" { "codex" } else { "claude" }.to_string(), None)),
+        (None, None) => Err("--reviewer나 --worker 중 하나는 정해 주세요".into()),
+    }
+}
+
+/// Has `reviewer` read the report's changes against what they were for, and puts what it said
+/// into the report. `program` stands in for the reviewer's CLI (the tests').
+#[allow(clippy::too_many_arguments)]
+fn cross_review(report: &mut Report, out: &Out, place: &str, reviewer: &str, model: Option<&str>, asked: Option<&str>, limit: Duration, program: Option<std::process::Command>) -> Result<(), String> {
+    let mut run = ReviewRun { reviewer: reviewer.to_string(), worker: None, model: model.map(String::from), seconds: 0, state: ReviewState::Skipped(String::new()) };
+    let tests_failed = matches!(&report.tests, Tests::Ran(r) if !r.success) || matches!(report.tests, Tests::Failed(_));
+    let changes = report.changes.as_ref().filter(|c| !c.files.is_empty());
+    run.state = match changes {
+        _ if tests_failed => ReviewState::Skipped("테스트가 통과하지 못해 검토하지 않았어요".into()),
+        None => ReviewState::Skipped("바뀐 파일이 없어요".into()),
+        Some(changes) => {
+            let program = match program {
+                Some(program) => program,
+                None => pado_core::proc::hidden_command(&pado_core::agent::on_path(reviewer).ok_or_else(|| format!("{reviewer} 명령을 찾지 못했어요. 설치하고 PATH에 있는지 확인해 주세요"))?),
+            };
+            let diff = pado_board::check::diff_text(&changes.texts, pado_core::crossreview::DIFF_LIMIT);
+            out.say(&format!("{reviewer}이(가) 변경을 읽는 중…"));
+            let start = std::time::Instant::now();
+            let answer = pado_core::crossreview::run_program(program, place, reviewer, model, asked, &diff, limit);
+            run.seconds = start.elapsed().as_secs();
+            match answer {
+                Ok(answer) => {
+                    let found = pado_board::check::review_findings(reviewer, &answer);
+                    for f in &found {
+                        out.finding(f);
+                    }
+                    report.findings.extend(found);
+                    ReviewState::Done(answer)
+                }
+                Err(why) => {
+                    let f = Finding { level: Level::Warn, rule: report::REVIEW_FAILED.into(), text: format!("검토를 하지 못했어요 ({})", why.chars().take(160).collect::<String>()) };
+                    out.finding(&f);
+                    report.findings.push(f);
+                    ReviewState::Failed(why)
+                }
+            }
+        }
+    };
+    out.event("review", json!({"reviewer": reviewer, "state": match run.state { ReviewState::Done(_) => "done", ReviewState::Failed(_) => "error", ReviewState::Skipped(_) => "skipped" }, "seconds": run.seconds}));
+    report.review = Some(run);
+    Ok(())
+}
+
+fn review(args: &ReviewArgs, program: Option<std::process::Command>) -> Report {
+    let out = Out { format: args.common.format() };
+    let mut report = Report::new("review", args.folder.to_string_lossy().into(), args.common.strict);
+    let result = (|| -> Result<(), String> {
+        let (reviewer, note) = reviewer_of(args)?;
+        report.notes.extend(note);
+        let place = folder(&args.folder)?;
+        report.folder = place.clone();
+        let data = data_dir(args.common.data_dir.as_deref())?;
+        let host = DirHost(data.clone());
+        let asked = with_scope(requirement(args.requirement.as_deref())?, &Scope::new(&args.common.scope)?);
+        pado_core::net::load(&data);
+        if pado_core::net::agent_reaches_out(&reviewer) {
+            report.notes.push(format!("오프라인 모드가 켜져 있지만 {reviewer}는 자기 회사 서버에 직접 연결해요. Pado가 막을 수 없어요"));
+        }
+        report.changes = Some(changes::from_git(&place, args.diff.as_deref())?);
+        judge(&mut report, &out, &host, &place, &args.common, true);
+        cross_review(&mut report, &out, &place, &reviewer, args.model.as_deref(), asked.as_deref(), args.timeout, program)?;
+        if let Some(run) = report.review.as_mut() {
+            run.worker = args.worker.clone();
+        }
+        Ok(())
+    })();
+    report.error = result.err();
+    report
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let (format, report) = match &cli.command {
@@ -335,6 +495,14 @@ fn main() -> ExitCode {
             // What the agent starts ends with this program, however it was left.
             let _ = pado_core::proc::end_with_this_process();
             (args.common.format(), run(args, None))
+        }
+        Command::Review(args) => {
+            if let Err(why) = reviewer_of(args) {
+                use clap::CommandFactory;
+                Cli::command().error(clap::error::ErrorKind::ArgumentConflict, why).exit();
+            }
+            let _ = pado_core::proc::end_with_this_process();
+            (args.common.format(), review(args, None))
         }
     };
     Out { format }.report(&report)
@@ -393,5 +561,105 @@ mod tests {
         assert!(Cli::try_parse_from(["pado-cli", "check", "--test", "x", "--no-test"]).is_err());
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    fn review_args(folder: &Path, data: &Path, more: &[&str]) -> ReviewArgs {
+        let mut line = vec!["pado-cli", "review", folder.to_str().unwrap(), "--data-dir", data.to_str().unwrap(), "--format", "json"];
+        line.extend(more);
+        match Cli::try_parse_from(line).unwrap().command {
+            Command::Review(args) => args,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A stand-in for a reviewer's CLI: keeps the prompt it read and the arguments it was given
+    /// beside its script, and prints `answer` as Claude Code prints its result. ASCII only, so no
+    /// code page can change it: the answer's Korean is in JSON escapes.
+    fn fake_reviewer(dir: &Path, answer: &str) -> std::process::Command {
+        std::fs::create_dir_all(dir).unwrap();
+        if cfg!(windows) {
+            let script = dir.join("reviewer.ps1");
+            let body = format!("$p = [Console]::In.ReadToEnd()\r\n[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'prompt.txt'), $p)\r\n[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'args.txt'), ($args -join ' '))\r\n$b = [Text.Encoding]::UTF8.GetBytes('{answer}')\r\n$o = [Console]::OpenStandardOutput()\r\n$o.Write($b, 0, $b.Length)\r\n");
+            std::fs::write(&script, body).unwrap();
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script);
+            cmd
+        } else {
+            let script = dir.join("reviewer.sh");
+            std::fs::write(&script, format!("d=$(dirname \"$0\")\ncat > \"$d/prompt.txt\"\necho \"$*\" > \"$d/args.txt\"\nprintf '%s' '{answer}'\n")).unwrap();
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg(&script);
+            cmd
+        }
+    }
+
+    #[test]
+    fn a_review_reads_the_change_against_what_it_was_for_and_its_range() {
+        let dir = changes::tests::repo("review");
+        let data = dir.with_extension("data");
+        let fake = dir.with_extension("reviewer");
+        std::fs::write(dir.join("src/a.rs"), "fn a() { 1 }\n").unwrap();
+        std::fs::write(dir.join("README.md"), "x\n").unwrap();
+        let must = r#"{"result":"[필수] src/a.rs:1 — empty input\n[권장] src/a.rs:1 — name"}"#;
+        let args = review_args(&dir, &data, &["--no-test", "--reviewer", "claude", "--worker", "codex", "--model", "haiku", "--requirement", "GOAL-XYZ: return one", "--scope", "src"]);
+        let report = review(&args, Some(fake_reviewer(&fake, must))).to_json();
+        assert_eq!(report["error"], Value::Null, "{report}");
+        assert_eq!((report["verdict"].as_str(), report["exit"].as_u64()), (Some("needs_human"), Some(3)), "{report}");
+        assert_eq!(report["reasons"], json!(["review-must", "out-of-scope"]));
+        assert_eq!(report["scope"], json!({"given": ["src"], "outside": ["README.md"], "outside_count": 1}));
+        assert_eq!((report["review"]["state"].as_str(), report["review"]["reviewer"].as_str(), report["review"]["worker"].as_str()), (Some("done"), Some("claude"), Some("codex")));
+        let rules: Vec<(&str, &str)> = report["findings"].as_array().unwrap().iter().map(|f| (f["rule"].as_str().unwrap(), f["level"].as_str().unwrap())).collect();
+        assert!(rules.contains(&("out-of-scope", "warn")) && rules.contains(&("review-claude", "danger")) && rules.contains(&("review-claude", "warn")), "{rules:?}");
+        // The reviewer read the requirement, the range and the diff, read-only, with its model.
+        let prompt = String::from_utf8_lossy(&std::fs::read(fake.join("prompt.txt")).unwrap()).to_string();
+        assert!(prompt.contains("GOAL-XYZ: return one") && prompt.contains("```diff") && prompt.contains("+++ b/src/a.rs") && prompt.contains("+++ b/README.md"), "{prompt}");
+        let given = std::fs::read_to_string(fake.join("args.txt")).unwrap();
+        assert!(given.contains("--permission-mode plan") && given.contains("--model haiku"), "{given}");
+
+        // A reviewer that finds nothing, with no range: the change passes.
+        std::fs::remove_file(dir.join("README.md")).unwrap();
+        let args = review_args(&dir, &data, &["--no-test", "--worker", "codex"]);
+        let report = review(&args, Some(fake_reviewer(&fake, r#"{"result":"[없음]"}"#))).to_json();
+        assert_eq!((report["exit"].as_u64(), report["reasons"].clone(), report["review"]["reviewer"].as_str()), (Some(0), json!([]), Some("claude")), "{report}");
+        let prompt = String::from_utf8_lossy(&std::fs::read(fake.join("prompt.txt")).unwrap()).to_string();
+        assert!(!prompt.contains("GOAL-XYZ") && !prompt.contains("## "), "no requirement, said so: {prompt}");
+
+        // One that doesn't answer is for a person to see, not a pass.
+        let report = review(&args, Some(fake_reviewer(&fake, "oops"))).to_json();
+        assert_eq!((report["exit"].as_u64(), report["reasons"].clone(), report["review"]["state"].as_str()), (Some(3), json!(["review-failed"]), Some("error")), "{report}");
+
+        // Failing tests: no tokens are spent on a review.
+        let args = review_args(&dir, &data, &["--worker", "codex", "--test", "exit 1"]);
+        let report = review(&args, Some(fake_reviewer(&fake, "oops"))).to_json();
+        assert_eq!((report["exit"].as_u64(), report["review"]["state"].as_str()), (Some(4), Some("skipped")), "{report}");
+        for d in [&dir, &data, &fake] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_reviewer_is_never_of_the_company_that_made_the_change() {
+        let args = |more: &[&str]| {
+            let mut line = vec!["pado-cli", "review"];
+            line.extend(more);
+            match Cli::try_parse_from(line).unwrap().command {
+                Command::Review(args) => args,
+                _ => unreachable!(),
+            }
+        };
+        assert!(reviewer_of(&args(&["--reviewer", "codex", "--worker", "codex"])).is_err());
+        assert!(reviewer_of(&args(&[])).is_err());
+        assert_eq!(reviewer_of(&args(&["--worker", "claude"])), Ok(("codex".into(), None)));
+        assert_eq!(reviewer_of(&args(&["--worker", "codex"])).unwrap().0, "claude");
+        let (who, note) = reviewer_of(&args(&["--reviewer", "codex"])).unwrap();
+        assert!(who == "codex" && note.is_some_and(|n| n.contains("--worker")));
+        assert!(Cli::try_parse_from(["pado-cli", "review", "--reviewer", "gemini"]).is_err());
+        // A range is the folder's own; the requirement says it first.
+        assert!(Cli::try_parse_from(["pado-cli", "check", "--scope", "../x"]).is_err());
+        let scope = Scope::new(&["src".to_string()]).unwrap();
+        assert_eq!(with_scope(Some("goal".into()), &scope).as_deref(), Some("- 건드릴 범위: src (이 밖의 파일은 바꾸면 안 돼요)\ngoal"));
+        assert_eq!(with_scope(None, &Scope::default()), None);
+        assert_eq!(requirement(Some("  ")), Ok(None));
+        assert_eq!(requirement(Some("words")), Ok(Some("words".into())));
     }
 }

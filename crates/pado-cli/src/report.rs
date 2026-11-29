@@ -2,6 +2,7 @@
 //! code that says it. Its JSON keys, rule ids and verdicts are the contract (`pado.report/1`);
 //! the texts are for a person to read.
 use crate::changes::{Changes, LISTED};
+use crate::scope::Scope;
 use crate::turn::Outcome;
 use pado_board::scoring::{Finding, Level};
 use pado_core::testrun;
@@ -10,6 +11,15 @@ use serde_json::{Value, json};
 pub const SCHEMA: &str = "pado.report/1";
 /// How much of the tests' output the report keeps: its end, where the results are.
 const TEST_OUTPUT: usize = 2000;
+/// How much of a cross reviewer's answer it keeps.
+const ANSWER_KEPT: usize = 4000;
+
+/// Why a person has to look, by id (`reasons` in the report): exit code 3 says one of these.
+pub const DENIED: &str = "denied";
+pub const REVIEW_MUST: &str = "review-must";
+pub const REVIEW_FAILED: &str = "review-failed";
+pub const OUT_OF_SCOPE: &str = "out-of-scope";
+pub const NO_LEADER: &str = "no-leader";
 
 /// How the command ended, and the exit code each way has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +70,26 @@ impl Verdict {
     }
 }
 
+/// How another vendor's agent's reading of the change went.
+pub enum ReviewState {
+    /// It answered: its words.
+    Done(String),
+    /// It was asked and gave no answer, and why.
+    Failed(String),
+    /// It wasn't asked, and why.
+    Skipped(String),
+}
+
+/// The cross review a command asked for.
+pub struct ReviewRun {
+    pub reviewer: String,
+    /// The agent that made the change, when known.
+    pub worker: Option<String>,
+    pub model: Option<String>,
+    pub seconds: u64,
+    pub state: ReviewState,
+}
+
 /// How the project's tests went.
 pub enum Tests {
     /// Not run, and why.
@@ -82,6 +112,12 @@ pub struct Report {
     pub error: Option<String>,
     pub notes: Vec<String>,
     pub strict: bool,
+    /// The range the change was to keep to, and the changed files outside it.
+    pub scope: Scope,
+    pub outside: Vec<String>,
+    pub review: Option<ReviewRun>,
+    /// Why a person has to look that the report's other parts don't say (a comparison's).
+    pub more_reasons: Vec<&'static str>,
 }
 
 fn level(level: Level) -> &'static str {
@@ -93,6 +129,18 @@ fn level(level: Level) -> &'static str {
     }
 }
 
+/// A reason's id in the words a person reads.
+pub fn reason_words(id: &str) -> &'static str {
+    match id {
+        DENIED => "권한 요청을 거절했어요",
+        REVIEW_MUST => "교차 검토에 꼭 볼 것이 있어요",
+        REVIEW_FAILED => "교차 검토를 하지 못했어요",
+        OUT_OF_SCOPE => "범위 밖 파일을 바꿨어요",
+        NO_LEADER => "앞선 후보가 하나로 정해지지 않았어요",
+        _ => "확인이 필요해요",
+    }
+}
+
 fn tail(text: &str, most: usize) -> String {
     let count = text.chars().count();
     text.chars().skip(count.saturating_sub(most)).collect()
@@ -100,7 +148,28 @@ fn tail(text: &str, most: usize) -> String {
 
 impl Report {
     pub fn new(command: &'static str, folder: String, strict: bool) -> Report {
-        Report { command, folder, place: None, changes: None, findings: vec![], tests: Tests::Skipped(String::new()), agent: None, error: None, notes: vec![], strict }
+        Report { command, folder, place: None, changes: None, findings: vec![], tests: Tests::Skipped(String::new()), agent: None, error: None, notes: vec![], strict, scope: Scope::default(), outside: vec![], review: None, more_reasons: vec![] }
+    }
+
+    /// Why a person has to look, by id: a permission declined, what the cross reviewer insists
+    /// on or a review that didn't answer, a change outside the range. Each is what the board holds
+    /// an item for a person for.
+    pub fn reasons(&self) -> Vec<&'static str> {
+        let mut out = vec![];
+        if self.agent.as_ref().is_some_and(|a| a.denied_count > 0) {
+            out.push(DENIED);
+        }
+        if self.findings.iter().any(|f| f.level == Level::Danger && f.rule.starts_with("review-")) {
+            out.push(REVIEW_MUST);
+        }
+        if matches!(self.review, Some(ReviewRun { state: ReviewState::Failed(_), .. })) {
+            out.push(REVIEW_FAILED);
+        }
+        if !self.outside.is_empty() {
+            out.push(OUT_OF_SCOPE);
+        }
+        out.extend(self.more_reasons.iter().copied());
+        out
     }
 
     /// The worst of what was found. A failure to run comes first, then the agent's own end, then
@@ -121,11 +190,12 @@ impl Report {
             }
         }
         let tests_failed = matches!(&self.tests, Tests::Ran(run) if !run.success) || matches!(self.tests, Tests::Failed(_));
-        let worst = |l: Level| self.findings.iter().any(|f| f.level == l);
+        // What the cross reviewer insists on is for a person to weigh, as the board has it.
+        let worst = |l: Level| self.findings.iter().any(|f| f.level == l && !(l == Level::Danger && f.rule.starts_with("review-")));
         if tests_failed || worst(Level::Danger) || (self.strict && worst(Level::Warn)) {
             return Verdict::Fail;
         }
-        if self.agent.as_ref().is_some_and(|a| a.denied_count > 0) {
+        if !self.reasons().is_empty() {
             return Verdict::NeedsHuman;
         }
         Verdict::Pass
@@ -150,11 +220,23 @@ impl Report {
             "tests": tests,
             "error": self.error,
             "notes": self.notes,
+            "reasons": self.reasons(),
             "verdict": verdict.id(),
             "exit": verdict.code(),
         });
         if let Some(place) = &self.place {
             out["place"] = json!(place);
+        }
+        if !self.scope.is_empty() {
+            out["scope"] = json!({"given": self.scope.given, "outside": self.outside.iter().take(LISTED).collect::<Vec<_>>(), "outside_count": self.outside.len()});
+        }
+        if let Some(review) = &self.review {
+            let (state, key, text) = match &review.state {
+                ReviewState::Done(answer) => ("done", "answer", tail(answer, ANSWER_KEPT)),
+                ReviewState::Failed(why) => ("error", "message", why.clone()),
+                ReviewState::Skipped(why) => ("skipped", "reason", why.clone()),
+            };
+            out["review"] = json!({"reviewer": review.reviewer, "worker": review.worker, "model": review.model, "seconds": review.seconds, "state": state, key: text});
         }
         if let Some(agent) = &self.agent {
             out["agent"] = agent.to_json();
@@ -208,6 +290,9 @@ impl Report {
         if let Some(error) = &self.error {
             out.push(format!("오류: {error}"));
         }
+        if !self.scope.is_empty() {
+            out.push(format!("범위: {}", self.scope.given.join(", ")));
+        }
         if let Some(changes) = &self.changes {
             let names: Vec<&str> = changes.files.iter().take(5).map(|f| f.path.as_str()).collect();
             let more = if changes.files.len() > 5 { format!(" 외 {}개", changes.files.len() - 5) } else { String::new() };
@@ -235,8 +320,19 @@ impl Report {
             }
             Tests::Failed(error) => out.push(format!("테스트: 실행하지 못했어요 ({error})")),
         }
+        if let Some(review) = &self.review {
+            let who = if review.reviewer == "codex" { "Codex" } else { "Claude Code" };
+            out.push(match &review.state {
+                ReviewState::Done(_) => format!("교차 검토: {who} ({}초)", review.seconds),
+                ReviewState::Failed(why) => format!("교차 검토: {who}가 답하지 않았어요 ({why})"),
+                ReviewState::Skipped(why) => format!("교차 검토: 하지 않았어요 ({why})"),
+            });
+        }
         out.extend(self.notes.iter().map(|n| format!("참고: {n}")));
         let verdict = self.verdict();
+        if verdict == Verdict::NeedsHuman {
+            out.push(format!("사람이 볼 이유: {}", self.reasons().into_iter().map(reason_words).collect::<Vec<_>>().join(", ")));
+        }
         out.push(format!("판정: {} (종료 코드 {})", verdict.words(), verdict.code()));
         out.join("\n") + "\n"
     }
@@ -273,6 +369,7 @@ mod tests {
         assert_eq!(r.verdict().code(), 3);
         r.findings.push(finding(Level::Danger));
         assert_eq!(r.verdict().code(), 4);
+        assert_eq!(r.reasons(), [DENIED]);
         r.agent.as_mut().unwrap().timed_out = true;
         assert_eq!(r.verdict().code(), 5);
         r.agent.as_mut().unwrap().limit = true;
@@ -282,5 +379,25 @@ mod tests {
         let json = r.to_json();
         assert_eq!((json["schema"].as_str(), json["verdict"].as_str(), json["exit"].as_u64()), (Some(SCHEMA), Some("error"), Some(1)));
         assert!(r.to_text().ends_with("판정: 실행 오류 (종료 코드 1)\n"));
+    }
+
+    #[test]
+    fn what_the_reviewer_insists_on_and_a_change_out_of_range_ask_for_a_person() {
+        let mut r = Report::new("review", "f".into(), false);
+        r.findings.push(Finding { level: Level::Danger, rule: "review-codex".into(), text: "Codex: a.py:1 — x".into() });
+        assert_eq!((r.verdict(), r.reasons()), (Verdict::NeedsHuman, vec![REVIEW_MUST]));
+        r.outside = vec!["README.md".into()];
+        r.review = Some(ReviewRun { reviewer: "codex".into(), worker: None, model: None, seconds: 1, state: ReviewState::Failed("x".into()) });
+        assert_eq!(r.reasons(), [REVIEW_MUST, REVIEW_FAILED, OUT_OF_SCOPE]);
+        let json = r.to_json();
+        assert_eq!((json["exit"].as_u64(), json["review"]["state"].as_str(), json["reasons"].as_array().map(Vec::len)), (Some(3), Some("error"), Some(3)));
+        assert!(r.to_text().contains("사람이 볼 이유: 교차 검토에 꼭 볼 것이 있어요, 교차 검토를 하지 못했어요, 범위 밖 파일을 바꿨어요"));
+        // A danger of the checks themselves still fails.
+        r.findings.push(finding(Level::Danger));
+        assert_eq!(r.verdict(), Verdict::Fail);
+        // Nothing to look at: no reasons, and the list is there all the same.
+        let plain = Report::new("check", "f".into(), false).to_json();
+        assert_eq!(plain["reasons"], json!([]));
+        assert!(plain.get("review").is_none() && plain.get("scope").is_none());
     }
 }

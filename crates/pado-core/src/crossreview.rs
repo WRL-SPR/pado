@@ -99,19 +99,44 @@ fn claude_answer(out: &str) -> Option<String> {
 /// work was for when that is known, and returns its answer as text. The caller has checked that
 /// `cwd` is a folder Pado may work in.
 pub fn run(cwd: &str, reviewer: &str, requirement: Option<&str>, diff: &str) -> Result<String, String> {
-    let prompt = prompt(requirement, diff);
+    let program = match reviewer {
+        "codex" => if cfg!(windows) { "codex.cmd" } else { "codex" },
+        "claude" => if cfg!(windows) { "claude.cmd" } else { "claude" },
+        _ => return Err("교차 검토는 Claude Code나 Codex만 할 수 있어요".into()),
+    };
+    run_program(hidden_command(program), cwd, reviewer, None, requirement, diff, LIMIT)
+}
+
+/// The arguments that make `reviewer`'s CLI read a prompt from stdin, read-only, and print its
+/// answer as JSON; `model` picks its model when given.
+pub fn args(reviewer: &str, model: Option<&str>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = match reviewer {
+        "codex" => ["exec", "--json", "--skip-git-repo-check", "-c", "sandbox_mode=read-only", "-c", "approval_policy=never"].map(String::from).to_vec(),
+        "claude" => ["-p", "--output-format", "json", "--permission-mode", "plan"].map(String::from).to_vec(),
+        _ => return Err("교차 검토는 Claude Code나 Codex만 할 수 있어요".into()),
+    };
+    if let Some(model) = model {
+        // A model's name, never one of the program's options.
+        if model.is_empty() || model.starts_with('-') || !model.chars().all(|c| c.is_ascii_alphanumeric() || "._-:[]".contains(c)) {
+            return Err(format!("잘못된 모델 이름이에요: {model}"));
+        }
+        out.extend([if reviewer == "codex" { "-m" } else { "--model" }.to_string(), model.to_string()]);
+    }
+    if reviewer == "codex" {
+        out.push("-".into());
+    }
+    Ok(out)
+}
+
+/// [`run`] with the program given (`cmd`, with nothing set but what it is), its model and its
+/// time: the arguments are `reviewer`'s own ([`args`]), and its answer is read the way that
+/// reviewer prints it.
+pub fn run_program(mut cmd: std::process::Command, cwd: &str, reviewer: &str, model: Option<&str>, requirement: Option<&str>, diff: &str, limit: Duration) -> Result<String, String> {
+    cmd.args(args(reviewer, model)?).current_dir(cwd);
+    let out = run_with_input(cmd, &prompt(requirement, diff), limit)?;
     match reviewer {
-        "codex" => {
-            let mut cmd = hidden_command(if cfg!(windows) { "codex.cmd" } else { "codex" });
-            cmd.args(["exec", "--json", "--skip-git-repo-check", "-c", "sandbox_mode=read-only", "-c", "approval_policy=never", "-"]).current_dir(cwd);
-            codex_answer(&run_with_input(cmd, &prompt, LIMIT)?).ok_or_else(|| "Codex가 답하지 않았어요".to_string())
-        }
-        "claude" => {
-            let mut cmd = hidden_command(if cfg!(windows) { "claude.cmd" } else { "claude" });
-            cmd.args(["-p", "--output-format", "json", "--permission-mode", "plan"]).current_dir(cwd);
-            claude_answer(&run_with_input(cmd, &prompt, LIMIT)?).ok_or_else(|| "Claude Code가 답하지 않았어요".to_string())
-        }
-        _ => Err("교차 검토는 Claude Code나 Codex만 할 수 있어요".into()),
+        "codex" => codex_answer(&out).ok_or_else(|| "Codex가 답하지 않았어요".to_string()),
+        _ => claude_answer(&out).ok_or_else(|| "Claude Code가 답하지 않았어요".to_string()),
     }
 }
 
@@ -128,6 +153,10 @@ mod tests {
         assert_eq!(claude_answer("oops"), None);
         // Only the two reviewers Pado knows are ever started.
         assert!(run(".", "sh -c evil", None, "diff").is_err());
+        // A model is a name, not an option; codex reads the prompt from stdin.
+        assert_eq!(args("claude", Some("haiku")).unwrap()[5..], ["--model", "haiku"]);
+        assert_eq!(args("codex", Some("gpt-5.1")).unwrap().last().map(String::as_str), Some("-"));
+        assert!(args("claude", Some("--dangerously-skip-permissions")).is_err() && args("claude", Some("a b")).is_err());
         // The diff is cut, and sits inside the fence the prompt opens.
         let long = prompt(None, &"Z".repeat(DIFF_LIMIT + 50));
         assert!(long.ends_with("\n```\n") && long.chars().filter(|c| *c == 'Z').count() == DIFF_LIMIT);
