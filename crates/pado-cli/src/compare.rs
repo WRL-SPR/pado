@@ -87,10 +87,13 @@ pub fn usage(args: &CompareArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// A stand-in for a reviewer's CLI, given the vendor it stands for.
+pub type Reviewer = dyn Fn(&str) -> std::process::Command + Send + Sync;
+
 /// Stand-ins for the agents and the reviewers (the tests').
 pub struct Fakes {
     pub launches: Vec<Launch>,
-    pub reviewer: Option<Box<dyn Fn(&str) -> std::process::Command + Send + Sync>>,
+    pub reviewer: Option<Box<Reviewer>>,
 }
 
 /// One candidate's end: its report as `run` makes it, and its copy (path, where it worked).
@@ -176,7 +179,7 @@ fn decide(verdicts: &[Verdict], ahead: Option<usize>, leader_reasons: &[&'static
         let first = [Verdict::Error, Verdict::Limit, Verdict::Timeout].into_iter().find(|v| verdicts.contains(v)).unwrap_or(Verdict::Error);
         return (first, vec![]);
     }
-    if verdicts.iter().filter(|v| !stopped(*v)).all(|v| *v == Verdict::Fail) {
+    if verdicts.iter().filter(|v| !stopped(v)).all(|v| *v == Verdict::Fail) {
         return (Verdict::Fail, vec![]);
     }
     match ahead.map(|i| verdicts[i]) {
