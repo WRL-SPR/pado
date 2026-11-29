@@ -1,7 +1,8 @@
 //! One agent turn without a window: the vendor's own CLI started as the app starts it
 //! (`agent::cli_args`), the prompt sent, its lines read until it ends. Nobody is there to answer
-//! a permission request, so every one is declined (as `DirHost` declines every question) and kept
-//! for the report.
+//! a permission request: one `allow` grades surely harmless is allowed, every other is declined
+//! (as `DirHost` declines every question), and both are kept for the report.
+use crate::allow::{self, Judgment, Rules};
 use pado_core::agent::{self, AgentState, Launch};
 use pado_core::{Confirm, Host};
 use serde_json::{Value, json};
@@ -53,9 +54,14 @@ pub struct Outcome {
     pub timed_out: bool,
     /// The error says a usage limit was reached.
     pub limit: bool,
-    /// The permission requests declined: the tool and what it was for.
+    /// The permission requests declined: the tool, what it was for, its grade and why.
     pub denied: Vec<Value>,
     pub denied_count: usize,
+    /// The permission requests allowed, kept the same way.
+    pub allowed: Vec<Value>,
+    pub allowed_count: usize,
+    /// Safe requests, and the user's test command, may be allowed.
+    pub auto_allow: (bool, bool),
 }
 
 impl Outcome {
@@ -118,13 +124,37 @@ pub fn launch(kind: &str, place: &str, read_only: bool, model: Option<&str>, eff
     Ok(Launch { program, args, env: vec![], first_env: vec![], cwd: place.to_string(), mcp: None })
 }
 
-/// Runs one turn of `kind` with `prompt`, for up to `limit`. Each line the agent prints goes to
-/// `seen` as it comes, for an event stream.
-pub fn run(data: PathBuf, kind: &str, model: Option<&str>, l: Launch, prompt: &str, limit: Duration, seen: &mut dyn FnMut(&Value)) -> Outcome {
+/// A request as the report keeps it.
+fn kept(tool: &Value, input: &str, j: &Judgment) -> Value {
+    json!({"tool": tool, "input": input.chars().take(INPUT_KEPT).collect::<String>(), "grade": j.grade.id(), "reason": j.reason})
+}
+
+/// What a request is judged to be, with the tools still running beside it: Claude runs a
+/// message's tools together, so a file another one writes could change what this one reads.
+fn judge(rules: &Rules, request: &Value, open: &[(String, String, Value)]) -> Judgment {
+    let (tool, input) = (request["tool_name"].as_str().unwrap_or(""), &request["input"]);
+    let j = rules.judge(tool, input);
+    if !rules.allows(&j) {
+        return j;
+    }
+    let this = open.iter().position(|(id, ..)| Some(id.as_str()) == request["tool_use_id"].as_str()).or_else(|| open.iter().position(|(_, name, i)| name == tool && i == input));
+    let beside = open.iter().enumerate().filter(|(n, _)| Some(*n) != this).find(|(_, (_, name, i))| !(allow::READ_TOOLS.contains(&name.as_str()) || (name == "Bash" && rules.allows(&rules.judge(name, i)))));
+    match beside {
+        Some((_, (_, name, _))) => Judgment::unknown(format!("함께 도는 다른 도구가 있어요: {name}")),
+        None => j,
+    }
+}
+
+/// Runs one turn of `kind` with `prompt`, for up to `limit`, its permission requests judged by
+/// `rules`. Each line the agent prints goes to `seen` as it comes, for an event stream.
+#[allow(clippy::too_many_arguments)]
+pub fn run(data: PathBuf, kind: &str, model: Option<&str>, l: Launch, prompt: &str, limit: Duration, rules: &mut Rules, seen: &mut dyn FnMut(&Value)) -> Outcome {
     let (sent, got) = channel::<(String, Value)>();
     let host: Arc<dyn Host> = Arc::new(Events { data, sent: Mutex::new(sent) });
     let state = AgentState::default();
-    let mut out = Outcome { agent: kind.to_string(), model: model.map(String::from), ..Default::default() };
+    let mut out = Outcome { agent: kind.to_string(), model: model.map(String::from), auto_allow: (rules.safe, rules.tests()), ..Default::default() };
+    // The tools Claude has started and not yet answered: id, name, input.
+    let mut open: Vec<(String, String, Value)> = vec![];
     let start = Instant::now();
     const RUN: &str = "pado-cli";
     if let Err(error) = agent::start(host, &state, RUN.into(), l) {
@@ -161,13 +191,34 @@ pub fn run(data: PathBuf, kind: &str, model: Option<&str>, l: Launch, prompt: &s
         let Some(line) = payload["line"].as_str() else { continue };
         let message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         seen(&if message.is_null() { json!(line) } else { message.clone() });
-        if message["type"] == "control_request" && message["request"]["subtype"] == "can_use_tool" {
-            let input = message["request"]["input"].to_string();
-            if out.denied.len() < DENIED_LISTED {
-                out.denied.push(json!({"tool": message["request"]["tool_name"], "input": input.chars().take(INPUT_KEPT).collect::<String>()}));
+        let blocks = message["message"]["content"].as_array().into_iter().flatten();
+        match message["type"].as_str() {
+            Some("assistant") => open.extend(blocks.filter(|b| b["type"] == "tool_use").map(|b| (b["id"].as_str().unwrap_or("").to_string(), b["name"].as_str().unwrap_or("").to_string(), b["input"].clone()))),
+            Some("user") => {
+                let done: Vec<&str> = blocks.filter(|b| b["type"] == "tool_result").filter_map(|b| b["tool_use_id"].as_str()).collect();
+                open.retain(|(id, ..)| !done.contains(&id.as_str()));
             }
-            out.denied_count += 1;
-            let answer = json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":{"behavior":"deny","message":DENIED}}});
+            _ => {}
+        }
+        if message["type"] == "control_request" && message["request"]["subtype"] == "can_use_tool" {
+            let request = &message["request"];
+            let j = judge(rules, request, &open);
+            let input = request["input"].to_string();
+            let response = if rules.allows(&j) {
+                rules.allowed(&j);
+                if out.allowed.len() < DENIED_LISTED {
+                    out.allowed.push(kept(&request["tool_name"], &input, &j));
+                }
+                out.allowed_count += 1;
+                json!({"behavior":"allow","updatedInput":request["input"]})
+            } else {
+                if out.denied.len() < DENIED_LISTED {
+                    out.denied.push(kept(&request["tool_name"], &input, &j));
+                }
+                out.denied_count += 1;
+                json!({"behavior":"deny","message":DENIED})
+            };
+            let answer = json!({"type":"control_response","response":{"subtype":"success","request_id":message["request_id"],"response":response}});
             let _ = agent::send(&state, RUN, answer.to_string());
         }
         if let Some(session) = message["session_id"].as_str().or(message["thread_id"].as_str()) {
@@ -203,14 +254,22 @@ pub mod tests {
     /// A stand-in for Claude Code: reads the prompt, asks for one permission, writes the answer
     /// it got and a file into its folder, then ends its turn with a result.
     pub fn fake_claude(cwd: &str) -> Launch {
-        let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"}}}"#;
+        fake_claude_with(cwd, &[r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"}}}"#])
+    }
+
+    /// The same, printing these lines first; after each permission request it reads the answer,
+    /// and writes them all, one a line, into answer.txt.
+    pub fn fake_claude_with(cwd: &str, lines: &[&str]) -> Launch {
         let say = r#"{"type":"assistant","session_id":"s-1","message":{"content":[{"type":"text","text":"done"}]}}"#;
         let result = r#"{"type":"result","is_error":false,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2}}"#;
+        let asks = |line: &str| line.contains("control_request");
         if cfg!(windows) {
-            let script = format!("$p = [Console]::In.ReadLine(); '{ask}'; $a = [Console]::In.ReadLine(); Set-Content -Path answer.txt -Value $a; Set-Content -Path made.txt -Value $p; '{say}'; '{result}'; $null = [Console]::In.ReadLine()");
+            let body: String = lines.iter().map(|l| if asks(l) { format!("'{l}'; $a += [Console]::In.ReadLine(); ") } else { format!("'{l}'; ") }).collect();
+            let script = format!("$p = [Console]::In.ReadLine(); $a = @(); {body}Set-Content -Path answer.txt -Value $a; Set-Content -Path made.txt -Value $p; '{say}'; '{result}'; $null = [Console]::In.ReadLine()");
             Launch { program: "powershell.exe".into(), args: ["-NoProfile", "-NonInteractive", "-Command", &script].map(String::from).to_vec(), env: vec![], first_env: vec![], cwd: cwd.into(), mcp: None }
         } else {
-            let script = format!("read p; echo '{ask}'; read a; printf '%s\\n' \"$a\" > answer.txt; printf '%s\\n' \"$p\" > made.txt; echo '{say}'; echo '{result}'; read rest");
+            let body: String = lines.iter().map(|l| if asks(l) { format!("echo '{l}'; read a; printf '%s\\n' \"$a\" >> answer.txt; ") } else { format!("echo '{l}'; ") }).collect();
+            let script = format!("read p; : > answer.txt; {body}printf '%s\\n' \"$p\" > made.txt; echo '{say}'; echo '{result}'; read rest");
             Launch { program: "sh".into(), args: vec!["-c".into(), script], env: vec![], first_env: vec![], cwd: cwd.into(), mcp: None }
         }
     }
@@ -227,9 +286,10 @@ pub mod tests {
         let dir = folder("claude");
         let cwd = dir.to_string_lossy().to_string();
         let mut lines = 0;
-        let out = run(dir.clone(), "claude", None, fake_claude(&cwd), "fix it", Duration::from_secs(60), &mut |_| lines += 1);
+        let mut rules = Rules::new(&cwd, true, None).0;
+        let out = run(dir.clone(), "claude", None, fake_claude(&cwd), "fix it", Duration::from_secs(60), &mut rules, &mut |_| lines += 1);
         assert_eq!(out.error, None, "{out:?}");
-        assert_eq!(out.denied, [json!({"tool": "Bash", "input": r#"{"command":"rm -rf build"}"#})]);
+        assert_eq!(out.denied, [json!({"tool": "Bash", "input": r#"{"command":"rm -rf build"}"#, "grade": "danger", "reason": "삭제 명령이 있어요: rm"})]);
         // Read loosely: Windows PowerShell writes the reason's Korean in the system's code page.
         let answer: Value = serde_json::from_str(String::from_utf8_lossy(&std::fs::read(dir.join("answer.txt")).unwrap()).trim()).unwrap();
         assert_eq!((answer["response"]["request_id"].as_str(), answer["response"]["response"]["behavior"].as_str()), (Some("r1"), Some("deny")));
@@ -241,10 +301,42 @@ pub mod tests {
     }
 
     #[test]
+    fn a_safe_request_is_allowed_unless_a_writing_tool_runs_beside_it() {
+        let dir = crate::allow::tests::work("turn");
+        let cwd = dir.to_string_lossy().to_string();
+        let ask = |id: &str, command: &str| format!(r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"{id}","input":{{"command":"{command}"}}}}}}"#);
+        let uses = |blocks: &str| format!(r#"{{"type":"assistant","message":{{"content":[{blocks}]}}}}"#);
+        let bash = |id: &str, command: &str| format!(r#"{{"type":"tool_use","id":"{id}","name":"Bash","input":{{"command":"{command}"}}}}"#);
+        let lines = [
+            uses(&bash("t1", "ls src")),
+            ask("t1", "ls src"),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#.to_string(),
+            uses(&format!(r#"{},{{"type":"tool_use","id":"t3","name":"Edit","input":{{"file_path":"x"}}}}"#, bash("t2", "git status --short"))),
+            ask("t2", "git status --short"),
+            ask("t4", "rm -rf src"),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut rules = Rules::new(&cwd, true, None).0;
+        let out = run(dir.clone(), "claude", None, fake_claude_with(&cwd, &lines), "x", Duration::from_secs(60), &mut rules, &mut |_| {});
+        assert_eq!((out.allowed_count, out.denied_count, out.auto_allow), (1, 2, (true, false)), "{out:?}");
+        assert_eq!((out.allowed[0]["grade"].as_str(), out.denied[0]["grade"].as_str(), out.denied[1]["grade"].as_str()), (Some("safe"), Some("unknown"), Some("danger")));
+        assert!(out.denied[0]["reason"].as_str().unwrap().contains("Edit"), "{out:?}");
+        let answers: Vec<Value> = String::from_utf8_lossy(&std::fs::read(dir.join("answer.txt")).unwrap()).lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+        let said: Vec<(&str, &str)> = answers.iter().map(|a| (a["response"]["request_id"].as_str().unwrap(), a["response"]["response"]["behavior"].as_str().unwrap())).collect();
+        assert_eq!(said, [("t1", "allow"), ("t2", "deny"), ("t4", "deny")]);
+        assert_eq!(answers[0]["response"]["response"]["updatedInput"], json!({"command": "ls src"}));
+        // Off, the same safe request is declined, and still graded.
+        let mut off = Rules::new(&cwd, false, None).0;
+        let out = run(dir.clone(), "claude", None, fake_claude_with(&cwd, &lines[..2]), "x", Duration::from_secs(60), &mut off, &mut |_| {});
+        assert_eq!((out.allowed_count, out.denied_count, out.denied[0]["grade"].as_str()), (0, 1, Some("safe")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
     fn a_turn_past_its_time_is_stopped() {
         let dir = folder("slow");
         let slow = if cfg!(windows) { Launch { program: "powershell.exe".into(), args: ["-NoProfile", "-Command", "Start-Sleep 30"].map(String::from).to_vec(), env: vec![], first_env: vec![], cwd: dir.to_string_lossy().into(), mcp: None } } else { Launch { program: "sh".into(), args: vec!["-c".into(), "exec sleep 30".into()], env: vec![], first_env: vec![], cwd: dir.to_string_lossy().into(), mcp: None } };
-        let out = run(dir.clone(), "codex", None, slow, "x", Duration::from_millis(800), &mut |_| {});
+        let out = run(dir.clone(), "codex", None, slow, "x", Duration::from_millis(800), &mut Rules::new(".", false, None).0, &mut |_| {});
         assert!(out.timed_out && out.seconds < 20 && out.error.is_none(), "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

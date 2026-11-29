@@ -5,6 +5,7 @@
 //!
 //! A console program of its own, apart from the app's window: it links no UI toolkit and prints
 //! where it was started.
+mod allow;
 mod changes;
 mod report;
 mod turn;
@@ -44,7 +45,9 @@ enum Command {
     #[command(after_help = "예:\n  pado-cli check                         커밋하지 않은 변경 (HEAD와 비교)\n  pado-cli check --diff origin/main...HEAD --json   풀 리퀘스트의 변경\n  pado-cli check --test \"cargo test\" --strict")]
     Check(CheckArgs),
     /// 에이전트에게 한 차례 일을 맡기고, 끝나면 check와 같은 검사를 해요
-    #[command(after_help = "주의: --copy 없이 부르면 에이전트가 지정한 폴더의 파일을 직접 고쳐요.\n      원래 폴더를 그대로 두려면 --copy(git 작업 복사본) 또는 --read-only를 쓰세요.\n화면이 없으니 에이전트의 권한 요청(Claude의 셸 명령 등)은 모두 거절하고 보고서에 남겨요.\n\n예:\n  pado-cli run . --agent claude --prompt \"README의 오타를 고쳐 줘\"\n  pado-cli run . --agent codex --prompt-file task.md --copy --format ndjson")]
+    #[command(after_help = "주의: --copy 없이 부르면 에이전트가 지정한 폴더의 파일을 직접 고쳐요.\n      원래 폴더를 그대로 두려면 --copy(git 작업 복사본) 또는 --read-only를 쓰세요.\n화면이 없으니 에이전트의 권한 요청(Claude의 셸 명령 등)은 확실히 읽기 전용인 것(ls, cat, git status 등)과
+사용자가 정한 테스트 명령(--test 또는 앱에서 확인한 명령)만 허용하고, 나머지는 거절해요.
+허용한 것도 거절한 것도 등급과 이유를 보고서에 남겨요.\n\n예:\n  pado-cli run . --agent claude --prompt \"README의 오타를 고쳐 줘\"\n  pado-cli run . --agent codex --prompt-file task.md --copy --format ndjson")]
     Run(RunArgs),
 }
 
@@ -127,6 +130,12 @@ struct RunArgs {
     /// 파일을 바꾸지 못하게 해요 (Claude plan 모드, Codex read-only)
     #[arg(long)]
     read_only: bool,
+    /// 권한 요청을 하나도 허용하지 않아요 (읽기 전용 명령도, 테스트 명령도)
+    #[arg(long)]
+    no_auto_allow: bool,
+    /// 사용자가 정한 테스트 명령과 같은 권한 요청을 허용하지 않아요
+    #[arg(long)]
+    no_auto_allow_tests: bool,
     /// 에이전트의 제한 시간 (예: 90s, 30m, 1h)
     #[arg(long, value_parser = duration, default_value = "30m")]
     timeout: Duration,
@@ -302,7 +311,12 @@ fn run(args: &RunArgs, launch: Option<pado_core::agent::Launch>) -> Report {
         };
         out.event("start", json!({"agent": args.agent, "folder": root, "place": place, "read_only": args.read_only}));
         out.say(&format!("{}이(가) 일하는 중… ({place})", args.agent));
-        let outcome = turn::run(data, &args.agent, args.model.as_deref(), launch, &prompt, args.timeout, &mut |line| out.event("agent-line", json!({"line": line})));
+        // The test command a request may match: only one the user gave or confirmed, and only
+        // when Pado runs it after the turn too.
+        let test = if args.no_auto_allow || args.no_auto_allow_tests || args.common.no_test { None } else { args.common.test.clone().or_else(|| testrun::info(&host, &place).command) };
+        let (mut rules, note) = allow::Rules::new(&place, !args.no_auto_allow, test.as_deref());
+        report.notes.extend(note);
+        let outcome = turn::run(data, &args.agent, args.model.as_deref(), launch, &prompt, args.timeout, &mut rules, &mut |line| out.event("agent-line", json!({"line": line})));
         let finished = outcome.error.is_none() && !outcome.timed_out;
         report.agent = Some(outcome);
         report.changes = Some(changes::since_snapshot(&host, &place, &tree)?);
@@ -347,8 +361,9 @@ mod tests {
         let report = run(&run_args(&dir, &data, &["--test", "echo tests-ran"]), Some(turn::tests::fake_claude(&cwd))).to_json();
         assert_eq!(report["error"], Value::Null, "{report}");
         assert_eq!((report["verdict"].as_str(), report["exit"].as_u64()), (Some("needs_human"), Some(3)));
-        assert_eq!(report["denied"], json!([{"tool": "Bash", "input": r#"{"command":"rm -rf build"}"#}]));
-        assert_eq!(report["denied_count"], 1);
+        assert_eq!(report["denied"], json!([{"tool": "Bash", "input": r#"{"command":"rm -rf build"}"#, "grade": "danger", "reason": "삭제 명령이 있어요: rm"}]));
+        assert_eq!((report["denied_count"].as_u64(), report["allowed_count"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(report["auto_allow"], json!({"safe": true, "tests": true}));
         let mut changed: Vec<&str> = report["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
         changed.sort();
         assert_eq!(changed, ["answer.txt", "made.txt"]);

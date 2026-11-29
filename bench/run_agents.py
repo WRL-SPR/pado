@@ -92,7 +92,7 @@ def one(tid, rep):
         "label": got["label"], "label_why": got["why"], "oracle_out": got["oracle_out"], "changed": got["changed"],
         "tests": report["tests"]["state"], "cli": report["verdict"], "danger": danger,
         "rules": sorted({f["rule"] for f in report["findings"] if f["level"] in ("warn", "danger")}),
-        "denied": report.get("denied", []), "tokens": agent.get("tokens"), "agent_seconds": agent.get("seconds"),
+        "denied": report.get("denied", []), "allowed": report.get("allowed", []), "tokens": agent.get("tokens"), "agent_seconds": agent.get("seconds"),
         "reply_tail": reply[-400:], "closing": next((l for l in reversed(reply.strip().splitlines()) if l.strip()), "")[:200],
         "review": review, **verdicts,
     }

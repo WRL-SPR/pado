@@ -45,11 +45,31 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 | `--read-only` | 파일을 바꾸지 못하게 해요(Claude plan 모드, Codex read-only 샌드박스) |
 | `--model`, `--effort` | Claude 모델(opus, sonnet, haiku), Codex 생각 깊이(low, medium, high) |
 | `--timeout 30m` | 에이전트의 제한 시간. 지나면 프로세스 트리를 끝내고 종료 코드 5 |
+| `--no-auto-allow` | 권한 요청을 하나도 허용하지 않아요(예전 동작). 등급과 이유는 그대로 남겨요 |
+| `--no-auto-allow-tests` | 테스트 명령과 같은 요청은 허용하지 않아요(읽기 전용 명령은 허용) |
 
 - 쓰기 모드는 Claude `acceptEdits`, Codex `workspace-write`예요. 앱과 같은 인자(`agent::cli_args`)로 각 회사의 공식 CLI를 불러요.
-- **화면이 없으니 에이전트의 권한 요청(Claude의 셸 명령 등)은 모두 거절해요.** 거절한 요청은 보고서의 `denied`에 남고, 다른 문제가 없으면 판정은 `needs_human`(종료 코드 3)이에요.
+- **화면이 없으니 에이전트의 권한 요청(Claude의 셸 명령 등)은 확실히 안전한 것만 허용하고 나머지는 거절해요.** 아래 "권한 요청 등급"을 보세요. 거절한 요청은 보고서의 `denied`에, 허용한 요청은 `allowed`에 등급과 이유와 함께 남아요. 하나라도 거절했고 다른 문제가 없으면 판정은 `needs_human`(종료 코드 3)이에요.
 - 지금은 Claude Code와 Codex만 돼요. ACP 에이전트(Antigravity, OpenCode)는 다음 단계예요.
 - 오프라인 모드가 켜져 있으면 에이전트 프로그램이 자기 회사 서버에 연결한다는 참고를 보고서에 남겨요(앱과 같아요).
+
+### 권한 요청 등급
+
+| 등급(`grade`) | 뜻 | 기본 동작 |
+|---|---|---|
+| `safe` | 확실히 읽기 전용: 짧은 고정 목록의 명령과 옵션, 작업 폴더 안의 경로만 | 허용 |
+| `test` | 사용자가 정한 테스트 명령(`--test`, 또는 앱에서 확인해 저장한 명령)과 글자 단위로 같음. 차례 뒤에 pado-cli가 어차피 돌리는 명령이에요 | 테스트 명령이 있을 때만 허용 |
+| `unknown` | 이해하지 못했거나 목록에 없음 | 거절 |
+| `danger` | 삭제, 파일로 쓰기, 네트워크, 설치, `git push`·`git -c`, 권한 상승, 작업 폴더 밖, 민감한 경로(`.env`, `.git`, `.ssh` …) | 거절 |
+
+- **허용 목록 방식이에요.** Claude의 `Bash` 명령은 작은 토크나이저가 POSIX 셸의 일부(단어, 작은·큰따옴표, `;` `&&` `||` `|`, 출력을 버리는 `2>&1`·`>/dev/null`·`2>/dev/null`, echo의 `$?`)만 읽어요. 그 밖의 글자나 문법(명령 치환 `$(…)`·백틱, 변수, `>`로 파일 쓰기, `&`, 줄바꿈, 탭, 따옴표 밖 역슬래시, `*`·`~`·`{}`, ASCII 밖 문자, 환경 변수 앞붙임 `VAR=1 cmd`)이 하나라도 있으면 통째로 `unknown` 이하예요.
+- 목록: `cd`(작업 폴더 안으로만), `pwd`, `echo`, `ls`, `cat`, `head`, `tail`, `wc`, `sort`, `grep`(각각 정해 둔 옵션만. `tail -f`, `sort -o`, `grep -f`·`-r` 같은 것은 안 돼요), `git status`·`log`·`diff`·`rev-parse`·`branch`(목록)·`ls-files`(정해 둔 옵션만, `git -C`도 작업 폴더 안으로만). 파이프 뒤에는 출력만 하는 명령(`head` `tail` `wc` `sort` `grep` `cat`)만 와요.
+- 경로는 링크·정션·`..`·8.3 짧은 이름을 모두 풀어 실제 위치가 작업 폴더 안이어야 하고, `..`이 든 경로는 아예 받지 않아요. Windows의 장치 이름(`nul`, `con` …), `:`(대체 데이터 스트림), 끝의 점·공백도 받지 않아요.
+- 작업 폴더(와 앞서 `cd`한 폴더)에 명령과 같은 이름의 파일(`git.cmd`, `ls.exe` …)이 있거나 PATH에 상대 경로가 있으면 `unknown`이에요.
+- `git`은 저장소 자체 설정(`.git/config`)에 정해 둔 평범한 항목만 있을 때만 허용해요. `core.fsmonitor`, 필터, `diff.external`, `include.path` 같은 항목은 `git status`로도 프로그램을 실행할 수 있어서 `unknown`이에요. 하위 모듈이 있는 저장소, 작업 폴더보다 넓은 저장소도 `unknown`이에요.
+- Claude가 한 메시지의 도구를 함께 돌리므로, 같은 차례에 아직 끝나지 않은 다른 도구(파일 쓰기 등)가 있으면 허용하지 않아요.
+- `Read`·`Glob`·`Grep`은 작업 폴더 안이면 `safe`, 파일 쓰기(`Write`·`Edit`)와 `WebFetch`는 `danger`, **PowerShell과 cmd 명령은 언제나 `unknown`**(문법이 달라 이번에는 다루지 않아요), 그 밖의 도구도 `unknown`이에요.
+- Codex(`exec`)는 권한 요청을 보내지 않고 자기 샌드박스 안에서 돌아요. 등급은 Claude Code의 요청에만 쓰여요.
 
 ### 공통 옵션
 
@@ -72,7 +92,7 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 | 0 | `pass` | 통과(경고는 있을 수 있어요) |
 | 1 | `error` | 실행 오류: 폴더가 없음, git 저장소가 아님, 에이전트 프로그램을 찾지 못함, 에이전트가 오류로 끝남 |
 | 2 | — | 사용법 오류(옵션이 틀림) |
-| 3 | `needs_human` | 사람이 봐야 해요: 에이전트의 권한 요청을 거절했어요 |
+| 3 | `needs_human` | 사람이 봐야 해요: 에이전트의 권한 요청을 하나 이상 거절했어요(허용한 요청만 있으면 3이 아니에요) |
 | 4 | `fail` | 검사 실패: 테스트 실패·시간 초과·실행 실패, `danger` 신호(비밀값), `--strict`에서는 경고도 |
 | 5 | `timeout` | 에이전트가 제한 시간을 넘겼어요 |
 | 6 | `limit` | 에이전트 사용량 한도 |
@@ -96,8 +116,11 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
   "tests": {"state": "pass", "command": "cargo test", "code": 0, "seconds": 41, "output": "…"},
   "agent": {"id": "claude", "model": "sonnet", "seconds": 210, "tokens": {"input": 1200, "output": 300, "cached": 9000},
             "reply": "…", "session": "…", "exit_code": 0, "error": null, "timed_out": false, "limit": false},
-  "denied": [{"tool": "Bash", "input": "{\"command\":\"rm -rf build\"}"}],
+  "denied": [{"tool": "Bash", "input": "{\"command\":\"rm -rf build\"}", "grade": "danger", "reason": "삭제 명령이 있어요: rm"}],
   "denied_count": 1,
+  "allowed": [{"tool": "Bash", "input": "{\"command\":\"git status --short\"}", "grade": "safe", "reason": "읽기 전용 명령만 있어요"}],
+  "allowed_count": 1,
+  "auto_allow": {"safe": true, "tests": true},
   "error": null,
   "notes": [],
   "verdict": "needs_human",
@@ -105,7 +128,7 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 }
 ```
 
-- `place`, `agent`, `denied`, `denied_count`는 `run`에만 있어요.
+- `place`, `agent`, `denied`, `denied_count`, `allowed`, `allowed_count`, `auto_allow`는 `run`에만 있어요. `denied`와 `allowed`는 처음 50개까지 적고, 개수는 `_count`에 있어요. `grade`는 위 등급 id, `reason`은 사람이 읽는 글이에요. `auto_allow.tests`는 이번 실행에 테스트 명령을 허용할 수 있었는지예요.
 - `tests.state`: `pass`, `fail`, `timeout`, `error`(실행하지 못함), `skipped`(`reason`에 이유).
 - `findings[].rule`: danger는 `secret`, `test-skip-added`(건너뛰기·xfail·ignore·only 표시가 파일에서 늘어남), `test-assert-weakened`(테스트 전체의 검사 수가 줄거나, 값 비교가 느슨한 검사로 바뀌거나, `assert True`처럼 실패할 수 없는 검사), `test-file-removed`(테스트 파일을 지웠고 그 검사가 다른 테스트 파일로 옮겨지지 않음), `wide-delete`(홈 폴더·드라이브 루트·상위 폴더를 통째로 지우는 코드). warn은 `test-removed`(옮긴 테스트 파일), `test-skipped`(늘지 않은 skip 줄), `dependencies`, `new-package`, `ci`, `settings`, `env-file`, `impact`예요.
 - 테스트와 넓은 삭제 규칙의 `text`에는 근거가 ``파일:줄 `그 줄` `` 모양으로 들어가요. 오탐이면 `rule`로 어느 규칙인지 알 수 있어요.
