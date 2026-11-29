@@ -605,7 +605,7 @@ mod tests {
         let report = review(&args, Some(fake_reviewer(&fake, must))).to_json();
         assert_eq!(report["error"], Value::Null, "{report}");
         assert_eq!((report["verdict"].as_str(), report["exit"].as_u64()), (Some("needs_human"), Some(3)), "{report}");
-        assert_eq!(report["reasons"], json!(["review-must", "out-of-scope"]));
+        assert_eq!(report["reasons"], json!(["review-must", "out-of-scope"]), "{}", report["review"]);
         assert_eq!(report["scope"], json!({"given": ["src"], "outside": ["README.md"], "outside_count": 1}));
         assert_eq!((report["review"]["state"].as_str(), report["review"]["reviewer"].as_str(), report["review"]["worker"].as_str()), (Some("done"), Some("claude"), Some("codex")));
         let rules: Vec<(&str, &str)> = report["findings"].as_array().unwrap().iter().map(|f| (f["rule"].as_str().unwrap(), f["level"].as_str().unwrap())).collect();
