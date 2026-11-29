@@ -42,7 +42,7 @@ impl Editor {
         let bounds = self.bounds?;
         let (line, col) = self.position(self.head);
         let (_, shaped) = self.shown.iter().find(|(l, _)| *l == line)?;
-        let byte = self.line_text(line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
+        let byte = crate::drawn_line(self.text(), line).char_indices().nth(col).map_or(shaped.len(), |(i, _)| i);
         let top = bounds.top() + self.line_height * (self.folds.row_of(line) as f32 - self.scroll.floor());
         Some((top, top + self.line_height, bounds.left() + px(crate::gutter()) + shaped.x_for_index(byte)))
     }

@@ -234,14 +234,40 @@ impl Syntax {
     /// rules speak of the same code the inner one wins (an escape inside a string), and of two
     /// on the very same piece the one that comes later in the grammar's rules, as they are written.
     pub fn spans(&self, text: &Rope, lines: Range<usize>) -> Vec<Vec<Span>> {
+        self.spans_within(text, lines, usize::MAX)
+    }
+
+    /// [`spans`](Self::spans), but of each line only its first `bytes`: a line of megabytes
+    /// costs no more than a short one. Short lines are looked at together, a long one alone.
+    pub fn spans_within(&self, text: &Rope, lines: Range<usize>, bytes: usize) -> Vec<Vec<Span>> {
         let lines = lines.start.min(text.len_lines())..lines.end.min(text.len_lines());
+        let long = |l: usize| text.line_to_byte(l + 1) - text.line_to_byte(l) > bytes;
+        let mut out = Vec::with_capacity(lines.len());
+        let mut at = lines.start;
+        while at < lines.end {
+            let mut end = at;
+            while end < lines.end && !long(end) {
+                end += 1;
+            }
+            if end > at {
+                out.extend(self.spans_upto(text, at..end, text.line_to_byte(end)));
+                at = end;
+            } else {
+                out.extend(self.spans_upto(text, at..at + 1, text.line_to_byte(at) + bytes));
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// The spans of `lines`, looking no further than byte `to`.
+    fn spans_upto(&self, text: &Rope, lines: Range<usize>, to: usize) -> Vec<Vec<Span>> {
         let mut out = vec![vec![]; lines.len()];
         let Some(tree) = &self.tree else { return out };
         if lines.is_empty() {
             return out;
         }
         let from = text.line_to_byte(lines.start);
-        let to = text.line_to_byte(lines.end);
         // (bytes, how big the piece is, which layer, which rule): bigger pieces are laid down
         // first, and of two the same size the one in the piece's own language.
         let mut found = vec![];
@@ -307,6 +333,20 @@ mod tests {
         let spans = syntax.spans(&rope, line..line + 1).remove(0);
         let whole = rope.line(line).to_string();
         spans.iter().filter(|s| !whole[s.start..s.end].trim().is_empty()).map(|s| format!("{}:{:?}", &whole[s.start..s.end], s.kind)).collect()
+    }
+
+    /// A long line is coloured only as far as asked, and the lines around it as they always are.
+    #[test]
+    fn a_long_line_is_coloured_only_as_far_as_asked() {
+        let src = format!("let a = 1;\nlet b = [{}];\nlet c = 3;\n", "42, ".repeat(10_000));
+        let rope = Rope::from_str(&src);
+        let syntax = Syntax::new("a.ts", &rope).unwrap();
+        let whole = syntax.spans(&rope, 0..3);
+        let cut = syntax.spans_within(&rope, 0..3, 100);
+        assert_eq!(cut.len(), 3);
+        assert_eq!((&cut[0], &cut[2]), (&whole[0], &whole[2]));
+        assert!(!cut[1].is_empty() && cut[1].iter().all(|s| s.end <= 100), "{:?}", cut[1]);
+        assert_eq!(cut[1], whole[1].iter().filter(|s| s.end <= 100).cloned().collect::<Vec<_>>());
     }
 
     #[test]
