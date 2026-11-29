@@ -33,7 +33,7 @@ fn help_says_how_to_use_it_and_what_the_exit_codes_mean() {
     let data = std::env::temp_dir();
     let out = pado(&["--help"], &data);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(out.status.success() && text.contains("check") && text.contains("run") && text.contains("종료 코드"), "{text}");
+    assert!(out.status.success() && text.contains("check") && text.contains("run") && text.contains("review") && text.contains("--scope 밖") && text.contains("종료 코드"), "{text}");
     let out = pado(&["run", "--help"], &data);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("--copy") && text.contains("직접 고쳐요"), "run's help says it writes in the folder: {text}");
@@ -119,6 +119,33 @@ fn check_runs_the_test_command_it_is_given_and_a_warning_fails_only_when_strict(
     assert_eq!((out.status.code(), report["verdict"].as_str()), (Some(1), Some("error")));
     assert!(report["error"].as_str().unwrap().contains("git"));
     let _ = std::fs::remove_dir_all(&plain);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn a_change_outside_its_scope_asks_for_a_person_and_says_why() {
+    let (dir, data) = repo("scope");
+    let folder = dir.to_str().unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/b.ts"), "export const b = 1;\n").unwrap();
+    std::fs::write(dir.join("config.ts"), "export const a = 2;\n").unwrap();
+    let out = pado(&["check", folder, "--json", "--no-test", "--no-impact", "--scope", "src/**,docs"], &data);
+    let report = json(&out);
+    assert_eq!((out.status.code(), report["verdict"].as_str()), (Some(3), Some("needs_human")), "{report}");
+    assert_eq!(report["reasons"], serde_json::json!(["out-of-scope"]));
+    assert_eq!(report["scope"]["outside"], serde_json::json!(["config.ts"]));
+    // Inside it, a pass; --strict makes the warning a failure.
+    let out = pado(&["check", folder, "--json", "--no-test", "--no-impact", "--scope", "src", "--scope", "config.ts"], &data);
+    assert_eq!((out.status.code(), json(&out)["reasons"].clone()), (Some(0), serde_json::json!([])));
+    let out = pado(&["check", folder, "--no-test", "--no-impact", "--scope", "src", "--strict"], &data);
+    assert_eq!(out.status.code(), Some(4));
+    // A range outside the folder, or a reviewer of the worker's own company, is a usage mistake.
+    assert_eq!(pado(&["check", folder, "--scope", "../other"], &data).status.code(), Some(2));
+    let out = pado(&["review", folder, "--worker", "claude", "--reviewer", "claude"], &data);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("같은 회사"));
+    assert_eq!(pado(&["review", folder], &data).status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&data);
 }

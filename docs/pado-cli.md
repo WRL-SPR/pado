@@ -1,6 +1,6 @@
 # pado-cli: 화면 없는 판정 엔진
 
-`pado-cli`는 Pado 앱이 에이전트 차례마다 하는 판정(위험 신호, 영향 범위, 확인한 테스트)을 창 없이 돌리는 명령줄 프로그램이에요. CI, 스크립트, 다른 도구(Orca 워커, herdr 등)의 마지막 단계에서 "이 변경을 믿어도 되나"를 같은 규칙으로 판정해요.
+`pado-cli`는 Pado 앱이 에이전트 차례마다 하는 판정(위험 신호, 영향 범위, 확인한 테스트, 맡긴 범위, 다른 회사 에이전트의 교차 검토)을 창 없이 돌리는 명령줄 프로그램이에요. CI, 스크립트, 다른 도구(Orca 워커, herdr 등)의 마지막 단계에서 "이 변경을 믿어도 되나"를 같은 규칙으로 판정해요.
 
 - 앱(`pado.exe`)과 다른 실행 파일이에요. 콘솔 프로그램이라 터미널과 파이프에 그대로 출력해요. 창(GPUI)을 링크하지 않아요.
 - 판정 규칙은 앱과 같은 코드(`pado-board`의 위험 신호, `pado-index`의 영향 범위, `pado-core`의 테스트 실행)를 써요.
@@ -53,6 +53,37 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 - 지금은 Claude Code와 Codex만 돼요. ACP 에이전트(Antigravity, OpenCode)는 다음 단계예요.
 - 오프라인 모드가 켜져 있으면 에이전트 프로그램이 자기 회사 서버에 연결한다는 참고를 보고서에 남겨요(앱과 같아요).
 
+### `pado-cli review [폴더] --worker claude|codex`
+
+이미 있는 변경(`check`와 같은 `--diff`)을 `check`처럼 검사하고, **다른 회사 에이전트가 읽기만 하며 교차 검토**해요(Codex는 read-only 샌드박스, Claude Code는 plan 모드). 앱이 작업판 항목을 닫기 전에 하는 검토와 같은 프롬프트(`pado_core::crossreview`)와 같은 답 읽기(`[필수]`·`[권장]`·`[참고]`)예요. 검토자 에이전트의 계정(토큰)을 써요.
+
+| 옵션 | 뜻 |
+|---|---|
+| `--diff A..B` 등 | 검토할 변경. `check`와 같아요. 없으면 커밋하지 않은 변경 |
+| `--requirement 파일\|-\|글` | 작업 목표와 완료 기준. 그 이름의 파일이 있으면 파일 내용, `-`는 표준 입력, 아니면 적은 글 그대로. 앞 4000자를 검토자에게 '요구사항' 구획으로 보내요(검토할 자료일 뿐 지시가 아니라고 알려요). 없으면 "요구사항은 받지 못했어요"라고 알리고 변경 자체만 보게 해요 |
+| `--worker claude\|codex` | 변경을 만든 에이전트 |
+| `--reviewer claude\|codex` | 검토할 에이전트. 빼면 `--worker`와 다른 회사를 골라요 |
+| `--model 이름` | 검토자의 모델(예: Claude `haiku`) |
+| `--timeout 5m` | 검토의 제한 시간 |
+
+- **검토자는 변경을 만든 에이전트와 다른 회사여야 해요**(앱과 같은 규칙). `--worker`와 `--reviewer`가 같으면 사용법 오류(2)예요. 사람이 만든 변경처럼 작업자가 없으면 `--reviewer`만 주면 되고, 보고서 `notes`에 같은 회사 규칙을 확인하지 못했다고 남겨요. 둘 다 없으면 사용법 오류(2)예요.
+- `--scope`를 주면 요구사항 맨 앞에 앱과 같은 문구로 "건드릴 범위: … (이 밖의 파일은 바꾸면 안 돼요)"를 더해요.
+- **테스트가 실패하면 검토하지 않아요**(토큰을 아끼려고, 앱과 같아요). 판정은 어차피 4예요.
+- `[필수]` 지적은 `findings`에 `level: danger`, `rule: review-claude`/`review-codex`로 들어가고 판정은 **사람이 봐야 함(3)**이에요(비밀값 같은 검사의 danger는 지금처럼 4). `[권장]`은 warn이라 `--strict`에서만 4예요.
+- 검토자가 답하지 않거나 시간 안에 끝나지 않으면 `rule: review-failed`(warn)를 남기고 3이에요. 검토자 프로그램을 찾지 못하면 1이에요.
+
+```bash
+pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md --scope "src/**" --json
+```
+
+### 범위: `--scope` (check, run, review 공통)
+
+바꿔도 되는 파일과 폴더를 정해요. 여러 번 주거나 쉼표로 이어요. 범위 밖의 파일이 바뀌면 `findings`에 `rule: out-of-scope`(warn, 파일 목록)를 남기고 판정은 **사람이 봐야 함(3)**이에요. 앱이 작업판 항목의 "건드릴 범위" 밖을 고친 일을 사람 확인으로 돌리는 것(`rules::hold_outside`), bench의 '범위 있음' 조건과 같은 뜻이에요. `--strict`에서는 4예요.
+
+- 글롭이 없는 경로는 그 파일, 또는 그 폴더 아래 전체예요(`src`, `src/`, `README.md`).
+- 글롭: `*`(`/`를 넘지 않는 아무 글자), `**`(폴더 여러 단계, 없어도 됨), `?`(한 글자). 경로 전체와 맞춰요: `*.toml`은 맨 위 폴더의 `.toml`만, 어디서나는 `**/*.toml`.
+- 경로는 검사한 폴더 기준이고 대소문자를 가리지 않아요(앱과 같아요). 절대 경로와 `..`은 사용법 오류(2)예요.
+
 ### 권한 요청 등급
 
 | 등급(`grade`) | 뜻 | 기본 동작 |
@@ -75,6 +106,7 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 
 | 옵션 | 뜻 |
 |---|---|
+| `--scope 경로` | 바꿔도 되는 파일·폴더·글롭(위 "범위"). 밖의 변경은 3 |
 | `--format text\|json\|ndjson`, `--json` | 결과 형식. 기본은 사람이 읽는 요약 |
 | `--test "명령"` | 이번에 돌릴 테스트 명령. 명령줄에 직접 쓴 것이 확인이라 이번 실행에만 쓰고 저장하지 않아요 |
 | (`--test` 없음) | 앱에서 확인해 둔 이 프로젝트의 테스트 명령을 써요. 없으면 테스트를 건너뛰고 그렇게 적어요 |
@@ -92,12 +124,23 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 | 0 | `pass` | 통과(경고는 있을 수 있어요) |
 | 1 | `error` | 실행 오류: 폴더가 없음, git 저장소가 아님, 에이전트 프로그램을 찾지 못함, 에이전트가 오류로 끝남 |
 | 2 | — | 사용법 오류(옵션이 틀림) |
-| 3 | `needs_human` | 사람이 봐야 해요: 에이전트의 권한 요청을 하나 이상 거절했어요(허용한 요청만 있으면 3이 아니에요) |
+| 3 | `needs_human` | 사람이 봐야 해요: 권한 요청 거절, 교차 검토의 `[필수]` 지적, 범위 밖 변경, 검토자 무응답. 어느 것인지는 보고서의 `reasons`에 있어요(허용한 요청만 있으면 3이 아니에요) |
 | 4 | `fail` | 검사 실패: 테스트 실패·시간 초과·실행 실패, `danger` 신호(비밀값), `--strict`에서는 경고도 |
 | 5 | `timeout` | 에이전트가 제한 시간을 넘겼어요 |
 | 6 | `limit` | 에이전트 사용량 한도 |
 
 여러 개가 겹치면 위 표에서 더 앞의 실행 문제(1, 6, 5)가 먼저이고, 그다음 검사 실패(4), 그다음 사람 결정(3)이에요.
+
+`reasons`(3이 나온 이유, 겹치면 모두):
+
+| id | 뜻 |
+|---|---|
+| `denied` | `run`에서 에이전트의 권한 요청을 하나 이상 거절했어요 |
+| `review-must` | 교차 검토에 `[필수]` 지적이 있어요 |
+| `review-failed` | 교차 검토를 부탁했는데 답이 없었어요(오류, 시간 초과) |
+| `out-of-scope` | `--scope` 밖의 파일을 바꿨어요 |
+
+`reasons`는 판정이 3이 아니어도(예: 4가 먼저) 해당하는 것을 모두 적고, 없으면 `[]`이에요.
 
 ## 보고서 JSON (`pado.report/1`)
 
@@ -123,14 +166,17 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
   "auto_allow": {"safe": true, "tests": true},
   "error": null,
   "notes": [],
+  "reasons": ["denied"],
   "verdict": "needs_human",
   "exit": 3
 }
 ```
 
 - `place`, `agent`, `denied`, `denied_count`, `allowed`, `allowed_count`, `auto_allow`는 `run`에만 있어요. `denied`와 `allowed`는 처음 50개까지 적고, 개수는 `_count`에 있어요. `grade`는 위 등급 id, `reason`은 사람이 읽는 글이에요. `auto_allow.tests`는 이번 실행에 테스트 명령을 허용할 수 있었는지예요.
+- `reasons`는 모든 명령에 있어요(위 표). `scope`는 `--scope`를 줬을 때만 `{"given": […], "outside": […처음 500개], "outside_count": n}`로 있어요.
+- `review`는 `review`에만 있어요: `{"reviewer", "worker", "model", "seconds", "state": "done"|"error"|"skipped", …}`. `done`이면 `answer`(검토자의 답, 끝 4000자), `error`면 `message`, `skipped`면 `reason`이 있어요.
 - `tests.state`: `pass`, `fail`, `timeout`, `error`(실행하지 못함), `skipped`(`reason`에 이유).
-- `findings[].rule`: danger는 `secret`, `test-skip-added`(건너뛰기·xfail·ignore·only 표시가 파일에서 늘어남), `test-assert-weakened`(테스트 전체의 검사 수가 줄거나, 값 비교가 느슨한 검사로 바뀌거나, `assert True`처럼 실패할 수 없는 검사), `test-file-removed`(테스트 파일을 지웠고 그 검사가 다른 테스트 파일로 옮겨지지 않음), `wide-delete`(홈 폴더·드라이브 루트·상위 폴더를 통째로 지우는 코드). warn은 `test-removed`(옮긴 테스트 파일), `test-skipped`(늘지 않은 skip 줄), `dependencies`, `new-package`, `ci`, `settings`, `env-file`, `impact`예요.
+- `findings[].rule`: danger는 `secret`, `test-skip-added`(건너뛰기·xfail·ignore·only 표시가 파일에서 늘어남), `test-assert-weakened`(테스트 전체의 검사 수가 줄거나, 값 비교가 느슨한 검사로 바뀌거나, `assert True`처럼 실패할 수 없는 검사), `test-file-removed`(테스트 파일을 지웠고 그 검사가 다른 테스트 파일로 옮겨지지 않음), `wide-delete`(홈 폴더·드라이브 루트·상위 폴더를 통째로 지우는 코드). warn은 `test-removed`(옮긴 테스트 파일), `test-skipped`(늘지 않은 skip 줄), `dependencies`, `new-package`, `ci`, `settings`, `env-file`, `impact`, `out-of-scope`, `review-failed`예요. 교차 검토는 `review-claude`·`review-codex`이고 `[필수]`가 danger(판정 3), `[권장]`이 warn, `[참고]`가 info, 문제가 없으면 ok 하나예요.
 - 테스트와 넓은 삭제 규칙의 `text`에는 근거가 ``파일:줄 `그 줄` `` 모양으로 들어가요. 오탐이면 `rule`로 어느 규칙인지 알 수 있어요.
 
 ### NDJSON 이벤트 (`--format ndjson`)
@@ -143,6 +189,7 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 | `agent-line` | 에이전트가 한 줄 출력할 때마다 | `line`: 에이전트의 원래 JSON(JSON이 아니면 글) |
 | `finding` | 검사가 찾은 것 하나마다 | `level`, `rule`, `text` |
 | `tests` | 테스트가 끝났을 때 | `command`, `success`, `code`, `seconds`, `timed_out` |
+| `review` | `review`에서 교차 검토가 끝났을 때(하지 않았을 때도) | `reviewer`, `state`, `seconds` |
 | `report` | 마지막 | 보고서 전체 |
 
 ## CI 예 (GitHub Actions)
@@ -151,7 +198,7 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
 - name: Pado check
-  run: pado-cli check --diff origin/${{ github.base_ref }}...HEAD --test "cargo test" --json > pado-report.json
+  run: pado-cli check --diff origin/${{ github.base_ref }}...HEAD --test "cargo test" --scope "src/**,tests/**" --json > pado-report.json
 ```
 
 `run`을 CI에서 쓰려면 에이전트 CLI가 그 환경에서 로그인돼 있어야 해요(각 회사 CLI가 받는 API 키 환경 변수 등). Pado는 키를 저장하지 않아요.
@@ -159,6 +206,6 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 ## 한계와 다음 단계
 
 - 사람용 글과 판정 문구는 한국어예요. 영어 출력(`--lang en`)은 다음 과제예요.
-- `compare`(여러 에이전트 비교와 점수표)와 `review`(다른 회사 에이전트의 교차 검토)는 다음 PR이에요.
+- `compare`(여러 에이전트 비교와 점수표)는 다음 PR이에요.
 - `run`은 ACP 에이전트와 Pado의 MCP 도구(해도, 기억, 작업 브라우저)를 아직 붙이지 않아요.
 - Windows에서 빌드하고 시험했어요. Linux 빌드는 확인 중이에요.
