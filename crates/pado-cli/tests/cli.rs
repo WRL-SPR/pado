@@ -149,3 +149,17 @@ fn a_change_outside_its_scope_asks_for_a_person_and_says_why() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[test]
+fn compare_needs_two_to_four_agents_it_knows() {
+    let (dir, data) = repo("compare-usage");
+    let folder = dir.to_str().unwrap();
+    for line in [vec!["compare", folder, "--agents", "claude", "--prompt", "x"], vec!["compare", folder, "--agents", "claude,gemini", "--prompt", "x"], vec!["compare", folder, "--agents", "claude,codex,claude,codex,claude", "--prompt", "x"], vec!["compare", folder, "--agents", "claude,codex"]] {
+        assert_eq!(pado(&line, &data).status.code(), Some(2), "{line:?}");
+    }
+    let out = pado(&["compare", "--help"], &data);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("--cleanup") && text.contains("머지하지"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data);
+}

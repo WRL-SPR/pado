@@ -1,13 +1,15 @@
 //! `pado-cli`: Pado's checks without a window, for CI and for other tools to call. The same rules
 //! the app judges a turn by (pado-board's risk signals, the code index's reach, the project's
 //! confirmed tests), on a folder's changes (`check`), on one agent turn it runs (`run`), or with
-//! another vendor's agent reading the changes too (`review`), ending in a report and an exit code
-//! that says how it went. `--scope` holds a change to the files it was meant to touch.
+//! another vendor's agent reading the changes too (`review`), or on the same work sent to several
+//! agents and set side by side (`compare`), ending in a report and an exit code that says how it
+//! went. `--scope` holds a change to the files it was meant to touch.
 //!
 //! A console program of its own, apart from the app's window: it links no UI toolkit and prints
 //! where it was started.
 mod allow;
 mod changes;
+mod compare;
 mod report;
 mod scope;
 mod turn;
@@ -27,7 +29,8 @@ const EXIT_CODES: &str = "종료 코드:
   0  통과
   1  실행 오류 (프로그램을 찾지 못함, git 저장소가 아님 등)
   2  사용법 오류
-  3  사람이 봐야 함 (권한 요청 거절, 교차 검토의 [필수] 지적, 검토자 무응답, --scope 밖 변경)
+  3  사람이 봐야 함 (권한 요청 거절, 교차 검토의 [필수] 지적, 검토자 무응답, --scope 밖 변경,
+     compare에서 앞선 후보가 하나로 정해지지 않음)
      보고서의 reasons에 어느 이유인지 적혀요
   4  검사 실패 (테스트 실패, 위험 신호, --strict에서는 경고도)
   5  에이전트 시간 초과
@@ -56,6 +59,17 @@ enum Command {
     /// 이미 있는 변경을 check와 같이 검사하고, 다른 회사 에이전트가 읽기만 하며 교차 검토해요
     #[command(after_help = "교차 검토는 검토자 에이전트의 계정(토큰)을 써요. 테스트가 실패하면 검토하지 않아요(앱과 같아요).\n검토자는 변경을 만든 에이전트(--worker)와 다른 회사여야 해요. --reviewer를 빼면 --worker의 다른 회사를 골라요.\n[필수] 지적은 사람이 봐야 함(종료 코드 3), [권장]은 경고예요.\n\n예:\n  pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md --json\n  pado-cli review --reviewer claude --model haiku --requirement \"빈 리스트면 ValueError\" --scope src/stats.py")]
     Review(ReviewArgs),
+    /// 같은 일을 여러 에이전트에게 맡기고(각자 작업 복사본에서 동시에), 점수표로 비교해요. 고르거나 머지하지는 않아요
+    #[command(after_help = "후보마다 마지막 커밋에서 만든 git 작업 복사본(run --copy와 같은 곳)에서 일하고, 끝나면 run과 같은 검사를 해요.
+순서는 앱의 비교 점수표와 같아요: 바꾼 것이 있음, 테스트, 위험 신호, 교차 검토의 [필수], 경고 순. 크기·시간·토큰은 순서를 정하지 않아요.
+자동 선택은 꺼져 있어요: 앞선 후보가 있어도 고르거나 머지하지 않고, 순위와 근거만 보고서에 적어요.
+종료 코드: 앞선 후보 하나가 통과면 0, 모든 후보가 검사 실패면 4, 모두 실행 문제면 1/6/5, 그 밖에는 사람이 고름(3).
+작업 복사본은 남겨 두고 마지막 줄에 경로를 알려 줘요. --cleanup이면 지워요.
+
+예:
+  pado-cli compare . --agents claude,codex --prompt-file task.md --test \"cargo test\" --json
+  pado-cli compare . --agents claude:haiku,claude:sonnet --prompt \"README 오타 고치기\" --scope README.md --cleanup")]
+    Compare(compare::CompareArgs),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -224,14 +238,23 @@ fn folder(path: &Path) -> Result<String, String> {
 }
 
 /// Where the report and the events are written, in the form asked for.
+#[derive(Clone, Copy)]
 struct Out {
     format: Format,
+    /// The candidate of a comparison these events are about.
+    candidate: Option<usize>,
 }
 
 impl Out {
+    fn new(format: Format) -> Out {
+        Out { format, candidate: None }
+    }
     fn event(&self, event: &str, mut payload: Value) {
         if self.format == Format::Ndjson {
             payload["event"] = json!(event);
+            if let Some(n) = self.candidate {
+                payload["candidate"] = json!(n);
+            }
             let _ = writeln!(std::io::stdout(), "{payload}");
         }
     }
@@ -298,7 +321,7 @@ fn judge(report: &mut Report, out: &Out, host: &dyn Host, place: &str, common: &
 }
 
 fn check(args: &CheckArgs) -> Report {
-    let out = Out { format: args.common.format() };
+    let out = Out::new(args.common.format());
     let mut report = Report::new("check", args.folder.to_string_lossy().into(), args.common.strict);
     let result = (|| -> Result<(), String> {
         let place = folder(&args.folder)?;
@@ -313,8 +336,8 @@ fn check(args: &CheckArgs) -> Report {
 }
 
 /// The prompt, from the line or the file (or stdin) it was given in.
-fn prompt(args: &RunArgs) -> Result<String, String> {
-    let text = match (&args.prompt, &args.prompt_file) {
+fn prompt(given: &Option<String>, file: &Option<PathBuf>) -> Result<String, String> {
+    let text = match (given, file) {
         (Some(text), _) => text.clone(),
         (None, Some(file)) if file == Path::new("-") => {
             let mut text = String::new();
@@ -331,14 +354,14 @@ fn prompt(args: &RunArgs) -> Result<String, String> {
 }
 
 fn run(args: &RunArgs, launch: Option<pado_core::agent::Launch>) -> Report {
-    let out = Out { format: args.common.format() };
+    let out = Out::new(args.common.format());
     let mut report = Report::new("run", args.folder.to_string_lossy().into(), args.common.strict);
     let result = (|| -> Result<(), String> {
         let root = folder(&args.folder)?;
         report.folder = root.clone();
         let data = data_dir(args.common.data_dir.as_deref())?;
         let host = DirHost(data.clone());
-        let prompt = prompt(args)?;
+        let prompt = prompt(&args.prompt, &args.prompt_file)?;
         pado_core::net::load(&data);
         if pado_core::net::agent_reaches_out(&args.agent) {
             report.notes.push(format!("오프라인 모드가 켜져 있지만 {}는 자기 회사 서버에 직접 연결해요. Pado가 막을 수 없어요", args.agent));
@@ -461,7 +484,7 @@ fn cross_review(report: &mut Report, out: &Out, place: &str, reviewer: &str, mod
 }
 
 fn review(args: &ReviewArgs, program: Option<std::process::Command>) -> Report {
-    let out = Out { format: args.common.format() };
+    let out = Out::new(args.common.format());
     let mut report = Report::new("review", args.folder.to_string_lossy().into(), args.common.strict);
     let result = (|| -> Result<(), String> {
         let (reviewer, note) = reviewer_of(args)?;
@@ -496,6 +519,14 @@ fn main() -> ExitCode {
             let _ = pado_core::proc::end_with_this_process();
             (args.common.format(), run(args, None))
         }
+        Command::Compare(args) => {
+            if let Err(why) = compare::usage(args) {
+                use clap::CommandFactory;
+                Cli::command().error(clap::error::ErrorKind::WrongNumberOfValues, why).exit();
+            }
+            let _ = pado_core::proc::end_with_this_process();
+            (args.common.format(), compare::compare(args, None))
+        }
         Command::Review(args) => {
             if let Err(why) = reviewer_of(args) {
                 use clap::CommandFactory;
@@ -505,7 +536,7 @@ fn main() -> ExitCode {
             (args.common.format(), review(args, None))
         }
     };
-    Out { format }.report(&report)
+    Out::new(format).report(&report)
 }
 
 #[cfg(test)]
