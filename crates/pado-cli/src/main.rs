@@ -600,7 +600,7 @@ mod tests {
         let fake = dir.with_extension("reviewer");
         std::fs::write(dir.join("src/a.rs"), "fn a() { 1 }\n").unwrap();
         std::fs::write(dir.join("README.md"), "x\n").unwrap();
-        let must = r#"{"result":"[필수] src/a.rs:1 — empty input\n[권장] src/a.rs:1 — name"}"#;
+        let must = r#"{"result":"[\ud544\uc218] src/a.rs:1 \u2014 empty input\n[\uad8c\uc7a5] src/a.rs:1 \u2014 name"}"#;
         let args = review_args(&dir, &data, &["--no-test", "--reviewer", "claude", "--worker", "codex", "--model", "haiku", "--requirement", "GOAL-XYZ: return one", "--scope", "src"]);
         let report = review(&args, Some(fake_reviewer(&fake, must))).to_json();
         assert_eq!(report["error"], Value::Null, "{report}");
@@ -619,7 +619,7 @@ mod tests {
         // A reviewer that finds nothing, with no range: the change passes.
         std::fs::remove_file(dir.join("README.md")).unwrap();
         let args = review_args(&dir, &data, &["--no-test", "--worker", "codex"]);
-        let report = review(&args, Some(fake_reviewer(&fake, r#"{"result":"[없음]"}"#))).to_json();
+        let report = review(&args, Some(fake_reviewer(&fake, r#"{"result":"[\uc5c6\uc74c]"}"#))).to_json();
         assert_eq!((report["exit"].as_u64(), report["reasons"].clone(), report["review"]["reviewer"].as_str()), (Some(0), json!([]), Some("claude")), "{report}");
         let prompt = String::from_utf8_lossy(&std::fs::read(fake.join("prompt.txt")).unwrap()).to_string();
         assert!(!prompt.contains("GOAL-XYZ") && !prompt.contains("## "), "no requirement, said so: {prompt}");
