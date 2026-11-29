@@ -194,6 +194,8 @@ struct Editor {
     parked: HashMap<PathBuf, Doc>,
     /// The folder down the side; None when a lone file was opened from nowhere.
     tree: Option<Tree>,
+    /// The quick-open box's last full list, and the folder it is of (`finder::Finder::to_keep`).
+    files_kept: Option<(PathBuf, Vec<String>)>,
     sidebar: bool,
     /// The box that opens a file by a few letters of its name, while it is up.
     finder: Option<finder::Finder>,
@@ -365,6 +367,7 @@ impl Editor {
             tab_scroll: gpui::ScrollHandle::new(),
             parked: HashMap::new(),
             tree: None,
+            files_kept: None,
             sidebar: true,
             finder: None,
             last_find: String::new(),
@@ -713,6 +716,9 @@ impl Editor {
             cx.notify();
         }
         self.keep_layout();
+        // The box's list is kept for the folder it was of, and let go once another is open.
+        if self.files_kept.as_ref().is_some_and(|(r, _)| self.tree.as_ref().is_none_or(|t| t.root() != r)) { self.files_kept = None; }
+        if let Some(kept) = self.finder.as_mut().and_then(|f| f.to_keep()) { self.files_kept = Some(kept); }
         if self.finder.as_mut().is_some_and(|f| f.poll()) {
             if let Some(back) = self.search_next {
                 if let Some(f) = self.finder.as_mut().filter(|f| f.content.as_ref().is_some_and(|s| !s.waiting())) {
@@ -2276,7 +2282,8 @@ impl Editor {
         };
         if let Some(w) = self.workspace.as_mut() { w.typing = false; }
         self.search_next = None;
-        self.finder = Some(finder::Finder::open(&root));
+        let kept = self.files_kept.as_ref().filter(|(r, _)| *r == root).map(|(_, files)| files.clone());
+        self.finder = Some(finder::Finder::open(&root, kept));
         window.focus(&self.finder_focus);
         cx.notify();
     }
@@ -2423,6 +2430,8 @@ impl Editor {
     }
     fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_next = None;
+        // A walk that has just finished is kept even when the box closes before the next tick.
+        if let Some(kept) = self.finder.as_mut().and_then(|f| { f.poll(); f.to_keep() }) { self.files_kept = Some(kept); }
         self.finder = None;
         self.finder_bounds = None;
         window.focus(&self.focus);
@@ -2450,6 +2459,12 @@ impl Editor {
         let root = self.tree.as_ref().map(|t| t.root().to_path_buf());
         self.close_finder(window, cx);
         if let (Some(file), Some(root)) = (picked, root) {
+            // A kept list can still name a file deleted since; the walk behind it drops it.
+            if !root.join(&file).is_file() {
+                if let Some((_, files)) = self.files_kept.as_mut() { files.retain(|f| *f != file); }
+                self.note = i18n::tr!("editor.note.gone", file_name = file).into();
+                return cx.notify();
+            }
             self.load(root.join(file), cx);
         }
     }
