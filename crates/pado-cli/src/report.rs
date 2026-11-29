@@ -58,7 +58,7 @@ impl Verdict {
             Verdict::Limit => "limit",
         }
     }
-    fn words(self) -> &'static str {
+    pub fn words(self) -> &'static str {
         match self {
             Verdict::Pass => "통과",
             Verdict::Error => "실행 오류",
@@ -118,6 +118,12 @@ pub struct Report {
     pub review: Option<ReviewRun>,
     /// Why a person has to look that the report's other parts don't say (a comparison's).
     pub more_reasons: Vec<&'static str>,
+    /// A comparison's own verdict, from its candidates', and what it adds to the report: its
+    /// fields, its lines for a person, and the last line it ends with.
+    pub decided: Option<Verdict>,
+    pub extra: Vec<(&'static str, Value)>,
+    pub lines: Vec<String>,
+    pub footer: Option<String>,
 }
 
 fn level(level: Level) -> &'static str {
@@ -148,7 +154,7 @@ fn tail(text: &str, most: usize) -> String {
 
 impl Report {
     pub fn new(command: &'static str, folder: String, strict: bool) -> Report {
-        Report { command, folder, place: None, changes: None, findings: vec![], tests: Tests::Skipped(String::new()), agent: None, error: None, notes: vec![], strict, scope: Scope::default(), outside: vec![], review: None, more_reasons: vec![] }
+        Report { command, folder, place: None, changes: None, findings: vec![], tests: Tests::Skipped(String::new()), agent: None, error: None, notes: vec![], strict, scope: Scope::default(), outside: vec![], review: None, more_reasons: vec![], decided: None, extra: vec![], lines: vec![], footer: None }
     }
 
     /// Why a person has to look, by id: a permission declined, what the cross reviewer insists
@@ -177,6 +183,9 @@ impl Report {
     pub fn verdict(&self) -> Verdict {
         if self.error.is_some() {
             return Verdict::Error;
+        }
+        if let Some(verdict) = self.decided {
+            return verdict;
         }
         if let Some(agent) = &self.agent {
             if agent.limit {
@@ -237,6 +246,9 @@ impl Report {
                 ReviewState::Skipped(why) => ("skipped", "reason", why.clone()),
             };
             out["review"] = json!({"reviewer": review.reviewer, "worker": review.worker, "model": review.model, "seconds": review.seconds, "state": state, key: text});
+        }
+        for (key, value) in &self.extra {
+            out[*key] = value.clone();
         }
         if let Some(agent) = &self.agent {
             out["agent"] = agent.to_json();
@@ -328,12 +340,14 @@ impl Report {
                 ReviewState::Skipped(why) => format!("교차 검토: 하지 않았어요 ({why})"),
             });
         }
+        out.extend(self.lines.iter().cloned());
         out.extend(self.notes.iter().map(|n| format!("참고: {n}")));
         let verdict = self.verdict();
         if verdict == Verdict::NeedsHuman {
             out.push(format!("사람이 볼 이유: {}", self.reasons().into_iter().map(reason_words).collect::<Vec<_>>().join(", ")));
         }
         out.push(format!("판정: {} (종료 코드 {})", verdict.words(), verdict.code()));
+        out.extend(self.footer.clone());
         out.join("\n") + "\n"
     }
 }

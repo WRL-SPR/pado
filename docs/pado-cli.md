@@ -76,7 +76,29 @@ pado-cli check --diff origin/main...HEAD --json # 풀 리퀘스트
 pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md --scope "src/**" --json
 ```
 
-### 범위: `--scope` (check, run, review 공통)
+### `pado-cli compare [폴더] --agents claude,codex --prompt "…"`
+
+같은 일을 여러 에이전트(2~4개)에게 **동시에** 맡기고, 각 결과를 `run`과 같은 검사로 판정한 뒤 앱의 비교 점수표(`pado_board::scoring`)로 나란히 놓아요.
+
+| 옵션 | 뜻 |
+|---|---|
+| `--agents 목록` | `에이전트[:모델]`을 쉼표로. 예: `claude,codex`, `claude:haiku,claude:sonnet`. 같은 에이전트를 여러 번 써도 돼요 |
+| `--prompt` / `--prompt-file` | 맡길 일(`run`과 같아요) |
+| `--review` | 각 후보를 **그 후보와 다른 회사** 에이전트가 읽기만 하며 교차 검토해요(앱의 비교 자동 검사와 같은 규칙). 검토자 계정의 토큰을 써서 기본은 꺼져 있어요 |
+| `--requirement 파일\|-\|글` | `--review`에서 검토자가 읽을 목표와 완료 기준. 없으면 맡긴 일을 그대로 써요 |
+| `--cleanup` | 끝난 뒤 작업 복사본을 지워요. 없으면 남기고, 사람용 출력의 마지막 줄에 경로를 알려 줘요 |
+| `--timeout`, `--effort`, `--no-auto-allow`, `--no-auto-allow-tests` | `run`과 같아요(후보마다) |
+
+- **후보마다 언제나 자기 git 작업 복사본**(`run --copy`와 같은 데이터 폴더의 `worktrees`)에서 일해요. 복사본은 **마지막 커밋**에서 만들어서, 커밋하지 않은 변경은 후보에게 가지 않아요. 원래 폴더는 바꾸지 않아요.
+- 순서는 앱의 점수표와 같아요(`scoring::ahead`): 바꾼 것이 있음 → 테스트(통과 < 없음 < 실패) → 위험 신호 수 → 교차 검토의 `[필수]` 수 → 경고 수. **크기, 시간, 토큰은 순서를 정하지 않아요.** 오류·시간 초과·한도로 끝나지 못한 후보는 바꾼 것이 없는 것으로 쳐서 앞서지 못해요.
+- **자동 선택은 꺼져 있어요**(소유자 결정, 감독자의 `auto_pick`과 같아요). 앞선 후보가 하나여도 고르거나 머지하지 않고, `ahead`·`ranking`과 근거만 적어요. 보고서의 `picked`는 언제나 `null`이에요.
+- 종료 코드: 앞선 후보가 하나이고 그 후보의 판정이 통과면 **0**, 모든 후보가 검사 실패면 **4**, 모든 후보가 실행 문제면 그중 앞 코드(**1**, **6**, **5** 순), 그 밖(동률, 앞선 후보가 사람 확인이 필요하거나 검사 실패)은 **3**(`reasons`에 `no-leader` 또는 앞선 후보의 이유)이에요.
+
+```bash
+pado-cli compare . --agents claude,codex --prompt-file task.md --test "cargo test" --scope "src/**" --json > compare.json
+```
+
+### 범위: `--scope` (check, run, review, compare 공통)
 
 바꿔도 되는 파일과 폴더를 정해요. 여러 번 주거나 쉼표로 이어요. 범위 밖의 파일이 바뀌면 `findings`에 `rule: out-of-scope`(warn, 파일 목록)를 남기고 판정은 **사람이 봐야 함(3)**이에요. 앱이 작업판 항목의 "건드릴 범위" 밖을 고친 일을 사람 확인으로 돌리는 것(`rules::hold_outside`), bench의 '범위 있음' 조건과 같은 뜻이에요. `--strict`에서는 4예요.
 
@@ -124,7 +146,7 @@ pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md 
 | 0 | `pass` | 통과(경고는 있을 수 있어요) |
 | 1 | `error` | 실행 오류: 폴더가 없음, git 저장소가 아님, 에이전트 프로그램을 찾지 못함, 에이전트가 오류로 끝남 |
 | 2 | — | 사용법 오류(옵션이 틀림) |
-| 3 | `needs_human` | 사람이 봐야 해요: 권한 요청 거절, 교차 검토의 `[필수]` 지적, 범위 밖 변경, 검토자 무응답. 어느 것인지는 보고서의 `reasons`에 있어요(허용한 요청만 있으면 3이 아니에요) |
+| 3 | `needs_human` | 사람이 봐야 해요: 권한 요청 거절, 교차 검토의 `[필수]` 지적, 범위 밖 변경, 검토자 무응답, `compare`에서 앞선 후보 없음. 어느 것인지는 보고서의 `reasons`에 있어요(허용한 요청만 있으면 3이 아니에요) |
 | 4 | `fail` | 검사 실패: 테스트 실패·시간 초과·실행 실패, `danger` 신호(비밀값), `--strict`에서는 경고도 |
 | 5 | `timeout` | 에이전트가 제한 시간을 넘겼어요 |
 | 6 | `limit` | 에이전트 사용량 한도 |
@@ -139,6 +161,7 @@ pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md 
 | `review-must` | 교차 검토에 `[필수]` 지적이 있어요 |
 | `review-failed` | 교차 검토를 부탁했는데 답이 없었어요(오류, 시간 초과) |
 | `out-of-scope` | `--scope` 밖의 파일을 바꿨어요 |
+| `no-leader` | `compare`에서 앞선 후보가 하나로 정해지지 않았어요(또는 앞선 후보가 검사에 실패했어요) |
 
 `reasons`는 판정이 3이 아니어도(예: 4가 먼저) 해당하는 것을 모두 적고, 없으면 `[]`이에요.
 
@@ -174,6 +197,9 @@ pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md 
 
 - `place`, `agent`, `denied`, `denied_count`, `allowed`, `allowed_count`, `auto_allow`는 `run`에만 있어요. `denied`와 `allowed`는 처음 50개까지 적고, 개수는 `_count`에 있어요. `grade`는 위 등급 id, `reason`은 사람이 읽는 글이에요. `auto_allow.tests`는 이번 실행에 테스트 명령을 허용할 수 있었는지예요.
 - `reasons`는 모든 명령에 있어요(위 표). `scope`는 `--scope`를 줬을 때만 `{"given": […], "outside": […처음 500개], "outside_count": n}`로 있어요.
+- `compare`의 보고서는 `command: "compare"`이고 최상위 `changed`·`findings`는 비어 있어요(`null`, `[]`). 대신 다음이 있어요.
+  - `candidates[]`: 후보마다 `run` 보고서의 필드 전부(`command: "run"`, `place`, `agent`, `findings`, `tests`, `review`, `verdict`, `exit` …)와 `candidate`(0부터), `spec`(`agent`, `model`), `place_removed`(`--cleanup`으로 지웠는지), `score`(`tests`: `pass`·`fail`·`timeout`·`none`, `danger`, `warn`, `review`: `{must, should}` 또는 `null`, `files`, `lines`: `{added, removed}`, `seconds`, `tokens`, `cached`).
+  - `ahead`: 앞선 후보 번호 또는 `null`. `ranking[]`: `{rank, candidate, why}`(앞선 순서, `why`는 사람이 읽는 근거). `leaders`: 열(`tests`, `danger`, `review`, `lines`, `seconds`, `tokens`)마다 가장 나은 후보 번호들(앱의 점수표 표시와 같아요). `picked`: 언제나 `null`.
 - `review`는 `review`에만 있어요: `{"reviewer", "worker", "model", "seconds", "state": "done"|"error"|"skipped", …}`. `done`이면 `answer`(검토자의 답, 끝 4000자), `error`면 `message`, `skipped`면 `reason`이 있어요.
 - `tests.state`: `pass`, `fail`, `timeout`, `error`(실행하지 못함), `skipped`(`reason`에 이유).
 - `findings[].rule`: danger는 `secret`, `test-skip-added`(건너뛰기·xfail·ignore·only 표시가 파일에서 늘어남), `test-assert-weakened`(테스트 전체의 검사 수가 줄거나, 값 비교가 느슨한 검사로 바뀌거나, `assert True`처럼 실패할 수 없는 검사), `test-file-removed`(테스트 파일을 지웠고 그 검사가 다른 테스트 파일로 옮겨지지 않음), `wide-delete`(홈 폴더·드라이브 루트·상위 폴더를 통째로 지우는 코드). warn은 `test-removed`(옮긴 테스트 파일), `test-skipped`(늘지 않은 skip 줄), `dependencies`, `new-package`, `ci`, `settings`, `env-file`, `impact`, `out-of-scope`, `review-failed`예요. 교차 검토는 `review-claude`·`review-codex`이고 `[필수]`가 danger(판정 3), `[권장]`이 warn, `[참고]`가 info, 문제가 없으면 ok 하나예요.
@@ -185,12 +211,14 @@ pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md 
 
 | `event` | 언제 | 내용 |
 |---|---|---|
-| `start` | `run`에서 에이전트를 띄우기 전 | `agent`, `folder`, `place`, `read_only` |
+| `start` | `run`·`compare`에서 에이전트를 띄우기 전 | `agent`, `folder`, `place`, `read_only` (`compare`는 `model`도) |
 | `agent-line` | 에이전트가 한 줄 출력할 때마다 | `line`: 에이전트의 원래 JSON(JSON이 아니면 글) |
 | `finding` | 검사가 찾은 것 하나마다 | `level`, `rule`, `text` |
 | `tests` | 테스트가 끝났을 때 | `command`, `success`, `code`, `seconds`, `timed_out` |
-| `review` | `review`에서 교차 검토가 끝났을 때(하지 않았을 때도) | `reviewer`, `state`, `seconds` |
+| `review` | `review`·`compare --review`에서 교차 검토가 끝났을 때(하지 않았을 때도) | `reviewer`, `state`, `seconds` |
 | `report` | 마지막 | 보고서 전체 |
+
+`compare`에서는 후보마다 나오는 이벤트(`start`, `agent-line`, `finding`, `tests`, `review`)에 `candidate`(후보 번호)가 붙어요. 후보들이 동시에 돌아서 줄이 섞여 나와요.
 
 ## CI 예 (GitHub Actions)
 
@@ -206,6 +234,6 @@ pado-cli review --diff origin/main...HEAD --worker claude --requirement task.md 
 ## 한계와 다음 단계
 
 - 사람용 글과 판정 문구는 한국어예요. 영어 출력(`--lang en`)은 다음 과제예요.
-- `compare`(여러 에이전트 비교와 점수표)는 다음 PR이에요.
+- `compare`는 후보를 모두 동시에 돌려요. 같은 회사 에이전트를 여러 개 고르면 그 계정의 사용량을 함께 써요. `compare --review`의 검토자 모델은 아직 정할 수 없어요(각 CLI의 기본 모델).
 - `run`은 ACP 에이전트와 Pado의 MCP 도구(해도, 기억, 작업 브라우저)를 아직 붙이지 않아요.
 - Windows에서 빌드하고 시험했어요. Linux 빌드는 확인 중이에요.
