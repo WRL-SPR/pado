@@ -25,12 +25,17 @@ fn main() {
         let undo = clock.elapsed().as_secs_f64()*1000.;
         assert_eq!(b.text().to_string(),original);
         let clock = Instant::now();
-        let syntax = Syntax::new("bench.rs", b.text()).unwrap();
-        let parse = clock.elapsed().as_secs_f64()*1000.;
-        let clock = Instant::now();
-        black_box(syntax.spans(b.text(),100..140));
-        let highlight = clock.elapsed().as_secs_f64()*1000.;
+        // Past syntax::MAX_BYTES there is no tree, so the two syntax columns stay empty.
+        let (parse,highlight) = match Syntax::new("bench.rs", b.text()) {
+            Some(syntax) => {
+                let parse = clock.elapsed().as_secs_f64()*1000.;
+                let clock = Instant::now();
+                black_box(syntax.spans(b.text(),100..140));
+                (format!("{parse:.3}"),format!("{:.3}",clock.elapsed().as_secs_f64()*1000.))
+            }
+            None => ("-".into(),"-".into()),
+        };
         edits.sort_by(f64::total_cmp);
-        println!("{mib},{open:.3},{:.3},{:.3},{undo:.3},{parse:.3},{highlight:.3}",edits[500],edits[950]);
+        println!("{mib},{open:.3},{:.3},{:.3},{undo:.3},{parse},{highlight}",edits[500],edits[950]);
     }
 }
